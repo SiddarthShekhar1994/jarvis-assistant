@@ -1423,7 +1423,12 @@ dropped, never kept for later). The board's sounds play only while its window
 shows, and the frame and change sounds not with motion off. Settings > Look
 turns them off (or on again) on this PC; `[look] sounds = "off"` turns them
 off whatever Settings > Look says. The "Hey Jarvis" chime is not one of them:
-it keeps its own sound and rules.
+it keeps its own sound and rules. When the audio device changes (a Remote
+Desktop reconnect, headphones plugged in or out) the sounds load again for the
+new one, so a Jarvis that started while no audio device was there (a
+disconnected Remote Desktop session) gets his sounds back once one is; if a
+sound still finds no device, the next one after it tries again (at most every
+30 seconds).
 
 ## Using it
 
@@ -1856,8 +1861,9 @@ Jarvis keeps to captions, as while a meeting records:
 How it knows: every 3 seconds it reads Windows' own record of which apps are
 using the microphone (the same list as Windows' microphone privacy page),
 read only, and leaves out an entry that started before the PC last started
-(one a crash left behind). It keeps only a yes or no: never which app, in
-memory or in a log.
+(one a crash left behind). An app you allowed the microphone but that never
+used it has no times there and simply counts as not in use. It keeps only a
+yes or no: never which app, in memory or in a log.
 Jarvis's own Python programs are left out, so his own listening never counts;
 that also leaves out your other Python programs. A call is over 6 seconds after
 the microphone was let go, so a short gap is not taken as the end. An app that

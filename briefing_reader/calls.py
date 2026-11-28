@@ -6,7 +6,9 @@
         packaged app is a key there, each other program a key under its NonPackaged key; an app uses the microphone
         now when its LastUsedTimeStart is set and its LastUsedTimeStop is 0 or missing - unless it started before
         the PC last started (left over from a crash or a power cut; ``boot``: real_boot_filetime, now minus
-        GetTickCount64, read only, refused while the tests run). Jarvis's own programs (this Python and
+        GetTickCount64, read only, refused while the tests run). An app that was let use the microphone but never
+        used it has neither time (Windows keeps only its "Value"): not in use, and not a problem either (the
+        walkthrough of 2026-11-28: six such entries logged "could not be read" at every check). Jarvis's own programs (this Python and
         its python / pythonw siblings: so the owner's other Python programs too) are left out, so his own listener
         never counts. ``read`` is a reader (``subkeys(path)`` / ``values(path)``, paths below that key); None is the
         real one (:class:`WinregReader`), or no reader at all off Windows and while the tests run - then False.
@@ -152,7 +154,9 @@ def _time(value: Any) -> bool:
 
 def _in_use(values: dict[str, Any], boot: int | None) -> bool:
     """Start set and stop 0 (or no stop yet); an entry started before the last boot is left over from a crash or a
-    power cut, never a call now."""
+    power cut, never a call now. Neither time at all: allowed the microphone but never used it, not in use."""
+    if START not in values and STOP not in values:
+        return False
     start, stop = values.get(START), values.get(STOP, 0)
     if not _time(start) or not _time(stop):
         raise ValueError("not a time")
