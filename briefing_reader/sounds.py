@@ -34,6 +34,15 @@ never anything else). In order:
 - ``gate``: within 120 ms of the last sound;
 - ``repeat``: the same event within 2 s.
 
+When the audio device changes
+-----------------------------
+A ``QSoundEffect`` loads against the audio device there when it loads, and one that loaded while there was none (Jarvis
+started while a Remote Desktop session was disconnected: "QSoundEffect: playback of this format is not supported on
+the selected audio device", 13 times) stays broken for the run. So the sounds are loaded again (``reload``, logged
+"Sounds: loaded again for the audio device (device|failed)"): when Windows' list of outputs changes and there is a
+default output (``audio_outputs_changed``; watched only outside the tests), and when a sound could not play because its
+player broke (at most every ``RELOAD_AFTER_S``). The sound that found it broken is not played; the next one is.
+
 Every recipe's peak is at most ``MAX_PEAK`` (0.08 of full scale). Qt-free apart from ``SoundBoard``.
 """
 
@@ -65,6 +74,7 @@ GATE_S = 0.12                     # no two sounds closer than this
 REPEAT_S = 2.0                    # the same event at most this often
 SPEECH_TAIL_S = 0.25              # nothing this soon after Jarvis's speech or a briefing stops
 HEARD_AFTER_CHIME_S = 1.0         # "Hey Jarvis"'s own chime already said it heard
+RELOAD_AFTER_S = 30.0             # a broken player is loaded again at most this often (see "When the audio device")
 
 HEARD, THINKING, FRAME, SETTLED, WAITS = "heard", "thinking", "frame", "settled", "waits"
 CHANGED, DONE, FAILED, OPEN_BIG, CLOSE_BIG = "changed", "done", "failed", "open_big", "close_big"
@@ -263,6 +273,17 @@ class _QtPlayer:
         effect.play()
         return True
 
+    def broken(self) -> bool:
+        """A sound failed to load (no audio device when it loaded, or one it cannot play on)."""
+        from PySide6.QtMultimedia import QSoundEffect
+
+        return any(effect.status() == QSoundEffect.Status.Error for effect in self._effects.values())
+
+    def close(self) -> None:
+        for effect in self._effects.values():
+            effect.deleteLater()
+        self._effects = {}
+
 
 class SoundBoard(QObject):
     """Plays Jarvis's soft sounds under the rules in the module doc. GUI thread, except the build at ``start``."""
@@ -285,6 +306,10 @@ class SoundBoard(QObject):
         self._factory = player_factory or (lambda paths, owner: _QtPlayer(paths, owner))
         self._guard = guarded() if test_guard is None else bool(test_guard)
         self._player: Any = None
+        self._paths: dict[str, Path] | None = None
+        self._devices: Any = None
+        self._reloaded_at = -1e9
+        self.reloads = 0
         self._started = False
         self._speaking = False
         self._speech_end = -1e9
@@ -302,6 +327,49 @@ class SoundBoard(QObject):
         self._started = True
         thread = threading.Thread(target=self._build, name="jarvis-sounds", daemon=True)
         thread.start()
+        self._watch_devices()
+
+    def _watch_devices(self) -> None:
+        """Windows' list of audio outputs, watched (never while the tests run: no test touches an audio device)."""
+        if guarded() or self._devices is not None:
+            return
+        try:
+            from PySide6.QtMultimedia import QMediaDevices
+
+            self._devices = QMediaDevices(self)
+            self._devices.audioOutputsChanged.connect(self.audio_outputs_changed)
+        except Exception as exc:  # noqa: BLE001 - not watched: a broken player is still loaded again on a play
+            logger.info("Sounds: audio devices not watched (%s)", type(exc).__name__)
+            self._devices = None
+
+    def audio_outputs_changed(self) -> None:
+        """Windows' outputs changed: load the sounds again for the default output (none: wait for the next change)."""
+        try:
+            from PySide6.QtMultimedia import QMediaDevices
+
+            if QMediaDevices.defaultAudioOutput().isNull():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        self.reload("device")
+
+    def reload(self, why: str) -> bool:
+        """The players made again from the same files (see "When the audio device changes"); False before the files
+        are built and under the test guard."""
+        if self._paths is None or self._guard:
+            return False
+        old, self._player = self._player, None
+        close = getattr(old, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._reloaded_at = self._clock()
+        self.reloads += 1
+        logger.info("Sounds: loaded again for the audio device (%s)", why)
+        self.use_files(self._paths)
+        return self._player is not None
 
     def can_start(self) -> bool:
         """``start`` would build now: not started yet, and not under the test guard."""
@@ -327,6 +395,7 @@ class SoundBoard(QObject):
 
     def use_files(self, paths: dict[str, Path]) -> None:
         """Play from these files (``start`` calls this; tests give their own player)."""
+        self._paths = dict(paths)
         try:
             self._player = self._factory(paths, self)
         except Exception as exc:  # noqa: BLE001 - no player: silent
@@ -409,5 +478,17 @@ class SoundBoard(QObject):
                 self._last[event] = now
                 return ""
             reason = R_LOADING
+            self._reload_if_broken()
         logger.debug("Sounds: %s held (%s)", event, reason)
         return reason
+
+    def _reload_if_broken(self) -> None:
+        broken = getattr(self._player, "broken", None)
+        if not callable(broken) or self._clock() - self._reloaded_at < RELOAD_AFTER_S:
+            return
+        try:
+            if not broken():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        self.reload("failed")
