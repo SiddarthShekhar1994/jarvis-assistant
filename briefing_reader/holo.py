@@ -29,7 +29,9 @@ Motion
     ``CSS_EASE_IN_OUT``, ``CSS_EASE_OUT`` as cubic-bezier tuples; ``bezier(curve) -> f(x)``;
     ``qt_easing(curve) -> QEasingCurve``. Reduced motion: ``reduced_motion()``,
     ``set_reduced_motion(value | None)`` (None follows Windows' "Show animations"),
-    ``refresh_reduced_motion()`` (call on WM_SETTINGCHANGE), ``motion_settings().changed(bool)``.
+    ``refresh_reduced_motion()`` (call on WM_SETTINGCHANGE, a session change and a window activation),
+    ``motion_settings().changed(bool)``. The one source of truth for the pages too: they play ``motion_level()``
+    and never ask Chromium (the board and blocks pages ignore ``prefers-reduced-motion``).
     The owner's ``[ui] motion``: ``set_motion_level(level)`` (``MOTION_LIVELY`` default, ``MOTION_CALM``,
     ``MOTION_OFF``; anything else is lively), ``configured_motion()``, ``motion_level()`` (``MOTION_OFF``
     while reduced motion is on), ``motion_ms(ms)`` (a transition's length at that level: calm x1.5, off 0).
@@ -420,6 +422,7 @@ def set_motion_level(level: str | None) -> None:
     global _motion_level
     text = str(level or "").strip().casefold()
     _motion_level = text if text in MOTION_LEVELS else MOTION_LIVELY
+    _log_motion()
 
 
 def configured_motion() -> str:
@@ -447,6 +450,7 @@ def reduced_motion() -> bool:
         return _reduced_override
     if _reduced_system is None:
         _reduced_system = _windows_animations_off()
+        _log_motion()                              # (the first reading: how the app starts)
     return _reduced_system
 
 
@@ -456,16 +460,31 @@ def set_reduced_motion(value: bool | None) -> None:
     before = reduced_motion()
     _reduced_override = value
     if reduced_motion() != before:
+        _log_motion()
         motion_settings().changed.emit(reduced_motion())
 
 
 def refresh_reduced_motion() -> None:
-    """Re-read Windows' setting (WM_SETTINGCHANGE)."""
+    """Re-read Windows' setting: on WM_SETTINGCHANGE, on a session change (Remote Desktop connects or disconnects, the
+    PC locks or unlocks) and when the main window is activated. Emits ``changed`` only on a real change."""
     global _reduced_system
     before = reduced_motion()
     _reduced_system = _windows_animations_off()
     if reduced_motion() != before:
+        _log_motion()
         motion_settings().changed.emit(reduced_motion())
+
+
+_motion_logged: tuple[bool, str] | None = None
+
+
+def _log_motion() -> None:
+    """One line at start and whenever the motion changes (no text of the owner's)."""
+    global _motion_logged
+    state = (reduced_motion(), motion_level())
+    if state != _motion_logged:
+        _motion_logged = state
+        logger.info("Motion: reduced=%s level=%s", state[0], state[1])
 
 # --------------------------------------------------------------------------
 # Ground (spec 4)

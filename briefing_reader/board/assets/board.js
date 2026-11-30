@@ -1204,10 +1204,6 @@
     return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   }
 
-  function reducedMotion() {
-    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-  }
-
   function drop(why) {
     dropped[why] = (dropped[why] || 0) + 1;
     try {
@@ -1411,6 +1407,20 @@
     return body;
   }
 
+  function bootClock(body) {                   // ms the body's draw-in has run (its CSS animation's clock); null: none
+    var list = typeof body.getAnimations === 'function' ? body.getAnimations() : [];
+    return list.length && list[0].currentTime !== null ? Number(list[0].currentTime) : null;
+  }
+
+  function joinBoot(body, ran) {                // a body made while the frame boots: its animations (the rise, its bars)
+    if (typeof body.getAnimations !== 'function') {      // were all started with the frame's boot class, so they take
+      return;                                  // its clock and go on from where the old body was, not from the start
+    }
+    body.getAnimations({subtree: true}).forEach(function (animation) {
+      animation.currentTime = ran;
+    });
+  }
+
   function fill(rec, message, body) {
     if (rec.kind !== message.kind) {
       var name = GLYPHS[message.kind] || 'read-all';
@@ -1428,8 +1438,12 @@
     }
     rec.heading.textContent = message.title;
     rec.meta.textContent = message.meta;
+    var drawn = rec.booting ? bootClock(rec.body) : null;   // filled again while it draws in: how far its rise has run
     rec.body.replaceWith(body);
     rec.body = body;
+    if (drawn !== null) {
+      joinBoot(body, drawn);                   // the new body takes the old one's place in the draw-in: never blank
+    }
     placePicture(rec);                         // an update in place keeps the frame's picture
     rec.waitWords.textContent = message.waits;
     var asks = message.kind === 'briefing' && message.body.style === 'questions';   // the quick questions: amber
@@ -1550,7 +1564,8 @@
     frames.forEach(function (rec) {
       var group = groupOf(rec);
       rec.away = rec.cleared || (filter === 'pinned' && !rec.pinned);
-      rec.sat = canvas ? (rec.fold && !rec.closed)                          // the canvas: by room (packCanvas)
+      rec.sat = canvas ? (rec.fold && !rec.closed && (rec.sat || !rec.booting))   // the canvas: by room (packCanvas);
+                                                                                  // an open one folds after its boot
         : (!!group && group.older && !rec.pinned && !rec.expanded && !rec.closed);
       rec.el.classList.toggle('away', rec.away && !rec.folding);
       rec.el.classList.toggle('sat', rec.sat);
@@ -1680,7 +1695,8 @@
     var html = document.documentElement;
     html.classList.remove('motion-lively', 'motion-calm', 'motion-off');
     html.classList.add('motion-' + level);
-    K = reducedMotion() ? 0 : MOTIONS[level];
+    K = MOTIONS[level];                        // the app decides (holo.motion_level: "off" while Windows' animations are off);
+                                               // the page never asks Chromium, so CSS --k and this K cannot disagree
     if (canvas) {                              // the orb's own moves: calm slower, off still
       orbMotionChanged();
     }
@@ -4508,6 +4524,7 @@
     document.body.appendChild(menu);
     watchCanvasPointer();
     document.addEventListener('visibilitychange', wake);     // seen again: it moves again
+    document.addEventListener('visibilitychange', showPending);   // ... and what came meanwhile draws in (boot)
     setInterval(scheduleChrome, CHROME_CHECK_MS);            // (a font, a fold, an open big card: sent only if moved)
     placeCanvas();
     if (stripParts) {                          // (nothing is "above" on the canvas: a parked answer is just new)
@@ -5610,7 +5627,8 @@
       ensureFx(rec);
       var tile = cell.kind === 'tile', held = el.contains(document.activeElement), wasSat = rec.sat;
       rec.fold = tile && !rec.closed;          // (a closed frame's row is no tile: brought back, it is whole)
-      rec.sat = rec.fold;
+      rec.sat = rec.fold && (wasSat || !rec.booting);   // a frame that is drawing in is not folded under it: it
+                                                        // folds when its boot ends (boot's timer packs again)
       el.classList.toggle('sat', rec.sat);
       el.classList.toggle('wide', !tile && cell.cw > m.span);
       el.tabIndex = rec.sat || rec.closed ? -1 : 0;
@@ -5680,6 +5698,9 @@
       if (!rec.wantBoot) {
         return;
       }
+      if (K > 0 && document.hidden && !rec.el.classList.contains('over')) {
+        return;                                // nobody sees it: it stays pending and draws in when the page is shown
+      }                                        // (showPending), its sounds with it; motion off: there at once, as ever
       rec.wantBoot = false;
       if (K === 0 || index >= BOOT.max || rec.el.classList.contains('over')) {
         landed(rec, 'done');                   // there at once
@@ -5688,6 +5709,12 @@
       boot(rec, base + index * BOOT.stagger * K);
       index += 1;
     });
+  }
+
+  function showPending() {                     // the page is shown: frames that came while it was not draw in now
+    if (canvas && root && !document.hidden) {
+      bootPending(packItems());
+    }
   }
 
   function boot(rec, delay) {
@@ -5705,6 +5732,9 @@
       el.style.removeProperty('--d');
       rec.booting = false;
       landed(rec, 'done');
+      if (canvas && rec.fold && !rec.sat && !rec.closed) {
+        schedulePack('');                      // its place was a tile's, and it waited out its boot: it folds now
+      }
     }, delay + BOOT.total * K + 50);
     if (motion === 'lively' && !rec.sat) {     // (calm: no decode, no count-up)
       decode(rec, delay + BOOT.content);

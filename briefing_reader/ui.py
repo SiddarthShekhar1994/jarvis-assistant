@@ -4527,6 +4527,7 @@ class BriefingWindow(hud.HudWindowFrame):
         self._screens_watched = False
         self._watched_screens: list[Any] = []   # the screens whose size and scaling this window watches
         self.refits = 0                        # how many times the window re-fitted (the tests read it)
+        self._session_watched = False          # Windows was asked for session changes (Remote Desktop, lock, unlock)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt override
         event.ignore()   # the controller decides what closing means
@@ -4542,6 +4543,8 @@ class BriefingWindow(hud.HudWindowFrame):
         self._keep_solid()
         if _native_windows():
             self._solid_timer.start()
+            if not self._session_watched:
+                self._session_watched = self._chrome.watch_session(int(self.winId()))
         self.visibilityChanged.emit()
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
@@ -4574,6 +4577,7 @@ class BriefingWindow(hud.HudWindowFrame):
         elif event.type() == QEvent.Type.ActivationChange:
             if self.isActiveWindow():
                 orb_mod.note_activity()       # a window activation ends deep idle
+                holo.refresh_reduced_motion() # the animation setting again (one call; it emits only on a real change)
             self.activeChanged.emit(self.isActiveWindow())
 
     def nativeEvent(self, event_type: Any, message: Any) -> Any:  # noqa: N802 - Qt override
@@ -4588,6 +4592,8 @@ class BriefingWindow(hud.HudWindowFrame):
                     QTimer.singleShot(0, holo.refresh_reduced_motion)
                 elif msg.message in (window_chrome.WM_DISPLAYCHANGE, window_chrome.WM_WTSSESSION_CHANGE):
                     QTimer.singleShot(0, self._keep_solid)   # Remote Desktop may have just connected
+                    if msg.message == window_chrome.WM_WTSSESSION_CHANGE:
+                        QTimer.singleShot(0, holo.refresh_reduced_motion)   # ... and its animation setting differs
                     self.screen_changed()
                 elif msg.message == _WM_DPICHANGED:
                     self.screen_changed()

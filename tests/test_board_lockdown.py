@@ -57,7 +57,7 @@ no scroll, its keys doing nothing), then a staying frame has it after remove_gro
 lively and off (the canvas-pins brief: first the keyboard on its Bring back holds the row past the app's CLOSE_S - no
 expiry, no removal, the hold told the app - and moving it to the frame lets the hold go); and every probe's page
 plays the probe's own motion level whatever this PC's "Show animations" says (Chromium told no reduced motion), with
-one probe told reduced motion showing the page's own rule still holds. Part
+one probe told reduced motion showing the page still plays the app's level (the app decides, not Chromium). Part
 6, Ask's typed frames: a model's answer with markup, scripts, javascript: and http: addresses and bidi characters in
 every string, through board.ask_frames and board.protocol into the real page - only elements its renderers make,
 no attribute from data in a frame's body, no request, no script run, its words whole as text; the page refusing what
@@ -355,14 +355,15 @@ class ShellTests(BoardProbeCase):
         self.assertEqual((look["reduce"], look["k"], look["level"]), (False, "1", ["motion-lively"]))
         self.assertIn("arriving", look["classes"])
 
-    def test_the_page_s_own_reduced_motion_plays_lively_as_off(self) -> None:
-        # Round 5: the one probe whose engine is told reduced motion (as that Windows setting off tells it): the page's
-        # own rule still holds - K 0 (no draw-in) and board.css's --k 0, at lively.
+    def test_chromium_s_reduced_motion_no_longer_decides_the_page_plays_the_apps_level(self) -> None:
+        # Round 5, changed by the motion fixes (one source of truth): the one probe whose engine is told reduced motion
+        # (as that Windows setting off tells it) still plays lively when the app says lively - K 1 (the draw-in) and
+        # board.css's --k 1. The app sends "off" itself while Windows' animations are off (holo.motion_level).
         report = self.report("reduced")
         self.assertTrue(report["ready"])
         look = report["lively"]
-        self.assertEqual((look["reduce"], look["k"], look["level"]), (True, "0", ["motion-lively"]))
-        self.assertEqual((look["classes"], look["trace"]), (["frame"], "0s"))
+        self.assertEqual((look["reduce"], look["k"], look["level"]), (True, "1", ["motion-lively"]))
+        self.assertEqual((look["classes"], look["trace"]), (["frame", "arriving"], "0.26s"))
 
     def test_calm_is_slower_by_1_6_without_the_rise(self) -> None:
         self.assertEqual(self.report("shell")["calm"], {"classes": ["frame", "arriving"], "trace": "0.416s",

@@ -1,0 +1,282 @@
+"""The motion fixes, part A ("the animations sometimes work and sometimes don't"): what makes the board's and the briefing
+blocks' motion play every time.
+
+A1  One source of truth for reduced motion: the app (holo.motion_level, "off" while Windows' animations are off) decides;
+    the pages never ask Chromium (no matchMedia, no prefers-reduced-motion rule). holo reads Windows' setting again on a
+    session change (Remote Desktop connects or disconnects, lock, unlock - Windows is asked to send it) and when the main
+    window is activated, and says so in one log line; the board's and the blocks' views send the level again on a change.
+A2  Frames that come while the page is hidden stay pending and draw in (boot, then land with their sounds) when it is shown.
+A3  A frame filled again while it boots keeps its body: the new body goes on from where the old one was.
+A4  A frame is not folded to a tile while it boots; it folds when its boot ends.
+
+The pages' cases run in the real engine (tests/board_probe.py "motion", in a process of its own like the lockdown cases).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import re
+import unittest
+from ctypes import wintypes
+from pathlib import Path
+from unittest import mock
+
+from PySide6.QtCore import QByteArray, QEvent
+from PySide6.QtWidgets import QApplication, QWidget
+
+from briefing_reader import holo, snapshot_engine, ui, window_chrome as wc
+from briefing_reader.board import view
+from briefing_reader.board.blocks_view import BlocksView
+from tests import test_canvas
+from tests.test_board_lockdown import _run
+from tests.test_window_native import FakeApi
+from tests.ui_fakes import settle
+
+APP = QApplication.instance() or QApplication(["test_board_motion", "-platform", "offscreen"])
+ASSETS = Path(__file__).resolve().parent.parent / "briefing_reader" / "board" / "assets"
+
+
+def _asset(name: str) -> str:
+    return (ASSETS / name).read_text(encoding="utf-8")
+
+
+# ---- A1: the pages never ask Chromium ----------------------------------------------------------------------------------
+
+class OneSourceTests(unittest.TestCase):
+    def test_the_board_page_never_asks_chromium_about_reduced_motion(self) -> None:
+        script, sheet = _asset("board.js"), _asset("board.css")
+        self.assertNotIn("matchMedia", script)
+        self.assertNotIn("reducedMotion", script)
+        self.assertNotIn("prefers-reduced-motion", sheet)
+        self.assertRegex(script, r"K = MOTIONS\[level\];")           # K is the app's level alone, as --k is
+
+    def test_the_blocks_page_never_asks_chromium_about_reduced_motion(self) -> None:
+        script, sheet = _asset("blocks.js"), _asset("blocks.css")
+        self.assertNotIn("prefers-reduced-motion", script)
+        self.assertNotIn("prefers-reduced-motion", sheet)
+        self.assertRegex(script, r"function reduced\(\) \{ return level === 'off'; \}")
+
+    def test_the_css_floor_is_the_apps_off_class_alone(self) -> None:
+        self.assertIn(":root.motion-off { --k: 0; }", _asset("board.css"))
+        self.assertIn(".motion-off *,.motion-off *::before,.motion-off *::after{transition:none!important;animation:none!important}",
+                      _asset("blocks.css"))
+
+
+class HoloState(unittest.TestCase):
+    def setUp(self) -> None:
+        saved = (holo._reduced_override, holo._reduced_system, holo._motion_logged, holo.configured_motion())  # noqa: SLF001
+        self.addCleanup(self._restore, saved)
+        holo._reduced_override = None                                      # noqa: SLF001 - Windows' own reading
+        holo._reduced_system = None                                        # noqa: SLF001
+        holo._motion_logged = None                                         # noqa: SLF001
+        holo._motion_level = holo.MOTION_LIVELY                            # noqa: SLF001
+
+    @staticmethod
+    def _restore(saved: tuple) -> None:
+        holo._reduced_override, holo._reduced_system, holo._motion_logged, holo._motion_level = saved   # noqa: SLF001
+
+
+class HoloRereadTests(HoloState):
+    def test_windows_setting_is_read_again_when_asked_and_a_change_is_told_once(self) -> None:
+        told: list[bool] = []
+
+        def hear(reduced: bool) -> None:
+            told.append(reduced)
+
+        holo.motion_settings().changed.connect(hear)
+        self.addCleanup(holo.motion_settings().changed.disconnect, hear)
+        reading = [False]
+        with mock.patch.object(holo, "_windows_animations_off", side_effect=lambda: reading[0]):
+            self.assertFalse(holo.reduced_motion())
+            reading[0] = True                                              # the setting changed meanwhile ...
+            self.assertFalse(holo.reduced_motion())                        # ... and the cached reading does not know
+            self.assertEqual(holo.motion_level(), holo.MOTION_LIVELY)
+            holo.refresh_reduced_motion()                                  # (a session change, a window activation)
+            self.assertTrue(holo.reduced_motion())
+            self.assertEqual(holo.motion_level(), holo.MOTION_OFF)
+            holo.refresh_reduced_motion()                                  # nothing changed: nothing told
+            reading[0] = False
+            holo.refresh_reduced_motion()
+        self.assertEqual(told, [True, False])
+
+    def test_one_log_line_at_start_and_one_whenever_it_changes_and_never_a_repeat(self) -> None:
+        reading = [False]
+        with mock.patch.object(holo, "_windows_animations_off", side_effect=lambda: reading[0]), \
+                self.assertLogs("briefing_reader.holo", level="INFO") as logs:
+            holo.reduced_motion()                                          # the first reading: the start
+            holo.refresh_reduced_motion()                                  # unchanged: no line
+            reading[0] = True
+            holo.refresh_reduced_motion()
+            holo.refresh_reduced_motion()
+            holo.set_motion_level(holo.MOTION_CALM)                        # the level changes (still off: reduced)
+            holo.set_reduced_motion(False)                                 # an override back to Windows' word: lively
+        lines = [line.split(":", 2)[2] for line in logs.output]
+        self.assertEqual(lines, ["Motion: reduced=False level=lively", "Motion: reduced=True level=off",
+                                 "Motion: reduced=False level=calm"])
+
+    def test_the_boards_and_the_blocks_views_send_the_level_again_on_a_change(self) -> None:
+        sent: list[str] = []
+        blocks = BlocksView(None, runner=sent.append)
+        self.addCleanup(blocks.shutdown)
+        host = QWidget()
+        self.addCleanup(host.deleteLater)
+        board = view.BoardView(host, start_delay_ms=10 ** 6, scheme_ready=lambda: True)
+        self.addCleanup(board.shutdown)
+        reading = [False]
+        with mock.patch.object(holo, "_windows_animations_off", side_effect=lambda: reading[0]):
+            holo.reduced_motion()
+            self.assertEqual((board.motion(), blocks._motion), ("lively", "lively"))     # noqa: SLF001
+            reading[0] = True
+            holo.refresh_reduced_motion()
+            self.assertEqual((board.motion(), blocks._motion), ("off", "off"))           # noqa: SLF001
+            reading[0] = False
+            holo.refresh_reduced_motion()
+            self.assertEqual((board.motion(), blocks._motion), ("lively", "lively"))     # noqa: SLF001
+
+
+class WindowRereadTests(test_canvas.CanvasApp):
+    def test_a_session_change_reads_the_animation_setting_again(self) -> None:
+        self.make()
+        asked: list[bool] = []
+        self.window.native_chrome()._api = FakeApi()                       # noqa: SLF001 - no real Win32 call
+        message = wintypes.MSG()
+        message.message = wc.WM_WTSSESSION_CHANGE
+        kind = QByteArray(b"windows_generic_MSG")
+        with mock.patch.object(ui, "_native_windows", return_value=True), \
+                mock.patch.object(self.window._chrome, "handle", return_value=(True, 0)), \
+                mock.patch.object(holo, "refresh_reduced_motion", side_effect=lambda: asked.append(True)):
+            self.window.nativeEvent(kind, ctypes.addressof(message))
+            settle(2)
+            self.assertEqual(asked, [True])
+            message.message = wc.WM_DISPLAYCHANGE                           # a screen change is not a session change
+            self.window.nativeEvent(kind, ctypes.addressof(message))
+            settle(2)
+        self.assertEqual(asked, [True])
+
+    def test_activating_the_window_reads_the_animation_setting_again(self) -> None:
+        self.make()
+        asked: list[bool] = []
+        with mock.patch.object(holo, "refresh_reduced_motion", side_effect=lambda: asked.append(True)):
+            with mock.patch.object(self.window, "isActiveWindow", return_value=False):
+                QApplication.sendEvent(self.window, QEvent(QEvent.Type.ActivationChange))
+            self.assertEqual(asked, [])                                     # it was deactivated: nothing to read
+            with mock.patch.object(self.window, "isActiveWindow", return_value=True):
+                QApplication.sendEvent(self.window, QEvent(QEvent.Type.ActivationChange))
+        self.assertEqual(asked, [True])
+
+    def test_the_shown_window_asks_windows_for_session_changes_once(self) -> None:
+        self.make()
+
+        class Api(FakeApi):
+            def __init__(self) -> None:
+                super().__init__()
+                self.watched: list[int] = []
+
+            def watch_session(self, hwnd: int) -> bool:
+                self.watched.append(hwnd)
+                return True
+
+        api = Api()
+        self.window.native_chrome()._api = api                             # noqa: SLF001
+        self.window._session_watched = False                               # noqa: SLF001
+        with mock.patch.object(ui, "_native_windows", return_value=True):
+            self.window.hide()
+            self.window.show()
+            settle(2)
+            self.window.hide()
+            self.window.show()
+            settle(2)
+        self.assertEqual(api.watched, [int(self.window.winId())])
+
+    def test_offscreen_windows_is_never_asked(self) -> None:
+        self.make()
+
+        class Api(FakeApi):
+            def watch_session(self, hwnd: int) -> bool:
+                raise AssertionError("asked for session changes offscreen")
+
+        self.window.native_chrome()._api = Api()                           # noqa: SLF001
+        self.window._session_watched = False                               # noqa: SLF001
+        self.window.hide()
+        self.window.show()
+        settle(2)
+        self.assertFalse(self.window._session_watched)                     # noqa: SLF001
+
+    def test_native_chrome_watch_session_never_raises(self) -> None:
+        native = wc.NativeChrome(window=mock.Mock(), api=mock.Mock(watch_session=mock.Mock(side_effect=OSError)))
+        self.assertFalse(native.watch_session(7))
+        self.assertFalse(native.watch_session(0))
+        native = wc.NativeChrome(window=mock.Mock(), api=mock.Mock(watch_session=mock.Mock(return_value=1)))
+        self.assertTrue(native.watch_session(7))
+
+
+# ---- A2, A3, A4: the page in the real engine ---------------------------------------------------------------------------
+
+@unittest.skipUnless(snapshot_engine.webengine_available(), "this PySide6 has no QtWebEngine 6.8+")
+class PageMotionTests(unittest.TestCase):
+    report: dict = {}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        case, report, failure = _run("motion")
+        if report is None:
+            case, report, failure = _run("motion")                          # a machine busy with the suite: once more
+        cls.failure = failure
+        cls.report = report or {}
+
+    def setUp(self) -> None:
+        if not self.report:
+            self.fail(f"probe motion failed: {self.failure}")
+
+    # A2
+    def test_frames_that_come_while_the_page_is_hidden_wait_and_sound_nothing(self) -> None:
+        report = self.report
+        self.assertTrue(report["hidden_page"])
+        hidden = report["hidden_3s"]                                        # 3 s: past the 2 s that used to end every boot
+        self.assertEqual(hidden["landed"], [])                              # no chime for a frame nobody saw move
+        self.assertEqual(hidden["state"]["traces"], {})
+        self.assertFalse(any(frame["boot"] for frame in hidden["state"]["frames"].values()))
+
+    def test_they_draw_in_when_the_page_is_shown_and_land_with_their_sounds_then(self) -> None:
+        report = self.report
+        shown = report["shown_0_6s"]["state"]
+        self.assertEqual(sorted(shown["traces"]), ["h1", "h2", "h3", "h4"])  # each frame's outline traced (it plays)
+        self.assertTrue(all(count == 1 for count in shown["traces"].values()))
+        self.assertTrue(all(frame["boot"] for frame in shown["frames"].values()))
+        final = report["shown_3s"]
+        self.assertEqual(sorted(step for step in final["landed"] if step[1] == "outline"),
+                         [["h1", "outline"], ["h2", "outline"], ["h3", "outline"], ["h4", "outline"]])
+        self.assertEqual(sorted(step for step in final["landed"] if step[1] == "done"),
+                         [["h1", "done"], ["h2", "done"], ["h3", "done"], ["h4", "done"]])
+        self.assertFalse(any(frame["boot"] for frame in final["state"]["frames"].values()))   # and the boot ended
+
+    # A3
+    def test_a_frame_filled_again_while_it_boots_keeps_its_body(self) -> None:
+        early = self.report["refill_early"]
+        frame = early["frames"]["r2"]
+        self.assertTrue(frame["boot"])                                      # still drawing in
+        self.assertEqual((frame["title"], frame["text"]), ("Frame r2 again", "Other words, the same frame."))
+        self.assertGreater(frame["body_opacity"], 0.5)                      # it was 0 (blank) before the fix
+        self.assertLessEqual(early["jump_body"]["r2"], 0.4)                 # no snap of its body in one frame
+        end = self.report["refill_end"]
+        self.assertFalse(any(frame["boot"] for frame in end["frames"].values()))
+        self.assertEqual(end["frames"]["r2"]["body_opacity"], 1)
+        self.assertEqual(end["boots"], {"r1": 1, "r2": 1, "r3": 1})         # its boot went on: never started again
+        self.assertFalse(end["frames"]["r2"]["decoding"])
+
+    # A4
+    def test_a_frame_is_not_folded_while_it_boots_and_folds_when_its_boot_ends(self) -> None:
+        for key in ("second_early", "second_end"):
+            self.assertEqual(self.report[key]["viol"], [], key)             # none went tile under its boot
+        end = self.report["second_end"]["frames"]
+        self.assertFalse(any(frame["boot"] for frame in end.values()))
+        self.assertTrue(all(end[name]["sat"] for name in ("f1", "f2", "f3", "f4", "f5")))   # the room asks them folded
+        self.assertEqual(self.report["second_end"]["boots"], {name: 1 for name in end})     # each booted once
+
+    def test_the_page_closed_cleanly(self) -> None:
+        self.assertEqual(self.report["children_end"], 0)
+        self.assertFalse(self.report["profile_warning"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -12,7 +12,7 @@
 }
 :root.motion-calm { --k: 1.6; }
 :root.motion-off { --k: 0; }
-@media (prefers-reduced-motion: reduce) { :root { --k: 0; } }
+/* (no media rule for reduced motion here: the app sends the level, "off" while Windows animations are off - one source) */
 
 *, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }

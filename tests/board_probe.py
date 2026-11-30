@@ -74,8 +74,12 @@ Cases:
                view's edge and the keyboard moved to the frame (the hold let go); the keyboard stays in the closed
                frame at the expiry (no reading or focus report, no scroll; Enter, P and Delete there do nothing), then
                a staying frame has it, never <body>; lively and off
-    reduced    part 5c fixes, round 5: the page's own reduced motion (Chromium told reduced motion, as this PC's "Show
-               animations" off would tell it): lively plays as off (K and --k 0)
+    reduced    part 5c fixes, round 5, changed by the motion fixes: Chromium told reduced motion (as this PC's "Show
+               animations" off would tell it) no longer decides anything - the page plays the level the app sends
+               (holo.motion_level, "off" while Windows' animations are off): lively plays lively (K and --k 1)
+    motion     the motion fixes (part A): frames that come while the page is hidden stay pending, sound nothing and
+               draw in (boot, then land) when it is shown; a frame filled again while it boots keeps its body
+               visible; a frame is not folded to a tile while it boots, and folds when its boot ends
     typed      part 6, Ask's typed frames: a model's answer (invented) with markup, scripts, javascript: and http:
                addresses and bidi characters in every string, through board.ask_frames and board.protocol into the
                real page - every element in a frame's body one the renderers make, no attribute there from data, no
@@ -1073,8 +1077,10 @@ def main(case: str) -> dict[str, Any]:
         report.update(canvas_hear_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_5b":
         report.update(canvas_5b_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "motion":
+        report.update(motion_case(make, wait_until, pump, main_world, settle_end))
     elif case == "reduced":
-        # The page's own reduced motion, Chromium told reduced motion (REDUCED_MOTION): lively plays as off.
+        # Chromium told reduced motion (REDUCED_MOTION): the page still plays the level the app sends (lively).
         host, board = make()
         host.show()
         wait_until(board.is_ready, 40)
@@ -5450,6 +5456,122 @@ def capture_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
             refused.append(True)
     report["protocol_refuses"] = refused
     report["bad_frames"] = main_world(board, "document.querySelectorAll('#title-bad').length")
+    settle_end(report, board)
+    return report
+
+
+# The motion fixes (part A): what the page does with frames that come while it is hidden, with a frame filled again
+# while it boots and with a frame that a repack would fold to a tile while it boots.
+MOTION_RECORDER = r"""(function () {
+  if (window.__mo) { return 'again'; }
+  var m = window.__mo = {viol: [], boots: {}, traces: {}, min_body: {}, jump_body: {}, mark: false};
+  var prev = {}, last_op = {};
+  function id(el) { var t = el.querySelector('.f-title'); return t && t.id ? t.id.replace('title-', '') : ''; }
+  document.addEventListener('animationstart', function (e) {
+    if (e.animationName === 'trace') {
+      var f = e.target.closest ? e.target.closest('.frame') : null;
+      if (f) { m.traces[id(f)] = (m.traces[id(f)] || 0) + 1; }
+    }
+  }, true);
+  m.start_mark = function () { m.mark = true; m.min_body = {}; m.jump_body = {}; last_op = {}; return 1; };
+  function sample() {
+    var list = document.querySelectorAll('#board .frame');
+    for (var i = 0; i < list.length; i += 1) {
+      var el = list[i], key = id(el), sat = el.classList.contains('sat'), boot = el.classList.contains('boot');
+      var was = prev[key];
+      if (was && sat && !was.sat && boot && was.boot) { m.viol.push(key); }
+      if (boot && !(was && was.boot)) { m.boots[key] = (m.boots[key] || 0) + 1; }
+      prev[key] = {sat: sat, boot: boot};
+      var body = el.querySelector(':scope > .f-body');
+      if (m.mark && body) {
+        var op = parseFloat(getComputedStyle(body).opacity);
+        m.min_body[key] = key in m.min_body ? Math.min(m.min_body[key], op) : op;
+        if (key in last_op) { m.jump_body[key] = Math.max(m.jump_body[key] || 0, Math.abs(op - last_op[key])); }
+        last_op[key] = op;
+      }
+    }
+    requestAnimationFrame(sample);
+  }
+  requestAnimationFrame(sample);
+  return 'ok';
+})()"""
+MOTION_STATE = r"""JSON.stringify((function () {
+  var out = {hidden: document.hidden, frames: {}};
+  Array.prototype.forEach.call(document.querySelectorAll('#board .frame'), function (el) {
+    var t = el.querySelector('.f-title'), body = el.querySelector(':scope > .f-body');
+    out.frames[t.id.replace('title-', '')] = {boot: el.classList.contains('boot'), sat: el.classList.contains('sat'),
+      title: t.textContent, decoding: t.classList.contains('decoding'), text: body ? body.textContent : '',
+      body_opacity: body ? parseFloat(getComputedStyle(body).opacity) : -1};
+  });
+  var mo = window.__mo || {};
+  out.viol = mo.viol || []; out.boots = mo.boots || {}; out.traces = mo.traces || {};
+  out.min_body = mo.min_body || {}; out.jump_body = mo.jump_body || {};
+  return out;
+})())"""
+
+
+def _text_frames(prefix: str, count: int, words: str = "First words.") -> list[dict[str, Any]]:
+    return [{"type": "frame", "id": f"{prefix}{index + 1}", "kind": "text", "title": f"Frame {prefix}{index + 1}",
+             "meta": "Now", "body": {"text": f"{words} Number {index + 1} of a made-up answer."}}
+            for index in range(count)]
+
+
+def motion_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    report: dict[str, Any] = {}
+
+    def state(board: Any) -> dict[str, Any]:
+        return json.loads(main_world(board, MOTION_STATE))
+
+    # 1. frames that come while the page is hidden stay pending, sound nothing, and draw in when it is shown
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    report["ready"] = board.is_ready()
+    landed: list[list[str]] = []
+    board.frameLanded.connect(lambda frame_id, step: landed.append([frame_id, step]))
+    board.set_motion("lively")
+    report["recorder"] = main_world(board, MOTION_RECORDER)
+    view = board.web_view()
+    view.hide()
+    pump(0.5)
+    report["hidden_page"] = main_world(board, "document.hidden")
+    _canvas2_put(board, _text_frames("h", 4), group="gh")
+    pump(3.0)                                  # longer than the 2 s after which a hidden page's timers had ended every boot
+    report["hidden_3s"] = {"state": state(board), "landed": [list(item) for item in landed]}
+    view.show()
+    pump(0.6)
+    report["shown_0_6s"] = {"state": state(board), "landed": [list(item) for item in landed]}
+    pump(2.5)
+    report["shown_3s"] = {"state": state(board), "landed": [list(item) for item in landed]}
+    board.shutdown()
+    pump(0.3)
+
+    # 2. a frame filled again while it boots: its body is never blank, its boot goes on and ends
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    board.set_motion("lively")
+    main_world(board, MOTION_RECORDER)
+    frames = _text_frames("r", 3)
+    _canvas2_put(board, frames, group="gr")
+    pump(0.45)
+    main_world(board, "window.__mo.start_mark()")
+    again = dict(frames[1], title="Frame r2 again", body={"text": "Other words, the same frame."}, group="gr")
+    board.apply(again)
+    pump(0.12)
+    report["refill_early"] = state(board)
+    pump(2.2)
+    report["refill_end"] = state(board)
+    board.shutdown()
+    pump(0.3)
+
+    # 3. a second answer while the first one boots: nothing folds under its boot, everything folds when it ends
+    host, board = _canvas2_start(make, wait_until, pump, (900, 600))
+    board.set_motion("lively")
+    main_world(board, MOTION_RECORDER)
+    _canvas2_put(board, _text_frames("f", 5), group="g1")
+    pump(0.5)
+    _canvas2_put(board, _text_frames("s", 5), group="g2")
+    pump(0.6)
+    report["second_early"] = state(board)
+    pump(3.0)
+    report["second_end"] = state(board)
     settle_end(report, board)
     return report
 

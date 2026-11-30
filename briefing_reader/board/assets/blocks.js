@@ -22,9 +22,8 @@
   var bridge = null, readySent = false, level = 'lively', layoutMode = 'tab';
   var board, strip, beams, stateEl, segsEl, orbEl, waveBars = [];
   var parts = [], byId = {}, names = {}, liveId = '', ampLevel = 0, ampSynthetic = false, ampStart = 0;
-  var reduceQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
 
-  function reduced() { return level === 'off' || !!(reduceQuery && reduceQuery.matches); }
+  function reduced() { return level === 'off'; }     // the app's level only ("off" while Windows' animations are off)
   function make(tag, cls, text) {
     var node = document.createElement(tag);
     if (cls) { node.className = cls; }

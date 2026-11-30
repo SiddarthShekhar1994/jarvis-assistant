@@ -193,12 +193,10 @@ button{font:inherit}
   .btn{padding:4px 8px}
 }
 
-/* no animation: the end state at once (the page's own motion off, or reduced motion asked for) */
+/* no animation: the end state at once (the app's level "off", which it sends while Windows' animations are off; the page
+   never asks Chromium, so this and the script cannot disagree) */
 .motion-off *,.motion-off *::before,.motion-off *::after{transition:none!important;animation:none!important}
 .motion-calm .blk .glow,.motion-calm .blk svg.edge rect{transition-duration:1.1s}
-@media (prefers-reduced-motion: reduce){
-  *,*::before,*::after{transition:none!important;animation:none!important}
-}
 
 /* Part B: the column over the desktop (layout "hud"; the mock's .cv.hud). The window is solid, so the page paints the dark
    backdrop itself; the frames keep their translucent black over it and the thin cyan outlines. Blocks that are not open take
