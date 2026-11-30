@@ -41,6 +41,10 @@ from tests.ui_fakes import COMMAND, MOVE_LINE, AppHarness, fonts, settle, wait_f
 
 _app: QApplication | None = None
 SAY = "Right, sir. Friday has your Jarvis test sync at two. It is waiting for your OK."
+# Speed (2026-11-30): the say's first sentence is said as soon as it is whole, the rest when the say is whole.
+HEAD = "Right, sir."
+REST = SAY[len(HEAD):].strip()
+SAID = [(HEAD, ui.ASK_SAY_KEY), (REST, ui.ASK_SAY_KEY)]
 PLAN = {"say": SAY, "question": "", "lines": [MOVE_LINE]}
 SIZE = 8
 
@@ -119,19 +123,20 @@ class CaptionAndVoiceTests(WordsTestCase):
         self.assertTrue(wait_for(lambda: self.captions.page_text().startswith("Right, sir.")), "the first words show")
         self.assertEqual(self.captions.state(), home.SPEAKING)
         self.assertTrue(self.captions.waits_for_words())
-        self.assertEqual(self.replies(), [])                         # the say is not whole: not said yet
+        self.assertTrue(wait_for(lambda: bool(self.replies())), "its first sentence is said as soon as it is whole")
+        self.assertEqual(self.replies(), [(HEAD, ui.ASK_SAY_KEY)])   # the say is not whole: only that sentence
         self.assertTrue(self.c.ask.busy)
         self.assertEqual(self.reading.hero.state(), orb.THINKING)    # it is still thinking
         first.set()
         whole.set()                                                  # the say is whole; the cards' lines are not
-        self.assertTrue(wait_for(lambda: bool(self.replies())), "the voice starts at say-complete")
-        self.assertEqual(self.replies(), [(SAY, ui.ASK_SAY_KEY)])
+        self.assertTrue(wait_for(lambda: len(self.replies()) == 2), "the rest follows at say-complete")
+        self.assertEqual(self.replies(), SAID)
         self.assertTrue(self.c.ask.busy)
         self.assertEqual(self.ask_cards(), [])                       # it did not wait for them
         self.assertEqual(self.captions.full_text(), SAY)
         rest.set()
         self.done()
-        self.assertEqual(self.replies(), [(SAY, ui.ASK_SAY_KEY)])    # said once: the final plan is what was written
+        self.assertEqual(self.replies(), SAID)                       # said once: the final plan is what was written
         self.assertEqual(len(self.ask_cards()), 1)
         self.assertEqual(self.captions.full_text(), SAY)
         self.assertEqual(self.reading.conversation.entries()[-1][2], SAY)
@@ -144,7 +149,7 @@ class CaptionAndVoiceTests(WordsTestCase):
         submit(self.c)
         first.set()
         whole.set()
-        self.assertTrue(wait_for(lambda: bool(self.replies())))
+        self.assertTrue(wait_for(lambda: len(self.replies()) == 2))
         page, revealed = self.captions.page_index(), list(self.captions._revealed_at)
         states: list[str] = []
         self.captions.stateChanged.connect(states.append)
@@ -217,7 +222,7 @@ class CaptionAndVoiceTests(WordsTestCase):
         self.make([lines[0], *tool_chunks(json.dumps(PLAN), size=SIZE), *lines[1:]])
         submit(self.c)
         self.done()
-        self.assertEqual(self.replies(), [(SAY, ui.ASK_SAY_KEY)])
+        self.assertEqual(self.replies(), SAID)
 
     def test_a_run_that_fails_after_its_words_is_corrected_in_coral(self) -> None:
         lines = words_stream(PLAN, size=SIZE)
@@ -226,7 +231,7 @@ class CaptionAndVoiceTests(WordsTestCase):
         submit(self.c)
         self.done()
         spoken = "Sorry, sir - something went wrong. Nothing was proposed."
-        self.assertEqual(self.replies(), [(SAY, ui.ASK_SAY_KEY), (spoken, "")])
+        self.assertEqual(self.replies(), [*SAID, (spoken, "")])
         self.assertIn(ui.ASK_SAY_KEY, self.voice.stopped_keys)
         self.assertTrue(self.captions.is_alert())
         self.assertEqual(self.captions.full_text(), spoken)
@@ -351,21 +356,26 @@ class ThroughTheRealVoiceTests(WordsTestCase):
         self.assertTrue(wait_for(self.captions.waits_for_words))
         first.set()
         whole.set()
-        self.assertTrue(wait_for(lambda: bool(self.worker.submitted)), "it is on its way to the voice")
-        self.assertEqual([text for _seq, text in self.worker.submitted], [SAY])
+        self.assertTrue(wait_for(lambda: len(self.worker.submitted) == 2), "it is on its way to the voice")
+        self.assertEqual([text for _seq, text in self.worker.submitted], [HEAD, REST])
         self.assertTrue(self.c.ask.busy)                             # before the cards' lines
         self.assertTrue(self.captions.waits_for_words())
         revealed = list(self.captions._revealed_at)
         page = self.captions.page_index()
-        seq = self.audio_for(SAY)
-        self.assertEqual(self.player.played, [seq])
-        self.assertEqual(self.c._utterance, SAY)
+        head_seq = self.audio_for(HEAD)
+        self.assertEqual(self.player.played, [head_seq])
+        self.assertEqual(self.c._utterance, HEAD)
         self.assertEqual((self.captions.page_index(), self.captions._revealed_at[:len(revealed)]), (page, revealed))
-        self.assertFalse(self.captions.waits_for_words())
+        rest_seq = self.audio_for(REST)                              # made while the first sentence plays: it waits
+        self.assertEqual(self.player.played, [head_seq])
         rest.set()
         self.done()
-        self.assertEqual([text for _seq, text in self.worker.submitted], [SAY])   # never said again
-        self.assertEqual(self.player.played, [seq])
+        self.player.end()                                            # the first sentence ended: the rest follows it
+        self.assertEqual(self.player.played, [head_seq, rest_seq])
+        self.assertEqual(self.c._utterance, REST)
+        self.assertFalse(self.captions.waits_for_words())            # the rest takes the line over, nothing typed again
+        self.assertEqual((self.captions.page_index(), self.captions._revealed_at[:len(revealed)]), (page, revealed))
+        self.assertEqual([text for _seq, text in self.worker.submitted], [HEAD, REST])   # never said again
         self.player.end()
         self.assertEqual(self.c._utterance, "")
         self.assertIn(self.captions.state(), (home.HOLDING, home.SPEAKING))
@@ -379,8 +389,8 @@ class ThroughTheRealVoiceTests(WordsTestCase):
         submit(self.c)
         first.set()
         whole.set()
-        self.assertTrue(wait_for(lambda: bool(self.worker.submitted)))
-        self.audio_for(SAY)
+        self.assertTrue(wait_for(lambda: len(self.worker.submitted) == 2))
+        self.audio_for(HEAD)
         self.assertTrue(self.player.playing)
         self.reading.command_bar.button.click()
         self.assertFalse(self.player.playing)
@@ -424,15 +434,16 @@ class ThroughTheRealVoiceTests(WordsTestCase):
         gate.set()
         first.set()
         self.assertTrue(wait_for(self.captions.waits_for_words))     # the answer's words replace them ...
-        self.assertTrue(self.captions.full_text().startswith("Right, sir."))
+        self.assertTrue(wait_for(lambda: self.captions.full_text().startswith("Right, sir.")))
+        self.assertTrue(wait_for(lambda: len(self.worker.submitted) >= 2))   # (the first sentence is whole)
         whole.set()
-        self.assertTrue(wait_for(lambda: len(self.worker.submitted) == 2))
+        self.assertTrue(wait_for(lambda: len(self.worker.submitted) == 3))
         self.assertEqual(self.player.played, [ack])                  # its audio is not here: nothing to say yet
         revealed = list(self.captions._revealed_at)
-        seq = self.audio_for(SAY)
+        seq = self.audio_for(HEAD)
         self.assertEqual(self.player.played, [ack, seq])             # ... and the ack never delays their voice
         self.assertEqual(self.captions._revealed_at[:len(revealed)], revealed)
-        self.assertEqual(self.c._utterance, SAY)
+        self.assertEqual(self.c._utterance, HEAD)
         rest.set()
         self.done()
 
@@ -506,7 +517,7 @@ class AckTests(WordsTestCase):
         whole.set()
         rest.set()
         self.done()
-        self.assertEqual(self.voice.kinds(), ["ack", "reply"])
+        self.assertEqual(self.voice.kinds(), ["ack", "reply", "reply"])   # the say's first sentence, then its rest
 
     def test_first_words_within_the_hold_skip_it(self) -> None:
         process, first, whole, rest = staged()
@@ -522,7 +533,7 @@ class AckTests(WordsTestCase):
         whole.set()
         rest.set()
         self.done()
-        self.assertEqual(self.voice.kinds(), ["reply"])
+        self.assertEqual(self.voice.kinds(), ["reply", "reply"])
 
     def test_an_answer_within_the_hold_skips_it(self) -> None:
         self.make(plan_stream(PLAN))
@@ -564,6 +575,7 @@ class StopTests(WordsTestCase):
         self.make(process)
         submit(self.c)
         self.assertTrue(wait_for(self.captions.waits_for_words))
+        self.assertTrue(wait_for(lambda: bool(self.replies())))      # the first sentence is being said
         seq = self.c.ask._running.seq
         self.reading.command_bar.button.click()                      # Stop on the bar
         self.assertEqual(self.voice.stopped_keys, [ui.ASK_SAY_KEY])
@@ -574,7 +586,7 @@ class StopTests(WordsTestCase):
         self.done()
         self.late_words(seq)
         self.assertFalse(self.captions.streamed())
-        self.assertEqual(self.replies(), [])
+        self.assertEqual(self.replies(), [(HEAD, ui.ASK_SAY_KEY)])   # nothing after Stop: only what was said before it
         self.assertEqual(self.reading.conversation.entries()[-1][2], ui.ASK_CANCELLED_ENTRY)
         self.assertTrue(process.killed)
 
@@ -585,7 +597,7 @@ class StopTests(WordsTestCase):
         submit(self.c)
         first.set()
         whole.set()
-        self.assertTrue(wait_for(lambda: bool(self.replies())))
+        self.assertTrue(wait_for(lambda: len(self.replies()) == 2))
         self.c._on_voice_speaking(SAY)
         self.reading.command_bar.button.click()
         self.assertEqual(self.voice.stopped_keys, [ui.ASK_SAY_KEY])
@@ -729,9 +741,11 @@ class HudWordsTests(HudApp):
         submit(self.c)
         captions = self.reading.captions
         self.assertTrue(wait_for(captions.waits_for_words))
+        voice = self.harness.voice
+        self.assertTrue(wait_for(lambda: KIND_REPLY in voice.kinds()))   # the first sentence is being said
+        said = len(voice.said)
         seq = self.c.ask._running.seq
         self.c._on_desktop_turn_off()
-        voice = self.harness.voice
         self.assertEqual(voice.stopped_keys, [ui.ASK_SAY_KEY])
         self.assertFalse(captions.streamed())
         self.assertTrue(self.c.ask._running.cancel_requested)
@@ -741,7 +755,7 @@ class HudWordsTests(HudApp):
         self.assertTrue(wait_for(lambda: not self.c.ask.busy, 10))
         settle()
         self.assertTrue(process.killed)
-        self.assertNotIn(KIND_REPLY, voice.kinds())
+        self.assertEqual(len(voice.said), said)                      # nothing more was said after the turn off
 
 
 class AheadFromTheControllerTests(WordsTestCase):
@@ -768,7 +782,7 @@ class AheadFromTheControllerTests(WordsTestCase):
         submit(self.c, "what's on Friday?")
         self.done()
         self.assertEqual(len(idle.sent), 1)
-        self.assertEqual(self.replies(), [(SAY, ui.ASK_SAY_KEY)])
+        self.assertEqual(self.replies(), SAID)
         self.assertTrue(wait_for(lambda: pool.holds(SLOT_ASK)))      # its replacement waits
         self.assertEqual(spare.sent, [])
         self.c.ask.shutdown()                                        # the app's quit path (AppController.shutdown)

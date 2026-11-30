@@ -315,6 +315,7 @@ from .notion_client import (
     poll_for_briefing,
 )
 from .persona import (
+    ACKS,
     DONE_PREP_TOOLTIP,
     FOLLOWUPS_CHECKING,
     FOLLOWUPS_CONFIRM_LINK,
@@ -348,6 +349,7 @@ from .persona import (
     ask_reply_note_speech,
     ask_reply_rest,
     ask_reply_speech,
+    ask_say_first,
     ask_say_speech,
     brief_ready_text,
     clock_text,
@@ -2591,6 +2593,10 @@ class ReadingView(QWidget):
     def end_caption(self) -> None:
         """The voice stopped: the last page holds, then the band rests."""
         self.captions.finish()
+
+    def retime_caption(self, timeline: voice_fx.VoiceTimeline | None) -> None:
+        """The voice made more of what it says (its sentences come one by one): the caption's word times again."""
+        self.captions.retime(timeline)
 
     def stream_caption(self, text: str, *, complete: bool = False, spoken: bool = True) -> None:
         """An answer's words as they are written, as Home's caption (home.CaptionView.stream): the voice takes the line
@@ -5284,6 +5290,7 @@ VIEW_BRIEFING_TEXT = "View briefing"   # the announcement's link in the conversa
 VIEW_BRIEFING_LINK = "view-briefing"
 ASK_CANCELLED_ENTRY = "Cancelled; nothing was proposed."   # the conversation's entry for a cancelled Ask
 ASK_ACK_KEY = "ask-ack"                  # "One moment, sir." while an Ask plans (dropped when it ends first)
+_ASK_VOICE_LOG_LIMIT_S = 60.0                   # a voice that starts later than this is not an Ask's answer in time
 ASK_ACK_HOLD_MS = 1500                   # ... said only when no word of the answer has come by this long after the request
 ASK_SAY_KEY = "ask-say"                  # an Ask's say, spoken as soon as it is written (Stop, a new request: it goes)
 TASK_SAY_KEY = "task-say"                # what a task says: a Stop takes it, playing or queued, and nothing else
@@ -5698,7 +5705,7 @@ class _Bridge(QObject):
     instantCalendar = Signal(int, object, object)     # request id, {alias: events}, {alias: _PROBLEM_*} (round 2)
     outlookMail = Signal(object)                      # {alias: unread messages | [] | None}: Outlook's unread headers
     accountConnect = Signal(str, str, str, str)       # alias, _CONNECT_* stage, failure message, PROBLEM_*
-    sayResult = Signal(int, object, object)           # utterance seq, SectionAudio | None, error | None ("tts-say")
+    sayResult = Signal(int, object, object, bool)     # utterance seq, SectionAudio | None, error | None, the last of it ("tts-say")
 
 
 def _local_now() -> datetime:
@@ -6655,6 +6662,9 @@ class _SayStream:
     shown: str = dataclasses.field(default="", repr=False)
     early: str = dataclasses.field(default="", repr=False)
     complete: bool = False
+    head: str = dataclasses.field(default="", repr=False)   # its first sentence, said while the rest was still written
+    head_tried: bool = False                               # that sentence was looked at (said, or not fit to say alone)
+    rest: str = dataclasses.field(default="", repr=False)  # what was said after ``head`` when the say was whole
 
 
 class AppController(QObject):
@@ -7189,6 +7199,7 @@ class AppController(QObject):
         self._briefing_caption_ms = 0              # ... and how long its audio says it (0: unknown)
         self._last_ack = ""                        # the last "One moment, sir." template (never twice in a row)
         self._say_stream: _SayStream | None = None   # the running or last Ask's say as it was written
+        self._ask_t0: float | None = None            # when the running Ask started (the log line of his answer's voice)
         self._ack_timer = self._make_timer(self._say_ack, single_shot=True)
 
     def _init_timers(self) -> None:
@@ -7715,8 +7726,8 @@ class AppController(QObject):
         bridge, closing = self._bridge, self._closing
         factory = self._synth_factory(out_dir, urgent=True)   # runs on the worker thread
 
-        def on_result(seq: int, audio: SectionAudio | None, error: str | None) -> None:
-            _emit_from_worker(bridge, "sayResult", closing, seq, audio, error)
+        def on_result(seq: int, audio: SectionAudio | None, error: str | None, final: bool = True) -> None:
+            _emit_from_worker(bridge, "sayResult", closing, seq, audio, error, final)
 
         worker = SayWorker(factory, on_result)
         player = voice_ui.UtterancePlayer(self, volume=self._volume)
@@ -7726,8 +7737,10 @@ class AppController(QObject):
                                         prefs=self._prefs_store(), parent=self)
         bridge.sayResult.connect(voice.on_audio, Qt.ConnectionType.QueuedConnection)
         voice.speakingChanged.connect(self._on_voice_speaking)
+        voice.audioGrew.connect(self._on_voice_grew)
         worker.start()
         self._say_worker = worker
+        voice.prewarm([with_address(ack, self.config.assistant.address) for ack in ACKS])   # "One moment, sir." at once
         logger.info("Jarvis's voice is ready (%s)", "muted" if voice.muted else "on")
         return voice
 
@@ -11201,6 +11214,7 @@ class AppController(QObject):
         screen "tab" brings LIVE up (a "web:" request's WEB task as an Ask's), else Home comes up."""
         if self.state == STATE_QUITTING:
             return
+        self._ask_t0 = None
         self._look_call("on_ask_started")       # the soft "thinking" if nothing is said within 400 ms
         if self.ask is None or self.ask.running_mode != MODE_MEETING:
             self._end_say_stream()              # a new request: what the last answer was still saying goes
@@ -11210,6 +11224,7 @@ class AppController(QObject):
             # HUD (its caption answers): no YOU entry, the screen stays where the owner is; LIVE has its steps.
             self._ask_task_id = self.ask.task_id
             return
+        self._ask_t0 = time.monotonic()         # "Ask: reply voice started after ..." when his answer's voice starts
         kind = (self.ask.running_kind if self.ask is not None else "") or _live.TASK_ASK
         # A "web:" request is never given to a later Ask as the conversation (ISO-4), nor is its answer.
         self._ask_web_only = kind == _live.TASK_WEB
@@ -11251,11 +11266,11 @@ class AppController(QObject):
 
     def _on_ask_say(self, seq: int, number: int, text: str, shown: str, complete: bool, mail: bool) -> None:
         """The planner's say as it is written (AskController.sayWritten; never logged). Home's caption shows the words
-        (``shown``) as they come; the voice starts as soon as the say is whole - it does not wait for the cards' lines -,
-        through the same guards as the final reply (persona.ask_say_speech: one that claims something was done or
-        repeats a memory note waits for the final answer's own words). The final plan stays the source of truth
-        (_converse_ask). A second run's say replaces the first's on the band; what the first still has to say and has
-        not started goes."""
+        (``shown``) as they come; the voice starts with the say's first sentence as soon as that is whole (``_say_head``)
+        and says the rest when the say is whole - it does not wait for the cards' lines -, through the same guards as
+        the final reply (persona.ask_say_speech: one that claims something was done or repeats a memory note waits for
+        the final answer's own words). The final plan stays the source of truth (_converse_ask). A second run's say
+        replaces the first's on the band; what the first still has to say and has not started goes."""
         if self.state == STATE_QUITTING:
             return
         stream = self._say_stream
@@ -11265,15 +11280,17 @@ class AppController(QObject):
             self._ack_timer.stop()                       # the first words are here: no acknowledgement
             self._voice_call("cancel_key", ASK_ACK_KEY)
         if number != stream.number:
-            if stream.early:
+            if stream.early or stream.head:
                 self._voice_call("cancel_key", ASK_SAY_KEY)
             stream.number, stream.early, stream.complete = number, "", False
+            stream.head, stream.head_tried, stream.rest = "", False, ""
         before, stream.shown = stream.shown, shown
         reading = self.window.reading
         on_screen = self.state == STATE_READING
         if not complete:
             if on_screen:
                 reading.stream_caption(shown)
+            self._say_head(stream, text, mail)
             return
         assistant = self.config.assistant
         early = (ask_say_speech(text, read_mail=mail, address=assistant.address, notes=self._memory_spoken_guard())
@@ -11282,11 +11299,36 @@ class AppController(QObject):
             return
         if stream.early:                                 # the tool was called again with other words
             self._voice_call("stop_key", ASK_SAY_KEY)
+            stream.head = stream.rest = ""
         stream.early, stream.complete = early, True
         if on_screen:
             reading.stream_caption(shown, complete=True, spoken=bool(early))
-        if early and not self._say(KIND_REPLY, early, key=ASK_SAY_KEY) and on_screen:
+        words = early
+        if stream.head and early.startswith(stream.head):
+            words = early[len(stream.head):].strip()     # its first sentence is being said already: only the rest follows
+            stream.rest = words
+        elif stream.head:                                # the whole say is not what began (or may not be said): the final
+            if early:                                    # answer's own words win; none of the rest was ever made
+                self._voice_call("stop_key", ASK_SAY_KEY)
+                stream.head = ""
+        if words and not self._say(KIND_REPLY, words, key=ASK_SAY_KEY) and on_screen:
             reading.stream_caption(shown, complete=True, spoken=False)   # no voice is coming: the muted pace
+
+    def _say_head(self, stream: _SayStream, text: str, mail: bool) -> None:
+        """The say is still being written but its first sentence is whole: it is said now, as it would be on its own
+        (persona.ask_say_speech's guards: never a claim that something was done, never a memory note repeated), the
+        rest following when the say is whole. A say that later fails the guards keeps nothing of the rest: it was never
+        started (what the final answer says wins, as ever)."""
+        assistant = self.config.assistant
+        if stream.head_tried or not assistant.speak_replies or self._voice_silent():
+            return
+        first = ask_say_first(text, read_mail=mail)
+        if not first:
+            return
+        stream.head_tried = True
+        words = ask_say_speech(first, read_mail=mail, address=assistant.address, notes=self._memory_spoken_guard())
+        if words and self._say(KIND_REPLY, words, key=ASK_SAY_KEY):
+            stream.head = words
 
     def _on_ask_cancelled(self, _seq: int) -> None:
         self._offer_running = 0
@@ -15126,6 +15168,8 @@ class AppController(QObject):
         """Jarvis started saying ``text`` (the orb says SPEAKING and the speech line shows his words)
         or finished (""; the briefing's own state and line come back)."""
         self._utterance = text or ""
+        if text and self._ask_t0 is not None:
+            self._note_reply_voice()
         if self._prerender_held:                 # his start-up line: the briefing's audio is made once it ends
             if text:
                 self._prerender_heard = True
@@ -15143,8 +15187,13 @@ class AppController(QObject):
             # Home's caption: what he says now, each word as he says it; the orb's spikes follow his voice. An
             # answer's line being written, or waiting for its own voice, is left alone by anything else he says.
             timeline = self._voice_timeline()
+            stream = self._say_stream
             if not reading.captions.waits_for_words() or reading.captions.holds_line(text):
                 reading.say_caption(text, timeline=timeline, position=self._voice_position)
+            elif stream is not None and stream.rest and text == stream.rest and stream.early:
+                # the rest of an answer whose first sentence was said while it was written: the caption's line (the whole
+                # say) goes on as it is and its end is the voice's (it was waiting for a voice that says all of it)
+                reading.say_caption(stream.shown or stream.early)
             reading.set_voice(timeline, self._voice_position)
             self._show_context_tiles()             # the greeting's tiles fly out as he starts the line
         else:
@@ -15152,6 +15201,28 @@ class AppController(QObject):
             if not self._briefing_speech or self.player.state != PLAYING:
                 reading.end_caption()
         self._update_reading_controls()
+
+    def _note_reply_voice(self) -> None:
+        """An Ask's answer began to be said: how long after the Ask started, once (numbers only)."""
+        began, self._ask_t0 = self._ask_t0, None
+        current = getattr(self.voice, "current", None)
+        utterance = current() if callable(current) else None
+        if began is None or getattr(utterance, "kind", "") != KIND_REPLY:
+            self._ask_t0 = began                 # not an answer (an acknowledgement): the answer's own voice is next
+            return
+        took = time.monotonic() - began
+        if took < _ASK_VOICE_LOG_LIMIT_S:
+            logger.info("Ask: reply voice started after %.2f s (understood -> first audio)", took)
+
+    def _on_voice_grew(self, text: str) -> None:
+        """More of the line being said was made (a reply is made sentence by sentence): when its words are said (the
+        caption, the orb's voice) is worked out again from the longer audio."""
+        if not text or text != self._utterance or self.state != STATE_READING:
+            return
+        reading = self.window.reading
+        timeline = self._voice_timeline()
+        reading.set_voice(timeline, self._voice_position)
+        reading.retime_caption(timeline)
 
     def _voice_timeline(self) -> voice_fx.VoiceTimeline | None:
         """The utterance being said: its word boundaries or level envelope (None: unknown)."""
@@ -17529,7 +17600,11 @@ class AppController(QObject):
     def _talk_before(self) -> None:
         """The microphone opens: Jarvis stops talking (his queue goes; his voice is held while the talk lasts:
         ``_talk_live``) and the briefing pauses - playing, or waiting between sections to play on - as the owner's
-        Play or Pause would: the microphone hears neither, and neither resumes on its own."""
+        Play or Pause would: the microphone hears neither, and neither resumes on its own. The calendars the question
+        will need are read now, behind the listening (the talk key and "Hey Jarvis" both come here)."""
+        ask = getattr(self, "ask", None)
+        if ask is not None:
+            ask.note_listening()
         self._owner_playback()
         if self._script is not None and self.player.state in (PLAYING, WAITING):
             self.player.pause()

@@ -365,6 +365,50 @@ def sentence_groups(text: str, most: int = GROUP_CHARS) -> list[str]:
     return groups
 
 
+def leading_sentence(text: str) -> str:
+    """The first whole sentence of ``text`` while it is still being written: "" until the next sentence has begun (its
+    first letter or digit is there), so a full stop inside "3.5" or "Dr. Smith" never ends one."""
+    found = _sentences(" ".join(str(text or "").split()))
+    return found[0] if len(found) > 1 and found[0][-1:] in ".!?…\"'”’)]" else ""
+
+
+FIRST_CHUNK_MIN = 25                   # a line's first chunk is at least this long (a lone "Yes, sir." would leave a gap)
+FIRST_CHUNK_MAX = 50                   # ... and a longer first sentence is cut at its last clause mark in reach (about 0.7 s)
+CHUNK_GROWTH = 4                       # a later chunk is at most this many times the one before (making it takes a
+                                       # fraction of the time the one before takes to say)
+
+
+def speech_chunks(text: str) -> list[str]:
+    """``text`` as the pieces his own line is spoken in, one after the other (the first starts playing while the next
+    is made): the first sentence alone (a little more when it is very short, cut at a comma when very long), then
+    whole sentences joined while each piece stays within CHUNK_GROWTH times the one before, never over GROUP_CHARS.
+    One piece for a line of one sentence."""
+    sentences = sentence_groups(text, 40)
+    if not sentences:
+        return []
+    first = sentences.pop(0)
+    while sentences and len(first) < FIRST_CHUNK_MIN:
+        first = f"{first} {sentences.pop(0)}"
+    if len(first) > FIRST_CHUNK_MAX:
+        cut = max((match.end() for match in _CLAUSE_RE.finditer(first[:FIRST_CHUNK_MAX])), default=-1)
+        if cut > FIRST_CHUNK_MAX // 3:
+            sentences.insert(0, first[cut:].strip())
+            first = first[:cut].strip()
+    chunks = [first]
+    current = ""
+    room = min(GROUP_CHARS, CHUNK_GROWTH * len(first))
+    for sentence in sentences:
+        if current and len(current) + 1 + len(sentence) > room:
+            chunks.append(current)
+            room = min(GROUP_CHARS, CHUNK_GROWTH * len(current))
+            current = sentence
+        else:
+            current = f"{current} {sentence}".strip()
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def speed_for(percent: int) -> float:
     """[voice] rate (+15 -> 1.15), within the voice's 0.5 .. 2.0."""
     return round(min(max(1.0 + int(percent) / 100.0, 0.5), 2.0), 3)
@@ -498,6 +542,11 @@ class LocalVoiceClient:
         """Why the local voice can't run: ERR_ADDON, ERR_MODEL (see missing_reason), "load_failed:<code>" once the
         process could not load (remembered until ``forget_failure``: a fresh add-on means a restart of Jarvis), or ""."""
         return self._broken or missing_reason(self.models_root, addons=self._addons)
+
+    def idle(self) -> bool:
+        """The process is loaded and nothing is being made (nor loaded) now: a line asked of it starts at once."""
+        with self._cond:
+            return self.running() and not self._busy
 
     def forget_failure(self) -> None:
         """A download ended (or the owner fixed something): the next line may start the process again."""

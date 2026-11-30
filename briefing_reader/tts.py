@@ -467,8 +467,42 @@ class SpeechSynthesizer:
         """Engine used for the most recently synthesized segment."""
         return self._last_engine
 
-    def synthesize_section(self, section: Section) -> SectionAudio:
-        """Synthesize every segment of ``section``; raises TtsError if both engines fail."""
+    @property
+    def streams_parts(self) -> bool:
+        """``synthesize_section(..., on_part=...)`` hands a line over sentence by sentence: Jarvis's own lines on the
+        local voice when it can run (the Windows voice and the online one make a line whole, as before)."""
+        return self._local_mode and self._urgent and self._local_allowed()
+
+    def prewarm(self, text: str) -> bool:
+        """Make ``text``'s audio now and keep it (the cache), so saying it later needs no making: True when it is
+        kept (or there is nothing to keep: the online voice). Only while the local voice is loaded and idle (this
+        never waits for it, nor makes a line wait for this); False otherwise, and the caller tries again later."""
+        if not (self._local_mode and self._urgent):
+            return True
+        if not self._local_allowed():
+            return False
+        idle = getattr(self._local, "idle", None)
+        if not callable(idle) or not idle():
+            return False
+        spoken = " ".join(str(text or "").split())
+        if not spoken:
+            return True
+        key = self._cache_key(LOCAL, spoken)
+        if self._cached(key) is not None:
+            return True
+        self._wait_until = self._clock()          # (nothing waits for the voice here: it is idle, or this is tried later)
+        return self._try_local(spoken) is not None
+
+    def synthesize_section(self, section: Section,
+                           on_part: Callable[[SectionAudio], bool] | None = None) -> SectionAudio:
+        """Synthesize every segment of ``section``; raises TtsError if both engines fail. ``on_part`` (only when
+        ``streams_parts``): a line of several sentences is made a piece at a time (local_voice.speech_chunks), each
+        piece a segment of its own, and ``on_part(audio so far)`` is called after each but the last while the next is
+        made; it returns False to stop (nobody wants the rest) and what was made is returned."""
+        if on_part is not None and self.streams_parts:
+            pieces = self._pieces(section)
+            if pieces is not None:
+                return self._synthesize_pieces(section, pieces, on_part)
         segments: list[AudioSegment] = []
         engines: list[str] = []
         for items, pause_after_ms in split_segments(section, self._divider_pause_ms):
@@ -482,6 +516,36 @@ class SpeechSynthesizer:
         logger.info("Section %s: %d segment(s), %.1f s of audio, engine %s",
                     section.key, len(segments), total_ms / 1000, engine)
         return SectionAudio(section_key=section.key, segments=tuple(segments), engine=engine)
+
+    def _pieces(self, section: Section) -> tuple[int, list[str]] | None:
+        """(the item's index, its text in pieces) for a section of one segment of one item that speech_chunks cuts in
+        two or more; None for any other."""
+        segments = split_segments(section, self._divider_pause_ms)
+        if len(segments) != 1 or len(segments[0][0]) != 1:
+            return None
+        index, spoken = segments[0][0][0]
+        chunks = _lv.speech_chunks(spoken)
+        return (index, chunks) if len(chunks) > 1 else None
+
+    def _synthesize_pieces(self, section: Section, pieces: tuple[int, list[str]],
+                           on_part: Callable[[SectionAudio], bool]) -> SectionAudio:
+        index, chunks = pieces
+        segments: list[AudioSegment] = []
+        engines: list[str] = []
+        audio = SectionAudio(section_key=section.key, segments=(), engine=LOCAL)
+        for number, chunk in enumerate(chunks):
+            segment, engine = self._synthesize_segment(chunk, [(0, index)], 0)
+            segments.append(segment)
+            engines.append(engine)
+            self._last_engine = engine
+            audio = SectionAudio(section_key=section.key, segments=tuple(segments),
+                                 engine=SAPI if SAPI in engines else engines[0])
+            if number < len(chunks) - 1 and on_part(audio) is False:
+                break
+        total_ms = sum(segment.duration_ms for segment in segments)
+        logger.info("Section %s: %d of %d piece(s), %.1f s of audio, engine %s", section.key, len(segments),
+                    len(chunks), total_ms / 1000, audio.engine)
+        return audio
 
     def close(self) -> None:
         """Release the SAPI engine and COM if this synthesizer initialised them."""

@@ -712,6 +712,18 @@ def ask_say_speech(say: str, *, read_mail: bool = False, address: str = "sir", n
     return words
 
 
+def ask_say_first(text: str, *, read_mail: bool = False) -> str:
+    """The first whole sentence of a say still being written (``text``: stream.SayWatch's words so far), "" until the
+    next sentence has begun (a full stop in "3.5" or "Dr. Smith" is not an end), and "" after mail was read while a
+    double quote in it has not closed. Said on its own only through ask_say_speech's guards."""
+    from .local_voice import leading_sentence
+
+    first = leading_sentence(text)
+    if first and read_mail and _open_quote(first) < len(first):
+        return ""
+    return first
+
+
 def ask_reply_rest(outcome: Any, early: str, address: str = "sir", *, notes: Sequence[str] = ()) -> str | None:
     """What is left to say of a finished answer whose say Jarvis began saying as soon as it was written (``early``:
     ask_say_speech's words): None when the final say would not be said like that (the whole reply is said then, the

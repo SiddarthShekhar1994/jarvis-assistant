@@ -91,6 +91,17 @@ def timeline_from_audio(audio: Any) -> VoiceTimeline | None:
     return VoiceTimeline(words=tuple(words), duration_ms=max(0, total), envelope=tuple(envelope))
 
 
+def with_rest_estimated(timeline: VoiceTimeline, text: str) -> VoiceTimeline:
+    """``timeline`` of the first sentences of an utterance whose later ones are not made yet, with the whole
+    utterance's length estimated at the pace of these (words to ``text``'s count): the caption's words that no word
+    boundary names yet are spread over the time the rest will take, not squeezed into the end of the first part."""
+    total, done = len(str(text or "").split()), len(timeline.words)
+    if done == 0 or done >= total:
+        return timeline
+    return VoiceTimeline(words=timeline.words, duration_ms=round(timeline.duration_ms * total / done),
+                         envelope=timeline.envelope)
+
+
 def _hash01(index: int) -> float:
     """A fixed pseudo-random 0..1 per index (the same every time: stills and tests repeat)."""
     value = math.sin(index * 12.9898 + 78.233) * 43758.5453
