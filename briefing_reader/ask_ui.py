@@ -149,8 +149,8 @@ from .ask.modes import (MODE_CAPTURE, MODE_DESKTOP, MODE_DOC, MODE_MEETING, MODE
                         MODE_TITLES, ORIGIN_AUTO, ORIGIN_CHOICE, ORIGIN_TYPED, ModeInputs, ModeRequest)
 from .ask.research import forced_question
 from .ask.research_validate import NO_ANSWER, cards_words, source_card_ids
-from .ask.routes import (MEMORY_ROUTES, NO_ROUTE, ROUTE_CAPTURE, ROUTE_DESKTOP, ROUTE_FOLLOWUPS, ROUTE_PLAN, ROUTE_PREP,
-                         ROUTE_STANDING, RouteFlags, route)
+from .ask.routes import (MEMORY_ROUTES, NO_ROUTE, ROUTE_BRIEFING, ROUTE_CAPTURE, ROUTE_DESKTOP, ROUTE_FOLLOWUPS,
+                         ROUTE_PLAN, ROUTE_PREP, ROUTE_STANDING, RouteFlags, route)
 from .ask.stream import CANCELLED, LIMIT, RESEARCH_CAP
 from .config import Config
 from .desktop import executor as desktop_executor
@@ -455,6 +455,7 @@ class AskController(QObject):
     mailSignInRequested = Signal(str)
     memoryRequested = Signal(object, str)
     followupsRequested = Signal(str)
+    briefingRequested = Signal(str)         # briefing blocks part B: "pull up my briefing" (the owner's words)
     standingRequested = Signal(str, str)   # [standing]: ("agent" | "rule" | "run", the owner's words or a job's name)
     captureRequested = Signal(str)          # build plan item 3: "capture: <text>" (the text after the colon)
     sayWritten = Signal(int, int, str, str, bool, bool)
@@ -755,6 +756,11 @@ class AskController(QObject):
                 logger.info("Ask: a typed %s shortcut (no planner run)", found.kind)
                 self.bar.take_request(text)
                 self.followupsRequested.emit(text)
+                return
+            if found.kind == ROUTE_BRIEFING:
+                logger.info("Ask: a typed %s shortcut (no planner run)", found.kind)
+                self.bar.take_request(text)
+                self.briefingRequested.emit(text)
                 return
             if found.kind == ROUTE_CAPTURE:
                 logger.info("Ask: a typed %s shortcut", found.kind)

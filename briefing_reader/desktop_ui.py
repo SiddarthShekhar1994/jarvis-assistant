@@ -532,6 +532,7 @@ class DesktopController(QObject):
     """See the module docstring."""
 
     hudChanged = Signal(bool)          # True: Jarvis went onto the desktop HUD; False: back in the window
+    hudLeaving = Signal()              # the way back starts (before its flight): what hangs over the desktop goes first
     # A request handled without the planner: Jarvis's own words, their tone (hard rule 17: TONE_DONE; TONE_WARN -
     # amber - only while a decision waits; TONE_ERROR - coral - when it was not done: refused, failed, stopped, too
     # long, turned off), the owner's words and whether they were taken (handled on this PC: they leave the bar; not
@@ -752,6 +753,13 @@ class DesktopController(QObject):
 
     def quitting(self) -> bool:
         return self._quitting
+
+    def say_caption(self, text: str = "") -> None:
+        """The HUD's caption line says ``text`` (a briefing's sentence as it is read, blocks_ui); "" gives it its own
+        words back ("On your desktop, sir."). Shown only while Jarvis is on the HUD; the bar's own status still wins."""
+        self._caption = " ".join(str(text or "").split()) or with_address(HUD_CAPTION, self._address)
+        if self._hud:
+            self.overlay.hud.set_caption(self._caption)
 
     def in_control(self) -> bool:
         """Jarvis is in control of an app (Phase 3: the amber pill, Esc or Stop to end it). Meanwhile the window key and
@@ -1018,6 +1026,7 @@ class DesktopController(QObject):
             logger.info("Desktop: Jarvis is in control; the window waits (Esc or Stop first)")
             return False
         target = self.return_screen() if screen is None else int(screen)
+        self.hudLeaving.emit()
         self._keep_task_cards()
         self.results.clear()                                 # the result cards are the HUD's: they go with it
         self._keyboard_wanted = False

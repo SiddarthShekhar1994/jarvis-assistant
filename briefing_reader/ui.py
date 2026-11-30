@@ -5305,6 +5305,8 @@ MEMORY_NO_MATCH_TEXT = "I have no note about that, {sir}."
 MEMORY_DUPLICATE_HUD = "I already have that, {sir}."    # the desktop HUD's words for a duplicate (never the note)
 # A desktop request typed before the owner's Turn on (the first-run card shows; the words stay in the bar), and after it.
 DESKTOP_OFF_TEXT = "Jarvis on your desktop isn't turned on yet - nothing was done"
+BRIEFING_NONE_TEXT = "No briefing yet today, {sir}."                # "pull up my briefing" with nothing to show (part B)
+BRIEFING_NOT_NOW_TEXT = "I can't show the briefing on the desktop just now, {sir}."
 TASK_RUNNING_TEXT = "A task is running; try that again when it's done"
 DESKTOP_TURNED_ON_TEXT = "Jarvis on your desktop is on. Press Enter to ask again, {sir}."
 MEMORY_SEVERAL_TEXT = "Which note, {sir}? I've opened MEMORY with the matches."
@@ -11117,6 +11119,7 @@ class AppController(QObject):
         controller.mailSignInRequested.connect(self.sign_in_for_mail)
         controller.memoryRequested.connect(self._on_memory_route)
         controller.followupsRequested.connect(self._on_followups_route)
+        controller.briefingRequested.connect(self._on_briefing_route)
         reading.command_bar.cancelRequested.connect(self._on_ask_cancel_clicked)   # after the controller's
         reading.set_ask_available(True)
         self._set_ask_chip(*controller.chip())
@@ -12004,6 +12007,7 @@ class AppController(QObject):
             timers=self._shared_timer_book(), parent=self)
         controller.chime_quiet = self._call_quiet            # quiet during calls: a timer's end sound
         controller.hudChanged.connect(self._on_hud_changed)
+        controller.hudLeaving.connect(lambda: self.blocks.put_away("window back"))   # the briefing's column, part B
         controller.answered.connect(self._on_desktop_answered)
         controller.plannerNeeded.connect(self._on_desktop_planner)
         controller.consentNeeded.connect(self._show_desktop_consent)
@@ -14317,6 +14321,47 @@ class AppController(QObject):
         if not text or self.window.isVisible() or not self.window.reading.timer_chip_text():
             self.window.reading.set_timer_chip(text, reminder=bool(text) and not instant.timers.ticking())
 
+    def _on_briefing_route(self, text: str) -> None:
+        """"Pull up my briefing" (typed or said; briefing blocks part B): the rundown starts reading, as the BRIEFING tab's
+        Play would start it. On the desktop HUD its blocks show in a column over the desktop (the window stays hidden); in
+        the window the BRIEFING tab comes up and shows them. No briefing yet (or, on the HUD, no rundown to show as blocks):
+        Jarvis says so, in the HUD's caption too, and nothing shows. The words are never logged."""
+        if self.state == STATE_QUITTING:
+            return
+        self._you(text)
+        on_hud = self._hud_active()
+        script = self._script
+        if script is None or (on_hud and not (script.rundown and self.blocks.parts)):
+            self._briefing_not_yet(BRIEFING_NONE_TEXT)
+            return
+        if on_hud and not (self.desktop.overlay.is_shown() and self.blocks.show_hud()):
+            self._briefing_not_yet(BRIEFING_NOT_NOW_TEXT)      # no page can start here, or the HUD is not up yet
+            return
+        logger.info("Briefing: pulled up by request (%s)", "HUD" if on_hud else "window")
+        if self.player.state in (FINISHED, IDLE):
+            self.toggle_play()                    # the BRIEFING tab's own Play (Replay once it has been read)
+            return
+        self._owner_playback()                    # reading or paused: from the top, as a Replay would
+        self._autoplay = True
+        self._show_briefing_tab()
+        self._settle_reading()
+        self._start_playback(script.section_indices(self._include_ignored))
+
+    def _briefing_not_yet(self, words: str) -> None:
+        """No briefing to pull up: Jarvis says so on the line the owner is looking at (the bar's status, which on the HUD
+        is its caption line)."""
+        answer = with_address(words, self.config.assistant.address)
+        self._jarvis(answer, tone=hud.TONE_WARN)
+        if self.ask is not None:
+            self.ask.show_note(answer, hud.TONE_WARN, hud_text=answer)
+        logger.info("Briefing: nothing to pull up (%s)", "none yet" if words == BRIEFING_NONE_TEXT else "no column")
+
+    def stop_briefing(self) -> None:
+        """The HUD column's Close (or Esc): the reading stops and Jarvis stops talking at once."""
+        if self.player.state in (PLAYING, PAUSED, WAITING):
+            self._owner_playback()
+            self.player.stop()
+
     def _on_followups_route(self, text: str) -> None:
         """A typed "any follow-ups?" (R45): the YOU entry and one JARVIS entry from the list as it is
         (no run, nothing read; while no scan ran yet it starts one)."""
@@ -14413,7 +14458,7 @@ class AppController(QObject):
         standing = getattr(self, "standing", None)
         return RouteFlags(memory=self.memory_store is not None, plan=self._plan_on(), prep=self._prep_on(),
                           followups=self._followups_section_on(), desktop=getattr(self, "desktop", None) is not None,
-                          standing=standing is not None,
+                          standing=standing is not None, briefing=True,
                           standing_names=standing.live_agent_names() if standing is not None else ())
 
     def _memory_prompt_notes(self) -> tuple[str, ...]:
