@@ -22,6 +22,12 @@ words ("" for the next meeting). They only pick the meeting (ask.prep.resolve_me
 sent to Claude. "prepare the report" and "brief me on the news" stay Asks; a prep route never falls
 through to an Ask.
 
+BRIEFING (part B of the briefing blocks): a request to show or read the briefing and nothing else - "pull up my briefing",
+"open|show (me) the briefing", "read (me|out) my briefing", "play my briefing", "brief me" (also "today's briefing", "my morning
+briefing", a trailing "please" or "now"). The app starts the rundown reading and shows its blocks: in a column over the desktop
+when Jarvis is on the HUD, on the BRIEFING screen otherwise. Anything with more words stays as it was: "open the briefing
+folder", "brief me on my next meeting" (PREP), "show my downloads", "summarise the briefing".
+
 FOLLOWUPS: "follow-ups", "my follow-ups", "show me my follow-ups", "any follow-ups?", "what's waiting
 on me?", "what am I waiting on / for?", "who owes me (a reply / an answer)?": the app answers from its
 follow-up list at once (no planner run, nothing read).
@@ -51,6 +57,7 @@ from dataclasses import dataclass
 ROUTE_NONE, ROUTE_MEMORY_SAVE, ROUTE_MEMORY_FORGET, ROUTE_MEMORY_SHOW, ROUTE_PLAN, ROUTE_PREP, ROUTE_FOLLOWUPS = (
     "none", "memory_save", "memory_forget", "memory_show", "plan", "prep", "followups")
 ROUTE_DESKTOP = "desktop"
+ROUTE_BRIEFING = "briefing"
 ROUTE_STANDING = "standing"
 # Build plan item 3: "capture: <text>" - the text as a capture (the app reads it as soon as it is typed: the Enter
 # is the click). Route.payload is the text after the colon. Always on (a capture needs Ask on, as every Claude run).
@@ -71,6 +78,7 @@ class RouteFlags:
     desktop: bool = False      # [desktop] enabled: clear desktop verbs go to the desktop pipeline
     standing: bool = False     # [standing] enabled: "agent:" / "rule:" set a job up, "run <name>" runs one
     standing_names: tuple[str, ...] = ()   # the live agents' names ("run <name>")
+    briefing: bool = False     # "pull up my briefing" and its kin start the rundown reading with its blocks
 
 
 @dataclass(frozen=True)
@@ -103,6 +111,12 @@ _PREP_RE = _pattern(r"(?:prep|prepare)\s+me(?:\s+(?:for|on)\s+(?P<target>\S.*))?
                     r"|brief\s+me\s+(?:for|on)\s+(?P<target2>(?:my|the)\s+(?:next\s+)?(?:meeting|call)"
                     r"|my\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?(?:\s+(?:meeting|call))?)"
                     r"|meeting\s+prep")
+_BRIEFING_THE = (r"(?:(?:my|the|today'?s|my\s+(?:daily|morning)|the\s+(?:daily|morning)|this\s+morning'?s)\s+)?"
+                 r"(?:daily\s+|morning\s+)?briefing")
+_BRIEFING_RE = _pattern(
+    r"(?:pull\s+up|open|show(?:\s+me)?|play|start|give\s+me|read(?:\s+out)?(?:\s+to\s+me|\s+me)?)\s+" + _BRIEFING_THE
+    + r"(?:\s+(?:to\s+me|for\s+today|today|please|now))*"
+    r"|brief\s+me(?:\s+(?:please|now|today))*")
 _STANDING_RE = _pattern(r"(?P<kind>agent|rule)\s*:\s*(?P<words>\S.*)")
 _CAPTURE_RE = re.compile(r"capture\s*:\s*(?P<words>\S.*)", re.IGNORECASE | re.DOTALL)
 _RUN_RE = _pattern(r"run\s+(?:my\s+|the\s+)?(?P<name>\S.*?)(?:\s+now)?")
@@ -149,6 +163,8 @@ def route(text: str, flags: RouteFlags) -> Route:
             return Route(ROUTE_PREP, target.rstrip(".!?").strip())
     if flags.followups and _FOLLOWUPS_RE.fullmatch(text):
         return Route(ROUTE_FOLLOWUPS)
+    if flags.briefing and _BRIEFING_RE.fullmatch(text):
+        return Route(ROUTE_BRIEFING)
     if flags.desktop:
         from ..desktop.routes import desktop_request
 

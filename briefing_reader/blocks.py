@@ -15,8 +15,12 @@ is the web page, blocks_ui.py the app's side); this module is what both agree on
         What Python sends the page (load, open, fill, acts, rest, amp, motion), each a small dict with a "type", sent
         as one JSON text.
     ``check_request(kind, payload, known)``
-        What the page may ask back (ready, act, full, open_day), checked: a part and row that were sent, an act on the
+        What the page may ask back (ready, act, full, close, size), checked: a part and row that were sent, an act on the
         list (board.protocol.BRIEFING_ACTS and "open_week"), and the row's own token. Anything else raises Refused.
+
+Part B (the desktop HUD): the same page in a column over the desktop. ``msg_layout("hud")`` switches the page to that look
+(blocks folded to one line as they are read, the question and the top items open at the end, a close control); "close" is the
+page's Close button or Esc there, and "size" its content height (header and blocks), which the column's window is fitted to.
 
 Logs (blocks_ui): counts, part ids and reason words only; never a row's words.
 """
@@ -52,6 +56,8 @@ TOKEN_RE = protocol.BRIEFING_TOKEN_RE
 MIN_FILL_MS = 900
 MS_PER_WORD = 380                   # the fill time of a sentence whose audio length is not known
 TONE_CYAN, TONE_AMBER, TONE_GREEN = "c", "a", "g"
+LAYOUT_TAB, LAYOUT_HUD = "tab", "hud"       # the page's look: over the BRIEFING screen, or as a column over the desktop
+LAYOUTS = (LAYOUT_TAB, LAYOUT_HUD)
 # A question's answer words (the same as rundown_ui.QUESTION_ACTS).
 QUESTION_ACTS = {VERDICT_IMPORTANT: "yes", VERDICT_DONE: "already_done", VERDICT_NOT_IMPORTANT: "not_important"}
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -353,6 +359,11 @@ def msg_motion(level: str) -> dict[str, Any]:
     return {"type": "motion", "level": level if level in protocol.MOTION_LEVELS else "lively"}
 
 
+def msg_layout(mode: str) -> dict[str, Any]:
+    """The page's look: "tab" (over the BRIEFING screen, the default) or "hud" (the column over the desktop)."""
+    return {"type": "layout", "mode": mode if mode in LAYOUTS else LAYOUT_TAB}
+
+
 def encode(message: dict[str, Any]) -> str:
     """One message as the JSON text the page's ``blocks.apply`` takes (at most MAX_MESSAGE characters)."""
     text = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
@@ -365,7 +376,8 @@ def encode(message: dict[str, Any]) -> str:
 # What the page may ask
 # --------------------------------------------------------------------------
 
-REQUEST_KINDS = ("ready", "act", "full")
+REQUEST_KINDS = ("ready", "act", "full", "close", "size")
+MAX_HEIGHT = 20_000                 # a content height the page may report (the column's window is fitted to it)
 
 
 @dataclass(frozen=True)
@@ -375,6 +387,7 @@ class Request:
     row: int = 0
     act: str = ""
     token: str = ""
+    height: int = 0                   # "size": the page's content height in px
 
 
 def check_request(kind: Any, payload: Any, known: dict[str, int]) -> Request:
@@ -387,6 +400,11 @@ def check_request(kind: Any, payload: Any, known: dict[str, int]) -> Request:
         raise Refused("json") from None
     if not isinstance(value, dict):
         raise Refused("shape")
+    if kind == "size":
+        height = value.get("h")
+        if not isinstance(height, int) or isinstance(height, bool) or not 0 <= height <= MAX_HEIGHT:
+            raise Refused("size")
+        return Request("size", height=height)
     if kind != "act":
         return Request(kind)
     part, row, act, token = value.get("part"), value.get("row"), value.get("act"), value.get("token")
@@ -401,7 +419,7 @@ def check_request(kind: Any, payload: Any, known: dict[str, int]) -> Request:
     return Request("act", part, row, act, token)
 
 
-__all__ = ["ACTS", "ACT_OPEN_WEEK", "BlockDay", "BlockPart", "BlockRow", "FRAME_PREFIX", "PART_IDS", "PART_NAMES",
-           "Refused", "Request", "Spot", "build_parts", "check_request", "encode", "fill_ms", "map_sentences",
-           "msg_acts", "msg_amp", "msg_fill", "msg_load", "msg_motion", "msg_open", "msg_rest", "part_payload",
-           "stem", "words_of"]
+__all__ = ["ACTS", "ACT_OPEN_WEEK", "BlockDay", "BlockPart", "BlockRow", "FRAME_PREFIX", "LAYOUTS", "LAYOUT_HUD",
+           "LAYOUT_TAB", "PART_IDS", "PART_NAMES", "Refused", "Request", "Spot", "build_parts", "check_request",
+           "encode", "fill_ms", "map_sentences", "msg_acts", "msg_amp", "msg_fill", "msg_layout", "msg_load",
+           "msg_motion", "msg_open", "msg_rest", "part_payload", "stem", "words_of"]

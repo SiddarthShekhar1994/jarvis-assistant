@@ -14,6 +14,9 @@ and it is only a smaller thing:
                              renderer that keeps stopping): no web view and no renderer are left, and the screen keeps its
                              own lens. ``reason`` is a fixed word
         set_motion(level)    "lively", "calm" or "off" (holo.motion_level)
+        set_layout(mode)     "tab" (over the BRIEFING screen, the default) or "hud" (part B: the column over the desktop:
+                             blocks fold to a strip as they are read, a Close button); closeRequested(): that Close, or Esc;
+                             sizeRequested(px): the page's content height there (the column's window is fitted to it)
         shutdown()           the page, its renderer, profile and channel go now
     ``runner(text)`` (tests): no web engine at all; the view says it is ready at once and every message goes to the runner.
 
@@ -113,6 +116,8 @@ class BlocksView(QWidget):
     ready = Signal()
     actRequested = Signal(str, int, str, str)
     fullTextRequested = Signal()
+    closeRequested = Signal()
+    sizeRequested = Signal(int)
     unavailable = Signal(str)
 
     def __init__(self, parent: QWidget | None = None, *, start_delay_ms: int = START_DELAY_MS,
@@ -131,6 +136,7 @@ class BlocksView(QWidget):
         self._known: dict[str, int] = {}
         self._queue: deque[tuple[str, str]] = deque()      # (kind, text)
         self._motion = holo.motion_level()
+        self._layout_mode = blocks.LAYOUT_TAB
         self._counts: Counter[str] = Counter()
         self._blocked: Counter[str] = Counter()
         self._allowed: Counter[str] = Counter()
@@ -192,6 +198,13 @@ class BlocksView(QWidget):
     def set_motion(self, level: str) -> bool:
         self._motion = level if level in ("lively", "calm", "off") else "lively"
         return self.send(blocks.msg_motion(self._motion))
+
+    def set_layout(self, mode: str) -> bool:
+        self._layout_mode = mode if mode in blocks.LAYOUTS else blocks.LAYOUT_TAB
+        return self.send(blocks.msg_layout(self._layout_mode))
+
+    def layout_mode(self) -> str:
+        return self._layout_mode
 
     def send(self, message: dict[str, Any]) -> bool:
         """One message to the page (see the module doc). False when the view can't take any (fallen back or shut)."""
@@ -405,6 +418,10 @@ class BlocksView(QWidget):
             self.actRequested.emit(request.part, request.row, request.act, request.token)
         elif request.kind == "full":
             self.fullTextRequested.emit()
+        elif request.kind == "close":
+            self.closeRequested.emit()
+        elif request.kind == "size":
+            self.sizeRequested.emit(request.height)
 
     def _on_ready(self) -> None:
         if self._phase != _LOADING or self._load_pending:
@@ -414,6 +431,8 @@ class BlocksView(QWidget):
         logger.info("Blocks: page ready in %d ms", int((time.monotonic() - self._began) * 1000))
         self._phase = _READY
         self._run(blocks.encode(blocks.msg_motion(self._motion)))
+        if self._layout_mode != blocks.LAYOUT_TAB:
+            self._run(blocks.encode(blocks.msg_layout(self._layout_mode)))
         queued = list(self._queue)
         self._queue.clear()
         for _kind, text in queued:

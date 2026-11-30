@@ -14,6 +14,11 @@ Cases:
     shots   the whole app offscreen (tests.ui_fakes.AppHarness: nothing real reached) with the real page on the BRIEFING
             screen: the player's signals (fake) read a rundown, one screenshot mid-reading (a block open, a row filling)
             and one at rest, written to the folder given (made-up names only)
+    hud     part B: the app on the desktop HUD (AppHarness, the HUD's fake-less offscreen windows), "pull up my briefing" said
+            to Ask: the real page in the column window (blocks_hud.HudColumn) in its "hud" layout. A part that has been read
+            folds to a one-line strip while the next one is full, the end keeps the question and the top items open, a click
+            on a strip opens it, the Close button and Esc ask to close (and the reading stops), the window is solid; and the
+            screenshots blocks-hud-reading.png / blocks-hud-rest.png (the column on a plain dark 1920x1080 stand-in)
 """
 
 from __future__ import annotations
@@ -426,6 +431,160 @@ def main(case: str, shots: str = "") -> dict[str, Any]:
         finish(*views)
         harness.close()
         patcher.stop()
+    elif case == "hud":
+        from dataclasses import replace
+        from datetime import timedelta
+
+        from PySide6.QtCore import QRect, Qt
+        from PySide6.QtGui import QColor, QImage, QPainter
+        from PySide6.QtTest import QTest
+
+        from briefing_reader import blocks_hud, holo
+        from tests import test_rundown_app as t
+        from tests.ui_fakes import AppHarness, settle
+
+        class Shim:
+            def __init__(self) -> None:
+                self.cleanups: list = []
+
+            def addCleanup(self, fn: Any, *args: Any) -> None:  # noqa: N802
+                self.cleanups.append((fn, args))
+
+        harness = AppHarness(Shim(), config_extra=t.RUNDOWN_ON + "\n[desktop]\nenabled = true\n")
+        c = harness.c
+        today = c._now().replace(tzinfo=None).date()
+        say = ("Northwind starts Tuesday and your account still isn't set up. Riley's essay draft needs your review today. "
+               "Monday is packed. Tailspin club dues are due Friday. This week has four deadlines. "
+               "The lab report is due Wednesday. Fabrikam's data role closes soon. Litware's fellowship is next. "
+               "One quick question is on the board. Tech Weekly says small teams ship faster.")
+        rundown = replace(t.RUNDOWN, say=say, deadlines=(
+            t.DeadlineRow("essay final", today + timedelta(days=1), "Essay final", "11 PM"),
+            t.DeadlineRow("lab report", today + timedelta(days=2), "Lab report", ""),
+            t.DeadlineRow("quiz two", today + timedelta(days=2), "Quiz two", ""),
+            t.DeadlineRow("club dues", today + timedelta(days=4), "Club dues", "")))
+
+        def maker(request: Any, _cancel: Any) -> Any:
+            made = replace(rundown, page_stamp=request.page_stamp, cache_key=request.cache_key)
+            c.rundown.cache.put(made)
+            return t.apply_prefs(made, request.prefs)
+
+        c.rundown.maker = maker
+        views: list[Any] = []
+
+        def make_view(parent: Any) -> Any:
+            made = blocks_view.BlocksView(parent, start_delay_ms=0)
+            views.append(made)
+            return made
+
+        c.blocks._factory = make_view                      # the real page (the app makes none on a test platform)
+        harness.reading(autoplay=False)
+        wait_until(lambda: c._script is not None, 15)
+        holo.set_motion_level(holo.MOTION_OFF)             # the HUD switch is instant ...
+        report["entered"] = bool(c.desktop.enter_hud())
+        settle()
+        holo.set_motion_level(holo.MOTION_LIVELY)          # ... and the page plays its motion
+        report["window_hidden"] = not c.window.isVisible()
+        out = Path(shots)
+        out.mkdir(parents=True, exist_ok=True)
+        player = c.player
+        c.ask.submit("pull up my briefing")
+        settle()
+        report["views"] = len(views)
+        column = c.blocks.column
+        hud_view = c.blocks.hud_view
+        report["column_up"] = bool(column is not None and column.isVisible())
+        stand_in = QRect(0, 0, 1920, 1040)                 # the work area of a 1920x1080 screen above its taskbar
+        column.place_in(stand_in)
+        column.place_on = lambda *_args, **_kwargs: column.place_in(stand_in)   # the offscreen screen is 800x800: keep the 1920x1080 place
+        report["room"] = [column._room.x(), column._room.y(), column._room.width(), column._room.height()]
+        report["column_start"] = [column.geometry().x(), column.geometry().y(), column.geometry().width(), column.geometry().height()]
+        sizes: list[int] = []
+        hud_view.sizeRequested.connect(sizes.append)     # what the page says its content is: the window follows it
+        report["solid"] = bool(column.is_solid())
+        report["translucent"] = bool(column.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
+        report["starts"] = player.starts
+        wait_until(lambda: hud_view.is_ready() or hud_view.unavailable_reason(), 40)
+        report["ready"] = bool(hud_view.is_ready())
+        pump(0.5)
+        player.current_section = 0
+        player.sectionStarted.emit(0)
+        items = c._script.sections[0].items
+        texts = [i for i, item in enumerate(items) if item.kind in ("intro", "text")]
+        report["sentences"] = len(texts)
+        state = """JSON.stringify((function () {
+          function cls(sel) { return Array.prototype.map.call(document.querySelectorAll(sel), function (n) { return n.id || n.getAttribute('aria-label'); }); }
+          var out = {};
+          Array.prototype.forEach.call(document.querySelectorAll('.blk'), function (n, i) {
+            var r = n.getBoundingClientRect();
+            out[i] = {here: n.classList.contains('here'), open: n.classList.contains('open'), live: n.classList.contains('live'),
+                      read: n.classList.contains('read'), mini: n.classList.contains('mini'), acts: n.classList.contains('acts'),
+                      h: Math.round(r.height), role: n.getAttribute('role'), expanded: n.getAttribute('aria-expanded')};
+          });
+          var board = document.getElementById('board'), strip = document.getElementById('strip').getBoundingClientRect();
+          var buttons = Array.prototype.map.call(document.querySelectorAll('#strip .btn'), function (b) { return [b.textContent, getComputedStyle(b).display]; });
+          return {html: document.documentElement.className, blocks: out, scroll: board.scrollHeight, client: board.clientHeight,
+                  strip_h: Math.round(strip.height), state: document.querySelector('.state').textContent, buttons: buttons,
+                  segs_display: getComputedStyle(document.querySelector('.segs')).display,
+                  bg: getComputedStyle(document.body).backgroundColor, width: window.innerWidth, height: window.innerHeight};
+        })())"""
+        for index in texts[:8]:                    # the intro, the four items, the week's two sentences, the first opportunity
+            player.itemChanged.emit(0, index)
+            pump(0.2)
+        pump(1.2)                                  # the folds and the fill settle
+        report["mid"] = json.loads(world(hud_view, state))
+        report["column_mid"] = [column.x(), column.y(), column.width(), column.height()]
+        report["caption_mid"] = c.desktop.overlay.hud.caption_text()
+
+        def compose(name: str) -> None:
+            pixmap = column.grab()
+            image = QImage(1920, 1080, QImage.Format.Format_RGB32)
+            image.fill(QColor("#0b1219"))
+            painter = QPainter(image)
+            painter.fillRect(QRect(0, 1040, 1920, 40), QColor("#05090d"))      # where the taskbar would be
+            painter.drawPixmap(column.geometry().topLeft(), pixmap)
+            painter.end()
+            image.save(str(out / name))
+
+        compose("blocks-hud-reading.png")
+        for index in texts[8:]:
+            player.itemChanged.emit(0, index)
+            pump(0.2)
+        player.current_section = None
+        player._set("finished")                    # the section ends: the end state
+        pump(1.6)
+        report["rest"] = json.loads(world(hud_view, state))
+        report["column_rest"] = [column.x(), column.y(), column.width(), column.height()]
+        report["caption_rest"] = c.desktop.overlay.hud.caption_text()
+        compose("blocks-hud-rest.png")
+        # a click on a folded strip opens it
+        world(hud_view, "document.querySelectorAll('.blk')[1].click(); 1")
+        pump(1.2)
+        report["after_click"] = json.loads(world(hud_view, state))
+        report["column_after_click"] = [column.x(), column.y(), column.width(), column.height()]
+        report["sizes"] = len(sizes)
+        compose("blocks-hud-opened.png")
+        # a button of an open block posts its act (the app's handler: rundown.on_request); the Close button and Esc
+        acted: list[Any] = []
+        hud_view.actRequested.connect(lambda *args: acted.append(list(args)))
+        world(hud_view, "document.querySelectorAll('.blk')[0].querySelectorAll('.ra .btn')[1].click(); 1")
+        pump(0.4)
+        report["acted"] = acted
+        closes: list[bool] = []
+        hud_view.closeRequested.connect(lambda: closes.append(True))
+        world(hud_view, "document.querySelector('#strip .close').click(); 1")
+        pump(0.3)
+        report["closes_after_button"] = len(closes)
+        world(hud_view, "document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'})); 1")
+        pump(0.3)
+        report["closes_after_esc"] = len(closes)
+        report["column_after_close"] = bool(column.isVisible())     # the app's own close handler ran with the first one
+        report["shots"] = sorted(path.name for path in out.glob("blocks-hud-*.png"))
+        # back to the tab layout: nothing of the column's look is left
+        hud_view.set_layout("tab")
+        pump(0.4)
+        report["tab_again"] = json.loads(world(hud_view, state))["html"]
+        finish(*views)
+        harness.close()
     else:
         raise SystemExit(f"unknown case {case}")
     return report

@@ -1,11 +1,17 @@
 /* The briefing blocks page (PLAN-blocks part A), ported from the approved mock. Python drives it:
 
-     blocks.apply(<JSON text>)   {type: load | open | fill | acts | rest | amp | motion, ...}  (see briefing_reader/blocks.py)
+     blocks.apply(<JSON text>)   {type: load | open | fill | acts | rest | amp | motion | layout, ...}  (see briefing_reader/blocks.py)
 
-   and the page answers on its web channel with bridge.post(kind, <JSON text>): ready, act {part, row, act, token} and
-   full (the "Full text" button). Every word is set as text (textContent); nothing here makes a request, a link or an
-   inline style attribute. Reduced motion (the page's media query, or the app's motion level "off"): no beams, no scan,
-   fills at once. */
+   and the page answers on its web channel with bridge.post(kind, <JSON text>): ready, act {part, row, act, token},
+   full (the "Full text" button) and close (part B's Close button, or Esc). Every word is set as text (textContent);
+   nothing here makes a request, a link or an inline style attribute. Reduced motion (the page's media query, or the
+   app's motion level "off"): no beams, no scan, fills at once.
+
+   Layout "hud" (part B: the column over the desktop): a block that is not open takes no room, a part that has been read
+   folds to a one-line strip (its kicker, its title, "Read"), the part being read is full, a click on a strip opens it, and
+   at the end only the question and the top items stay open. An open block is only as tall as what shows (a row that has
+   not been said takes no room), and the page tells Python its content height at every change (post "size": the column's
+   window is fitted to it, the desktop shows below the last block). */
 (function () {
   'use strict';
   var NS = 'http://www.w3.org/2000/svg';
@@ -13,7 +19,7 @@
                done: 'Done', not_important: 'Not important', yes: 'Yes', already_done: 'Already done',
                open_all: 'Open all', open_week: 'Open the week'};
   var CHARS = 'ABCDEFGHJKLMNPRSTUVXYZ0123456789/#';
-  var bridge = null, readySent = false, level = 'lively';
+  var bridge = null, readySent = false, level = 'lively', layoutMode = 'tab';
   var board, strip, beams, stateEl, segsEl, orbEl, waveBars = [];
   var parts = [], byId = {}, names = {}, liveId = '', ampLevel = 0, ampSynthetic = false, ampStart = 0;
   var reduceQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
@@ -171,6 +177,13 @@
     inner.appendChild(foot);
     node.appendChild(inner);
     b.el = node;
+    node.addEventListener('click', function () { if (b.folded) { fold(b, false, false); } });
+    node.addEventListener('keydown', function (event) {
+      if (b.folded && event.target === node && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault();
+        fold(b, false, false);
+      }
+    });
     b.waves = Array.prototype.slice.call(live.querySelectorAll('i'));
     return b;
   }
@@ -191,10 +204,15 @@
     strip.appendChild(stateEl);
     segsEl = make('div', 'segs');
     strip.appendChild(segsEl);
-    var full = make('button', 'btn', 'Full text');
+    var full = make('button', 'btn full', 'Full text');
     full.type = 'button';
     full.addEventListener('click', function () { post('full', {}); });
     strip.appendChild(full);
+    var close = make('button', 'btn close', 'Close');
+    close.type = 'button';
+    close.setAttribute('aria-label', 'Close the briefing and stop reading');
+    close.addEventListener('click', function () { post('close', {}); });
+    strip.appendChild(close);
     setState('Starting', '');
   }
 
@@ -236,6 +254,9 @@
     board.scrollTop = 0;
     place();
     setState('Starting', '');
+    lastSize = -1;
+    watchSizes();
+    scheduleSize();
   }
 
   // The parts on the grid like the mock: row 1 items | week (4 / 6 of ten columns), row 2 opportunities | question over
@@ -319,11 +340,89 @@
     })();
   }
 
+  // ---- the content height, for the column's window (layout "hud") ------------------------------------------------------
+
+  var sizeTimer = 0, scrollTimer = 0, lastSize = -1, lastPost = 0, sizeWatch = null;
+
+  function contentHeight() {
+    var bottom = strip.getBoundingClientRect().bottom;
+    parts.forEach(function (b) {
+      if (b.el.classList.contains('here')) { bottom = Math.max(bottom, b.el.getBoundingClientRect().bottom + board.scrollTop); }
+    });
+    var pad = parseFloat(getComputedStyle(board).paddingBottom) || 0;
+    return Math.ceil(bottom + pad + 1);
+  }
+
+  function scheduleSize() {
+    if (layoutMode !== 'hud' || sizeTimer) { return; }
+    var wait = Math.max(0, 50 - (performance.now() - lastPost));      // at most about 20 a second (the bridge allows 40)
+    sizeTimer = setTimeout(function () {
+      sizeTimer = 0;
+      var height = contentHeight();
+      if (height !== lastSize) {
+        lastSize = height;
+        lastPost = performance.now();
+        post('size', {h: height});
+      }
+      if (scrollTimer) { clearTimeout(scrollTimer); }
+      // a scroll bar only where the content stays taller than the window (the window's most): not while it catches up
+      scrollTimer = setTimeout(function () {
+        scrollTimer = 0;
+        board.classList.toggle('scrolls', board.scrollHeight > board.clientHeight + 2);
+      }, 450);
+    }, wait);
+  }
+
+  function watchSizes() {
+    if (!window.ResizeObserver) { return; }
+    if (!sizeWatch) { sizeWatch = new ResizeObserver(scheduleSize); }
+    sizeWatch.disconnect();
+    sizeWatch.observe(strip);
+    parts.forEach(function (b) { sizeWatch.observe(b.el); });
+  }
+
+  // Layout "hud": a part folds to a one-line strip and opens again (a click on the strip). The height animates between
+  // the two sizes as pixels (a max-height of "none" can't be animated); no animation when motion is off or ``instant``.
+  function fold(b, on, instant) {
+    var el = b.el, inner = el.querySelector('.in');
+    if (b.foldTimer) { clearTimeout(b.foldTimer); b.foldTimer = 0; }
+    if (!!b.folded === on && !el.style.maxHeight) { return; }
+    b.folded = on;
+    if (on) {
+      el.setAttribute('role', 'button');
+      el.setAttribute('aria-expanded', 'false');
+      el.tabIndex = 0;
+    } else {
+      el.removeAttribute('role');
+      el.removeAttribute('aria-expanded');
+      el.removeAttribute('tabindex');
+    }
+    if (instant || reduced() || layoutMode !== 'hud') {
+      el.style.maxHeight = '';
+      el.classList.toggle('mini', on);
+      return;
+    }
+    if (on) {
+      el.style.maxHeight = el.offsetHeight + 'px';
+      void el.offsetHeight;
+      el.classList.add('mini');
+      el.style.maxHeight = '';
+    } else {
+      el.style.maxHeight = el.offsetHeight + 'px';
+      void el.offsetHeight;
+      el.classList.remove('mini');
+      var cs = getComputedStyle(el);
+      el.style.maxHeight = (inner.scrollHeight + parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom)) + 'px';
+      b.foldTimer = setTimeout(function () { el.style.maxHeight = ''; b.foldTimer = 0; }, 700);
+    }
+  }
+
   function endLive() {
     var prev = byId[liveId];
     if (prev) {
       prev.el.classList.remove('live');
       prev.el.classList.add('read');
+      if (layoutMode === 'hud') { fold(prev, true, false); }
       if (prev.seg) { prev.seg.className = 'seg done' + (prev.part.amber ? ' ask' : ''); prev.bar.style.width = '100%'; }
     }
     liveId = '';
@@ -334,6 +433,10 @@
     if (!b || b.opened) { return; }
     if (liveId && liveId !== id && !instant) { endLive(); }
     b.opened = true;
+    if (layoutMode === 'hud') {
+      b.el.classList.add('here');                // takes its room first, then the outline draws and the brackets snap in
+      void b.el.offsetHeight;
+    }
     b.el.classList.add('open');
     if (!instant) {
       b.el.classList.add('live');
@@ -354,6 +457,14 @@
     }
   }
 
+  // Layout "hud": a row (or card) that has not been said takes no room; it slides open to its own height as it is said.
+  function grow(node, quick) {
+    if (layoutMode !== 'hud' || quick || node.classList.contains('on')) { return; }
+    var pad = 20;                                               // the padding it has not got yet while it waits
+    node.style.maxHeight = (node.scrollHeight + pad + 4) + 'px';
+    setTimeout(function () { node.style.maxHeight = ''; }, 700);
+  }
+
   function fill(id, row, ms, instant) {
     var b = byId[id];
     if (!b) { return; }
@@ -370,6 +481,7 @@
       var node = b.rows[row];
       b.rows.forEach(function (other) { other.classList.remove('now'); });
       node.style.setProperty('--d', (quick ? 0 : Math.max(0.15, ms * 0.00085)) + 's');
+      grow(node, quick);
       node.classList.add('on');
       if (!instant) { node.classList.add('now'); }
     }
@@ -404,6 +516,11 @@
       }
       b.h.textContent = text(b.part.title, 90);
       b.el.classList.add('acts');
+      if (layoutMode === 'hud') {                // the end: the question and the top items stay open, the rest are strips
+        var keep = b.part.amber || b.id === 'items';
+        fold(b, !keep, true);
+        if (!keep) { b.el.classList.add('read'); }
+      }
       if (b.part.amber) { b.el.classList.add('waits'); waits += list(b.part.rows, 8).length; }
       b.seg.className = 'seg done' + (b.part.amber ? ' ask' : '');
       b.bar.style.width = '100%';
@@ -437,9 +554,26 @@
     requestAnimationFrame(tick);
   }
 
+  function syncRoot() {
+    document.documentElement.className = 'motion-' + level + (layoutMode === 'hud' ? ' layout-hud' : '');
+  }
+
   function setMotion(word) {
     level = word === 'calm' || word === 'off' ? word : 'lively';
-    document.documentElement.className = 'motion-' + level;
+    syncRoot();
+  }
+
+  function setLayout(word) {
+    var next = word === 'hud' ? 'hud' : 'tab';
+    if (next === layoutMode) { return; }
+    layoutMode = next;
+    syncRoot();
+    if (layoutMode !== 'hud') {
+      parts.forEach(function (b) { fold(b, false, true); b.el.classList.remove('here'); });
+    }
+    place();
+    lastSize = -1;
+    scheduleSize();
   }
 
   function apply(raw) {
@@ -454,6 +588,7 @@
       case 'rest': rest(); break;
       case 'amp': amp(message.level); break;
       case 'motion': setMotion(message.level); break;
+      case 'layout': setLayout(message.mode); break;
       default: return false;
     }
     return true;
@@ -490,9 +625,15 @@
     if (!board || !strip || !beams) { return; }
     buildStrip();
     document.addEventListener('dragstart', function (event) { event.preventDefault(); });
+    document.addEventListener('keydown', function (event) {
+      if (layoutMode === 'hud' && event.key === 'Escape') { event.preventDefault(); post('close', {}); }
+    });
     if (window.matchMedia) {
       var narrow = window.matchMedia('(max-width: 899px)');
       if (narrow.addEventListener) { narrow.addEventListener('change', place); }
+    }
+    if (window.MutationObserver) {
+      new MutationObserver(scheduleSize).observe(board, {attributes: true, subtree: true, attributeFilter: ['class']});
     }
     requestAnimationFrame(tick);
     connect();

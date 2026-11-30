@@ -9,7 +9,10 @@ waits, rest shows every block whole with its buttons and the progress strip done
 the row's token, "Full text" asks for the full text, and a forged request on a second channel is dropped with its reason;
 script running in the page itself can't get out by any way it tries; motion "off" shows the end state at once with no beam;
 and the whole app's BRIEFING screen (fake player signals, no sound) shows the page mid-reading and at rest, with a
-screenshot of each. Skipped when this PySide6 has no QtWebEngine 6.8+."""
+screenshot of each. Part B: the app on the desktop HUD with "pull up my briefing" said to Ask - the page in the column window
+folds a part to a strip as the next one opens, keeps the question and the top items open at the end, opens a strip on a click,
+asks to close on its Close button and on Esc - with a screenshot mid-reading and at rest. Skipped when this PySide6 has no
+QtWebEngine 6.8+."""
 
 from __future__ import annotations
 
@@ -26,7 +29,7 @@ from briefing_reader import snapshot_engine, snapshots
 
 PROBE = Path(__file__).with_name("blocks_probe.py")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CASES = ("page", "shots", "canvas")
+CASES = ("page", "shots", "canvas", "hud")
 REPORTS: dict[str, dict] = {}
 FAILURES: dict[str, str] = {}
 SHOTS = tempfile.TemporaryDirectory()
@@ -145,7 +148,7 @@ class PageTests(BlocksProbeCase):
                                             "Is this important?", "Newsletters, in short"])
         self.assertEqual(rest["state"], "Briefing // Done · 1 question waits")
         self.assertEqual(rest["count"], "4")
-        self.assertEqual(rest["shown_buttons"], rest["buttons"] - 1)    # every button but the strip's Full text
+        self.assertEqual(rest["shown_buttons"], rest["buttons"] - 2)    # every block button; the strip's own two are Full text + Close (hud)
         self.assertEqual(rest["waits"], 1)
 
     def test_a_button_posts_its_part_row_act_and_token_and_nothing_else(self) -> None:
@@ -240,6 +243,106 @@ class CanvasTests(BlocksProbeCase):
         report = self.report("canvas")
         self.assertEqual(report["shots"], ["blocks-canvas-reading.png", "blocks-canvas-rest-1536.png",
                                            "blocks-canvas-rest.png"])
+        for name in report["shots"]:
+            self.assertGreater((Path(SHOTS.name) / name).stat().st_size, 10_000, name)
+
+
+class HudTests(BlocksProbeCase):
+    """Part B: the app on the desktop HUD, "pull up my briefing" said to Ask; the real page in the column window."""
+
+    def blocks(self, state: dict) -> list[dict]:
+        return [state["blocks"][str(i)] for i in range(5)]
+
+    def test_the_column_is_a_solid_window_on_the_right_with_its_own_page(self) -> None:
+        report = self.report("hud")
+        self.assertTrue(report["entered"])
+        self.assertTrue(report["window_hidden"])                      # Jarvis is on the HUD: the window is away
+        self.assertEqual(report["views"], 2)                          # the BRIEFING screen's page and the column's
+        self.assertTrue(report["column_up"])
+        self.assertTrue(report["ready"])
+        self.assertEqual(report["room"], [1356, 16, 540, 1008])            # 24 px in from the right, 16 from the top: its most
+        self.assertEqual(report["column_start"], [1356, 16, 540, 84])      # until the page says what it holds: the header only
+        self.assertTrue(report["solid"])
+        self.assertFalse(report["translucent"])                       # never a layered window that can go blank
+        self.assertEqual(report["starts"], [[0]])                     # the rundown section, as the tab's Play starts it
+
+    def test_the_page_changes_to_the_column_look(self) -> None:
+        mid = self.report("hud")["mid"]
+        self.assertEqual(mid["html"], "motion-lively layout-hud")
+        self.assertEqual(mid["bg"], "rgb(2, 8, 11)")                  # the page paints its own dark backdrop
+        self.assertEqual(mid["segs_display"], "none")                 # no progress strip
+        self.assertEqual(dict(mid["buttons"]), {"Full text": "none", "Close": "block"})
+        self.assertEqual(mid["width"], 540)
+        self.assertLessEqual(mid["scroll"], mid["client"] + 1)
+
+    def test_a_read_part_folds_to_a_strip_and_the_part_being_read_is_full(self) -> None:
+        report = self.report("hud")
+        items, week, opps, ask, news = self.blocks(report["mid"])
+        for strip in (items, week):
+            self.assertTrue(strip["mini"] and strip["read"] and strip["here"], strip)
+            self.assertLessEqual(strip["h"], 60)
+            self.assertEqual((strip["role"], strip["expanded"]), ("button", "false"))     # a keyboard can open it
+        self.assertTrue(opps["live"] and not opps["mini"] and opps["h"] > 90, opps)       # open, and as tall as what shows
+        self.assertFalse(ask["here"] or news["here"])                 # not yet read: they take no room
+        self.assertEqual(report["mid"]["state"], "Briefing // Reading Opportunities")
+        self.assertEqual(report["caption_mid"], "Fabrikam's data role closes soon.")   # the HUD's own caption line
+
+    def test_the_window_is_fitted_to_the_content_and_the_desktop_shows_below_it(self) -> None:
+        report = self.report("hud")
+        room = report["room"]
+        mid, rest, opened = report["column_mid"], report["column_rest"], report["column_after_click"]
+        for rect in (mid, rest, opened):
+            self.assertEqual(rect[:3], room[:3])                      # the top stays at 16 px, the width and the place do not move
+        self.assertEqual(mid[3], report["mid"]["height"])             # the page is as tall as its window
+        self.assertLess(mid[3], 450)                                  # two strips and the block being read: not a slab
+        self.assertLess(mid[3], rest[3])                              # more shows at the end ...
+        self.assertLess(rest[3], room[3] - 100)                       # ... and the desktop still shows below it
+        self.assertEqual(rest[3], report["rest"]["height"])
+        self.assertEqual(opened[3], room[3])                          # a click opens a block: past the most, it fills the place
+        self.assertGreater(report["sizes"], 5)                        # the page reported at the changes (open, fold, fill, end)
+        self.assertLess(report["sizes"], 120)                         # ... a few a second, not a flood
+
+    def test_an_open_block_is_only_as_tall_as_what_has_been_said(self) -> None:
+        report = self.report("hud")
+        opps = report["mid"]["blocks"]["2"]
+        self.assertTrue(opps["live"])
+        self.assertLess(opps["h"], 140)                               # its first card only: the second takes no room yet
+
+    def test_the_end_keeps_the_question_and_the_top_items_open_with_their_buttons(self) -> None:
+        report = self.report("hud")
+        items, week, opps, ask, news = self.blocks(report["rest"])
+        self.assertTrue(all(block["acts"] for block in (items, week, opps, ask, news)))
+        for open_block in (items, ask):
+            self.assertFalse(open_block["mini"], open_block)
+            self.assertGreater(open_block["h"], 100)
+        for strip in (week, opps, news):
+            self.assertTrue(strip["mini"] and strip["read"], strip)
+            self.assertLessEqual(strip["h"], 60)
+        self.assertEqual(report["rest"]["state"], "Briefing // Done \u00b7 1 question waits")
+        self.assertEqual(report["caption_rest"], "On your desktop, sir.")
+
+    def test_a_click_on_a_strip_opens_it(self) -> None:
+        report = self.report("hud")
+        week = self.blocks(report["after_click"])[1]
+        self.assertFalse(week["mini"])
+        self.assertIsNone(week["role"])
+        self.assertGreater(week["h"], 150)
+        self.assertTrue(self.blocks(report["after_click"])[2]["mini"])      # the others stay folded
+
+    def test_a_button_posts_its_act_and_close_and_esc_ask_to_close(self) -> None:
+        report = self.report("hud")
+        self.assertEqual(len(report["acted"]), 1)
+        part, row, act, token = report["acted"][0]
+        self.assertEqual((part, row, act), ("items", 0, "done"))
+        self.assertRegex(token, r"^[0-9a-f]{8}$")
+        self.assertEqual(report["closes_after_button"], 1)
+        self.assertEqual(report["closes_after_esc"], 2)
+        self.assertFalse(report["column_after_close"])                # the app put the column away on the first one
+
+    def test_the_tab_look_comes_back_and_the_screenshots_were_taken(self) -> None:
+        report = self.report("hud")
+        self.assertEqual(report["tab_again"], "motion-lively")
+        self.assertEqual(report["shots"], ["blocks-hud-opened.png", "blocks-hud-reading.png", "blocks-hud-rest.png"])
         for name in report["shots"]:
             self.assertGreater((Path(SHOTS.name) / name).stat().st_size, 10_000, name)
 
