@@ -975,9 +975,10 @@ def from_briefing(style: str, rows: Iterable[BriefingRow], *, frame_id: str, tit
 
 def from_briefing_list(rows: Iterable[tuple[str, str, str]], *, frame_id: str, title: str, note: str = "") -> Built:
     """A plain list of the rundown (the next 7 days, one line per newsletter) as a text frame: each (lead, text, meta),
-    the note as its text ("Full list in the Day view."). Built() with no row."""
+    the note as its text ("Full list in the Day view."). A row's words are cut to protocol.TITLE_CAP (the text
+    kind's row cap: longer, the whole frame would be refused). Built() with no row."""
     frame_id = _check_id(frame_id)
-    listed = [{"lead": clean(lead, protocol.META_CAP), "text": clean(text, protocol.TEXT_CAP),
+    listed = [{"lead": clean(lead, protocol.META_CAP), "text": clean(text, protocol.TITLE_CAP),
                "meta": clean(meta, protocol.META_CAP)} for lead, text, meta in rows if text]
     if not listed:
         return Built()

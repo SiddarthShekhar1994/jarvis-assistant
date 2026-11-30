@@ -145,6 +145,21 @@ class BuilderTests(unittest.TestCase):
                                         "rows": [{"lead": "TUE", "text": "Essay final", "meta": "11 PM"}]})
         self.assertEqual(board_frames.from_briefing_list([], frame_id="f7", title="x").messages, ())
 
+    def test_a_long_list_row_is_cut_not_refused(self) -> None:
+        long = "Essay final for the seminar on small teams and plain tools, with the reading list " * 3
+        built = board_frames.from_briefing_list([("TUE", long, "11 PM")], frame_id="f8", title="Next 7 days")
+        data = json.loads(protocol.check_message(built.frame).text)         # refused before: over TITLE_CAP
+        self.assertLessEqual(len(data["body"]["rows"][0]["text"]), protocol.TITLE_CAP)
+        self.assertTrue(data["body"]["rows"][0]["text"].endswith("…"))
+
+    def test_a_newsletter_summary_fits_a_briefing_row(self) -> None:
+        line = "Small teams ship faster with plain tools; three case studies and a short checklist to try this week."
+        built = board_frames.from_briefing("opportunities", [board_frames.BriefingRow(title="Tech Weekly", text=line)],
+                                           frame_id="f9", title="Newsletters in one line")
+        data = json.loads(protocol.check_message(built.frame).text)
+        self.assertEqual(data["body"]["rows"][0]["text"], line)
+        self.assertEqual(data["body"]["rows"][0]["acts"], [])
+
 
 class PageTests(unittest.TestCase):
     js = (ASSETS / "board.js").read_text(encoding="utf-8")

@@ -740,9 +740,12 @@ class RundownController(QObject):
             entries.append((SOURCE_DAYS, lambda frame_id, listed=listed: board_frames.from_briefing_list(
                 listed, frame_id=frame_id, title="Next 7 days", note="Full list in the Day view.")))
         if rundown.newsletters:
-            listed = [(letter.source, letter.line, "") for letter in rundown.newsletters]
-            entries.append((SOURCE_NEWSLETTERS, lambda frame_id, listed=listed: board_frames.from_briefing_list(
-                listed, frame_id=frame_id, title="Newsletters in one line")))
+            # A briefing frame (no buttons): a summary is up to rundown.NEWSLETTER_CAP characters, more than a text
+            # frame's row holds (protocol.TITLE_CAP), and a briefing row's text holds BRIEFING_TEXT_CAP.
+            letters = [board_frames.BriefingRow(title=letter.source, text=letter.line)
+                       for letter in rundown.newsletters]
+            entries.append((SOURCE_NEWSLETTERS, lambda frame_id, letters=letters: board_frames.from_briefing(
+                "opportunities", letters, frame_id=frame_id, title="Newsletters in one line")))
         return entries
 
     def _builder(self, keys: list[tuple[str, str, str]], build: Callable[[str], Any]) -> Callable[[str], Any]:

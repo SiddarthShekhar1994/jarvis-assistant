@@ -216,7 +216,11 @@ class RundownApp(unittest.TestCase):
         self.assertEqual(opportunities["body"]["rows"][1]["host"], "jobs.example.org")
         self.assertEqual(frames["Next 7 days"]["body"]["rows"][0], {"lead": "TUE", "text": "Essay final",
                                                                     "meta": "11 PM"})
-        self.assertEqual(frames["Newsletters in one line"]["body"]["rows"][0]["lead"], "Tech Weekly")
+        letters = frames["Newsletters in one line"]
+        self.assertEqual(letters["kind"], "briefing")
+        self.assertEqual(letters["body"]["rows"][0]["title"], "Tech Weekly")
+        self.assertEqual(letters["body"]["rows"][0]["text"], "Small teams ship faster with plain tools.")
+        self.assertEqual(letters["body"]["rows"][0]["acts"], [])
         groups = self.boards[0].groups_sent()
         self.assertIn("Briefing", [group["topic"] for group in groups.values()])
 
