@@ -15,7 +15,8 @@ Settings come from four places:
   Jarvis speaks on his own), LIVE view (``[live]``: the tab that shows every step Jarvis
   takes, on screen only), screen (``[ui]``: how much the hologram moves), other AI apps (``[mcp]``: the
   read-only ``--mcp`` mode, off by default) and Outlook (``[microsoft]``: the client id of the owner's own app
-  registration, for ``[accounts.<alias>]`` tables with ``backend = "microsoft"``; empty by default) options. Which
+  registration, for ``[accounts.<alias>]`` tables with ``backend = "microsoft"``; empty by default) and the short
+  briefing rundown (``[briefing]``: rundown.py) options. Which
   Google or Microsoft account an alias is never goes here: the sign-ins live in %LOCALAPPDATA%\\briefing-reader;
 * ``settings.json`` in that data folder (overrides.py): the comfort settings changed in the app's Settings, merged
   into config.toml's values before the parsers run (config.toml < settings.json; never an ``enabled``).
@@ -123,7 +124,7 @@ _MISSING = object()
 _KNOWN_TABLES = ("voice", "prompt", "polling", "sections", "notion", "calendar", "actions",
                  "accounts", "schedule", "hotkey", "agenda", "display", "ask", "research", "assistant", "live",
                  "productivity", "ui", "meetings", "desktop", "agent", "talk", "instant", "standing", "look",
-                 "docs", "wake", "mcp", "microsoft", "local_model")
+                 "docs", "wake", "mcp", "microsoft", "local_model", "briefing")
 # Library loggers kept at WARNING, also under --debug. The Google sign-in libraries log the
 # authorization code, the access token and the refresh token at DEBUG (requests_oauthlib),
 # before Jarvis could register them for redaction, so they never get DEBUG here.
@@ -666,6 +667,24 @@ class LocalModelConfig:
     idle_minutes: int = 5             # 1..120
 
 
+# [briefing] ranges (rundown.py): how many top items and quick questions a rundown keeps, and one Claude run's time.
+BRIEFING_RANGES = {"max_items": (1, 5), "max_questions": (0, 3), "timeout_s": (30, 300)}
+
+
+@dataclass(frozen=True)
+class BriefingConfig:
+    """``[briefing]``: the short spoken rundown of the Notion briefing (owner decision 2026-11-29; the table may be
+    absent from config.toml: these defaults hold). ``rundown``: Jarvis says only the top few things (rundown.py: one
+    Claude run per new page, or a plain ranking of his own when Claude can't run) and puts the rest on the board;
+    false reads the whole page as before. ``max_items`` top items (1..5), ``max_questions`` quick "is this important?"
+    questions (0..3) and ``timeout_s`` one rundown run's time (30..300 s)."""
+
+    rundown: bool = True
+    max_items: int = 5
+    max_questions: int = 3
+    timeout_s: int = 90
+
+
 @dataclass(frozen=True)
 class Config:
     notion_token: str = field(repr=False)   # "" when missing; NEVER logged
@@ -707,6 +726,7 @@ class Config:
     wake: WakeConfig = field(default_factory=WakeConfig)
     microsoft: MicrosoftConfig = field(default_factory=MicrosoftConfig)
     local_model: LocalModelConfig = field(default_factory=LocalModelConfig)
+    briefing: BriefingConfig = field(default_factory=BriefingConfig)
     # Settings changed in the app (overrides.py: settings.json in the data folder, merged before the parsers): the
     # "table.key" names in use here, and what config.toml alone gives each of them. hash=False keeps Config hashable.
     overridden: frozenset[str] = frozenset()
@@ -861,6 +881,7 @@ def load_config(project_root: Path | None = None, *,
         wake=_parse_wake(doc),
         microsoft=_parse_microsoft(doc),
         local_model=_parse_local_model(doc),
+        briefing=_parse_briefing(doc),
         overridden=overridden,
         toml_values=MappingProxyType(toml_values),
     )
@@ -1657,6 +1678,14 @@ def _parse_local_model(doc: Mapping[str, Any]) -> LocalModelConfig:
                             max_tokens=r.integer("max_tokens", d.max_tokens, 64, 1024),
                             timeout_seconds=r.integer("timeout_seconds", d.timeout_seconds, 15, 300),
                             idle_minutes=r.integer("idle_minutes", d.idle_minutes, 1, 120))
+
+
+def _parse_briefing(doc: Mapping[str, Any]) -> BriefingConfig:
+    """``[briefing]`` from config.toml, or the defaults when the table is absent (the repo's config.toml has none)."""
+    d = BriefingConfig()
+    r = _TableReader(doc, "briefing", _field_names(BriefingConfig))
+    numbers = {name: r.integer(name, getattr(d, name), low, high) for name, (low, high) in BRIEFING_RANGES.items()}
+    return BriefingConfig(rundown=r.boolean("rundown", d.rundown), **numbers)
 
 
 def _parse_docs(doc: Mapping[str, Any]) -> DocsConfig:

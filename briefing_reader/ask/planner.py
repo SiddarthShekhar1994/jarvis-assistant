@@ -6,6 +6,8 @@
                                    cached until a run fails
         run(prompt, allow_search, cancel, progress, capture)   RunResult of one planner run
                                    (stream.run_planner; progress / capture feed the LIVE view)
+        run_text(prompt, prompt_file=, schema=, read=, timeout_s=)   RunResult of one text-only run with
+                                   its own system prompt and schema (the briefing rundown: rundown.py)
     ResearchEngine(research_config, base)   web research on the same Claude Code: readiness (also
                                    --allowedTools and an empty research folder) and research runs
                                    (ask.research.run_research)
@@ -620,6 +622,36 @@ class ClaudeEngine:
                     result.stats.turns, result.stats.input_tokens, result.stats.output_tokens,
                     result.stats.cache_read_tokens, ",".join(init.tools) if init else "-",
                     "yes" if init and init.structured_tool else "no", result.stats.exit_code, mode)
+        if result.failure is not None and result.failure.kind != CANCELLED:
+            self.forget()
+        return result
+
+    def run_text(self, prompt: str, *, prompt_file: Path, schema: str,
+                 read: Callable[[Mapping[str, Any], Any], Any], timeout_s: float,
+                 cancel: threading.Event | None = None, what: str = "text") -> RunResult:
+        """One text-only run with its own system prompt (``prompt_file``) and answer schema (``schema``, compact JSON)
+        after preflight(), on Ask's command line otherwise: the same Claude Code, clean environment, empty work folder,
+        deny-all settings, no tools, no MCP, nothing saved, the prompt on plain stdin. ``read`` reads its result event
+        (stream.run_cli: a value lands in RunResult.answer). The briefing rundown's run (briefing_reader.rundown).
+        Logs the outcome, time, turns and token counts, and ``what`` (a fixed word)."""
+        from .stream import failure
+
+        ready, refused = self.preflight()
+        if refused is not None:
+            return RunResult(failure=refused)
+        if cancel is not None and cancel.is_set():
+            return RunResult(failure=failure(CANCELLED, "cancel"))
+        assert ready.exe is not None
+        env = cli.clean_env(self._env_source())
+        argv = cli.build_argv(ready.exe.path, model=self.ask.model, max_turns=self.ask.max_turns, schema=schema,
+                              hardened=ready.hardened, prompt_file=prompt_file, streaming=False)
+        result = run_cli(self.runner, argv, prompt, env=env, cwd=self.work_folder, timeout_s=float(timeout_s),
+                         read=read, cancel=cancel, clock=self._clock)
+        init = result.init
+        logger.info("Ask: %s run %s in %.1f s (%d turn(s), %d in / %d out / %d cached tokens; structured output %s, "
+                    "exit %s)", what, result.outcome, result.stats.duration_ms / 1000, result.stats.turns,
+                    result.stats.input_tokens, result.stats.output_tokens, result.stats.cache_read_tokens,
+                    "yes" if init and init.structured_tool else "no", result.stats.exit_code)
         if result.failure is not None and result.failure.kind != CANCELLED:
             self.forget()
         return result
