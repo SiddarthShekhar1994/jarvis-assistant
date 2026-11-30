@@ -7291,6 +7291,7 @@ class AppController(QObject):
         self._ask_task_id = 0                      # the running (or last) Ask's LIVE task
         self._ask_desktop = False                  # the running request is a desktop one (its HUD caption answers)
         self._ask_you_entry = 0                    # ... and its YOU entry in the conversation
+        self._ask_web_only = False                 # ... and it is a "web:" request (never given to a later Ask)
         self._live_peeks = [0, 0, 0]               # event checks on their way: jobs, cards, problems
         # The calendar days Jarvis already read (today's agenda, Ask's reads): a day picture draws a
         # day's other events only from these (memory only; never a Google call for a picture).
@@ -11206,7 +11207,8 @@ class AppController(QObject):
             return
         kind = (self.ask.running_kind if self.ask is not None else "") or _live.TASK_ASK
         # A "web:" request is never given to a later Ask as the conversation (ISO-4), nor is its answer.
-        self._ask_you_entry = self._you(text, context=kind != _live.TASK_WEB)
+        self._ask_web_only = kind == _live.TASK_WEB
+        self._ask_you_entry = self._you(text, context=not self._ask_web_only)
         self._ask_task_id = self.ask.task_id if self.ask is not None else 0
         self._look_call("on_answer_started", self._ask_task_id, text)   # the new look: its group on the board
         self._mode_auto_opened = 0
@@ -11454,11 +11456,14 @@ class AppController(QObject):
         sub.append(steps_words(report))
         task_id = self._ask_task_id
         link = (SEE_STEPS_TEXT, f"live:{task_id}") if self.live.enabled and task_id else ("", "")
-        # Nothing the research was asked or found reaches a later Ask (ISO-4): its answer and the request it
-        # answers (also one the planner handed over) stay out of the conversation Ask is given.
-        if self._ask_you_entry:
+        # A "web:" request and its answer never reach a later Ask (ISO-4): they stay out of the conversation Ask is
+        # given. One the planner handed over was asked in the owner's own conversation: his follow-ups ("and the
+        # second one?") refer to it, so its request and answer count as context for the next Ask (the planner's
+        # data, never the web research's: the research is only ever given words the owner typed).
+        keep = not getattr(self, "_ask_web_only", False)
+        if self._ask_you_entry and not keep:
             self.window.reading.conversation.update(self._ask_you_entry, context=False)
-        self._jarvis(text, tone=hud.TONE_DONE, sub=f" {DOT} ".join(sub), link=link, context=False)
+        self._jarvis(text, tone=hud.TONE_DONE, sub=f" {DOT} ".join(sub), link=link, context=keep)
         if assistant.speak_replies:
             reply = research_reply_speech(report.answer, sources=len(report.sources), cards=proposals,
                                           address=assistant.address)
