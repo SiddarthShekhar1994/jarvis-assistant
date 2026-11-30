@@ -261,7 +261,7 @@ and small controls in the corners for the other screens (see
   (`conversation.json`) and goes only to Ask's own runs, as context, never to
   web research.** It is what the Transcript showed (your requests, Jarvis's
   answers and results; never your memory lines), at most 100 entries and 24
-  hours; a web research's question and answer are kept but never given to Ask;
+  hours; a web research's answer, and a `web:` request, are kept but never given to Ask;
   **Clear conversation** deletes it. Nothing in it is an instruction,
   an id or a checked address: an address seen only there is a NEW RECIPIENT
   until you tick it. It is never logged.
@@ -5247,9 +5247,11 @@ makes sense.
   never ground a mail search.
 - Only Ask gets it: never web research (which gets only your words), and not a
   day plan, a meeting brief, a follow-up draft or a meeting summary. The other
-  way round too: a web research's question and answer (a `web:` request, or
-  one the planner handed over) stay in the Transcript but are never given to a
-  later Ask, so nothing found on the web reaches the planner.
+  way round too: a web research's answer, and a `web:` request with it, stay in
+  the Transcript but are never given to a later Ask, so nothing found on the
+  web reaches the planner. Your own request that the planner handed over to web
+  research is your words: it is given, so a later "yes" or follow-up can refer
+  to it.
 - `remember that ...` and Jarvis's memory answers stay on screen only: your
   notes reach Ask only through `<memory>`, so a note you forget or delete is
   gone for good.

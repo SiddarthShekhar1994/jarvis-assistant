@@ -11456,14 +11456,13 @@ class AppController(QObject):
         sub.append(steps_words(report))
         task_id = self._ask_task_id
         link = (SEE_STEPS_TEXT, f"live:{task_id}") if self.live.enabled and task_id else ("", "")
-        # A "web:" request and its answer never reach a later Ask (ISO-4): they stay out of the conversation Ask is
-        # given. One the planner handed over was asked in the owner's own conversation: his follow-ups ("and the
-        # second one?") refer to it, so its request and answer count as context for the next Ask (the planner's
-        # data, never the web research's: the research is only ever given words the owner typed).
-        keep = not getattr(self, "_ask_web_only", False)
-        if self._ask_you_entry and not keep:
+        # Nothing the web research found ever reaches a later Ask (ISO-4, both ways: web text must not get to the
+        # planner, which reads mail and the calendar): its answer stays out of the conversation Ask is given, always.
+        # A "web:" request stays out too. A request the planner handed over is the owner's own words in his own
+        # conversation (his "yes" and follow-ups refer to it), so that YOU entry stays context for the next Ask.
+        if self._ask_you_entry and getattr(self, "_ask_web_only", False):
             self.window.reading.conversation.update(self._ask_you_entry, context=False)
-        self._jarvis(text, tone=hud.TONE_DONE, sub=f" {DOT} ".join(sub), link=link, context=keep)
+        self._jarvis(text, tone=hud.TONE_DONE, sub=f" {DOT} ".join(sub), link=link, context=False)
         if assistant.speak_replies:
             reply = research_reply_speech(report.answer, sources=len(report.sources), cards=proposals,
                                           address=assistant.address)

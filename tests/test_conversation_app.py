@@ -104,10 +104,10 @@ class ConversationContextTests(ConversationAppCase):
         kept = json.loads(self.path(app).read_text(encoding="ascii"))["turns"]
         self.assertEqual([turn.get("context", True) for turn in kept], [True, True, False, False, True, True])
 
-    def test_a_request_the_planner_hands_to_web_research_stays_in_the_conversation(self) -> None:
-        """Handed over by the planner, the research was asked in the owner's own conversation: his follow-ups refer
-        to it ("and the second one?"), so its request and answer count as context for the next Ask (the research
-        itself still gets none: it is given only words he typed). A "web:" request stays out (the test above)."""
+    def test_a_request_the_planner_hands_to_web_research_is_given_but_never_its_answer(self) -> None:
+        """ISO-4 both ways: what the web research found never reaches a later Ask's planner (it reads mail and the
+        calendar). The owner's own request that the planner handed over is his words: it stays context, so his
+        follow-ups can refer to it. A "web:" request stays fully out (the test above)."""
         from tests.ask_fakes import plan_stream
 
         handed = plan_stream({"say": "I'll look that up.", "question": "", "lines": [],
@@ -123,11 +123,12 @@ class ConversationContextTests(ConversationAppCase):
         later = conversation_of(app.factory.runner.started[3].stdin)
         self.assertIn(FIRST, later)
         self.assertIn("what time does the Example Museum open on Saturday", later)   # his request ...
-        self.assertIn(texts[3][:30], later)                                          # ... and the answer to it
+        self.assertNotIn(texts[3][:30], later)                                       # ... but never the answer
+        self.assertNotIn(texts[3][-30:], later)
         self.assertEqual(self.request_fields(app)["Conversation given"], "2 earlier exchanges")
         app.c._save_conversation()
         kept = json.loads(self.path(app).read_text(encoding="ascii"))["turns"]
-        self.assertEqual([turn.get("context", True) for turn in kept], [True] * 6)
+        self.assertEqual([turn.get("context", True) for turn in kept], [True, True, True, False, True, True])
 
     def test_yes_after_a_question_researches_what_the_owner_asked(self) -> None:
         """The Japan-trip test (2026-11-29): the planner asks, the owner says "Yes, go ahead", and the web research
