@@ -5521,6 +5521,44 @@ MOTION_STATE = r"""JSON.stringify((function () {
 })())"""
 
 
+# Part C (Home comes back): what the page does for "retrace" - which outlines trace and relax and when, whether anything moved
+# or reflowed (every frame's box sampled at each paint), and whether a boot, a decode or a scan ran (none should).
+RETRACE_RECORDER = r"""(function () {
+  var r = window.__rt = {on: false, t0: 0, ev: [], boxes: {}, max_delta: 0, boot_seen: false, deco_seen: false, scan_seen: false,
+                         classes_end: []};
+  function id(el) { var t = el.querySelector('.f-title'); return t && t.id ? t.id.replace('title-', '') : ''; }
+  ['animationstart', 'animationend'].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      if (!r.on || (e.animationName !== 'trace' && e.animationName !== 'relax')) { return; }
+      var f = e.target.closest ? e.target.closest('.frame') : null;
+      if (f) { r.ev.push([Math.round(performance.now() - r.t0), type.slice(9), e.animationName, id(f), f.classList.contains('retrace')]); }
+    }, true);
+  });
+  function sample() {
+    if (!r.on) { return; }
+    Array.prototype.forEach.call(document.querySelectorAll('#board .frame'), function (el) {
+      var b = el.getBoundingClientRect(), key = id(el), now = [b.left, b.top, b.width, b.height];
+      if (r.boxes[key]) { r.max_delta = Math.max(r.max_delta, Math.abs(now[0] - r.boxes[key][0]), Math.abs(now[1] - r.boxes[key][1]),
+                                                  Math.abs(now[2] - r.boxes[key][2]), Math.abs(now[3] - r.boxes[key][3])); }
+      r.boxes[key] = now;
+      if (el.classList.contains('boot')) { r.boot_seen = true; }
+      if (el.querySelector('.decoding, .d-fx')) { r.deco_seen = true; }
+      if (el.classList.contains('retrace') && el.querySelector('.fx-scanbox') && getComputedStyle(el.querySelector('.fx-scanbox')).display !== 'none') { r.scan_seen = true; }
+    });
+    requestAnimationFrame(sample);
+  }
+  r.start = function () { r.on = true; r.t0 = performance.now(); r.ev = []; r.boxes = {}; r.max_delta = 0; requestAnimationFrame(sample); return 1; };
+  r.stop = function () {
+    r.on = false;
+    r.classes_end = Array.prototype.map.call(document.querySelectorAll('#board .frame.retrace'), id);
+    return JSON.stringify({ev: r.ev, max_delta: r.max_delta, boot_seen: r.boot_seen, deco_seen: r.deco_seen, scan_seen: r.scan_seen,
+                           classes_end: r.classes_end, frames: Object.keys(r.boxes).length,
+                           rd: Array.prototype.map.call(document.querySelectorAll('#board .frame'), function (f) { return f.style.getPropertyValue('--rd'); })});
+  };
+  return 'ok';
+})()"""
+
+
 def _text_frames(prefix: str, count: int, words: str = "First words.") -> list[dict[str, Any]]:
     return [{"type": "frame", "id": f"{prefix}{index + 1}", "kind": "text", "title": f"Frame {prefix}{index + 1}",
              "meta": "Now", "body": {"text": f"{words} Number {index + 1} of a made-up answer."}}
@@ -5599,6 +5637,44 @@ def motion_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_e
     board.apply(dict(frames[1], group="gk", changed=True, title="Frame k2 changed", body={"text": "Changed words."}))
     pump(4.0)
     report["light_fold"] = state(board)
+    board.shutdown()
+    pump(0.3)
+
+    # 5. Home comes back (part C): "retrace" draws the outlines again, staggered, ~450 ms; nothing moves, nothing boots; motion off:
+    # nothing; asked while the page is hidden: it plays when the page is shown
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    board.set_motion("lively")
+    main_world(board, RETRACE_RECORDER)
+    _canvas2_put(board, _text_frames("t", 5), group="gt")
+    pump(3.5)                                  # the boots are over
+    main_world(board, "window.__rt.start()")
+    report["retrace_sent"] = board.apply({"type": "retrace"})
+    pump(1.2)
+    report["retrace"] = json.loads(main_world(board, "window.__rt.stop()"))
+    board.set_motion("calm")
+    main_world(board, "window.__rt.start()")
+    board.apply({"type": "retrace"})
+    pump(1.6)
+    report["retrace_calm"] = json.loads(main_world(board, "window.__rt.stop()"))
+    board.set_motion("off")
+    pump(0.2)
+    main_world(board, "window.__rt.start()")
+    board.apply({"type": "retrace"})
+    pump(0.8)
+    report["retrace_off"] = json.loads(main_world(board, "window.__rt.stop()"))
+    board.set_motion("lively")
+    pump(0.2)
+    view = board.web_view()
+    view.hide()
+    pump(0.5)
+    main_world(board, "window.__rt.start()")
+    board.apply({"type": "retrace"})
+    pump(0.3)
+    report["retrace_hidden"] = json.loads(main_world(board, "window.__rt.stop()"))
+    main_world(board, "window.__rt.start()")
+    view.show()
+    pump(1.2)
+    report["retrace_shown"] = json.loads(main_world(board, "window.__rt.stop()"))
     board.shutdown()
     pump(0.3)
 

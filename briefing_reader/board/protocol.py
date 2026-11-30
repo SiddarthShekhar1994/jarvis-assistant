@@ -64,6 +64,8 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                  "compact" (the folded Dock's narrow column) drops the frames count
         desk     {"state": enter / leave}: the desk formed (the board fades and slides in) or folded
         reveal   {"group"}: the board scrolls to that group (a conversation turn's "4 frames on the board")
+        retrace  {}: motion fixes part C - Home is shown again (the owner came back from another screen): the canvas frames'
+                 outlines draw once more, staggered, ~450 ms (nothing when motion is off; not queued before the page is up)
       Part 5b, the board's ways (DESIGN-SPEC 3.1, 3.3, 3.5, 3.6):
         group    + "parked" (only when given): the answer came while the owner was reading the board - the page keeps
                  it out of sight with the pill "New answer above · Show" and its dashed entries on top of the index
@@ -256,7 +258,7 @@ MATHS_OPS = {"+": (2, 8), "-": (1, 2), "*": (2, 8), "/": (2, 2), "=": (2, 4), "f
              "root": (1, 2), "()": (1, 1), "or": (2, 4)}
 
 MESSAGE_TYPES = ("frame", "lit", "remove", "clear", "motion", "picture", "group", "remove_group", "bar", "desk",
-                 "reveal", "cleared", "focus_part", "backdrop", "big", "orb", "canvas", "task", "chrome")
+                 "reveal", "cleared", "focus_part", "backdrop", "big", "orb", "canvas", "task", "chrome", "retrace")
 # The canvas, part 1: the orb's states (the native ring's looks: orb.IDLE ...), its three forms, its levels' range, the
 # corners' words' caps and tones, the page's own buttons the app may show, and the words a button may send back.
 ORB_STATES = ("idle", "listening", "thinking", "speaking", "needs", "waiting")
@@ -1041,6 +1043,9 @@ def check_message(message: Any, known: Collection[str] = (), groups: Collection[
     elif kind == "chrome":
         fields = _fields(message, ("type", "hover"), ("type", "hover"))
         clean = {"type": "chrome", "hover": _flag(fields["hover"])}
+    elif kind == "retrace":
+        _fields(message, ("type",))
+        clean = {"type": "retrace"}
     else:   # motion
         fields = _fields(message, ("type", "level"), ("type", "level"))
         clean = {"type": "motion", "level": _choice(fields["level"], MOTION_LEVELS)}

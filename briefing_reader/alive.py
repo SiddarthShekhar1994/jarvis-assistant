@@ -11,9 +11,10 @@ also while Windows' "Show animations in Windows" is off).
     (``main_panels(page)``) assemble: lively - each fades in, rises 14 px and is revealed from the top
     down (450 ms, 70 ms apart, at most 4 staggered) under one scan-line wipe that crosses the stage in
     550 ms; calm - the panels only fade in (600 ms, 90 ms apart), no wipe. The real page is underneath
-    all the time: clicks go straight to it, and the first key, click or wheel turn in the window ends
-    the effect at once (``finish()``), as does hiding it. ``set_ground(fn)`` paints the window's
-    ground (``fn(painter, widget)``); ``is_running()``, ``elapsed()``, ``panel_rects()``, ``wipe_y()``.
+    all the time: clicks, keys and the wheel go straight to it and never cut the effect short (it plays
+    to its end; only a new screen change replaces it, or hiding the window ends it at once with ``finish()``).
+    ``set_ground(fn)`` paints the window's ground (``fn(painter, widget)``); ``is_running()``, ``elapsed()``,
+    ``panel_rects()``, ``wipe_y()``.
 ``ScanSweep(parent)``
     The start-up's one scan line: a 2 px cyan line with a soft glow crossing ``parent`` top to bottom
     in 1.6 s (``play()``, ``is_running()``, ``line_y()``); it repaints only the band it crosses. Its painting is
@@ -69,7 +70,7 @@ from PySide6.QtCore import (QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSi
                             Signal)
 from PySide6.QtGui import (QBrush, QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                            QRadialGradient, QRegion)
-from PySide6.QtWidgets import QAbstractScrollArea, QApplication, QScrollArea, QWidget
+from PySide6.QtWidgets import QAbstractScrollArea, QScrollArea, QWidget
 
 from . import holo
 
@@ -77,8 +78,6 @@ REPLAY_AFTER_S = 30 * 60
 FLIGHT_MS = 600
 WIPE_BAND = 120.0
 BOOT_FADE_MS = 240              # the canvas look: a panel's traced outline fades into its own edge over this
-_ENDING_EVENTS = (QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick,
-                  QEvent.Type.Wheel)
 _OUT = holo.bezier(holo.EASE_OUT)
 _WIPE_EASE = holo.bezier((0.5, 0.0, 0.5, 1.0))
 _IN_OUT = holo.bezier(holo.CSS_EASE_IN_OUT)
@@ -147,7 +146,6 @@ class _Overlay(QWidget):
 class ScreenTransition(_Overlay):
     """See the module docstring."""
 
-    _watching = False
     _anim: QVariantAnimation | None = None
 
     def __init__(self, stage: QWidget) -> None:
@@ -162,7 +160,6 @@ class ScreenTransition(_Overlay):
         self._boots: list[QRectF] = []          # the canvas look: what each panel's boot traces (boot_rect)
         self._level = holo.MOTION_OFF
         self._elapsed = 0.0
-        self._watching = False
         self._generation = 0
         self._anim = QVariantAnimation(self)
         self._anim.setStartValue(0.0)
@@ -207,7 +204,6 @@ class ScreenTransition(_Overlay):
         self._elapsed = 0.0
         self._generation += 1
         self._cover()
-        self._watch(True)
         total = self.total_ms()
         self._anim.setEndValue(float(total))
         self._anim.setDuration(total)
@@ -221,7 +217,6 @@ class ScreenTransition(_Overlay):
         self._generation += 1
         if self._anim.state() == QVariantAnimation.State.Running:
             self._anim.stop()
-        self._watch(False)
         self._pixmap = None
         self._page = None
         self._panels = []
@@ -272,24 +267,11 @@ class ScreenTransition(_Overlay):
         self._boots = [boot_rect(w, page) for w in panels]
         self.update()
 
-    # ---- the owner's input ends it -----------------------------------------------------------------
-
-    def _watch(self, on: bool) -> None:
-        app = QApplication.instance()
-        if app is None or on == self._watching:
-            return
-        self._watching = on
-        if on:
-            app.installEventFilter(self)
-        else:
-            app.removeEventFilter(self)
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802 - Qt override
-        if self._watching and event.type() in _ENDING_EVENTS and isinstance(watched, QWidget):
-            if watched.window() is self.window():
-                QTimer.singleShot(0, self.finish)       # the event goes on to its widget untouched
-            return False
-        return super().eventFilter(watched, event)
+    # ---- the owner's input never ends it ------------------------------------------------------------
+    # A click, a key or a wheel turn goes straight to the real page underneath (this overlay ignores the mouse and never
+    # takes the focus) and the effect plays on to its end (~900 ms): it is no longer cut to the end state by the first
+    # input. Only a new screen change replaces it (``play`` ends this one and starts from the empty ground, as any
+    # screen change does), or the window being hidden or minimised.
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
         super().hideEvent(event)

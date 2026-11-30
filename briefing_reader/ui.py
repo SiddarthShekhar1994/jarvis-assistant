@@ -1814,6 +1814,8 @@ class ReadingView(QWidget):
         self._sync_canvas_chrome()              # the canvas: the header (with Back) on every screen but Home
         if not (self._canvas and index == SCREEN_HOME):
             self.transition.play(page)          # the wipe and the panels assembling (never blocks a click)
+        else:
+            self._retrace_home()                # the canvas's Home: its frames' outlines draw once more (part C)
         if index == SCREEN_MEMORY:
             self._set_memory_unread(False)
         elif index == SCREEN_APPROVALS:
@@ -1821,6 +1823,19 @@ class ReadingView(QWidget):
         self._sync_header_hold()
         self.sections_popover.hide()
         self.tabChanged.emit(index)
+
+    def _retrace_home(self) -> bool:
+        """Back on the canvas's Home from another screen: the board's frames re-trace their outlines (a short staggered
+        effect in the page, ~450 ms; nothing when motion is off, nothing before the page is up). Never blocks a click."""
+        view = self._board_view
+        retrace = getattr(view, "retrace", None) if view is not None and shiboken6.isValid(view) else None
+        if not callable(retrace):
+            return False
+        try:
+            return bool(retrace())
+        except Exception as exc:  # noqa: BLE001 - an effect only
+            logger.debug("Home: the retrace did not play (%s)", type(exc).__name__)
+            return False
 
     def replay_screen(self) -> bool:
         """The screen shown assembles again as at a screen change (alive.ScreenTransition): the window is back from

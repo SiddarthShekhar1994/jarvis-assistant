@@ -15,6 +15,9 @@ B3  The CHANGED light of a frame filled again is never cut: a refill meanwhile l
     to a tile under it.
 B4  The boot class stays 150 ms past the last animation (the corner ticks end 1080 ms in); the caption's frame timer
     stops while nothing moves.
+C1  The blocks page's small orb is a crisp canvas; a read part dims by opacity; the beams glow without a filter (B1 above).
+C2b A screen change is never cut by the owner's input (alive.ScreenTransition; tests/test_alive.py), only replaced by the next.
+C2c Home on the canvas gets a return effect: the board's frames re-trace their outlines ("retrace": protocol, page, view, ui).
 
 The pages' cases run in the real engine (tests/board_probe.py "motion", in a process of its own like the lockdown cases).
 """
@@ -302,6 +305,94 @@ class CaptionTimerTests(HoloState):
         self.assertFalse(caption._frame.isActive())                          # noqa: SLF001
 
 
+# ---- C2c: Home comes back, the frames re-trace -----------------------------------------------------------------------------
+
+class RetraceMessageTests(unittest.TestCase):
+    def test_the_message_is_known_bare_and_nothing_else(self) -> None:
+        from briefing_reader.board import protocol
+
+        self.assertIn("retrace", protocol.MESSAGE_TYPES)
+        self.assertEqual(protocol.check_message({"type": "retrace"}).text, '{"type":"retrace"}')
+        for bad in ({"type": "retrace", "x": 1}, {"type": "retrace", "group": "g1"}):
+            with self.assertRaises(protocol.Refused):
+                protocol.check_message(bad)
+
+    def test_the_page_has_its_handler_and_the_css_only_traces_the_outline(self) -> None:
+        script, sheet = _asset("board.js"), _asset("board.css")
+        self.assertIn("HANDLERS.retrace = function", script)
+        rules = re.findall(r"\.frame(?:\.waits)?\.retrace[^{]*\{[^}]*\}", sheet)
+        self.assertGreaterEqual(len(rules), 3)
+        for rule in rules:
+            self.assertNotIn("transform", rule)                              # nothing moves, nothing reflows
+            self.assertNotRegex(rule, r"(?<![-\w])(margin|padding|top|left|width|height)\s*:")
+            if "animation" in rule:
+                self.assertIn("var(--k)", rule)                              # the motion level scales it
+        body = script[script.index("  function retrace() {"):script.index("  function boot(rec, delay)")]
+        self.assertIn("K === 0", body)                                       # motion off: nothing at all
+        for word in ("decode(", "countUp(", "boot("):
+            self.assertNotIn(word, body)                                     # no decode, no count-up, no boot
+
+
+class RetraceViewTests(unittest.TestCase):
+    def test_the_board_view_sends_it_only_when_the_page_is_up_and_motion_is_on(self) -> None:
+        from briefing_reader.board import view as board_view
+
+        sent: list[str] = []
+        board = board_view.BoardView(None, start_delay_ms=10 ** 6)
+        self.addCleanup(board.shutdown)
+        board._run = sent.append                                             # noqa: SLF001 - no engine
+        saved = (holo.configured_motion(), holo._reduced_override)           # noqa: SLF001
+        self.addCleanup(lambda: (holo.set_motion_level(saved[0]), holo.set_reduced_motion(saved[1])))
+        holo.set_reduced_motion(False)
+        holo.set_motion_level(holo.MOTION_LIVELY)
+        self.assertFalse(board.retrace())                                    # the page is not up: nothing, and nothing kept
+        self.assertEqual((sent, len(board._queue)), ([], 0))                 # noqa: SLF001
+        board.apply({"type": "retrace"})
+        self.assertEqual(len(board._queue), 0)                               # noqa: SLF001 - an effect is never queued
+        board._phase = board_view._READY                                     # noqa: SLF001
+        self.assertTrue(board.retrace())
+        self.assertEqual(sent, ['{"type":"retrace"}'])
+        holo.set_motion_level(holo.MOTION_OFF)
+        self.assertFalse(board.retrace())                                    # motion off: not even sent
+        self.assertEqual(len(sent), 1)
+        board._phase = board_view._SHUT                                      # noqa: SLF001
+
+
+class RetraceHomeTests(test_canvas.CanvasApp):
+    def _board(self) -> mock.Mock:
+        board = self.started()
+        board.retrace = mock.Mock(return_value=True)
+        return board
+
+    def test_returning_to_home_on_the_canvas_retraces_and_plays_no_screen_change(self) -> None:
+        self.make()
+        board = self._board()
+        holo.set_motion_level(holo.MOTION_LIVELY)
+        self.reading.set_tab(ui.SCREEN_SETTINGS)
+        settle(2)
+        board.retrace.assert_not_called()                                    # another screen: its own assembly
+        self.assertTrue(self.reading.transition.is_running())
+        self.reading.transition.finish()
+        self.reading.set_tab(ui.SCREEN_HOME)
+        settle(1)
+        board.retrace.assert_called_once_with()
+        self.assertFalse(self.reading.transition.is_running())               # the canvas's Home: no panel assembly
+        self.reading.set_tab(ui.SCREEN_HOME)                                 # already there: nothing
+        board.retrace.assert_called_once_with()
+
+    def test_a_failing_or_missing_retrace_never_stops_the_switch(self) -> None:
+        self.make()
+        board = self.started()
+        self.reading.set_tab(ui.SCREEN_SETTINGS)
+        board.retrace = mock.Mock(side_effect=RuntimeError("no page"))
+        self.reading.set_tab(ui.SCREEN_HOME)                                 # an effect only: the switch still works
+        self.assertEqual(self.reading.current_tab(), ui.SCREEN_HOME)
+        del board.retrace
+        self.reading.set_tab(ui.SCREEN_SETTINGS)
+        self.reading.set_tab(ui.SCREEN_HOME)
+        self.assertEqual(self.reading.current_tab(), ui.SCREEN_HOME)
+
+
 # ---- A2, A3, A4: the page in the real engine ---------------------------------------------------------------------------
 
 @unittest.skipUnless(snapshot_engine.webengine_available(), "this PySide6 has no QtWebEngine 6.8+")
@@ -379,6 +470,40 @@ class PageMotionTests(unittest.TestCase):
         end = state["frames"]
         self.assertTrue(end["k2"]["sat"])                                   # the room folds it, when its light is over
         self.assertFalse(end["k2"]["boot"])
+
+    # C2c
+    def test_home_retrace_draws_every_outline_again_staggered_and_moves_nothing(self) -> None:
+        run = self.report["retrace"]
+        self.assertTrue(self.report["retrace_sent"])
+        traces = sorted(e for e in run["ev"] if e[1] == "start" and e[2] == "trace")
+        self.assertEqual([e[3] for e in traces], ["t1", "t2", "t3", "t4", "t5"])          # every shown frame
+        self.assertTrue(all(e[4] for e in run["ev"]))                                      # all under the retrace class
+        spread = traces[-1][0] - traces[0][0]
+        self.assertTrue(40 <= spread <= 160, spread)                                       # staggered, a few of them
+        ends = [e[0] for e in run["ev"] if e[1] == "end" and e[2] == "relax"]
+        self.assertEqual(len(ends), 5)                                                     # each outline relaxed away
+        self.assertLessEqual(max(ends) - traces[0][0], 650)                                # ~450-500 ms in all
+        self.assertGreaterEqual(max(ends) - traces[0][0], 350)
+        self.assertEqual(run["max_delta"], 0)                                              # no frame moved or resized
+        self.assertEqual((run["boot_seen"], run["deco_seen"], run["scan_seen"]), (False, False, False))
+        self.assertEqual((run["classes_end"], [rd for rd in run["rd"] if rd]), ([], []))   # nothing is left on the frames
+
+    def test_the_retrace_is_slower_when_calm_and_absent_when_motion_is_off(self) -> None:
+        def length(run: dict) -> int:
+            starts = [e[0] for e in run["ev"] if e[1] == "start" and e[2] == "trace"]
+            ends = [e[0] for e in run["ev"] if e[1] == "end" and e[2] == "relax"]
+            return max(ends) - min(starts)
+
+        self.assertGreater(length(self.report["retrace_calm"]), length(self.report["retrace"]) * 1.3)
+        self.assertEqual(self.report["retrace_calm"]["max_delta"], 0)
+        self.assertEqual(self.report["retrace_off"]["ev"], [])                             # the frames are simply there
+        self.assertEqual(self.report["retrace_off"]["classes_end"], [])
+
+    def test_asked_while_the_page_is_hidden_it_plays_when_the_page_is_shown(self) -> None:
+        self.assertEqual(self.report["retrace_hidden"]["ev"], [])                          # nobody saw it
+        shown = self.report["retrace_shown"]
+        self.assertEqual(len([e for e in shown["ev"] if e[1] == "start" and e[2] == "trace"]), 5)
+        self.assertEqual(shown["max_delta"], 0)
 
     def test_the_page_closed_cleanly(self) -> None:
         self.assertEqual(self.report["children_end"], 0)

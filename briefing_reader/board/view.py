@@ -700,6 +700,8 @@ class BoardView(QWidget):
             elif checked.type == "reveal":
                 self._reveal_tiles(checked.group_id)
             return True
+        if checked.type == "retrace" and self._phase != _READY:
+            return True                                  # a moment's effect: never kept for a page that is not up yet
         self._counts[f"sent:{checked.type}"] += 1
         if self._phase == _READY:
             self._run(checked.text)
@@ -849,6 +851,13 @@ class BoardView(QWidget):
             logger.debug("Board: the focus did not move (%s)", type(exc).__name__)
             return False
         return self.apply({"type": "focus_part", "part": part})
+
+    def retrace(self) -> bool:
+        """Home is shown again: the frames' outlines draw once more (the page's "retrace"; ~450 ms, staggered). Nothing is
+        sent while motion is off or the page is not up (an effect is never kept for later). True when it was sent."""
+        if self._phase != _READY or holo.motion_level() == holo.MOTION_OFF:
+            return False
+        return self.apply({"type": "retrace"})
 
     def set_motion(self, level: str) -> bool:
         """The motion the page plays: "lively", "calm" (x1.6) or "off" (each moment's end state at once), as holo's

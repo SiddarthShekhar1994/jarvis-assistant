@@ -12,7 +12,7 @@ from datetime import datetime
 from types import SimpleNamespace
 
 from PySide6.QtCore import QEventLoop, QPoint, QPointF, Qt, QTimer
-from PySide6.QtGui import QEnterEvent
+from PySide6.QtGui import QEnterEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLineEdit, QWidget
 
@@ -363,7 +363,7 @@ class ScreenTransitionTests(AppWindowCase):
         self.assertFalse(transition.isVisible())
         self.assertFalse(transition.has_snapshot())
 
-    def test_a_click_during_it_works_and_focus_is_untouched(self) -> None:
+    def test_a_click_during_it_works_at_once_and_the_effect_plays_on(self) -> None:
         reading = self.reading
         opened: list[bool] = []
         reading.openConfig.connect(lambda: opened.append(True))
@@ -377,14 +377,47 @@ class ScreenTransitionTests(AppWindowCase):
         self.assertEqual(reading.transition.focusPolicy(), Qt.FocusPolicy.NoFocus)
         QTest.mouseClick(button, Qt.MouseButton.LeftButton)
         settle()
-        self.assertEqual(opened, [True])
-        self.assertFalse(reading.transition.isVisible())                       # the click ended it at once
+        self.assertEqual(opened, [True])                                       # the click reached the new page at once
+        self.assertTrue(reading.transition.is_running())                       # ... and the effect was not cut to its end
+        wait(reading.transition.total_ms() + 250)
+        self.assertFalse(reading.transition.isVisible())
 
-    def test_a_key_ends_it_at_once(self) -> None:
+    def test_a_key_a_click_and_the_wheel_do_not_cut_it_and_it_ends_when_its_time_is_up(self) -> None:
+        transition = self.reading.transition
         self.reading.set_tab(ui.SCREEN_LIVE)
-        self.assertTrue(self.reading.transition.is_running())
+        self.assertTrue(transition.is_running())
+        wait(200)                                                              # the owner's input, 200 ms in
         self.keys(Qt.Key.Key_Tab)
-        self.assertFalse(self.reading.transition.isVisible())
+        QTest.mouseClick(self.reading.header, Qt.MouseButton.LeftButton)
+        wheel = QWheelEvent(QPointF(40, 40), QPointF(40, 40), QPoint(0, 0), QPoint(0, -120), Qt.MouseButton.NoButton,
+                            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(self.reading.header, wheel)
+        settle(1)
+        self.assertTrue(transition.is_running())
+        self.assertTrue(transition.isVisible())
+        self.assertGreater(transition.elapsed(), 100)                          # it kept its own clock (not restarted)
+        wait(transition.total_ms() - 200 - 60)                                 # a little before its end: still on
+        self.assertTrue(transition.is_running())
+        wait(400)                                                              # past its end: over, not cut earlier
+        self.assertFalse(transition.isVisible())
+        self.assertFalse(transition.has_snapshot())
+
+    def test_only_a_new_screen_change_replaces_it_and_it_starts_over_from_the_ground(self) -> None:
+        transition = self.reading.transition
+        self.reading.set_tab(ui.SCREEN_SETTINGS)
+        settle()
+        wait(250)
+        was = transition.elapsed()
+        self.assertGreater(was, 150)
+        self.reading.set_tab(ui.SCREEN_LIVE)                                   # the next screen change
+        self.assertTrue(transition.is_running())
+        self.assertLess(transition.elapsed(), 60)                              # a fresh run, from nothing
+        self.assertFalse(transition.has_snapshot())                            # no picture of the old page left over
+        settle()
+        self.assertTrue(transition.has_snapshot())
+        self.assertEqual(transition.panel_state(0)[0] < 0.6, True)
+        wait(transition.total_ms() + 250)
+        self.assertFalse(transition.isVisible())
 
     def test_calm_fades_without_the_wipe_and_off_skips_it(self) -> None:
         transition = self.reading.transition

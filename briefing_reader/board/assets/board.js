@@ -3022,6 +3022,14 @@
     return true;
   };
 
+  HANDLERS.retrace = function (message) {     // Home is shown again: the frames' outlines draw once more (see retrace)
+    if (!onlyKeys(message, ['type'])) {
+      return drop('shape');
+    }
+    retrace();
+    return true;
+  };
+
   HANDLERS.motion = function (message) {
     if (!onlyKeys(message, ['type', 'level']) || typeof message.level !== 'string'
         || !Object.prototype.hasOwnProperty.call(MOTIONS, message.level)) {
@@ -5733,7 +5741,50 @@
   function showPending() {                     // the page is shown: frames that came while it was not draw in now
     if (canvas && root && !document.hidden) {
       bootPending(packItems());
+      if (retraceAsked && performance.now() - retraceAsked < 1500) {
+        retrace();                             // asked a moment ago, while it still thought itself hidden
+      }
+      retraceAsked = 0;
     }
+  }
+
+  // ---- Home comes back: the frames' outlines re-trace (part C) ------------------------------------------------------
+  // The app sends "retrace" when the owner returns to Home from another screen (the other screens assemble; the canvas used to
+  // show nothing). Each frame that is shown has its outline drawn again, a few frames staggered (the boot's own outline, with
+  // no ground, no scan, no rise, no decode and no count-up: nothing moves or reflows, ~450 ms in all), then it relaxes. Motion
+  // off: nothing at all (the frames are there); calm: the same, 1.6x slower.
+
+  var RETRACE = {stagger: 30, spread: 4, total: 400}, retraceAsked = 0;
+
+  function retrace() {
+    if (!canvas || !root || K === 0) {
+      return;
+    }
+    if (document.hidden) {                     // (Home is being shown: the page hears of it a moment after the app's message)
+      retraceAsked = performance.now();
+      return;
+    }
+    retraceAsked = 0;
+    var view = root.getBoundingClientRect();
+    var list = packItems().filter(function (rec) {
+      var cell = lay.cells && lay.cells.get(rec.el), box = rec.el.getBoundingClientRect();
+      return !rec.booting && !rec.closed && !!cell && !rec.el.classList.contains('over') && !rec.el.classList.contains('unplaced')
+        && box.width > 0 && box.bottom > view.top && box.top < view.bottom;
+    });
+    list.forEach(function (rec) {
+      rec.el.classList.remove('retrace');
+    });
+    void root.offsetWidth;                     // (one reflow for all: the animations start anew)
+    list.forEach(function (rec, index) {
+      var el = rec.el;
+      el.style.setProperty('--rd', Math.round(Math.min(index, RETRACE.spread - 1) * RETRACE.stagger * K) + 'ms');
+      el.classList.add('retrace');
+      clearTimeout(rec.retraceTimer);
+      rec.retraceTimer = setTimeout(function () {
+        el.classList.remove('retrace');
+        el.style.removeProperty('--rd');
+      }, ((RETRACE.spread - 1) * RETRACE.stagger + RETRACE.total) * K + 80);
+    });
   }
 
   function boot(rec, delay) {

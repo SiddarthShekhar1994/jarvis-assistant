@@ -1440,6 +1440,16 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
 }
 :root.canvas #board .frame.boot .cal-span { transform-origin: 0 50%; }
 :root.canvas.motion-calm #board .frame.boot .ch-fl, :root.canvas.motion-calm #board .frame.boot .cal-span { animation-timing-function: cubic-bezier(.33, 1, .68, 1); }
+/* Home comes back (board.js retrace): only the outline draws itself again, a few frames staggered (--rd), ~450 ms in all, then
+   relaxes: the boot's own trace, with none of its ground, scan, rise or decode. Nothing moves, nothing reflows. */
+:root.canvas #board .frame.retrace .fx-outline {
+  display: block; animation: relax calc(160ms * var(--k)) linear calc(var(--rd, 0ms) + 240ms * var(--k)) forwards;
+}
+:root.canvas #board .frame.retrace .fx-outline rect {
+  rx: 1px; stroke: #fff; stroke-width: 1.4;
+  animation: trace calc(280ms * var(--k)) cubic-bezier(.55, 0, .2, 1) var(--rd, 0ms) both;
+}
+:root.canvas #board .frame.waits.retrace .fx-outline rect { stroke: #FFE2B0; }
 /* the heading decodes (board.js decode): its real words keep its size and its name, unseen, under the letters settling */
 :root.canvas .f-title.decoding { color: transparent; }
 :root.canvas .frame.waits .f-title.decoding { color: transparent; }
