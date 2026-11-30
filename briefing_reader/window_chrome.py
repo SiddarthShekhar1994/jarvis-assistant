@@ -58,7 +58,9 @@ WM_NCMOUSELEAVE = 0x02A2
 VK_SPACE = 0x20
 # Remote Desktop (2026-11-24): there a layered window shows nothing (Windows sends a layered window's picture as a
 # layered picture, and Qt draws this window through its GPU swap chain, not into that picture), so the window is drawn
-# solid while the session is remote.
+# solid while the session is remote. At the PC too (2026-11-29): after a graphics driver reset (nvlddmkm event 153) a
+# layered window showed nothing either, open and in front, so the window is drawn solid whenever it is whole; only a
+# fade (window opacity under 1) keeps the layer, and only at the PC.
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
 SM_REMOTESESSION = 0x1000
@@ -217,10 +219,12 @@ def _signed16(value: int) -> int:
     return value - 0x10000 if value & 0x8000 else value
 
 
-def solid_ex_style(ex_style: int, remote: bool) -> int | None:
-    """The window's extended style in a Remote Desktop session: without WS_EX_LAYERED (layered, it shows nothing
-    there). None when nothing changes: not remote, or not layered."""
-    if not remote or not ex_style & WS_EX_LAYERED:
+def solid_ex_style(ex_style: int, remote: bool, *, fading: bool = False) -> int | None:
+    """The window's extended style drawn solid: without WS_EX_LAYERED (layered, it shows nothing in a Remote Desktop
+    session, nor at the PC after a graphics driver reset). A fade (``fading``: the window's opacity under 1) keeps the
+    layer at the PC, where the fade needs it; never in a remote session. None when nothing changes: not layered, or
+    fading at the PC."""
+    if not ex_style & WS_EX_LAYERED or (fading and not remote):
         return None
     return ex_style & ~WS_EX_LAYERED
 
@@ -410,13 +414,13 @@ class NativeChrome:
     def wanted(self) -> bool:
         return self._wanted
 
-    def keep_solid(self, hwnd: int) -> bool:
-        """In a Remote Desktop session the window ``hwnd`` is drawn solid (solid_ex_style). True when its style
+    def keep_solid(self, hwnd: int, *, fading: bool = False) -> bool:
+        """The window ``hwnd`` is drawn solid (solid_ex_style; ``fading``: its opacity is under 1). True when its style
         changed."""
         if not hwnd:
             return False
         api = self.api()
-        new = solid_ex_style(api.ex_style(hwnd), api.remote_session())
+        new = solid_ex_style(api.ex_style(hwnd), api.remote_session(), fading=fading)
         if new is None:
             return False
         api.set_ex_style(hwnd, new)

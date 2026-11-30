@@ -4505,8 +4505,9 @@ class BriefingWindow(hud.HudWindowFrame):
         # The window brief: in canvas mode on real Windows the window behaves as any Windows window (window_chrome).
         self._chrome = window_chrome.NativeChrome(self)
         self._page_chrome: Any = None         # the page's top band (board.protocol "chrome"), for Windows' hit-test
-        # Remote Desktop: the window is drawn solid there, or it shows nothing (window_chrome.solid_ex_style). A shown
-        # window looks again now and then: a fade or a flag change makes Qt layer it again.
+        # The window is drawn solid (window_chrome.solid_ex_style): layered, it showed nothing in Remote Desktop and
+        # at the PC after a graphics driver reset. A shown window looks again now and then: a fade or a flag change
+        # makes Qt layer it again (a fade keeps its layer at the PC until it is whole).
         self._solid_timer = QTimer(self)
         self._solid_timer.setInterval(window_chrome.REMOTE_CHECK_MS)
         self._solid_timer.timeout.connect(self._keep_solid)
@@ -4543,15 +4544,17 @@ class BriefingWindow(hud.HudWindowFrame):
         self.visibilityChanged.emit()
 
     def _keep_solid(self) -> None:
-        """In a Remote Desktop session the window is drawn solid (window_chrome.solid_ex_style): layered, it shows
-        nothing there. On real Windows only, while it is shown."""
+        """The window is drawn solid (window_chrome.solid_ex_style): layered, it showed nothing in a Remote Desktop
+        session and at the PC after a graphics driver reset. A fade (opacity under 1) keeps its layer at the PC. On
+        real Windows only, while it is shown."""
         if (not _native_windows() or not self.isVisible()
                 or not self.testAttribute(Qt.WidgetAttribute.WA_WState_Created)):
             return
         try:
-            if self._chrome.keep_solid(int(self.winId())) and not self._solid_logged:
+            if (self._chrome.keep_solid(int(self.winId()), fading=self.windowOpacity() < 1.0)
+                    and not self._solid_logged):
                 self._solid_logged = True
-                logger.info("Window: drawn solid for a remote session")
+                logger.info("Window: drawn solid")
         except Exception as exc:  # noqa: BLE001 - the window stays as Qt has it
             logger.debug("Window: not drawn solid (%s)", type(exc).__name__)
 
