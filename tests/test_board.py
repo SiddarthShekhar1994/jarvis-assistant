@@ -222,10 +222,12 @@ class RequestTests(unittest.TestCase):
         # the window brief added chrome on purpose (tests/test_window_native.py checks its fields and hostile shapes).
         # Canvas part 5A took retry out (nothing could re-read a failed picture); the canvas-pins brief added hold on
         # purpose (tests/test_board_pins.py checks its fields and hostile shapes); the Try again brief brought retry
-        # back, taken only for a frame that offers it (RetryRequestTests below).
+        # back, taken only for a frame that offers it (RetryRequestTests below). The briefing rundown added briefing on
+        # purpose (tests/test_board_briefing.py checks its fields, its fixed words and hostile shapes).
         self.assertEqual(protocol.REQUEST_KINDS, ("ready", "layout", "focus", "open", "close", "pin", "bring_back",
                                                   "go_approvals", "clear", "restore", "show_new", "reading",
-                                                  "focus_out", "landed", "big", "go", "chrome", "hold", "retry"))
+                                                  "focus_out", "landed", "big", "go", "chrome", "hold", "retry",
+                                                  "briefing"))
         with self.assertRaises(protocol.Refused):
             protocol.check_request("retry", '{"id":"f1"}', self.known)     # f1 offers no Try again
         for kind in ("focus", "open", "close", "bring_back", "go_approvals"):

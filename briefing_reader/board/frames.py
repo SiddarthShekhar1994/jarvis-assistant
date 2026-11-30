@@ -919,7 +919,68 @@ def from_sheet(name: Any, sheet: Any, *, frame_id: str) -> Built:
                          body=body),))
 
 
-__all__ = ["Built", "DOT", "ELLIPSIS", "FOLLOWUPS_TITLE", "FREE_TITLE", "MORE", "PICTURE_WIDTH", "REDIRECTED",
-           "RESEARCH_TITLE", "TODOS_EMPTY", "TODOS_TITLE", "TOO_BIG", "WAITS_EMAIL", "WAITS_REPLY", "board_jpeg", "clean",
-           "clean_text", "cut", "cut_host", "from_capture", "from_doc", "from_followups", "from_picture", "from_research",
-           "from_sheet", "from_todos", "jpeg_size"]
+# --------------------------------------------------------------------------
+# The briefing rundown's group (PLAN-briefing part 3; rundown_ui gives the rows)
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True, repr=False)
+class BriefingRow:
+    """One row of a "briefing" frame: its kind chip and due chip, title, one line under it, a packed day's lines, its
+    buttons (protocol.BRIEFING_ROW_ACTS words) and ``waits`` (a drafted reply waits on Approvals). repr: counts."""
+
+    title: str
+    chip: str = ""
+    due: str = ""
+    text: str = ""
+    lines: tuple[str, ...] = ()
+    acts: tuple[str, ...] = ()
+    waits: bool = False
+
+    def __repr__(self) -> str:
+        return f"BriefingRow(acts={len(self.acts)}, lines={len(self.lines)})"
+
+
+def from_briefing(style: str, rows: Iterable[BriefingRow], *, frame_id: str, title: str, meta: str = "",
+                  foot: Iterable[str] = ()) -> Built:
+    """A "briefing" frame (protocol: style items / questions / opportunities): every word cleaned and cut, the buttons
+    only words of protocol.BRIEFING_ROW_ACTS (each once, at most BRIEFING_ROW_ACTS_CAP), at most ROWS_CAP rows (the
+    first ones: the rundown keeps at most 5 items and 3 questions). Built() with no row."""
+    frame_id = _check_id(frame_id)
+    if style not in protocol.BRIEFING_STYLES:
+        raise ValueError("not a briefing style")
+    body_rows: list[dict[str, Any]] = []
+    for row in list(rows)[:protocol.ROWS_CAP]:
+        acts: list[str] = []
+        for act in row.acts:
+            if act in protocol.BRIEFING_ROW_ACTS and act not in acts and len(acts) < protocol.BRIEFING_ROW_ACTS_CAP:
+                acts.append(act)
+        body_rows.append({
+            "chip": clean(row.chip, protocol.META_CAP), "due": clean(row.due, protocol.META_CAP),
+            "title": clean(row.title, protocol.BRIEFING_TITLE_CAP) or pictures.NO_TITLE,
+            "text": clean(row.text, protocol.BRIEFING_TEXT_CAP),
+            "lines": [clean(line, protocol.BRIEFING_LINE_CAP) for line in row.lines][:protocol.BRIEFING_LINES_CAP],
+            "acts": acts, "waits": bool(row.waits)})
+    if not body_rows:
+        return Built()
+    feet = [act for act in dict.fromkeys(foot) if act in protocol.BRIEFING_FOOT_ACTS][:2]
+    return Built((_frame(frame_id, "briefing", title, meta=meta,
+                         body={"style": style, "rows": body_rows, "foot": feet}),))
+
+
+def from_briefing_list(rows: Iterable[tuple[str, str, str]], *, frame_id: str, title: str, note: str = "") -> Built:
+    """A plain list of the rundown (the next 7 days, one line per newsletter) as a text frame: each (lead, text, meta),
+    the note as its text ("Full list in the Day view."). Built() with no row."""
+    frame_id = _check_id(frame_id)
+    listed = [{"lead": clean(lead, protocol.META_CAP), "text": clean(text, protocol.TEXT_CAP),
+               "meta": clean(meta, protocol.META_CAP)} for lead, text, meta in rows if text]
+    if not listed:
+        return Built()
+    return Built((_frame(frame_id, "text", title, body={"text": clean(note, protocol.TEXT_CAP),
+                                                         "rows": _capped(listed, _text_more)}),))
+
+
+__all__ = ["BriefingRow", "Built", "DOT", "ELLIPSIS", "FOLLOWUPS_TITLE", "FREE_TITLE", "MORE", "PICTURE_WIDTH",
+           "REDIRECTED", "RESEARCH_TITLE", "TODOS_EMPTY", "TODOS_TITLE", "TOO_BIG", "WAITS_EMAIL", "WAITS_REPLY",
+           "board_jpeg", "clean", "clean_text", "cut", "cut_host", "from_briefing", "from_briefing_list",
+           "from_capture", "from_doc", "from_followups", "from_picture", "from_research", "from_sheet", "from_todos",
+           "jpeg_size"]

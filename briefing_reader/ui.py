@@ -202,7 +202,7 @@ from .agenda import (
     ordered_events,
 )
 from .ask import desktop_mode
-from .ask.dayplan import PART_DAY, hours_text
+from .ask.dayplan import PART_DAY, PART_TOMORROW, hours_text
 from .ask.modes import (MODE_CAPTURE, MODE_DESKTOP, MODE_DOC, MODE_MEETING, MODE_NUDGE, MODE_PLAN, MODE_PREP,
                         MODE_REVISE, MODE_TITLES, ORIGIN_BRIEF, ORIGIN_CHOICE, ORIGIN_LIST, ORIGIN_OFFER, ORIGIN_TYPED, ModeInputs,
                         ModeRequest, RevisionJob, block_line, todo_facts)
@@ -414,6 +414,7 @@ from .runstate import ANSWER_MAX_AGE, RunState, briefing_key, handled_slot_key, 
 from .speech import (KIND_ACK, KIND_ANNOUNCE, KIND_GREETING, KIND_NOTICE, KIND_REPLY, KIND_RESULT, SayWorker,
                      SilentVoice, Voice)
 from .text_prep import ACTIONS_KEY, build_script, describe_updated, format_time, updated_label
+from . import rundown_ui
 from .local_voice import is_local, voice_label
 from .tts import LOCAL, ONLINE, SAPI, SpeechSynthesizer, TtsWorker
 
@@ -3900,6 +3901,11 @@ class ReadingView(QWidget):
         self.everything_button.setEnabled(enabled)
         self.everything_button.setToolTip(tooltip)
 
+    def set_rundown(self, kicker: str, heading: str, body: str) -> None:
+        """The Briefing screen's short rundown ([briefing] rundown): its kicker, heading and what Jarvis says
+        (briefing_view.BriefingStage.set_rundown); all three "" for the whole-page look."""
+        self.briefing_stage.set_rundown(kicker, heading, body)
+
     def set_speech(self, text: str) -> None:
         """The line being read (the Briefing screen's lens); "" shows "Your AM briefing is ready to view"
         while the briefing is NEW, else the briefing title. The lens shows the line before it in the same
@@ -6879,6 +6885,7 @@ class AppController(QObject):
         self._init_desktop(desktop_factory)             # [desktop]: the Dock's Desktop, Settings > Desktop, the HUD
         self.task_feed: Any = None                     # the task's panel and cards (agent_feed), with the agent
         self.site_signins: Any = self._create_site_signins()   # Settings > LIVE and privacy: sites used signed in
+        self.rundown: Any = self._create_rundown()      # [briefing] rundown: the short spoken briefing and its board group
         self.agent: Any = self._create_agent(agent_factory)   # [agent]: a task worked through, or None while it is off
         self.talk: Any = self._create_talk()            # [talk]: the talk key's listening, or None while it is off
         self.wake: Any = self._create_wake()            # "Hey Jarvis" (wake_ui) beside the talk, or None without it
@@ -7421,6 +7428,26 @@ class AppController(QObject):
                 self._outlook_unread[str(alias)] = list(messages)
             else:
                 self._outlook_unread.pop(str(alias), None)
+
+    def _create_rundown(self) -> rundown_ui.RundownController:
+        """The short briefing (rundown_ui; PLAN-briefing parts 2-4): made always (Settings > Briefing times lists the
+        owner's briefing answers); with [briefing] rundown off it never makes a rundown and the whole page is read as
+        before."""
+        self._announce_deferred: bool | None = None      # an announcement that waits for the rundown (its greeting)
+        self._announce_waited = False
+        self._rundown_rescript_due = False               # answers changed the rundown while it played: before the next
+        self._rundown_announce_timer = QTimer(self)      # ... Play. The announcement waits at most this long:
+        self._rundown_announce_timer.setSingleShot(True)
+        self._rundown_announce_timer.timeout.connect(self._on_rundown_announce_timeout)
+        controller = rundown_ui.RundownController(self)
+        controller.readyChanged.connect(self._on_rundown_ready)
+        try:
+            self.window.reading.settings_page.attach_extra("times", controller.make_panel())
+        except Exception as exc:  # noqa: BLE001 - the list is a convenience; the answers still work
+            logger.warning("Briefing answers: no Settings list (%s)", type(exc).__name__)
+        if controller.enabled:
+            logger.info("Briefing: the short rundown is on (%d answer(s) kept)", len(controller.prefs))
+        return controller
 
     def _create_site_signins(self) -> Any:
         """Settings > LIVE and privacy's "Sites Jarvis may use signed in" (site_signins_ui): the owner's list
@@ -8045,10 +8072,127 @@ class AppController(QObject):
                 logger.info("Ignoring a newer briefing: the reading screen already shows one")
             return
         self._briefing = self._take_actions(briefing)
+        self.rundown.ensure(self._briefing)     # [briefing] rundown: made once per page, on the ask thread
         if self.state == STATE_READING:
             self._begin_reading()
         else:
             self._refresh_prefetch()
+
+    # ---- the short rundown ([briefing] rundown; rundown_ui) -----------------------------------------------------
+
+    def _reading_script(self, include_note: bool) -> Script | None:
+        """The script the reading screen plays: the whole page, or (the rundown on) the rundown first and the whole
+        page after it; None while this page's rundown is being made (never the whole page in its place)."""
+        full = self._build_script(include_note)
+        if not self.rundown.enabled:
+            return full
+        made = self.rundown.ensure(self._briefing)
+        if made is None:
+            return None
+        return rundown_ui.rundown_script(full, made, address=self.config.assistant.address)
+
+    def _show_rundown_wait(self) -> None:
+        """The BRIEFING screen while the rundown is made: "Putting your briefing together..." (Play waits)."""
+        reading = self.window.reading
+        self._reading_error = False
+        run = self._run_label()
+        reading.set_header(f"{run} briefing" if run else "Briefing", "")
+        reading.set_rundown("", "", "")
+        reading.show_message(rundown_ui.WAIT_TEXT)
+        reading.set_status("Putting it together")
+        self._set_briefing_speech("")
+        reading.set_controls("Play", False, False)
+        reading.set_read_everything(False, "Available once the briefing is ready")
+        self._update_reading_controls()
+
+    def _rundown_count(self) -> int | None:
+        """How many things the rundown of the shown page has (None: no rundown, or not in yet)."""
+        made = self.rundown.current(self._briefing)
+        return len(made.items) if made is not None else None
+
+    def _on_rundown_ready(self, key: str) -> None:
+        """A page's rundown is in: the reading screen that waited for it reads it, the prompt prepares its audio, the
+        board gets the Briefing group and an announcement that waited says the count."""
+        if self.state == STATE_QUITTING or self._briefing is None or key != rundown_ui.page_key(self._briefing):
+            return
+        if self.state == STATE_READING:
+            if self._script is None and not self.startup_error:
+                self._begin_reading()
+        else:
+            self._refresh_prefetch()
+        self._post_rundown_board()
+        self._release_announce()
+
+    def _post_rundown_board(self) -> None:
+        if self.state != STATE_QUITTING:
+            self.rundown.post_board(self._briefing)
+
+    def on_briefing_button(self, frame_id: str, row: int, act: str) -> None:
+        """A button of the board's Briefing group (desk_ui): rundown_ui acts on it (it never sends or approves)."""
+        if self.state != STATE_QUITTING:
+            self.rundown.on_request(frame_id, row, act)
+
+    def on_rundown_answered(self) -> None:
+        """The owner's answer changed the shown rundown (no new run): the board's group again, and the words for the
+        next Play (at once while nothing plays, else when this reading ends)."""
+        self._post_rundown_board()
+        script = self._script
+        if script is not None and script.rundown:
+            if self.player.state in (IDLE, FINISHED):
+                self._rescript_rundown()
+            else:
+                self._rundown_rescript_due = True
+        elif self.state not in (STATE_READING, STATE_QUITTING):
+            self._refresh_prefetch()
+
+    def _rescript_rundown(self) -> None:
+        """The shown rundown's words again (after an answer): the same whole page after it."""
+        self._rundown_rescript_due = False
+        script, made = self._script, self.rundown.current(self._briefing)
+        if script is None or not script.rundown or made is None:
+            return
+        full = dataclasses.replace(script, sections=script.sections[1:], rundown=False)
+        self._script = rundown_ui.rundown_script(full, made, address=self.config.assistant.address)
+        self._submit_all(self._script)
+        self._render_reading()
+
+    def plan_tomorrow_from_briefing(self) -> None:
+        """The Briefing group's Plan tomorrow (a packed day): the day plan for tomorrow, as a click starts one; its
+        blocks are cards that wait for the owner's own Add."""
+        if self.ask is None or not self._plan_on():
+            self._jarvis("Day plans need Ask and the productivity bundle on.", tone=hud.TONE_WARN)
+            return
+        if not self.ask.submit_mode(ModeRequest(MODE_PLAN, ORIGIN_CHOICE, part=PART_TOMORROW), "Plan tomorrow"):
+            logger.info("Briefing: Plan tomorrow did not start (busy)")
+
+    def _defer_announce(self, greeting: bool) -> bool:
+        """The rundown of this page is being made: the announcement waits for its count (at most the run's time).
+        True when it waits."""
+        if self._announce_waited or not self.rundown.pending(self._briefing):
+            return False
+        if self._announce_deferred is None:
+            wait_s = min(150.0, self.rundown.timeout_s + 15.0)
+            self._rundown_announce_timer.start(int(wait_s * 1000))
+            logger.info("The announcement waits for the rundown")
+        self._announce_deferred = bool(greeting) or bool(self._announce_deferred)
+        return True
+
+    def _release_announce(self) -> None:
+        greeting = self._announce_deferred
+        if greeting is None:
+            return
+        self._announce_deferred = None
+        self._rundown_announce_timer.stop()
+        self._announce_waited = True
+        try:
+            self._announce(greeting=greeting)
+        finally:
+            self._announce_waited = False
+
+    def _on_rundown_announce_timeout(self) -> None:
+        if self.state != STATE_QUITTING:
+            logger.info("The rundown took too long: the announcement goes without its count")
+            self._release_announce()
 
     def _on_fetch_done(self, fetch_id: int, result: PollResult) -> None:
         if fetch_id != self._fetch_id or self.state == STATE_QUITTING:
@@ -15357,6 +15501,8 @@ class AppController(QObject):
             self._live_unread = False
         elif index == hud.TAB_MEMORY:
             self._memory_refresh()   # MEMORY shows what memory.json holds now
+        elif index == hud.TAB_BRIEFING and self._script is not None and self._script.rundown:
+            self._post_rundown_board()   # the rundown's Briefing group on the board (built again in place)
         self._sync_live_dot()
         self._mark_viewed_if_seen()
         self._prod_call("on_tab_changed", index)
@@ -15467,7 +15613,8 @@ class AppController(QObject):
             if key is not None:
                 self._announce()
             return
-        announce_text = announcement(self._run_label(), assistant.address, after_greeting=True) if fold else ""
+        announce_text = (announcement(self._run_label(), assistant.address, after_greeting=True,
+                                      count=self._rundown_count()) if fold else "")
         context = self._greeting_context() if assistant.greeting_context else ""
         # A question ("How can I help, sir?") or a second "ready" never comes before the rest.
         text = compose_opening(line.text(assistant.address), announce_text, context,
@@ -15585,8 +15732,11 @@ class AppController(QObject):
         key = self._new_key()
         if key is None or self._is_announced(key) or key == self._held_key:
             return False
+        if self._defer_announce(greeting):
+            return True
         assistant = self.config.assistant
         run = self._run_label()
+        count = self._rundown_count()
         # A scheduled arrival: the owner did not open Jarvis, so no "Welcome back" or "How can I
         # help?" - the hour's plain "Good morning, sir." before the announcement.
         line = salutation(self._now()) if greeting and assistant.greet else None
@@ -15594,10 +15744,10 @@ class AppController(QObject):
             self._prefs_store().remember_greeting(line.id)
             self._last_greeting_at = time.monotonic()
             text = compose_opening(line.text(assistant.address),
-                                   announcement(run, assistant.address, after_greeting=True))
+                                   announcement(run, assistant.address, after_greeting=True, count=count))
             kind = KIND_GREETING
         else:
-            text, kind = announcement(run, assistant.address), KIND_ANNOUNCE
+            text, kind = announcement(run, assistant.address, count=count), KIND_ANNOUNCE
         self._jarvis(text, link=(VIEW_BRIEFING_TEXT, VIEW_BRIEFING_LINK))
         if line is not None:
             logger.info("Greeting %s with the announcement", line.id)
@@ -15626,7 +15776,8 @@ class AppController(QObject):
         newer briefing over a minimized window, one held for the unlock): Jarvis's toast with View too. Never
         for the greeting of an open the owner asked for (that one folds the announcement in itself)."""
         if not self._window_active():
-            self._post_toast(states_view.toast_briefing_line(self._run_label(), self.config.assistant.address),
+            self._post_toast(states_view.toast_briefing_line(self._run_label(), self.config.assistant.address,
+                                                             count=self._rundown_count()),
                              states_view.VIEW_TEXT, TOAST_VIEW)
 
     def _on_held_timer(self) -> None:
@@ -15764,6 +15915,8 @@ class AppController(QObject):
         self._autoplay = True
         reading = self.window.reading
         reading.show_message("")   # the next briefing renders from the top
+        reading.set_rundown("", "", "")
+        self._rundown_rescript_due = False
         reading.set_sections([], "")
         reading.set_steps([])
         self._set_briefing_speech("")
@@ -15786,7 +15939,9 @@ class AppController(QObject):
             return
         # No stale note while still waiting for the run; a one-off re-check keeps it.
         include_note = not self._polling or self.expected_run is None
-        script = self._build_script(include_note)
+        script = self._reading_script(include_note)
+        if script is None:
+            return          # the rundown is being made: its audio is prepared once it is in
         unchanged = self._prefetch is not None and script.sections == self._prefetch.sections
         self._prefetch = script
         if self._prerender_held:
@@ -15829,6 +15984,8 @@ class AppController(QObject):
 
         Audio files are content-addressed, so the reading script's intro is then a cache hit.
         """
+        if script.rundown:
+            return          # the rundown's section carries the note itself
         noted = self._build_script(include_note=True)
         if self._tts is None or not noted.stale or noted.sections[0] == script.sections[0]:
             return
@@ -16260,7 +16417,10 @@ class AppController(QObject):
         if not self._keeps_polling():
             self._stop_fetch()
         self._recheck_timer.stop()
-        script = self._build_script(include_note=True)
+        script = self._reading_script(include_note=True)
+        if script is None:
+            self._show_rundown_wait()           # the rundown is being made: never the whole page in its place
+            return
         if self._autoplay:
             self._release_prerender("reading")   # it plays now: nothing waits for the start-up line any more
         if self._prerender_held:                 # shown, waiting for Play: its audio still waits for his first line
@@ -16296,6 +16456,14 @@ class AppController(QObject):
         stale = f"May be stale - {script.updated_label}" if script.stale else ""
         reading.set_header(title, script.updated_label, stale)
         reading.set_script(script, self._include_ignored)
+        made = self.rundown.current(self._briefing) if script.rundown else None
+        if made is not None:
+            words = " ".join(item.spoken for item in script.sections[0].items)
+            reading.set_rundown(rundown_ui.kicker_text(script.run_label, len(made.items), rundown_ui.say_seconds(words)),
+                                rundown_ui.heading(len(made.items), self.config.assistant.address),
+                                rundown_ui.rundown_body(made))
+        else:
+            reading.set_rundown("", "", "")
         self._set_briefing_speech("")
         self._update_read_everything()
         self._update_reading_controls()
@@ -16323,6 +16491,9 @@ class AppController(QObject):
         script = self._script
         if script is None:
             enabled, tip = False, "Available once the briefing has loaded"
+        elif script.rundown:
+            enabled, tip = ((False, "The whole page is being read") if self._include_ignored else
+                            (True, "Read the whole page, the sections that are normally skipped too"))
         elif not script.has_ignored:
             enabled, tip = False, "Nothing was skipped in this briefing"
         elif self._include_ignored:
@@ -16416,7 +16587,7 @@ class AppController(QObject):
             return
         current = self._current_section()
         order = script.section_indices(self._include_ignored)
-        rows = [self._section_row(index, section, current, index in order)
+        rows = [self._section_row(index, section, current, index in order or script.rundown)
                 for index, section in enumerate(script.sections)]
         reading.set_sections(rows, _plural(len(script.sections), "section"), current)
         reading.set_steps(self._steps(script, order, current))
@@ -16571,6 +16742,8 @@ class AppController(QObject):
             self._activity(hud.TAG_DONE, "Finished the briefing",
                            _plural(len(self._sections_started), "section") + " read")
         self._update_reading_controls()
+        if state == FINISHED and getattr(self, "_rundown_rescript_due", False) and self.state == STATE_READING:
+            QTimer.singleShot(0, self._rescript_rundown)   # outside the player's signal
         if state == FINISHED and self._pending_run and self.state == STATE_READING:
             QTimer.singleShot(0, self._offer_pending_run)   # outside the player's signal
 
@@ -16601,11 +16774,15 @@ class AppController(QObject):
         if self.state != STATE_READING:
             return
         if self._script is None:
+            if self.rundown.pending(self._briefing):
+                return              # "Putting your briefing together...": Play comes with it
             # Retry is offered while an error is shown, also between polling attempts.
             if self._fetch_error is not None or not self.fetching:
                 self.retry()
             return
         self._owner_playback()   # the owner's Play / Pause wins over anything Jarvis is saying
+        if self.player.state in (FINISHED, IDLE) and self._rundown_rescript_due:
+            self._rescript_rundown()   # an answer changed the rundown while it played: the new words now
         if self.player.state in (FINISHED, IDLE):
             logger.info("Replay" if self._has_played or self.player.state == FINISHED else "Play")
             self._autoplay = True
@@ -16629,6 +16806,10 @@ class AppController(QObject):
         script = self._script
         if self.state != STATE_READING or script is None:
             return
+        if script.rundown and (index != 0) != self._include_ignored:
+            self._include_ignored = index != 0      # a page section: the whole page; the rundown: the rundown
+            self.window.reading.set_script(script, include_ignored=self._include_ignored)
+            self._update_read_everything()
         order = script.section_indices(self._include_ignored)
         if index not in order:
             return
@@ -16656,6 +16837,11 @@ class AppController(QObject):
             self._mark_viewed(key)
         self.window.reading.set_script(script, include_ignored=True)
         self._update_read_everything()
+        if script.rundown:
+            self._activity(hud.TAG_RUN, "Reading everything", "the whole page")
+            self.player.start(script.section_indices(True))
+            self._update_reading_controls()
+            return
         self._activity(hud.TAG_RUN, "Reading everything", "skipped sections included")
         ignored = [index for index, section in enumerate(script.sections) if section.ignored]
         current = self.player.current_section
@@ -17559,6 +17745,9 @@ class AppController(QObject):
             self.agent.shutdown()  # a running task is killed and stamped: no process is left
         if getattr(self, "site_signins", None) is not None:
             self.site_signins.shutdown()   # the sign-in window closes, then the sign-in profile goes
+        if getattr(self, "rundown", None) is not None:
+            self.rundown.shutdown()   # a rundown being made is never shown
+            self._rundown_announce_timer.stop()
         if self.ask is not None:
             self.ask.shutdown()   # a running Ask is cancelled: nothing is proposed
         if self.productivity is not None:

@@ -28,7 +28,7 @@ from PySide6.QtWidgets import QApplication
 
 from briefing_reader import config as config_module
 from briefing_reader import hud, persona, ui
-from briefing_reader.config import CalendarConfig, load_config
+from briefing_reader.config import BriefingConfig, CalendarConfig, load_config
 from briefing_reader.models import LAUNCH_OPEN, LAUNCH_READ, LAUNCH_SCHEDULED, Briefing, BriefingHeader
 from briefing_reader.notion_client import FixtureSession, NotionClient, NotionError, PollResult, fetch_briefing
 from briefing_reader.prefs import PREFS_FILE, AssistantPrefs
@@ -68,6 +68,7 @@ class Flow:
         session = FixtureSession(page_fixture(root, lines) if lines else FIXTURE)
         self.config = dataclasses.replace(
             base, page_id=session.page_id, audio_root=root / "audio", calendar=CalendarConfig(enabled=False),
+            briefing=BriefingConfig(rundown=False),       # the whole-page reading (test_rundown_app: the rundown)
             assistant=dataclasses.replace(base.assistant, scheduled_prompt=classic, greet=greet,
                                           greeting_context=greeting_context))
         self.client = NotionClient("", session=session, notion_version=self.config.notion_version)
@@ -168,7 +169,8 @@ class LaunchKindTests(unittest.TestCase):
         root = Path(tmp.name)
         config = load_config(root, environ={"LOCALAPPDATA": str(root / "local")})
         with mock.patch.object(ui, "BriefingPlayer", FakePlayer):
-            c = ui.AppController(dataclasses.replace(config, calendar=CalendarConfig(enabled=False)),
+            c = ui.AppController(dataclasses.replace(config, calendar=CalendarConfig(enabled=False),
+                                                     briefing=BriefingConfig(rundown=False)),
                                  NotionClient("", session=FixtureSession(FIXTURE)), expected_run=None,
                                  now_mode=False)
         self.addCleanup(delete_now, c)          # after the window (cleanups run last-in, first-out)

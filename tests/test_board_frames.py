@@ -525,7 +525,8 @@ class KindCheckerTests(unittest.TestCase):
                                                "table", "chart", "timeline", "maths",    # part 6's (test_ask_frames)
                                                "number",                                 # the canvas, part 2 (test_canvas)
                                                "approvals", "agents",                    # part 3B (test_canvas)
-                                               "capture"})                               # build plan item 3
+                                               "capture",                                # build plan item 3
+                                               "briefing"})                              # test_board_briefing
         for kind, body in GOOD.items():
             checked = protocol.check_message(message(kind, body))
             self.assertEqual(json.loads(checked.text)["body"], body, kind)

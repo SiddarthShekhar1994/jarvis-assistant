@@ -38,7 +38,7 @@ from briefing_reader import ask_ui, home, hud, orb, speech, ui, voice_ui
 from briefing_reader.actions import SOURCE_ASK, parse_action_line
 from briefing_reader.ask import planner as ask_planner
 from briefing_reader.ask.planner import AskOutcome
-from briefing_reader.config import CalendarConfig, load_config
+from briefing_reader.config import BriefingConfig, CalendarConfig, load_config
 from briefing_reader.gcal import CalendarUnknownOutcome, NotAllowed
 from briefing_reader.gmail import GmailUnknownOutcome
 from briefing_reader.models import LAUNCH_OPEN, SectionAudio
@@ -139,6 +139,7 @@ class Built:
         session = FixtureSession(FIXTURE)
         self.config = dataclasses.replace(
             base, page_id=session.page_id, audio_root=root / "audio", calendar=CalendarConfig(enabled=False),
+            briefing=BriefingConfig(rundown=False),
             assistant=dataclasses.replace(base.assistant, speak=speak, greeting_context=False))
         client = NotionClient("", session=session, notion_version=self.config.notion_version)
         FakeSynth.made, FakeSynth.sections, FakeSynth.threads, FakeSynth.gate = [], [], set(), None

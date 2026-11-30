@@ -65,7 +65,8 @@ MORE = "+{count} MORE"
 ELLIPSIS = "…"
 GLYPHS = {"text": "read_all", "calendar": "calendar", "mail_thread": "mail", "mail_list": "inbox", "todos": "todos",
           "picture": "image", "table": "table", "chart": "chart", "timeline": "timeline", "maths": "maths",
-          "approvals": "approvals", "agents": "agents"}            # part 3B: the resting frames
+          "approvals": "approvals", "agents": "agents",            # part 3B: the resting frames
+          "briefing": "todos"}                                     # the briefing rundown's frames
 # Part 3B: the resting frames' words on a plain tile (the page's own words, as board.js says them).
 AGENT_WORDS = {"on": "On", "paused": "Paused", "off": "Not on yet"}
 WAIT_WORDS = ("{count} waits for your OK", "{count} wait for your OK")
@@ -432,7 +433,8 @@ class _Builder:
         kinds = {"text": self.text, "calendar": self.calendar, "mail_thread": self.mail_thread,
                  "mail_list": self.mail_list, "todos": self.todos, "picture": self.picture_body,
                  "table": self.table, "chart": self.chart, "timeline": self.timeline, "maths": self.maths,
-                 "number": self.number, "approvals": self.approvals, "agents": self.agents}
+                 "number": self.number, "approvals": self.approvals, "agents": self.agents,
+                 "briefing": self.briefing}
         blocks = kinds.get(kind, self.text)(data)
         if self.waits:
             blocks.append(self.waits_chip())
@@ -499,6 +501,18 @@ class _Builder:
         """Part 3B: a resting frame's count, one line of its own (never hidden: it says no name and no title)."""
         op = _text_op(words, "row", self.left, 0.0, self.inner, color, self.t)
         return _Block(op.rect.bottom() + self.px(6), [op])
+
+    def briefing(self, data: Mapping[str, Any]) -> list[_Block]:
+        """The briefing rundown's frame as a plain tile (read only: its buttons are the page's): each row's title with
+        its chips as its meta, and the line under it."""
+        rows = [row for row in (data.get("rows") or []) if isinstance(row, Mapping)]
+        listed = []
+        for row in rows:
+            meta = " · ".join(str(part) for part in (row.get("chip", ""), row.get("due", "")) if part)
+            listed.append({"lead": "", "text": str(row.get("title", "")), "meta": meta})
+            if row.get("text") and not self.private:
+                listed.append({"lead": "", "text": str(row.get("text", "")), "meta": ""})
+        return self.text({"rows": listed[:8]})
 
     def approvals(self, data: Mapping[str, Any]) -> list[_Block]:
         """Part 3B: "waits for your OK" as a plain tile - how many wait, then (not on the second screen) the first

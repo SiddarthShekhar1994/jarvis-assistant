@@ -132,6 +132,16 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                  (AGENT_STATES), when it last ran ("" never) and what came of it (its proposals; -1 not known),
                  when it runs next ("" not planned) and how many of its proposals wait; "waits" all of them that wait
                  (at least the rows' sum). Its one button (the page's own words) asks go "agents"
+      The briefing rundown (PLAN-briefing part 3: the board's Briefing group; rundown_ui builds it):
+        frame    + the kind "briefing" {"style", "rows": [{"chip", "due", "title", "text", "lines", "acts", "waits"}],
+                 "foot"}: "style" BRIEFING_STYLES (items - the top items; questions - the quick "is this important?"
+                 questions, amber all through; opportunities), 1 to ROWS_CAP rows - a kind chip and a due chip
+                 (META_CAP each, "" none), the title (BRIEFING_TITLE_CAP), one line under it (BRIEFING_TEXT_CAP: the
+                 why, or a drafted reply's opening words), up to BRIEFING_LINES_CAP lines of BRIEFING_LINE_CAP (a
+                 packed day's meetings), its buttons ("acts": up to BRIEFING_ROW_ACTS_CAP distinct words of
+                 BRIEFING_ROW_ACTS) and "waits" (a drafted reply waits on Approvals: its amber mark) - and "foot" (up to
+                 two distinct words of BRIEFING_FOOT_ACTS: Open all). Every button's label is the page's own; a press
+                 asks the app "briefing" with the frame, the row and the word: never a send, an approve or an add
     The ids of lit, remove and picture must be frames the app sent (``known``), and a group's those of groups it sent
     (``groups``); a new frame past MAX_FRAMES is refused.
 
@@ -165,6 +175,10 @@ Out (page -> app): check_request(kind, payload, known, retryable=()) -> Request
       The canvas, part 2:
         go {"to": "tidy"}                       the corner's Tidy: the page packed its frames again (counted)
         go {"to": "stop"}                       the task card's Stop: the app's own Stop of the running request
+      The briefing rundown:
+        briefing {"id", "row", "act"}           a button of a "briefing" frame: the frame (one the app sent), its row
+                          (0 to ROWS_CAP - 1; a foot button's row is 0) and the button's word (BRIEFING_ACTS). The app
+                          looks the row up in its own table of that frame; nothing of the row's words comes back
       The window brief:
         chrome {"w", "bar", "holes", "max"}     where the page's top band is, for Windows' hit-test: the view's width
                           the page measured, the band's height, the boxes in it that are the page's own controls
@@ -281,9 +295,20 @@ SPAN_KINDS = ("busy", "next", "free")
 TODO_STATES = ("open", "waits", "done")
 CAPTURE_STATES = ("waits", "on_calendar", "decided", "past", "cant_add")
 MOTION_LEVELS = ("lively", "calm", "off")
+# The briefing rundown (PLAN-briefing part 3): its frames' styles, caps and button words.
+BRIEFING_STYLES = ("items", "questions", "opportunities")
+BRIEFING_ROW_ACTS = ("send", "edit", "review", "open", "plan_tomorrow", "done", "not_important", "yes",
+                     "already_done")
+BRIEFING_FOOT_ACTS = ("open_all",)
+BRIEFING_ACTS = (*BRIEFING_ROW_ACTS, *BRIEFING_FOOT_ACTS)
+BRIEFING_TITLE_CAP = 90
+BRIEFING_TEXT_CAP = 200
+BRIEFING_LINE_CAP = 80
+BRIEFING_LINES_CAP = 4
+BRIEFING_ROW_ACTS_CAP = 4
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
-                 "retry")
+                 "retry", "briefing")
 _ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
@@ -349,6 +374,8 @@ class Request:
     bar: int = 0                                     # ... its top band's height ...
     holes: tuple[tuple[int, int, int, int], ...] = ()     # ... its own controls' boxes there ...
     maximize: tuple[int, ...] = ()                   # ... and the maximise button's box (() none)
+    row: int = 0                                     # briefing: the row of the frame its button is on ...
+    act: str = ""                                    # ... and the button's word (BRIEFING_ACTS)
 
 
 def kind_word(kind: Any) -> str:
@@ -703,12 +730,37 @@ def _agents_body(body: Any) -> dict[str, Any]:
                              RESTING_COUNT_MAX)}
 
 
+def _briefing_acts(value: Any, allowed: Collection[str], cap: int) -> list[str]:
+    acts = [_choice(item, allowed) for item in _list(value, cap)]
+    if len(set(acts)) != len(acts):
+        raise Refused(R_SHAPE)
+    return acts
+
+
+def _briefing_row(value: Any) -> dict[str, Any]:
+    fields = _fields(value, ("chip", "due", "title", "text", "lines", "acts", "waits"), ("title",))
+    return {"chip": _text(fields.get("chip", ""), META_CAP), "due": _text(fields.get("due", ""), META_CAP),
+            "title": _text(fields["title"], BRIEFING_TITLE_CAP),
+            "text": _text(fields.get("text", ""), BRIEFING_TEXT_CAP),
+            "lines": [_text(line, BRIEFING_LINE_CAP) for line in _list(fields.get("lines", []), BRIEFING_LINES_CAP)],
+            "acts": _briefing_acts(fields.get("acts", []), BRIEFING_ROW_ACTS, BRIEFING_ROW_ACTS_CAP),
+            "waits": _flag(fields.get("waits", False))}
+
+
+def _briefing_body(body: Any) -> dict[str, Any]:
+    fields = _fields(body, ("style", "rows", "foot"), ("style", "rows"))
+    return {"style": _choice(fields["style"], BRIEFING_STYLES),
+            "rows": [_briefing_row(item) for item in _some(fields["rows"], ROWS_CAP)],
+            "foot": _briefing_acts(fields.get("foot", []), BRIEFING_FOOT_ACTS, 2)}
+
+
 KINDS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "text": _text_body, "calendar": _calendar_body, "mail_thread": _mail_thread_body, "mail_list": _mail_list_body,
     "todos": _todos_body, "picture": _picture_body, "capture": _capture_body,
     "table": _table_body, "chart": _chart_body, "timeline": _timeline_body, "maths": _maths_body,
     "number": _number_body,
     "approvals": _approvals_body, "agents": _agents_body,
+    "briefing": _briefing_body,
 }
 
 
@@ -1079,6 +1131,10 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
         if frame_id not in retryable:
             raise Refused(R_ID)                  # a frame that offers no Try again (or had its one)
         return Request("retry", frame_id)
+    if kind == "briefing":
+        fields = _fields(value, ("id", "row", "act"), ("id", "row", "act"))
+        return Request("briefing", _known_id(fields["id"], known), row=_number(fields["row"], 0, ROWS_CAP - 1),
+                       act=_choice(fields["act"], BRIEFING_ACTS))
     if kind not in _ID_KINDS:
         raise Refused(R_KIND)
     fields = _fields(value, ("id",), ("id",))

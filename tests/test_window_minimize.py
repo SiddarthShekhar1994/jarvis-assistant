@@ -30,7 +30,7 @@ from PySide6.QtWidgets import QApplication
 
 from briefing_reader import config, hud, ui
 from briefing_reader.actions import parse_action_line
-from briefing_reader.config import load_config
+from briefing_reader.config import BriefingConfig, load_config
 from briefing_reader.notion_client import FixtureSession, NotionClient
 from tests.ui_fakes import delete_now
 
@@ -241,7 +241,8 @@ class ControllerTests(unittest.TestCase):
         root = Path(tmp.name)
         base = load_config(root, environ={"LOCALAPPDATA": str(root / "appdata")})   # no config.toml: defaults
         cfg = dataclasses.replace(base, page_id="0" * 32, audio_root=root / "audio",
-                                  calendar=dataclasses.replace(base.calendar, enabled=False))
+                                  calendar=dataclasses.replace(base.calendar, enabled=False),
+                                  briefing=BriefingConfig(rundown=False))
         client = NotionClient("", session=FixtureSession(FIXTURE), notion_version=cfg.notion_version)
         with mock.patch.object(ui, "BriefingPlayer", FakePlayer):
             c = ui.AppController(cfg, client, expected_run="AM", now_mode=False, startup_error=startup_error,

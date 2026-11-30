@@ -585,6 +585,7 @@ class HarnessClock:
 
 
 PRODUCTIVITY_ON = "\n[productivity]\nenabled = true\n"
+RUNDOWN_OFF = "\n[briefing]\nrundown = false\n"     # the whole-page reading, as before the short rundown
 
 
 class AppHarness:
@@ -631,6 +632,8 @@ class AppHarness:
         self.clock = clock or HarnessClock()
         if productivity and "[productivity]" not in config_extra:
             config_extra = PRODUCTIVITY_ON + prod_extra + config_extra
+        if "[briefing]" not in config_extra:
+            config_extra += RUNDOWN_OFF    # the whole-page reading (tests/test_rundown_app.py turns the rundown on)
         (root / "config.toml").write_text(CONFIG.format(enabled="true" if ask else "false") + config_extra,
                                           encoding="utf-8")
         base = load_config(root, environ={"LOCALAPPDATA": str(root / "local")})

@@ -156,8 +156,14 @@ def _closed(words: list[str], address: str, keep: int = 0) -> str:
     return " ".join(words) + with_address(", {sir}.", address)
 
 
-def toast_briefing_line(run: str | None, address: str = "sir") -> str:
-    """"Your AM briefing is ready, sir." (spec 16.7)."""
+def toast_briefing_line(run: str | None, address: str = "sir", count: int | None = None) -> str:
+    """"Your AM briefing is ready, sir." (spec 16.7). With the rundown's ``count`` ([briefing] rundown): "Your morning
+    briefing: 4 things, sir." ("1 thing", "nothing urgent")."""
+    if count is not None:
+        label = {"AM": "morning briefing", "PM": "evening briefing"}.get(run or "", "briefing")
+        number = int(count)
+        what = "nothing urgent" if number <= 0 else f"{number} {'thing' if number == 1 else 'things'}"
+        return _closed(f"Your {label}: {what}".split(), address)
     return _closed(f"Your {_run_words(run)} is ready".split(), address)
 
 

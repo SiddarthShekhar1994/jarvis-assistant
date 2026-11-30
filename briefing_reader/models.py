@@ -155,15 +155,22 @@ class Script:
     run_label: str | None = None        # "AM", "PM" or None
     updated_label: str = ""             # e.g. "Updated today at 10:04 AM" (for the UI)
     stale: bool = False                 # True when a stale note was prepended
+    # The short rundown (rundown_ui, [briefing] rundown): section 0 is what Jarvis says by default; every other
+    # section is the whole page, read only on Read everything (its ignored ones too).
+    rundown: bool = False
 
     def section_indices(self, include_ignored: bool = False) -> list[int]:
-        """Indices of the sections to play, in document order."""
+        """Indices of the sections to play, in document order. A rundown script plays its rundown (section 0), or
+        with ``include_ignored`` (Read everything) the whole page after it."""
+        if self.rundown:
+            return list(range(1, len(self.sections))) if include_ignored else [0]
         return [i for i, s in enumerate(self.sections)
                 if include_ignored or not s.ignored]
 
     @property
     def has_ignored(self) -> bool:
-        return any(s.ignored for s in self.sections)
+        """Read everything has something to add (a rundown script: the whole page)."""
+        return (self.rundown and len(self.sections) > 1) or any(s.ignored for s in self.sections)
 
 
 # --------------------------------------------------------------------------

@@ -184,9 +184,25 @@ def pick_greeting(now: datetime, recent: Sequence[str] = (), rng: random.Random 
 # The announcement and the one extra fact
 # --------------------------------------------------------------------------
 
-def announcement(run: str | None, address: str = "sir", *, after_greeting: bool = False) -> str:
+def rundown_count(count: int) -> str:
+    """"four things" / "one thing" / "nothing urgent" (the rundown's count, spoken)."""
+    if count <= 0:
+        return "nothing urgent"
+    return f"{count_words(count)} {'thing' if count == 1 else 'things'}"
+
+
+def announcement(run: str | None, address: str = "sir", *, after_greeting: bool = False,
+                 count: int | None = None) -> str:
     """"Sir, your AM briefing is ready to view." (after a greeting: "Your AM briefing is ready
-    to view."); without a run label "your briefing"."""
+    to view."); without a run label "your briefing". With the rundown's ``count`` (the short briefing,
+    [briefing] rundown): "Sir, your morning briefing: four things." ("Your evening briefing: one thing.",
+    "Your briefing: nothing urgent.")."""
+    if count is not None:
+        label = {"AM": "morning briefing", "PM": "evening briefing"}.get(run or "", "briefing")
+        words = f"your {label}: {rundown_count(int(count))}."
+        if after_greeting:
+            return words[0].upper() + words[1:]
+        return with_address(f"{{Sir}}, {words}", address)
     label = f"{run} briefing" if run in ("AM", "PM") else "briefing"
     if after_greeting:
         return f"Your {label} is ready to view."
