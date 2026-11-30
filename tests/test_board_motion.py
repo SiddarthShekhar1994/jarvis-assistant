@@ -1,5 +1,5 @@
 """The motion fixes, part A ("the animations sometimes work and sometimes don't"): what makes the board's and the briefing
-blocks' motion play every time.
+blocks' motion play every time; part B: what makes it smooth.
 
 A1  One source of truth for reduced motion: the app (holo.motion_level, "off" while Windows' animations are off) decides;
     the pages never ask Chromium (no matchMedia, no prefers-reduced-motion rule). holo reads Windows' setting again on a
@@ -8,6 +8,12 @@ A1  One source of truth for reduced motion: the app (holo.motion_level, "off" wh
 A2  Frames that come while the page is hidden stay pending and draw in (boot, then land with their sounds) when it is shown.
 A3  A frame filled again while it boots keeps its body: the new body goes on from where the old one was.
 A4  A frame is not folded to a tile while it boots; it folds when its boot ends.
+B1  The blocks page's small orb is flat (no 3D tilt: that layer drew the page at 14-23 fps) and breathes in the plane.
+B2  The board's ring orb keeps its normal rate in the "needs you" state when the window is away.
+B3  The CHANGED light of a frame filled again is never cut: a refill meanwhile lets it finish, and a frame is not folded
+    to a tile under it.
+B4  The boot class stays 150 ms past the last animation (the corner ticks end 1080 ms in); the caption's frame timer
+    stops while nothing moves.
 
 The pages' cases run in the real engine (tests/board_probe.py "motion", in a process of its own like the lockdown cases).
 """
@@ -16,6 +22,7 @@ from __future__ import annotations
 
 import ctypes
 import re
+import time
 import unittest
 from ctypes import wintypes
 from pathlib import Path
@@ -24,7 +31,7 @@ from unittest import mock
 from PySide6.QtCore import QByteArray, QEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
-from briefing_reader import holo, snapshot_engine, ui, window_chrome as wc
+from briefing_reader import holo, home, snapshot_engine, ui, window_chrome as wc
 from briefing_reader.board import view
 from briefing_reader.board.blocks_view import BlocksView
 from tests import test_canvas
@@ -210,6 +217,83 @@ class WindowRereadTests(test_canvas.CanvasApp):
         self.assertTrue(native.watch_session(7))
 
 
+# ---- B1, B2, B4: the sources and the caption's timer -----------------------------------------------------------------
+
+class SmoothSourceTests(unittest.TestCase):
+    def test_the_blocks_orb_is_flat_and_breathes_with_transform_and_opacity_only(self) -> None:
+        sheet = _asset("blocks.css")
+        for word in ("preserve-3d", "perspective", "translateZ", "rotateX", "rotateY", "wob"):
+            self.assertNotIn(word, sheet, word)                              # the tilted layer is gone
+        group = re.search(r"\.orb \.gy\{([^}]*)\}", sheet)
+        self.assertIsNotNone(group)
+        self.assertIn("animation:breathe", group.group(1))                    # still alive: the whole orb breathes in the plane
+        breath = re.search(r"@keyframes breathe\{(.*?\})\}", sheet, re.S)
+        self.assertIsNotNone(breath)
+        self.assertEqual(set(re.findall(r"([a-z-]+):", breath.group(1))), {"transform", "opacity"})
+        for ring in ("r2", "r3", "r6"):                                       # the rings turn: spin, spin3, spin6 (transform)
+            self.assertRegex(sheet, rf"\.{ring}\{{width:[^}}]*animation:spin")
+        for name in ("spin", "spin3", "spin6"):
+            keys = re.search(rf"@keyframes {name}\{{(.*?)\}}\}}?\n", sheet)
+            self.assertIsNotNone(keys, name)
+            self.assertEqual(set(re.findall(r"([a-z-]+):", keys.group(1))), {"transform"}, name)
+        for ring in ("r1", "r2", "r3", "r4", "r5", "r6"):                    # the same six rings, the same cyan
+            self.assertRegex(sheet, rf"\.{ring}\{{width:")
+        self.assertIn("--cyan:#35D3F0", sheet)
+        self.assertIn("@keyframes spin3", sheet)
+        self.assertIn("@keyframes spin6", sheet)
+
+    def test_the_ring_orb_keeps_its_rate_in_the_needs_you_state_when_away(self) -> None:
+        script = _asset("board.js")
+        line = re.search(r"var every = ([^\n]*);", script)
+        self.assertIsNotNone(line)
+        self.assertIn("o.away", line.group(1))                               # idle away stays reduced ...
+        self.assertIn("o.state === 'needs'", line.group(1))                  # ... the attention state does not
+        self.assertIn("!o.muted", line.group(1))                             # (muted: the orb shows nothing of it)
+        self.assertRegex(line.group(1), r"\? 6 : 2\)")
+
+    def test_the_boot_class_stays_until_the_corner_ticks_have_ended(self) -> None:
+        script = _asset("board.js")
+        self.assertIn("delay + BOOT.total * K + 150);", script)
+        self.assertNotIn("BOOT.total * K + 50", script)
+
+    def test_a_running_changed_light_is_never_restarted_and_ends_with_its_animation(self) -> None:
+        script = _asset("board.js")
+        body = script[script.index("  function lap(rec) {"):script.index("  function resize(el, from, done)")]
+        self.assertRegex(body, r"if \(el\.classList\.contains\('lap'\)\) \{\s*return;")
+        self.assertIn("'animationend'", body)
+        self.assertIn("function endLap(rec)", body)
+        self.assertIn("schedulePack('')", body)                              # the fold it waited out
+        self.assertIn("el.classList.contains('lap')", script[script.index("rec.sat = rec.fold && (wasSat"):][:200])
+
+
+class CaptionTimerTests(HoloState):
+    def _caption(self) -> home.CaptionView:
+        caption = home.CaptionView()
+        self.addCleanup(caption.deleteLater)
+        caption.resize(900, 120)
+        caption.show()
+        return caption
+
+    def test_the_frame_timer_does_not_run_while_nothing_moves_motion_off(self) -> None:
+        holo.set_motion_level(holo.MOTION_OFF)
+        caption = self._caption()
+        caption.say("Dana sent the budget numbers at eight twelve, sir.", spoken=False)
+        settle(5)
+        self.assertEqual(caption.state(), "holding")
+        self.assertFalse(caption._frame.isActive())                          # noqa: SLF001
+
+    def test_the_frame_timer_stops_when_a_held_line_has_stopped_moving(self) -> None:
+        caption = self._caption()
+        caption.say("Dana sent the budget numbers at eight twelve, sir.", spoken=False)
+        self.assertTrue(caption._frame.isActive())                           # noqa: SLF001 - words are revealing
+        caption._revealed_at = [time.monotonic() - 10.0]                     # noqa: SLF001 - ... and now they are all there
+        caption._swap_from = 0.0                                             # noqa: SLF001
+        caption._fade_from = 0.0                                             # noqa: SLF001
+        caption._gliding = False                                             # noqa: SLF001
+        caption._on_frame()                                                  # noqa: SLF001
+        self.assertFalse(caption._frame.isActive())                          # noqa: SLF001
+
+
 # ---- A2, A3, A4: the page in the real engine ---------------------------------------------------------------------------
 
 @unittest.skipUnless(snapshot_engine.webengine_available(), "this PySide6 has no QtWebEngine 6.8+")
@@ -272,6 +356,21 @@ class PageMotionTests(unittest.TestCase):
         self.assertFalse(any(frame["boot"] for frame in end.values()))
         self.assertTrue(all(end[name]["sat"] for name in ("f1", "f2", "f3", "f4", "f5")))   # the room asks them folded
         self.assertEqual(self.report["second_end"]["boots"], {name: 1 for name in end})     # each booted once
+
+    # B3
+    def test_a_refill_while_the_changed_light_runs_does_not_cut_it(self) -> None:
+        light = self.report["light_refill"]["lights"]["l2"]
+        self.assertEqual(light, {"start": 1, "end": 1, "cancel": 0})        # it ran once and finished (not restarted)
+        frame = self.report["light_refill"]["frames"]["l2"]
+        self.assertEqual(frame["text"], "Changed words two.")                # the refill's words are what shows
+        self.assertEqual(frame["title"], "Frame l2 changed")
+
+    def test_a_frame_in_its_changed_light_is_not_folded_under_it(self) -> None:
+        state = self.report["light_fold"]
+        self.assertEqual(state["lights"]["k2"], {"start": 1, "end": 1, "cancel": 0})
+        end = state["frames"]
+        self.assertTrue(end["k2"]["sat"])                                   # the room folds it, when its light is over
+        self.assertFalse(end["k2"]["boot"])
 
     def test_the_page_closed_cleanly(self) -> None:
         self.assertEqual(self.report["children_end"], 0)

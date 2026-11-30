@@ -23,18 +23,24 @@ button{font:inherit}
 /* the progress strip, with the small orb the beams leave from */
 #strip{flex:0 0 auto;display:flex;align-items:center;gap:14px;margin:6px 16px 0;height:52px;border-top:1px solid rgba(143,235,255,.18);border-bottom:1px solid rgba(143,235,255,.18);padding:0 2px}
 .orbbox{position:relative;width:46px;height:46px;flex:0 0 46px}
-.orb{position:absolute;left:0;top:0;width:300px;height:300px;transform:scale(.153);transform-origin:0 0;perspective:900px}
+.orb{position:absolute;left:0;top:0;width:300px;height:300px;transform:scale(.153);transform-origin:0 0}
 .orb .bloom{position:absolute;inset:-30px;border-radius:50%;background:radial-gradient(circle,rgba(53,211,240,calc(.22 + var(--amp)*.25)),rgba(53,211,240,.06) 45%,transparent 70%)}
-.orb .gy{position:absolute;inset:0;transform-style:preserve-3d;animation:wob 9s ease-in-out infinite}
-@keyframes wob{0%,100%{transform:rotateX(12deg) rotateY(-16deg)}50%{transform:rotateX(-8deg) rotateY(14deg)}}
+/* flat, no 3D tilt (a tilted layer drew the whole page at 14-23 fps in software): the depth the tilt gave the rings is baked in
+   as a scale (what the 900px viewing distance made of their depth). The orb stays alive in the plane, with transform and opacity
+   only: the rings turn and the whole orb breathes. The rings are ONE layer (.gy): measured, rings that are layers of their own
+   (the bloom animated, rings painted over each other) drew the page at 20 fps, this at 34 (the tilted orb: 13). */
+.orb .gy{position:absolute;inset:0;animation:breathe 7s ease-in-out infinite}
+@keyframes breathe{0%,100%{transform:scale(1);opacity:.92}50%{transform:scale(1.045);opacity:1}}
 .ring{position:absolute;left:50%;top:50%;border-radius:50%}
-.r1{width:290px;height:290px;margin:-145px 0 0 -145px;border:1.5px dashed rgba(143,235,255,.5);transform:translateZ(-60px)}
+.r1{width:290px;height:290px;margin:-145px 0 0 -145px;border:1.5px dashed rgba(143,235,255,.5);transform:scale(.938)}
 .r2{width:252px;height:252px;margin:-126px 0 0 -126px;background:repeating-conic-gradient(#BFF4FF 0 .8deg,transparent .8deg 6deg);-webkit-mask:radial-gradient(circle,transparent 62%,#000 63%,#000 69%,transparent 70%);mask:radial-gradient(circle,transparent 62%,#000 63%,#000 69%,transparent 70%);animation:spin 40s linear infinite}
-.r3{width:220px;height:220px;margin:-110px 0 0 -110px;border:3px solid;border-color:var(--cyan) transparent transparent transparent;box-shadow:0 0 14px rgba(53,211,240,.5);animation:spin 5s linear infinite;transform:translateZ(30px)}
+.r3{width:220px;height:220px;margin:-110px 0 0 -110px;border:3px solid;border-color:var(--cyan) transparent transparent transparent;box-shadow:0 0 14px rgba(53,211,240,.5);animation:spin3 5s linear infinite;transform:scale(1.034)}
 .r4{width:180px;height:180px;margin:-90px 0 0 -90px;border:7px solid var(--cyan);box-shadow:0 0 calc(24px + var(--amp)*40px) calc(4px + var(--amp)*8px) rgba(53,211,240,.85),inset 0 0 24px 2px rgba(53,211,240,.7);transform:scale(calc(1 + var(--amp)*.07))}
 .r5{width:136px;height:136px;margin:-68px 0 0 -68px;border:2px solid #F2FDFF;box-shadow:0 0 14px rgba(143,235,255,.9)}
-.r6{width:156px;height:156px;margin:-78px 0 0 -78px;border:2px solid;border-color:#F2FDFF #F2FDFF transparent #F2FDFF;animation:spin 9s linear infinite reverse;transform:translateZ(50px)}
+.r6{width:156px;height:156px;margin:-78px 0 0 -78px;border:2px solid;border-color:#F2FDFF #F2FDFF transparent #F2FDFF;animation:spin6 9s linear infinite reverse;transform:scale(1.059)}
 @keyframes spin{to{transform:rotate(360deg)}}
+@keyframes spin3{from{transform:scale(1.034) rotate(0)}to{transform:scale(1.034) rotate(360deg)}}
+@keyframes spin6{from{transform:scale(1.059) rotate(0)}to{transform:scale(1.059) rotate(360deg)}}
 .state{color:var(--white);white-space:nowrap}
 .state em{font-style:normal;color:var(--ice)}
 .state em.wait{color:var(--amber)}

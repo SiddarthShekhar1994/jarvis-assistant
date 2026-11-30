@@ -1740,19 +1740,38 @@
 
   function lap(rec) {                          // one light round the border, then CHANGED stays
     var el = rec.el;
+    if (el.classList.contains('lap')) {
+      return;                                  // one is running (a refill meanwhile): it is not cut - it finishes, and
+    }                                          // its end shows CHANGED as the frame says by then
     clearTimeout(rec.lapTimer);
-    el.classList.remove('lap');
     if (motion !== 'lively' || K === 0) {
       el.classList.add('changed');             // calm: the badge only; off: the end state
       return;
     }
+    if (!rec.lapListener) {
+      rec.lapListener = function (event) {     // the light ends with its animation, not with a timer that can run ahead
+        if ((event.animationName === 'changed-light' || event.animationName === 'lap') && el.classList.contains('lap')) {
+          endLap(rec);
+        }
+      };
+      el.addEventListener('animationend', rec.lapListener);
+    }
     el.classList.remove('changed');
-    void el.getBoundingClientRect();           // the lap starts again from the top
+    void el.getBoundingClientRect();
     el.classList.add('lap');
-    rec.lapTimer = setTimeout(function () {
-      el.classList.remove('lap');
-      el.classList.toggle('changed', !!(rec.data && rec.data.changed));
-    }, LAP_MS * K + 30);
+    rec.lapTimer = setTimeout(function () {    // (the animation did not play - the page hidden: the end is the same)
+      endLap(rec);
+    }, LAP_MS * K + 600);
+  }
+
+  function endLap(rec) {
+    var el = rec.el;
+    clearTimeout(rec.lapTimer);
+    el.classList.remove('lap');
+    el.classList.toggle('changed', !!(rec.data && rec.data.changed));
+    if (canvas && rec.fold && !rec.sat && !rec.closed) {
+      schedulePack('');                        // it folds now if its place is a tile's (it waited out its light)
+    }
   }
 
   function resize(el, from, done) {            // close / bring back / expand: fade 160 ms, height 200 ms
@@ -4289,7 +4308,7 @@
     var busy = orbBusy(now);
     // At rest its moves are slow: every other frame is enough - every sixth while Jarvis's window is not the one the
     // owner works in (the app says so: "away"); a move or an active state draws every frame.
-    var every = busy ? 1 : (o.away ? 6 : 2);
+    var every = busy ? 1 : (o.away && !(o.state === 'needs' && !o.muted) ? 6 : 2);   // (needs you: that is the attention state)
     o.parity = (o.parity + 1) % every;
     if (o.parity === 0) {
       drawOrb(now);
@@ -5627,8 +5646,8 @@
       ensureFx(rec);
       var tile = cell.kind === 'tile', held = el.contains(document.activeElement), wasSat = rec.sat;
       rec.fold = tile && !rec.closed;          // (a closed frame's row is no tile: brought back, it is whole)
-      rec.sat = rec.fold && (wasSat || !rec.booting);   // a frame that is drawing in is not folded under it: it
-                                                        // folds when its boot ends (boot's timer packs again)
+      rec.sat = rec.fold && (wasSat || !(rec.booting || el.classList.contains('lap')));   // a frame drawing in or in its changed
+                                                        // light is not folded under it: it folds when that ends (the timers pack again)
       el.classList.toggle('sat', rec.sat);
       el.classList.toggle('wide', !tile && cell.cw > m.span);
       el.tabIndex = rec.sat || rec.closed ? -1 : 0;
@@ -5735,7 +5754,7 @@
       if (canvas && rec.fold && !rec.sat && !rec.closed) {
         schedulePack('');                      // its place was a tile's, and it waited out its boot: it folds now
       }
-    }, delay + BOOT.total * K + 50);
+    }, delay + BOOT.total * K + 150);          // (the corner ticks end 1080 ms in: the class stays until they have)
     if (motion === 'lively' && !rec.sat) {     // (calm: no decode, no count-up)
       decode(rec, delay + BOOT.content);
       Array.prototype.forEach.call(rec.body.querySelectorAll('.ch-v, .nb-fig'), function (node) {

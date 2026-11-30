@@ -80,6 +80,8 @@ Cases:
     motion     the motion fixes (part A): frames that come while the page is hidden stay pending, sound nothing and
                draw in (boot, then land) when it is shown; a frame filled again while it boots keeps its body
                visible; a frame is not folded to a tile while it boots, and folds when its boot ends
+               (part B) the CHANGED light of a frame filled again is never cut: a refill meanwhile lets it finish, and a
+               frame is not folded to a tile under it
     typed      part 6, Ask's typed frames: a model's answer (invented) with markup, scripts, javascript: and http:
                addresses and bidi characters in every string, through board.ask_frames and board.protocol into the
                real page - every element in a frame's body one the renderers make, no attribute there from data, no
@@ -5464,9 +5466,18 @@ def capture_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
 # while it boots and with a frame that a repack would fold to a tile while it boots.
 MOTION_RECORDER = r"""(function () {
   if (window.__mo) { return 'again'; }
-  var m = window.__mo = {viol: [], boots: {}, traces: {}, min_body: {}, jump_body: {}, mark: false};
+  var m = window.__mo = {viol: [], boots: {}, traces: {}, min_body: {}, jump_body: {}, mark: false, lights: {}};
   var prev = {}, last_op = {};
   function id(el) { var t = el.querySelector('.f-title'); return t && t.id ? t.id.replace('title-', '') : ''; }
+  ['animationstart', 'animationend', 'animationcancel'].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      if (e.animationName !== 'changed-light') { return; }
+      var f = e.target.closest ? e.target.closest('.frame') : null;
+      if (!f) { return; }
+      var row = m.lights[id(f)] = m.lights[id(f)] || {start: 0, end: 0, cancel: 0};
+      row[type.slice(9)] += 1;
+    }, true);
+  });
   document.addEventListener('animationstart', function (e) {
     if (e.animationName === 'trace') {
       var f = e.target.closest ? e.target.closest('.frame') : null;
@@ -5505,7 +5516,7 @@ MOTION_STATE = r"""JSON.stringify((function () {
   });
   var mo = window.__mo || {};
   out.viol = mo.viol || []; out.boots = mo.boots || {}; out.traces = mo.traces || {};
-  out.min_body = mo.min_body || {}; out.jump_body = mo.jump_body || {};
+  out.min_body = mo.min_body || {}; out.jump_body = mo.jump_body || {}; out.lights = mo.lights || {};
   return out;
 })())"""
 
@@ -5558,6 +5569,36 @@ def motion_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_e
     report["refill_early"] = state(board)
     pump(2.2)
     report["refill_end"] = state(board)
+    board.shutdown()
+    pump(0.3)
+
+    # 4. the CHANGED light (part B): a refill while it runs does not cut it, and a frame that a small room would fold to
+    # a tile is not folded under it
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    board.set_motion("lively")
+    main_world(board, MOTION_RECORDER)
+    frames = _text_frames("l", 3)
+    _canvas2_put(board, frames, group="gl")
+    pump(3.0)
+    changed = dict(frames[1], group="gl", changed=True, title="Frame l2 changed")
+    board.apply(dict(changed, body={"text": "Changed words one."}))
+    pump(0.3)
+    board.apply(dict(changed, body={"text": "Changed words two."}))
+    pump(2.0)
+    report["light_refill"] = state(board)
+    board.shutdown()
+    pump(0.3)
+    host, board = _canvas2_start(make, wait_until, pump, (900, 600))
+    board.set_motion("lively")
+    main_world(board, MOTION_RECORDER)
+    frames = _text_frames("k", 5)
+    _canvas2_put(board, frames, group="gk")
+    pump(0.5)
+    _canvas2_put(board, _text_frames("n", 5), group="gn")    # a second answer: the first group's frames fold when their boot ends
+    pump(0.2)
+    board.apply(dict(frames[1], group="gk", changed=True, title="Frame k2 changed", body={"text": "Changed words."}))
+    pump(4.0)
+    report["light_fold"] = state(board)
     board.shutdown()
     pump(0.3)
 
