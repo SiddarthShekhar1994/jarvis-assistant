@@ -926,7 +926,9 @@ def from_sheet(name: Any, sheet: Any, *, frame_id: str) -> Built:
 @dataclass(frozen=True, repr=False)
 class BriefingRow:
     """One row of a "briefing" frame: its kind chip and due chip, title, one line under it, a packed day's lines, its
-    buttons (protocol.BRIEFING_ROW_ACTS words) and ``waits`` (a drafted reply waits on Approvals). repr: counts."""
+    buttons (protocol.BRIEFING_ROW_ACTS words), ``waits`` (a drafted reply waits on Approvals), ``token`` (the
+    row's protocol token: a short hash of what it is about, "" none) and ``host`` (the host its Open opens, with the
+    IDN warning; "" none). repr: counts."""
 
     title: str
     chip: str = ""
@@ -935,6 +937,8 @@ class BriefingRow:
     lines: tuple[str, ...] = ()
     acts: tuple[str, ...] = ()
     waits: bool = False
+    token: str = ""
+    host: str = ""
 
     def __repr__(self) -> str:
         return f"BriefingRow(acts={len(self.acts)}, lines={len(self.lines)})"
@@ -959,7 +963,9 @@ def from_briefing(style: str, rows: Iterable[BriefingRow], *, frame_id: str, tit
             "title": clean(row.title, protocol.BRIEFING_TITLE_CAP) or pictures.NO_TITLE,
             "text": clean(row.text, protocol.BRIEFING_TEXT_CAP),
             "lines": [clean(line, protocol.BRIEFING_LINE_CAP) for line in row.lines][:protocol.BRIEFING_LINES_CAP],
-            "acts": acts, "waits": bool(row.waits)})
+            "acts": acts, "waits": bool(row.waits),
+            "token": row.token if protocol.BRIEFING_TOKEN_RE.fullmatch(row.token or "") else "",
+            "host": clean(row.host, protocol.BRIEFING_HOST_CAP)})
     if not body_rows:
         return Built()
     feet = [act for act in dict.fromkeys(foot) if act in protocol.BRIEFING_FOOT_ACTS][:2]

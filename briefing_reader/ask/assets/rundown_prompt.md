@@ -26,7 +26,7 @@ Then the rest by how much it benefits him. Something the owner answered "importa
 
 - Never say or list counts or run statistics: no "fetched 12", "sorted", "labeled", "newly labeled", "3 newsletters", "31 deadlines".
 - Never use or mention the "Logged" section, the "Applications logged" list, an empty "Flags" section ("nothing found"), an empty section, or anything under an "Ignore" heading.
-- Never include anything the owner answered "done" or "not important" in the saved answers. An answer covers every item about the same thing: "done: acme hackathon" covers every Acme Hackathon round and submission.
+- Never include anything the owner answered "done" or "not important" in the saved answers. An answer covers only items that are clearly the same thing: the same organisation or person and the same task, with the same number when it has one. "done: acme hackathon" covers every Acme Hackathon round and submission, but "done: cs 101 problem set 3" does not cover problem set 4, and "not important: linkedin google recruiter viewed profile" does not cover other mail from a Google recruiter. When you are not sure an answer covers an item, keep the item.
 - Never invent a fact, a date, a link or an id. Use only links that appear in the data, written exactly as there, and action ids exactly as given.
 
 # say
@@ -43,12 +43,12 @@ Then the rest by how much it benefits him. Something the owner answered "importa
 - when: "Today 5 PM", "Tomorrow", "Tue Dec 1", or "" when nothing is due.
 - kind: one of school, career, job, extracurricular, personal, admin.
 - action_ref: the id of the proposed action that acts on it (a drafted reply, an Open link, a calendar event), else "".
-- link: a link from the data to act on it, else "".
+- link: a link to act on it that appears in the same bullet or line as the item itself (or its proposed action's link), else "". Never a link from a newsletter, from an "Ignore" section or from another item.
 - lines: up to 4 short sub-lines for a grouped item, else []. A packed day (many meetings tomorrow) may be one grouped item, key "day" and its date words, one line per meeting.
 
 # opportunities
 
-Every internship, job or program opening in the data, not only the top ones: org, role, place, link (from the data, else ""), and a one-line note (its deadline, pay or fit). key as above.
+Every internship, job or program opening in the data, not only the top ones: org, role, place, link (only a link in that opening's own bullet, else ""), and a one-line note (its deadline, pay or fit). key as above.
 
 # newsletters
 

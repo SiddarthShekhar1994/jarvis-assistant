@@ -517,7 +517,8 @@ class BoardView(QWidget):
     approvalsRequested = Signal(str)
     holdRequested = Signal(str, bool)      # a closed frame's row has the pointer or the focus (True), or no longer
     retryRequested = Signal(str)           # a failed frame's Try again (only a frame the app sent with "retry", once)
-    briefingRequested = Signal(str, int, str)   # a briefing frame's button: the frame, its row, the word (BRIEFING_ACTS)
+    briefingRequested = Signal(str, int, str, str)   # a briefing frame's button: the frame, its row, the word
+    #                                                  (BRIEFING_ACTS) and the row's token
     # Part 5b: the bar's Clear, the cleared row's Bring back, the pill's Show, the owner at the board (the pointer over
     # it, the focus in it), and the keyboard focus out of it (Esc, F6: "ask" / "conversation").
     clearRequested = Signal()
@@ -1118,7 +1119,7 @@ class BoardView(QWidget):
         elif kind == "chrome":
             self.chromeReported.emit(request)
         elif kind == "briefing":
-            self.briefingRequested.emit(request.frame_id, request.row, request.act)
+            self.briefingRequested.emit(request.frame_id, request.row, request.act, request.token)
 
     def _on_ready(self) -> None:
         if self._phase != _LOADING or self._load_pending:

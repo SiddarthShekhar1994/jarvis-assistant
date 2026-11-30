@@ -81,7 +81,8 @@
   // The briefing rundown (PLAN-briefing part 3): its frames' styles, caps and buttons (board.protocol's BRIEFING_*). Each
   // button's words are the page's own; a press asks the app "briefing" with the frame, the row and the word - never a
   // send, an approve or an add (Send and Review open the card on Approvals, where its own Send, hold and Undo are).
-  var BRIEFING = {title: 90, text: 200, line: 80, lines: 4, acts: 4, foot: 2};
+  var BRIEFING = {title: 90, text: 200, line: 80, lines: 4, acts: 4, foot: 2, host: 120};
+  var BRIEFING_TOKEN = /^[0-9a-f]{8}$/;          // a row's token (board.protocol BRIEFING_TOKEN_LEN hex characters)
   var BRIEFING_STYLES = ['items', 'questions', 'opportunities'];
   var BRIEFING_ROW_ACTS = ['send', 'edit', 'review', 'open', 'plan_tomorrow', 'done', 'not_important', 'yes',
                            'already_done'];
@@ -627,11 +628,13 @@
     if (!exactKeys(data, ['style', 'rows', 'foot']) || BRIEFING_STYLES.indexOf(data.style) < 0
         || !some(data.rows, CAPS.rows) || !briefingActs(data.foot, BRIEFING_FOOT_ACTS, BRIEFING.foot)
         || !data.rows.every(function (row) {
-          return exactKeys(row, ['chip', 'due', 'title', 'text', 'lines', 'acts', 'waits'])
+          return exactKeys(row, ['chip', 'due', 'title', 'text', 'lines', 'acts', 'waits', 'token', 'host'])
             && words(row.chip, CAPS.meta) && words(row.due, CAPS.meta) && words(row.title, BRIEFING.title)
             && words(row.text, BRIEFING.text) && list(row.lines, BRIEFING.lines)
             && row.lines.every(function (line) { return words(line, BRIEFING.line); })
-            && briefingActs(row.acts, BRIEFING_ROW_ACTS, BRIEFING.acts) && typeof row.waits === 'boolean';
+            && briefingActs(row.acts, BRIEFING_ROW_ACTS, BRIEFING.acts) && typeof row.waits === 'boolean'
+            && typeof row.token === 'string' && (row.token === '' || BRIEFING_TOKEN.test(row.token))
+            && words(row.host, BRIEFING.host);
         })) {
       throw new TypeError('briefing');
     }
@@ -659,28 +662,33 @@
       row.lines.forEach(function (words) {
         line.appendChild(make('p', 'bf-line', words));
       });
-      if (row.acts.length) {
+      if (row.host) {
+        line.appendChild(make('p', 'bf-host t-badge', row.host));   // where its Open goes (and the IDN warning)
+      }
+      if (row.acts.length && row.token) {
         var acts = make('div', 'bf-acts');
         row.acts.forEach(function (act) {
-          acts.appendChild(briefingButton(id, index, act));
+          acts.appendChild(briefingButton(id, index, row.token, act));
         });
         line.appendChild(acts);
       }
       rows.appendChild(line);
     });
     body.appendChild(rows);
-    if (data.foot.length) {
+    if (data.foot.length && data.rows[0].token) {
       var foot = make('div', 'rs-foot bf-foot');
       foot.appendChild(make('span', 'rs-waits t-badge', ''));
       data.foot.forEach(function (act) {
-        foot.appendChild(briefingButton(id, 0, act));
+        foot.appendChild(briefingButton(id, 0, data.rows[0].token, act));
       });
       body.appendChild(foot);
     }
   };
 
-  function briefingButton(id, row, act) {      // its words are the page's own; it asks the app, nothing else
-    var node = button('f-act bf-act ' + act, '', function () { post('briefing', {id: id, row: row, act: act}); });
+  function briefingButton(id, row, token, act) {   // its words are the page's own; it asks the app, nothing else
+    var node = button('f-act bf-act ' + act, '', function () {
+      post('briefing', {id: id, row: row, token: token, act: act});   // the row's token: a stale press does nothing
+    });
     node.textContent = BRIEFING_WORDS[act];
     return node;
   }

@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from briefing_reader.briefing_prefs import (
+    DONE_DAYS,
     FILE_VERSION,
     PREFS_FILE,
     STATE_UNREADABLE,
@@ -17,6 +18,8 @@ from briefing_reader.briefing_prefs import (
     VERDICT_IMPORTANT,
     VERDICT_NOT_IMPORTANT,
     BriefingPrefs,
+    PrefEntry,
+    answer_expired,
     keys_match,
     match_tokens,
     normalise_key,
@@ -38,10 +41,12 @@ class Clock:
 class NormaliseKeyTests(unittest.TestCase):
     def test_noise_removed(self) -> None:
         cases = {
-            "Acme Hackathon Round 2 submission (old date\u2026)": "acme hackathon round submission old date",
+            "Acme Hackathon Round 2 submission (old date\u2026)": "acme hackathon round 2 submission old date",
             "Acme Hackathon final submission": "acme hackathon final submission",
             "  Jordan's  PetMart   shoot schedule!! ": "jordan petmart shoot schedule",
-            "CS 161 Problem set 7 | 2026-12-03 23:59": "cs problem set",
+            "CS 161 Problem set 7 | 2026-12-03 23:59": "cs 161 problem set 7",
+            "CS 101 Problem set 3 (due Dec 3, 5pm)": "cs 101 problem set 3 due",
+            "Essay due 12/4 at 9:30 am, or 3rd of December": "essay due",
             "RCC banquet RSVP due Mon, Nov 30 at 5pm": "rcc banquet rsvp due",
             "Reply to pat@example.com about https://docs.example.com/x": "reply",
             "": "",
@@ -57,22 +62,37 @@ class NormaliseKeyTests(unittest.TestCase):
 
     def test_match_tokens_drop_task_words(self) -> None:
         self.assertEqual(match_tokens("Acme Hackathon Round 2 submission (old date)"),
-                         frozenset({"acme", "hackathon"}))
+                         frozenset({"acme", "hackathon", "2"}))       # the number is part of what it is
         self.assertEqual(match_tokens("Acme Hackathon final submission"), frozenset({"acme", "hackathon"}))
         self.assertEqual(match_tokens("Reply due today"), frozenset())
 
 
 class MatchRuleTests(unittest.TestCase):
     def test_both_ugreen_deadlines_match(self) -> None:
+        # One Done answer "acme hackathon" covers both Acme Hackathon deadlines: its words are in both.
+        self.assertTrue(keys_match("acme hackathon", "Acme Hackathon Round 2 submission (old date)"))
+        self.assertTrue(keys_match("acme hackathon", "Acme Hackathon final submission"))
+        # An answer about Round 2 itself does not cover the final submission.
         answer = normalise_key("Acme Hackathon Round 2 submission (old date)")
-        self.assertTrue(keys_match(answer, "Acme Hackathon final submission"))
-        self.assertTrue(keys_match("acme hackathon", "Acme Hackathon Round 2 submission"))
+        self.assertFalse(keys_match(answer, "Acme Hackathon final submission"))
 
-    def test_subset_either_way_needs_two_words(self) -> None:
+    def test_one_way_only_and_needs_two_words(self) -> None:
         self.assertTrue(keys_match("example corp", "Example Corp Software Engineering Intern"))
-        self.assertTrue(keys_match("Example Corp Software Engineering Intern", "example corp"))
+        self.assertFalse(keys_match("Example Corp Software Engineering Intern", "example corp"))   # never the reverse
         self.assertFalse(keys_match("example corp", "Example Labs data intern"))
         self.assertFalse(keys_match("jordan", "Jordan PetMart schedule"))   # one word is not enough for a subset
+
+    def test_numbers_keep_problem_sets_apart(self) -> None:
+        answer = normalise_key("CS 101 Problem set 3")
+        self.assertFalse(keys_match(answer, "CS 101 Problem set 4"))
+        self.assertFalse(keys_match(answer, "problem set 4 due Friday"))
+        self.assertTrue(keys_match(answer, "CS 101 Problem set 3 (due Dec 3)"))
+
+    def test_a_longer_answer_never_covers_a_shorter_item(self) -> None:
+        answer = normalise_key("LinkedIn: Google recruiter viewed your profile")
+        self.assertFalse(keys_match(answer, "Google recruiter"))
+        self.assertFalse(keys_match(answer, "Reply to the Google recruiter about the onsite"))
+        self.assertTrue(keys_match(answer, "LinkedIn: Google recruiter viewed your profile again"))
 
     def test_single_word_matches_only_itself(self) -> None:
         self.assertTrue(keys_match("northwind", "Northwind"))
@@ -197,6 +217,33 @@ class StoreTests(unittest.TestCase):
         self.assertNotIn("secret", text)
         self.assertNotIn("fellowship", text)
         self.assertIn("important", text)
+
+    def test_done_expires_and_the_others_stay(self) -> None:
+        prefs = self.store()
+        prefs.answer("cs 101 problem set 3", "CS 101 Problem set 3", VERDICT_DONE)
+        prefs.answer("rcc banquet", "RCC banquet", VERDICT_NOT_IMPORTANT)
+        prefs.answer("northwind onboarding", "Northwind onboarding", VERDICT_IMPORTANT)
+        self.clock.t += timedelta(days=DONE_DAYS - 1)
+        self.assertEqual(prefs.verdict_for("CS 101 Problem set 3"), VERDICT_DONE)      # still in force
+        self.clock.t += timedelta(days=2)
+        self.assertIsNone(prefs.verdict_for("CS 101 Problem set 3"))                   # expired: it shows again
+        self.assertEqual(prefs.verdict_for("RCC banquet RSVP"), VERDICT_NOT_IMPORTANT)
+        self.assertEqual(prefs.verdict_for("Northwind onboarding"), VERDICT_IMPORTANT)
+        self.assertEqual(len(prefs), 2)
+        self.assertEqual([entry.key for entry in prefs.entries()], ["northwind onboarding", "rcc banquet"])
+        self.assertNotIn("problem set", " ".join(prefs.prompt_lines()))
+        prefs.answer("sam video script", "Sam video script", VERDICT_DONE)          # a write drops it from the file
+        keys = [entry["key"] for entry in json.loads(self.path.read_text(encoding="ascii"))["entries"]]
+        self.assertEqual(keys, ["sam video script", "northwind onboarding", "rcc banquet"])
+
+    def test_answer_expired_rule(self) -> None:
+        now = datetime(2026, 11, 29, 8, 0, tzinfo=PST)
+        old = (now - timedelta(days=DONE_DAYS, minutes=1)).isoformat()
+        self.assertTrue(answer_expired(PrefEntry("rcc banquet", "", VERDICT_DONE, old), now))
+        self.assertFalse(answer_expired(PrefEntry("rcc banquet", "", VERDICT_NOT_IMPORTANT, old), now))
+        self.assertFalse(answer_expired(PrefEntry("rcc banquet", "", VERDICT_IMPORTANT, old), now))
+        self.assertFalse(answer_expired(PrefEntry("rcc banquet", "", VERDICT_DONE, now.isoformat()), now))
+        self.assertTrue(answer_expired(PrefEntry("rcc banquet", "", VERDICT_DONE, ""), now))   # no time: expired
 
     def test_repr_holds_no_text(self) -> None:
         entry = self.store().answer("secret org", "Secret Org", VERDICT_DONE)

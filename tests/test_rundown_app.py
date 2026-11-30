@@ -77,7 +77,7 @@ class Maker:
             self.gate.wait(10)
         if self.fail:
             raise RuntimeError("the fake run failed")
-        made = replace(RUNDOWN, page_stamp=request.page_stamp)
+        made = replace(RUNDOWN, page_stamp=request.page_stamp, cache_key=request.cache_key)
         self.app.rundown.cache.put(made)          # as make_rundown keeps a Claude rundown, before the answers
         return apply_prefs(made, request.prefs)
 
@@ -94,6 +94,11 @@ class RundownApp(unittest.TestCase):
 
     def ready(self) -> None:
         self.assertTrue(wait_for(lambda: self.c._script is not None, 10))
+
+    def press(self, frame: dict[str, Any], row: int, act: str, **extra: Any) -> bool:
+        """A button of a briefing frame as the page posts it: the frame, the row, that row's token and the word."""
+        token = extra.pop("token", frame["body"]["rows"][row]["token"] if row < len(frame["body"]["rows"]) else "")
+        return self.boards[0].request("briefing", id=frame["id"], row=row, token=token, act=act, **extra)
 
     # ---- part 2: the spoken rundown ----------------------------------------------------------------------------
 
@@ -195,6 +200,9 @@ class RundownApp(unittest.TestCase):
         rows = items["body"]["rows"]
         self.assertEqual([row["title"] for row in rows], [item.title for item in ITEMS])
         self.assertEqual(rows[0]["acts"], ["open", "done", "not_important"])
+        self.assertEqual(rows[0]["host"], "www.example.com")             # where its Open goes
+        self.assertEqual(rows[1]["host"], "")
+        self.assertEqual(len({row["token"] for row in rows}), len(rows))
         self.assertEqual(rows[0]["chip"], "CAREER")
         self.assertEqual(rows[0]["due"], "DUE TUE")
         self.assertEqual(rows[2]["acts"], ["plan_tomorrow", "done"])     # a packed day
@@ -205,6 +213,7 @@ class RundownApp(unittest.TestCase):
         opportunities = frames["2 opportunities worth a look"]
         self.assertEqual(opportunities["body"]["foot"], ["open_all"])
         self.assertEqual(opportunities["body"]["rows"][0]["title"], "Fabrikam · SWE intern")
+        self.assertEqual(opportunities["body"]["rows"][1]["host"], "jobs.example.org")
         self.assertEqual(frames["Next 7 days"]["body"]["rows"][0], {"lead": "TUE", "text": "Essay final",
                                                                     "meta": "11 PM"})
         self.assertEqual(frames["Newsletters in one line"]["body"]["rows"][0]["lead"], "Tech Weekly")
@@ -218,7 +227,7 @@ class RundownApp(unittest.TestCase):
         settle(4)
         c, board = self.c, self.boards[0]
         items = self.board_frames()["Top 4 · act on them here"]
-        self.assertTrue(board.request("briefing", id=items["id"], row=1, act="done"))
+        self.assertTrue(self.press(items, 1, "done"))
         settle(4)
         made = c.rundown.current(c._briefing)
         self.assertNotIn("riley essay draft", [item.key for item in made.items])
@@ -228,7 +237,7 @@ class RundownApp(unittest.TestCase):
         self.assertNotIn("Riley", " ".join(item.spoken for item in c._script.sections[0].items))   # the next Play
         self.assertEqual(c._script.sections[0].items[0].spoken, "Three things today, sir.")
         question = self.board_frames()["One quick question"]
-        self.assertTrue(board.request("briefing", id=question["id"], row=0, act="yes"))
+        self.assertTrue(self.press(question, 0, "yes"))
         settle(4)
         self.assertNotIn("One quick question", self.board_frames())    # the frame left
         self.assertEqual(c.rundown.prefs.entries()[0].verdict, VERDICT_IMPORTANT)
@@ -243,18 +252,35 @@ class RundownApp(unittest.TestCase):
         frames = self.board_frames()
         items, opportunities = frames["Top 4 · act on them here"], frames["2 opportunities worth a look"]
         with mock.patch.object(rundown_ui.QDesktopServices, "openUrl") as opened:
-            self.assertTrue(board.request("briefing", id=items["id"], row=0, act="open"))
-            self.assertTrue(board.request("briefing", id=opportunities["id"], row=0, act="open_all"))
+            self.assertTrue(self.press(items, 0, "open"))
+            self.assertTrue(self.press(opportunities, 0, "open_all"))
             self.assertFalse(self.c.rundown.open_link("http://www.example.com/plain"))
             self.assertFalse(self.c.rundown.open_link("https://127.0.0.1/local"))
         self.assertEqual([call.args[0].toString() for call in opened.call_args_list],
                          ["https://www.example.com/northwind", "https://jobs.example.com/fabrikam",
                           "https://jobs.example.org/litware"])
-        self.assertFalse(board.request("briefing", id=items["id"], row=0, act="send_now"))
-        self.assertFalse(board.request("briefing", id=items["id"], row=8, act="done"))
-        self.assertFalse(board.request("briefing", id="f999", row=0, act="done"))
-        self.assertFalse(board.request("briefing", id=items["id"], row=0, act="done", text="x"))
+        self.assertFalse(self.press(items, 0, "send_now"))
+        self.assertFalse(self.press(items, 8, "done", token="0a1b2c3d"))
+        self.assertFalse(self.press({**items, "id": "f999"}, 0, "done"))
+        self.assertFalse(self.press(items, 0, "done", text="x"))
+        self.assertFalse(board.request("briefing", id=items["id"], row=0, act="done"))     # no token: refused
+        self.assertTrue(self.press(items, 0, "done", token="0a1b2c3d"))   # passes the check, not the row's: nothing
         self.assertEqual(self.c.rundown.prefs.entries(), ())
+
+    def test_a_double_press_never_answers_the_next_row(self) -> None:
+        harness = self.make(board=True)
+        harness.reading(autoplay=False)
+        self.ready()
+        settle(4)
+        c = self.c
+        items = self.board_frames()["Top 4 · act on them here"]
+        self.assertTrue(self.press(items, 1, "done"))                    # Riley's essay: Done
+        self.assertTrue(self.press(items, 1, "not_important"))           # the same press again, the old frame's token
+        settle(4)
+        self.assertEqual([entry.key for entry in c.rundown.prefs.entries()], ["riley essay draft"])
+        made = c.rundown.current(c._briefing)
+        self.assertIn("day:2026-10-05", [item.key for item in made.items])   # row 1 now: untouched
+        self.assertEqual(c.rundown.counts.get("stale"), 1)
 
     def test_send_opens_the_card_and_never_sends(self) -> None:
         harness = self.make()
@@ -284,18 +310,114 @@ class RundownApp(unittest.TestCase):
         self.assertEqual(len(c.rundown.current(c._briefing).items), 3)
         self.assertEqual(panel.row_texts()[0][0], "Review Riley's essay draft")
         self.assertTrue(panel.row_texts()[0][1].startswith("Done"))
-        panel.rows[0][3].click()                                         # Forget: the item comes back
-        settle()
+        self.assertEqual(len(self.maker.threads), 1)
+        panel.rows[0][3].click()                                         # Forget: the page is made again
         self.assertEqual(c.rundown.prefs.entries(), ())
+        self.assertTrue(wait_for(lambda: len(self.maker.threads) == 2, 10))   # one new run (its kept one dropped)
+        self.assertTrue(wait_for(lambda: c.rundown.current(c._briefing).origin == ORIGIN_CLAUDE, 10))
         self.assertEqual(len(c.rundown.current(c._briefing).items), 4)
         c.rundown._answer("riley essay draft", "Review Riley's essay draft", VERDICT_DONE)   # noqa: SLF001
         c.rundown._answer("tailspin club dues", "Pay the Tailspin club dues", VERDICT_DONE)  # noqa: SLF001
         self.assertEqual(len(panel.rows), 2)
         panel.clear_button.click()
-        settle()
+        self.assertTrue(wait_for(lambda: len(self.maker.threads) == 3, 10))
+        self.assertTrue(wait_for(lambda: c.rundown.current(c._briefing).origin == ORIGIN_CLAUDE, 10))
         self.assertEqual(c.rundown.prefs.entries(), ())
         self.assertEqual(panel.rows, [])
         self.assertEqual(len(c.rundown.current(c._briefing).items), 4)
+        settle(6)
+        self.assertEqual(len(self.maker.threads), 3)                    # a run that lands never starts another
+
+    def test_a_forget_while_the_run_is_out_runs_once_more_after_it(self) -> None:
+        gate = threading.Event()
+        harness = self.make(gate=gate)
+        self.c.ask.start()
+        harness.reading(autoplay=False)
+        c = self.c
+        c.rundown.prefs.answer("riley essay draft", "Review Riley's essay draft", VERDICT_DONE)
+        c.rundown.clock = lambda: 1e9                                   # long past the grace
+        c.toggle_play()                                                  # Jarvis's own ranking meanwhile
+        self.assertIsNotNone(c._script)
+        c.rundown._forget("riley essay draft")                           # noqa: SLF001 - the run is still out
+        gate.set()
+        self.assertTrue(wait_for(lambda: len(self.maker.threads) == 2, 10))
+        settle(6)
+        self.assertEqual(len(self.maker.threads), 2)
+
+    # ---- the reading screen never waits for ever -------------------------------------------------------------------
+
+    def test_a_request_that_can_t_be_made_still_plays(self) -> None:
+        harness = self.make()
+        c = self.c
+        with mock.patch.object(rundown_ui.RundownController, "_request", side_effect=ValueError("broken")), \
+                self.assertLogs("briefing_reader.rundown_ui", logging.WARNING) as logs:
+            harness.reading()
+        self.assertIsNotNone(c._script)                                  # never stuck on the wait screen
+        self.assertTrue(c._script.rundown)
+        made = c.rundown.current(c._briefing)
+        self.assertEqual(made.reason, "no_request")
+        self.assertEqual(c.player.starts, [[0]])
+        self.assertEqual(self.maker.threads, [])
+        self.assertIn("(ValueError)", " ".join(logs.output))
+        self.assertNotIn("broken", " ".join(logs.output))
+
+    def test_a_kept_rundown_is_in_at_once_on_the_gui_thread(self) -> None:
+        gate = threading.Event()
+        harness = self.make(gate=gate)
+        c = self.c
+        c.ask.start()
+        c.rundown.enabled = False                                        # the page in, with no rundown started
+        harness.briefing()
+        request = c.rundown._request(c._briefing)                        # noqa: SLF001
+        c.rundown.enabled = True
+        c.rundown.cache.put(replace(RUNDOWN, page_stamp=request.page_stamp, cache_key=request.cache_key))
+        harness.reading()
+        self.assertIsNotNone(c._script)                                  # no wait behind the ask thread
+        self.assertEqual(self.maker.threads, [])
+        self.assertEqual(c.rundown.current(c._briefing).origin, ORIGIN_CLAUDE)
+        gate.set()
+
+    def test_play_past_the_grace_plays_jarvis_s_ranking_and_claude_s_comes_next(self) -> None:
+        gate = threading.Event()
+        harness = self.make(gate=gate)
+        c = self.c
+        c.ask.start()
+        harness.reading()
+        self.assertIsNone(c._script)
+        c.toggle_play()                                                  # within the grace: it waits
+        self.assertIsNone(c._script)
+        self.assertFalse(c.window.reading.play_button.isEnabled())
+        c.rundown.clock = lambda: 1e9                                   # long past the grace
+        c._on_rundown_grace()                                            # noqa: SLF001 - as its timer fires
+        self.assertTrue(c.window.reading.play_button.isEnabled())
+        c.toggle_play()
+        self.assertIsNotNone(c._script)
+        made = c.rundown.current(c._briefing)
+        self.assertEqual((made.origin, made.reason), (ORIGIN_FALLBACK, "waiting"))
+        self.assertEqual(c.player.starts, [[0]])
+        gate.set()
+        self.assertTrue(wait_for(lambda: c.rundown.current(c._briefing).origin == ORIGIN_CLAUDE, 10))
+        settle(2)
+        self.assertTrue(c._rundown_rescript_due)                         # it plays now: Claude's for the next Play
+        c.player._set("finished")                                        # noqa: SLF001
+        settle(2)
+        c.toggle_play()
+        self.assertIn("Northwind starts Tuesday", " ".join(item.spoken for item in c._script.sections[0].items))
+
+    def test_claude_s_rundown_takes_the_place_of_one_not_yet_played(self) -> None:
+        gate = threading.Event()
+        harness = self.make(gate=gate)
+        c = self.c
+        c.ask.start()
+        harness.reading(autoplay=False)
+        c._on_rundown_announce_timeout()                                 # noqa: SLF001 - the wait ran out
+        self.assertIsNotNone(c._script)
+        self.assertEqual(c.rundown.current(c._briefing).origin, ORIGIN_FALLBACK)
+        gate.set()
+        self.assertTrue(wait_for(lambda: c.rundown.current(c._briefing).origin == ORIGIN_CLAUDE, 10))
+        settle(2)
+        self.assertIn("Northwind starts Tuesday", " ".join(item.spoken for item in c._script.sections[0].items))
+        self.assertEqual(c.player.starts, [])
 
     def test_logs_carry_no_item_text(self) -> None:
         with self.assertLogs("briefing_reader", level="DEBUG") as logs:
@@ -304,7 +426,7 @@ class RundownApp(unittest.TestCase):
             self.ready()
             settle(4)
             items = self.board_frames()["Top 4 · act on them here"]
-            self.boards[0].request("briefing", id=items["id"], row=3, act="not_important")
+            self.press(items, 3, "not_important")
             settle(2)
         mine = [record.getMessage() for record in logs.records
                 if record.name.rsplit(".", 1)[-1] in ("rundown_ui", "rundown", "briefing_prefs", "desk_ui")]
@@ -366,7 +488,7 @@ class RunRundownTests(unittest.TestCase):
         engine = Engine()
         usage = self.usage()
         cache = RundownCache(self.root / "rundown_cache.json")
-        cache.put(replace(RUNDOWN, page_stamp=self.request.page_stamp))
+        cache.put(replace(RUNDOWN, page_stamp=self.request.page_stamp, cache_key=self.request.cache_key))
         made = rundown_ui.run_rundown(self.request, engine=engine, usage=usage, cache=cache)
         self.assertEqual(made.origin, ORIGIN_CLAUDE)
         self.assertEqual((engine.checked, engine.runs), (0, 0))
@@ -384,6 +506,23 @@ class RunRundownTests(unittest.TestCase):
         made = rundown_ui.run_rundown(self.request, engine=engine, usage=usage)
         self.assertEqual((made.reason, engine.runs), ("limit", 0))
         self.assertEqual(usage.counts(), (1, 1))                          # nothing more counted
+
+    def test_cancelled_already_checks_and_counts_nothing(self) -> None:
+        engine = Engine()
+        usage = self.usage()
+        cancel = threading.Event()
+        cancel.set()
+        made = rundown_ui.run_rundown(self.request, engine=engine, usage=usage, cancel=cancel)
+        self.assertEqual((made.origin, made.reason), (ORIGIN_FALLBACK, "cancelled"))
+        self.assertEqual((engine.checked, engine.runs), (0, 0))
+        self.assertEqual(usage.counts(), (0, 0))
+
+    def test_a_row_shows_its_link_s_host_and_the_idn_warning(self) -> None:
+        self.assertEqual(rundown_ui.link_note("https://jobs.example.com/x"), "jobs.example.com")
+        note = rundown_ui.link_note("https://xn--exmple-cua.com/login")
+        self.assertTrue(note.startswith("xn--exmple-cua.com - "))
+        self.assertIn("International domain name", note)
+        self.assertEqual(rundown_ui.link_note(None), "")
 
     def test_the_script_s_words(self) -> None:
         self.assertEqual(rundown_ui.heading(1, "boss"), "One thing today, boss.")

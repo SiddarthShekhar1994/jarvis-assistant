@@ -7439,6 +7439,9 @@ class AppController(QObject):
         self._rundown_announce_timer = QTimer(self)      # ... Play. The announcement waits at most this long:
         self._rundown_announce_timer.setSingleShot(True)
         self._rundown_announce_timer.timeout.connect(self._on_rundown_announce_timeout)
+        self._rundown_grace_timer = QTimer(self)         # the wait screen's Play works past WAIT_GRACE_S
+        self._rundown_grace_timer.setSingleShot(True)
+        self._rundown_grace_timer.timeout.connect(self._on_rundown_grace)
         controller = rundown_ui.RundownController(self)
         controller.readyChanged.connect(self._on_rundown_ready)
         try:
@@ -8092,7 +8095,8 @@ class AppController(QObject):
         return rundown_ui.rundown_script(full, made, address=self.config.assistant.address)
 
     def _show_rundown_wait(self) -> None:
-        """The BRIEFING screen while the rundown is made: "Putting your briefing together..." (Play waits)."""
+        """The BRIEFING screen while the rundown is made: "Putting your briefing together..." (Play waits; past
+        rundown_ui.WAIT_GRACE_S it plays Jarvis's own ranking at once)."""
         reading = self.window.reading
         self._reading_error = False
         run = self._run_label()
@@ -8101,9 +8105,32 @@ class AppController(QObject):
         reading.show_message(rundown_ui.WAIT_TEXT)
         reading.set_status("Putting it together")
         self._set_briefing_speech("")
-        reading.set_controls("Play", False, False)
+        waited = self.rundown.waited_s(self._briefing)
+        reading.set_controls("Play", waited >= rundown_ui.WAIT_GRACE_S, False)
         reading.set_read_everything(False, "Available once the briefing is ready")
         self._update_reading_controls()
+        if waited < rundown_ui.WAIT_GRACE_S:
+            self._rundown_grace_timer.start(int((rundown_ui.WAIT_GRACE_S - waited) * 1000) + 50)
+
+    def _on_rundown_grace(self) -> None:
+        """The rundown is still out past the grace: the wait screen's Play works (it plays Jarvis's own ranking)."""
+        if self.state == STATE_READING and self._script is None and self.rundown.pending(self._briefing):
+            self.window.reading.set_controls("Play", True, False)
+            self._update_reading_controls()
+
+    def _rundown_fallback_now(self) -> bool:
+        """The rundown is still out: Jarvis's own ranking shows at once (Claude's lands in its place later). True when
+        it does: the reading screen that waited shows it, the prompt prepares its audio."""
+        if self.rundown.fallback_now(self._briefing) is None:
+            return False
+        self._rundown_grace_timer.stop()
+        if self.state == STATE_READING:
+            if self._script is None and not self.startup_error:
+                self._begin_reading()
+        else:
+            self._refresh_prefetch()
+        self._post_rundown_board()
+        return True
 
     def _rundown_count(self) -> int | None:
         """How many things the rundown of the shown page has (None: no rundown, or not in yet)."""
@@ -8113,24 +8140,43 @@ class AppController(QObject):
     def _on_rundown_ready(self, key: str) -> None:
         """A page's rundown is in: the reading screen that waited for it reads it, the prompt prepares its audio, the
         board gets the Briefing group and an announcement that waited says the count."""
-        if self.state == STATE_QUITTING or self._briefing is None or key != rundown_ui.page_key(self._briefing):
+        if self.state == STATE_QUITTING or self._briefing is None or key != self.rundown.key_of(self._briefing):
             return
+        self._rundown_grace_timer.stop()
+        script = self._script
         if self.state == STATE_READING:
-            if self._script is None and not self.startup_error:
+            if script is None and not self.startup_error:
                 self._begin_reading()
+            elif script is not None and script.rundown and self._rundown_changed(script):
+                # Claude's rundown landed after Jarvis's own was shown: in its place now while that reading has not
+                # started (or has finished), else for the next Play.
+                if self.player.state in (IDLE, FINISHED):
+                    self._rescript_rundown()
+                else:
+                    self._rundown_rescript_due = True
         else:
             self._refresh_prefetch()
         self._post_rundown_board()
         self._release_announce()
 
+    def _rundown_changed(self, script: Script) -> bool:
+        """The shown rundown's words differ from the script's first section (a newer rundown is in)."""
+        made = self.rundown.current(self._briefing)
+        if made is None or not script.sections:
+            return False
+        full = dataclasses.replace(script, sections=script.sections[1:], rundown=False)
+        fresh = rundown_ui.rundown_script(full, made, address=self.config.assistant.address)
+        return fresh.sections[0] != script.sections[0]
+
     def _post_rundown_board(self) -> None:
         if self.state != STATE_QUITTING:
             self.rundown.post_board(self._briefing)
 
-    def on_briefing_button(self, frame_id: str, row: int, act: str) -> None:
-        """A button of the board's Briefing group (desk_ui): rundown_ui acts on it (it never sends or approves)."""
+    def on_briefing_button(self, frame_id: str, row: int, act: str, token: str = "") -> None:
+        """A button of the board's Briefing group (desk_ui): rundown_ui acts on it (it never sends or approves; a
+        token that is not the row's now does nothing)."""
         if self.state != STATE_QUITTING:
-            self.rundown.on_request(frame_id, row, act)
+            self.rundown.on_request(frame_id, row, act, token)
 
     def on_rundown_answered(self) -> None:
         """The owner's answer changed the shown rundown (no new run): the board's group again, and the words for the
@@ -8191,7 +8237,10 @@ class AppController(QObject):
 
     def _on_rundown_announce_timeout(self) -> None:
         if self.state != STATE_QUITTING:
-            logger.info("The rundown took too long: the announcement goes without its count")
+            if self._rundown_fallback_now():
+                logger.info("The rundown took too long: Jarvis's own ranking is shown, and announced")
+            else:
+                logger.info("The rundown took too long: the announcement goes without its count")
             self._release_announce()
 
     def _on_fetch_done(self, fetch_id: int, result: PollResult) -> None:
@@ -16775,7 +16824,12 @@ class AppController(QObject):
             return
         if self._script is None:
             if self.rundown.pending(self._briefing):
-                return              # "Putting your briefing together...": Play comes with it
+                # "Putting your briefing together...": Play comes with it; past the grace (the rundown waits behind a
+                # long Ask) Jarvis's own ranking plays at once and Claude's lands for the next Play.
+                if self.rundown.waited_s(self._briefing) >= rundown_ui.WAIT_GRACE_S:
+                    self._autoplay = True
+                    self._rundown_fallback_now()
+                return
             # Retry is offered while an error is shown, also between polling attempts.
             if self._fetch_error is not None or not self.fetching:
                 self.retry()

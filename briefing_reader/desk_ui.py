@@ -1172,13 +1172,13 @@ class DeskController(QObject):
                     len(self._briefing_ids))
         return dict(self._briefing_ids)
 
-    def _on_briefing_button(self, frame_id: str, row: int, act: str) -> None:
+    def _on_briefing_button(self, frame_id: str, row: int, act: str, token: str = "") -> None:
         """A button on a briefing frame (board.protocol's "briefing" request, checked): to the app, which looks the row
-        up in its own table. The log says the word only."""
+        up in its own table and checks the row's token. The log says the word only."""
         self.counts[f"briefing:{act}"] += 1
         handler = getattr(self.host, "on_briefing_button", None)
         if callable(handler):
-            handler(frame_id, row, act)
+            handler(frame_id, row, act, token)
 
     def _card_entries(self, outcome: Any) -> list[tuple[Any, ...]]:
         """The answer's cards that wait on Approvals: a Reply or Email as the mail it sends (a reply merges with the

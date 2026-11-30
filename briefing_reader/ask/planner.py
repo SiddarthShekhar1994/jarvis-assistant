@@ -633,9 +633,15 @@ class ClaudeEngine:
         after preflight(), on Ask's command line otherwise: the same Claude Code, clean environment, empty work folder,
         deny-all settings, no tools, no MCP, nothing saved, the prompt on plain stdin. ``read`` reads its result event
         (stream.run_cli: a value lands in RunResult.answer). The briefing rundown's run (briefing_reader.rundown).
-        Logs the outcome, time, turns and token counts, and ``what`` (a fixed word)."""
-        from .stream import failure
+        Logs the outcome, time, turns and token counts, and ``what`` (a fixed word). Refused with the real runner
+        while JARVIS_DESKTOP_TEST_GUARD=1 (a GUARD failure, before anything is checked or started): the callers check
+        it too, this is the last line."""
+        from ..desktop.backend import real_backend_blocked
+        from .stream import GUARD, failure
 
+        if isinstance(self.runner, cli.SubprocessRunner) and real_backend_blocked():
+            logger.info("Ask: no %s run (the test guard is on)", what)
+            return RunResult(failure=failure(GUARD, "test_guard"))
         ready, refused = self.preflight()
         if refused is not None:
             return RunResult(failure=refused)

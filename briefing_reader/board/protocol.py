@@ -133,15 +133,18 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                  when it runs next ("" not planned) and how many of its proposals wait; "waits" all of them that wait
                  (at least the rows' sum). Its one button (the page's own words) asks go "agents"
       The briefing rundown (PLAN-briefing part 3: the board's Briefing group; rundown_ui builds it):
-        frame    + the kind "briefing" {"style", "rows": [{"chip", "due", "title", "text", "lines", "acts", "waits"}],
-                 "foot"}: "style" BRIEFING_STYLES (items - the top items; questions - the quick "is this important?"
-                 questions, amber all through; opportunities), 1 to ROWS_CAP rows - a kind chip and a due chip
+        frame    + the kind "briefing" {"style", "rows": [{"chip", "due", "title", "text", "lines", "acts", "waits",
+                 "token", "host"}], "foot"}: "style" BRIEFING_STYLES (items - the top items; questions - the quick
+                 "is this important?" questions, amber all through; opportunities), 1 to ROWS_CAP rows - a kind chip and a due chip
                  (META_CAP each, "" none), the title (BRIEFING_TITLE_CAP), one line under it (BRIEFING_TEXT_CAP: the
                  why, or a drafted reply's opening words), up to BRIEFING_LINES_CAP lines of BRIEFING_LINE_CAP (a
                  packed day's meetings), its buttons ("acts": up to BRIEFING_ROW_ACTS_CAP distinct words of
-                 BRIEFING_ROW_ACTS) and "waits" (a drafted reply waits on Approvals: its amber mark) - and "foot" (up to
-                 two distinct words of BRIEFING_FOOT_ACTS: Open all). Every button's label is the page's own; a press
-                 asks the app "briefing" with the frame, the row and the word: never a send, an approve or an add
+                 BRIEFING_ROW_ACTS) and "waits" (a drafted reply waits on Approvals: its amber mark), "token" (the
+                 row's BRIEFING_TOKEN_LEN lowercase hex characters, "" none: a short hash of what the row is about) and
+                 "host" (BRIEFING_HOST_CAP: the host its Open opens, with the IDN warning when the host is an "xn--"
+                 one; "" none) - and "foot" (up to two distinct words of BRIEFING_FOOT_ACTS: Open all). Every
+                 button's label is the page's own; a press asks the app "briefing" with the frame, the row, the row's
+                 token and the word: never a send, an approve or an add
     The ids of lit, remove and picture must be frames the app sent (``known``), and a group's those of groups it sent
     (``groups``); a new frame past MAX_FRAMES is refused.
 
@@ -176,9 +179,12 @@ Out (page -> app): check_request(kind, payload, known, retryable=()) -> Request
         go {"to": "tidy"}                       the corner's Tidy: the page packed its frames again (counted)
         go {"to": "stop"}                       the task card's Stop: the app's own Stop of the running request
       The briefing rundown:
-        briefing {"id", "row", "act"}           a button of a "briefing" frame: the frame (one the app sent), its row
-                          (0 to ROWS_CAP - 1; a foot button's row is 0) and the button's word (BRIEFING_ACTS). The app
-                          looks the row up in its own table of that frame; nothing of the row's words comes back
+        briefing {"id", "row", "token", "act"}  a button of a "briefing" frame: the frame (one the app sent), its row
+                          (0 to ROWS_CAP - 1; a foot button's row is 0), that row's token as the page was sent it
+                          (BRIEFING_TOKEN_LEN lowercase hex; a foot button sends row 0's) and the button's word
+                          (BRIEFING_ACTS). The app looks the row up in its own table of that frame and does nothing
+                          when the token is not the row's now (a double press, or a press before the frame was drawn
+                          again); nothing of the row's words comes back
       The window brief:
         chrome {"w", "bar", "holes", "max"}     where the page's top band is, for Windows' hit-test: the view's width
                           the page measured, the band's height, the boxes in it that are the page's own controls
@@ -306,6 +312,9 @@ BRIEFING_TEXT_CAP = 200
 BRIEFING_LINE_CAP = 80
 BRIEFING_LINES_CAP = 4
 BRIEFING_ROW_ACTS_CAP = 4
+BRIEFING_TOKEN_LEN = 8           # a row's token: this many lowercase hex characters
+BRIEFING_HOST_CAP = 120          # the host an Open opens (and the IDN warning)
+BRIEFING_TOKEN_RE = re.compile(r"[0-9a-f]{%d}" % BRIEFING_TOKEN_LEN)
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
                  "retry", "briefing")
@@ -375,7 +384,8 @@ class Request:
     holes: tuple[tuple[int, int, int, int], ...] = ()     # ... its own controls' boxes there ...
     maximize: tuple[int, ...] = ()                   # ... and the maximise button's box (() none)
     row: int = 0                                     # briefing: the row of the frame its button is on ...
-    act: str = ""                                    # ... and the button's word (BRIEFING_ACTS)
+    act: str = ""                                    # ... the button's word (BRIEFING_ACTS) ...
+    token: str = ""                                  # ... and the row's token as the page had it
 
 
 def kind_word(kind: Any) -> str:
@@ -737,14 +747,27 @@ def _briefing_acts(value: Any, allowed: Collection[str], cap: int) -> list[str]:
     return acts
 
 
+def _briefing_token(value: Any, *, empty: bool) -> str:
+    """A row's token: BRIEFING_TOKEN_LEN lowercase hex characters ("" too when ``empty``)."""
+    if type(value) is not str:
+        raise Refused(R_SHAPE)
+    if value == "" and empty:
+        return value
+    if not BRIEFING_TOKEN_RE.fullmatch(value):
+        raise Refused(R_FIELD)
+    return value
+
+
 def _briefing_row(value: Any) -> dict[str, Any]:
-    fields = _fields(value, ("chip", "due", "title", "text", "lines", "acts", "waits"), ("title",))
+    fields = _fields(value, ("chip", "due", "title", "text", "lines", "acts", "waits", "token", "host"), ("title",))
     return {"chip": _text(fields.get("chip", ""), META_CAP), "due": _text(fields.get("due", ""), META_CAP),
             "title": _text(fields["title"], BRIEFING_TITLE_CAP),
             "text": _text(fields.get("text", ""), BRIEFING_TEXT_CAP),
             "lines": [_text(line, BRIEFING_LINE_CAP) for line in _list(fields.get("lines", []), BRIEFING_LINES_CAP)],
             "acts": _briefing_acts(fields.get("acts", []), BRIEFING_ROW_ACTS, BRIEFING_ROW_ACTS_CAP),
-            "waits": _flag(fields.get("waits", False))}
+            "waits": _flag(fields.get("waits", False)),
+            "token": _briefing_token(fields.get("token", ""), empty=True),
+            "host": _text(fields.get("host", ""), BRIEFING_HOST_CAP)}
 
 
 def _briefing_body(body: Any) -> dict[str, Any]:
@@ -1132,9 +1155,9 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
             raise Refused(R_ID)                  # a frame that offers no Try again (or had its one)
         return Request("retry", frame_id)
     if kind == "briefing":
-        fields = _fields(value, ("id", "row", "act"), ("id", "row", "act"))
+        fields = _fields(value, ("id", "row", "token", "act"), ("id", "row", "token", "act"))
         return Request("briefing", _known_id(fields["id"], known), row=_number(fields["row"], 0, ROWS_CAP - 1),
-                       act=_choice(fields["act"], BRIEFING_ACTS))
+                       act=_choice(fields["act"], BRIEFING_ACTS), token=_briefing_token(fields["token"], empty=False))
     if kind not in _ID_KINDS:
         raise Refused(R_KIND)
     fields = _fields(value, ("id",), ("id",))

@@ -7,8 +7,9 @@ into the app. ``[briefing] rundown = false`` keeps the whole-page reading exactl
 Qt-free helpers (tested on their own):
 
     run_rundown(request, *, engine, usage, ask_enabled, timeout_s, cache, cancel) -> Rundown
-        The rundown of one page on a worker thread (the ask thread: never beside an Ask). A cached rundown costs no run
-        and counts nothing. Otherwise the test guard (the real runner is refused while JARVIS_DESKTOP_TEST_GUARD=1),
+        The rundown of one page on a worker thread (the ask thread: never beside an Ask). Cancelled already: Jarvis's
+        own ranking, nothing checked or counted. A cached rundown costs no run and counts nothing. Otherwise the test
+        guard (the real runner is refused while JARVIS_DESKTOP_TEST_GUARD=1),
         Ask off, no engine, Claude Code not ready or Ask's caps reached give Jarvis's own ranking at once; a run that
         starts counts in Ask's usage log (ask_usage.json) as one planner run, finished with its time and outcome word.
     rundown_script(full, rundown, *, address) -> Script
@@ -17,15 +18,24 @@ Qt-free helpers (tested on their own):
         ignored sections; Skip and Sections are the whole page's).
     heading(count, address), kicker_text(run, count, seconds), say_seconds(text), item_acts(item, action)
 
-``RundownController(app, maker=None)`` (Qt; made by ui.AppController): one rundown per page ("Updated" stamp), made on
-the ask thread (AskController.run_side) or, without Ask, on a thread of its own (Jarvis's ranking only). ``readyChanged``
-when one is in. ``post_board()`` puts the board's "Briefing" group up (desk_ui.DeskController.on_briefing): the top
-items with their buttons, the quick questions (amber), the opportunities, the next 7 days (the page's own deadlines)
-and one line per newsletter. ``on_request(frame_id, row, act)`` is a button on it: Send / Edit / Review open that card
+``RundownController(app, maker=None)`` (Qt; made by ui.AppController): one rundown per page and day (page_key: its
+"Updated" stamp, its content and the date). The cache is looked up on the GUI thread first (a cheap file read: a kept
+rundown is in at once); else it is made on the ask thread (AskController.run_side) or, without Ask, on a thread of its
+own (Jarvis's ranking only). ``readyChanged`` when one is in. The request can't be made: Jarvis's ranking of the page
+alone (or an empty "nothing urgent" rundown) is in at once, so Play always works. A rundown that waits on the ask
+thread (behind a long Ask) never holds the reading screen for ever: ``fallback_now`` (the announcement's wait has run
+out, or Play is pressed past WAIT_GRACE_S) shows Jarvis's own ranking at once, and Claude's lands in its place when it
+comes (at once while that reading has not started, else for the next Play). ``post_board()`` puts the board's
+"Briefing" group up (desk_ui.DeskController.on_briefing): the top items with their buttons, the quick questions
+(amber), the opportunities, the next 7 days (the page's own deadlines) and one line per newsletter.
+``on_request(frame_id, row, act, token)`` is a button on it (nothing happens when ``token`` is not that row's now: a
+double press, or a press that beat the frame's new drawing): Send / Edit / Review open that card
 on Approvals (the existing card does the sending, with its hold and Undo: nothing here sends or approves), Open opens
 the link through the checked opener, Plan tomorrow starts the day plan for tomorrow, Done / Not important / a
 question's answer keep the owner's word (briefing_prefs) and apply it at once with no new run. The Settings panel
-"Briefing answers" (``panel``) lists the answers with Forget per row and Clear all.
+"Briefing answers" (``panel``) lists the answers with Forget per row and Clear all: either drops the shown page's
+kept rundown and makes it again (one run; Jarvis's ranking shows meanwhile), since the run left answered items out.
+A row with an Open shows the link's host (with actions.IDN_WARNING for an "xn--" host).
 
 Logs: page keys never; counts, act words, verdict words, origins and reason words only - never an item's words.
 """
@@ -33,6 +43,7 @@ Logs: page keys never; counts, act words, verdict words, origins and reason word
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import logging
 import re
 import threading
@@ -41,18 +52,19 @@ from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from PySide6.QtCore import QObject, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from . import holo, hud
-from .actions import EMAIL, OPEN, REPLY, ProposedAction, link_host, web_link_allowed
+from .actions import EMAIL, IDN_WARNING, OPEN, REPLY, ProposedAction, idn_host, link_host, web_link_allowed
 from .briefing_prefs import (VERDICT_DONE, VERDICT_IMPORTANT, VERDICT_NOT_IMPORTANT, BriefingPrefs, PrefEntry,
                              prefs_path)
 from .models import ITEM_INTRO, ITEM_NOTE, ITEM_TEXT, Briefing, Script, ScriptItem, Section
 from .persona import count_words, sentences, with_address
 from .rundown import (ORIGIN_CLAUDE, Rundown, RundownCache, RundownItem, RundownRequest, apply_prefs,
-                      build_request, cache_path, calendar_entries, fallback_rundown, make_rundown, stamp_of)
+                      build_request, cache_path, cached_rundown, calendar_entries, fallback_rundown, make_rundown,
+                      stamp_of, template_say)
 from .text_prep import to_spoken
 
 logger = logging.getLogger(__name__)
@@ -80,6 +92,8 @@ ACT_VERDICTS = {ACT_DONE: VERDICT_DONE, ACT_NOT_IMPORTANT: VERDICT_NOT_IMPORTANT
                 ACT_ALREADY_DONE: VERDICT_DONE}
 OPEN_ALL_MAX = 10
 EXCERPT_CAP = 140
+HOST_CAP = 60                   # the host shown on a row (cut from its start: its end says whose site it is)
+WAIT_GRACE_S = 8.0              # Play while the rundown is made: past this, Jarvis's own ranking plays at once
 DAYS_AHEAD = 7
 _OPENER_RE = re.compile(r"^here'?s your (?:morning |evening )?rundown\.?$", re.IGNORECASE)
 _WEEKDAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
@@ -171,11 +185,11 @@ def run_rundown(request: RundownRequest, *, engine: Any = None, usage: Any = Non
                 timeout_s: float = 90.0, cache: RundownCache | None = None,
                 cancel: threading.Event | None = None) -> Rundown:
     """One page's rundown (see the module docs). Blocks: a worker thread only. Never raises for a failed run."""
-    if cache is not None and request.page_stamp:
-        kept = cache.get(request.page_stamp)
-        if kept is not None:
-            logger.info("Rundown: this page's rundown was kept (%s)", kept.origin)
-            return apply_prefs(kept, request.prefs)
+    if cancel is not None and cancel.is_set():
+        return fallback_rundown(request, reason="cancelled")       # nothing checked, nothing counted
+    kept = cached_rundown(request, cache)
+    if kept is not None:
+        return kept
     if not ask_enabled or engine is None:
         return make_rundown(request, engine=None, ask_enabled=False)
     from .ask import cli
@@ -220,9 +234,28 @@ def run_rundown(request: RundownRequest, *, engine: Any = None, usage: Any = Non
                 logger.info("Rundown: the run's end was not counted (%s)", type(exc).__name__)
 
 
-def page_key(briefing: Briefing) -> str:
-    """The rundown's page: its "Updated" stamp, else its content."""
-    return stamp_of(briefing.header) or f"content:{briefing.content_key}"
+def page_key(briefing: Briefing, today: date | None = None) -> str:
+    """The rundown's page: its "Updated" stamp, its content and (given) the day: a page rewritten under the same
+    stamp, or the same page the next day, is a new rundown."""
+    key = f"{stamp_of(briefing.header) or '-'}|{briefing.content_key}"
+    return f"{key}|{today.isoformat()}" if today is not None else key
+
+
+def row_token(what: str, key: str) -> str:
+    """A board row's token (board.protocol BRIEFING_TOKEN_LEN hex): a short hash of what the row is about."""
+    return hashlib.sha256(f"{what}\n{key}".encode("utf-8", "surrogatepass")).hexdigest()[:8]
+
+
+def link_note(link: str | None) -> str:
+    """What a row shows of its Open's link: its host (cut from its start), with the IDN warning for an "xn--" host;
+    "" for none."""
+    from .board import frames as board_frames
+
+    host = link_host(link or "") if link else ""
+    if not host:
+        return ""
+    shown = board_frames.cut_host(host, HOST_CAP)
+    return f"{shown} - {IDN_WARNING}" if idn_host(link or "") else shown
 
 
 def _day_lead(day: date, today: date) -> str:
@@ -357,8 +390,9 @@ class _Bridge(QObject):
 
 @dataclasses.dataclass
 class _Made:
-    request: RundownRequest
+    request: RundownRequest | None      # None: the request could not be made (an empty rundown is shown)
     shown: Rundown                      # with the owner's answers applied (and Done days of this session left out)
+    final: bool = True                  # False: Jarvis's own ranking shown while the run is still out
 
 
 class RundownController(QObject):
@@ -382,33 +416,51 @@ class RundownController(QObject):
         self._bridge = _Bridge(self)
         self._bridge.done.connect(self._on_done)
         self._seq = 0
-        self._running = ""                              # the page whose rundown is being made
+        self._running = ""                              # the page whose rundown is being made ...
+        self._running_request: RundownRequest | None = None   # ... its request ...
+        self._started_at = 0.0                          # ... and when it started (clock)
+        self._again: set[str] = set()                   # a Forget / Clear all while that page's run was out
+        self.clock: Callable[[], float] = time.monotonic
         self._made: dict[str, _Made] = {}               # page key -> its rundown (two pages kept)
         self._hidden_days: set[str] = set()             # a packed day's Done (this session only: never kept)
         self._cancel = threading.Event()
-        self._rows: dict[str, list[tuple[str, str]]] = {}   # board frame id -> per row (what, key)
+        self._rows: dict[str, list[tuple[str, str, str]]] = {}   # board frame id -> per row (what, key, token)
         self._frames: dict[str, str] = {}               # board frame id -> its source
         self.counts: dict[str, int] = {}
         self.panel: BriefingAnswersPanel | None = None
 
     # ---- the rundown of a page ----------------------------------------------------------------------------------
 
+    def key_of(self, briefing: Briefing) -> str:
+        """This page's key today (page_key with the app's date)."""
+        now = self.app._now()
+        return page_key(briefing, (now.replace(tzinfo=None) if now.tzinfo is not None else now).date())
+
     def current(self, briefing: Briefing | None) -> Rundown | None:
         """This page's rundown as shown (answers applied), or None (not made yet, or the rundown is off)."""
         if not self.enabled or briefing is None:
             return None
-        made = self._made.get(page_key(briefing))
+        made = self._made.get(self.key_of(briefing))
         return made.shown if made is not None else None
 
     def pending(self, briefing: Briefing | None) -> bool:
-        """This page's rundown is being made now."""
-        return self.enabled and briefing is not None and self._running == page_key(briefing)
+        """This page's rundown is being made now and nothing of it shows yet."""
+        if not self.enabled or briefing is None:
+            return False
+        key = self.key_of(briefing)
+        return self._running == key and key not in self._made
+
+    def waited_s(self, briefing: Briefing | None) -> float:
+        """How long this page's rundown has been waited for (0 when it is not pending)."""
+        return max(0.0, self.clock() - self._started_at) if self.pending(briefing) else 0.0
 
     def ensure(self, briefing: Briefing | None) -> Rundown | None:
-        """This page's rundown when it is in; else it is started (once per page) and None."""
+        """This page's rundown when it is in (a kept one is read on this thread at once); else it is started (once
+        per page) and None. A request that can't be made gives Jarvis's ranking of the page alone (or an empty
+        rundown) at once: never a wait that can't end."""
         if not self.enabled or briefing is None:
             return None
-        key = page_key(briefing)
+        key = self.key_of(briefing)
         made = self._made.get(key)
         if made is not None:
             return made.shown
@@ -416,11 +468,60 @@ class RundownController(QObject):
             return None
         try:
             request = self._request(briefing)
-        except Exception as exc:  # noqa: BLE001 - the request can't be made: Jarvis's ranking of nothing
+        except Exception as exc:  # noqa: BLE001 - the request can't be made: Jarvis's ranking of the page alone
             logger.warning("Rundown: the request was not made (%s)", type(exc).__name__)
-            return None
+            shown = self._keep(key, *self._bare(briefing))
+            self._ready_soon(key)
+            return shown
+        try:
+            kept = cached_rundown(request, self.cache, answers=False)
+        except Exception as exc:  # noqa: BLE001 - an unreadable cache is a cache miss
+            logger.info("Rundown: the cache was not read (%s)", type(exc).__name__)
+            kept = None
+        if kept is not None:
+            shown = self._keep(key, request, kept)
+            self._ready_soon(key)
+            return shown
+        self._start(key, request)
+        return None
+
+    def _ready_soon(self, key: str) -> None:
+        """readyChanged for a rundown that was in at once (the board's group, a waiting announcement), once the call
+        that asked for it has returned: never inside it."""
+        def emit() -> None:
+            if key in self._made:
+                self.readyChanged.emit(key)
+
+        QTimer.singleShot(0, self, emit)
+
+    def _bare(self, briefing: Briefing) -> tuple[RundownRequest | None, Rundown]:
+        """The page alone (no deadlines, actions, calendar or answers) ranked by Jarvis, else an empty rundown."""
+        try:
+            request = build_request(briefing, now=self.app._now(), max_items=self.max_items,
+                                    max_questions=self.max_questions)
+            return request, fallback_rundown(request, reason="no_request")
+        except Exception as exc:  # noqa: BLE001 - not even that: nothing urgent, and Play still works
+            logger.warning("Rundown: Jarvis's ranking was not made either (%s)", type(exc).__name__)
+            run = briefing.header.run or ""
+            return None, Rundown(say=template_say((), (), (), run), page_stamp=stamp_of(briefing.header),
+                                 reason="no_request")
+
+    def _keep(self, key: str, request: RundownRequest | None, rundown: Rundown, *, final: bool = True) -> Rundown:
+        """``rundown`` (before the answers) shown for this page: the answers and this session's Done days applied."""
+        shown = self._session(apply_prefs(rundown, self.prefs.entries()))
+        self._made[key] = _Made(request, shown, final)
+        while len(self._made) > 2:
+            self._made.pop(next(iter(self._made)))
+        logger.info("Rundown: in (%s%s): %s", rundown.origin, f", {rundown.reason}" if rundown.reason else "",
+                    shown.counts)
+        return shown
+
+    def _start(self, key: str, request: RundownRequest) -> None:
+        """Make this page's rundown on the ask thread (else a thread of its own: Jarvis's ranking only)."""
         self._seq += 1
         seq, self._running = self._seq, key
+        self._running_request = request
+        self._started_at = self.clock()
         ask = getattr(self.app, "ask", None)
         where = "ask thread"
         if ask is None or not ask.run_side(self._job(seq, key, request, claude=True)):
@@ -429,7 +530,21 @@ class RundownController(QObject):
             where = "own thread"
             threading.Thread(target=self._job(seq, key, request, claude=False), name="rundown", daemon=True).start()
         logger.info("Rundown: started on the %s", where)
-        return None
+
+    def fallback_now(self, briefing: Briefing | None) -> Rundown | None:
+        """The rundown is still out (behind a long Ask): Jarvis's own ranking of this page shown at once, and Claude's
+        in its place when it lands. None when nothing is pending for this page."""
+        if not self.pending(briefing) or self._running_request is None:
+            return None
+        request = self._running_request
+        try:
+            rundown = fallback_rundown(request, reason="waiting")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Rundown: Jarvis's ranking was not made (%s)", type(exc).__name__)
+            rundown = Rundown(say=template_say((), (), (), request.run), page_stamp=request.page_stamp,
+                              reason="waiting")
+        logger.info("Rundown: still out after %.0f s; Jarvis's own ranking meanwhile", self.waited_s(briefing))
+        return self._keep(self._running, request, rundown, final=False)
 
     def _request(self, briefing: Briefing) -> RundownRequest:
         app = self.app
@@ -484,14 +599,19 @@ class RundownController(QObject):
         if seq != self._seq:
             return
         self._running = ""
+        self._running_request = None
         key, rundown, request = payload
         if rundown is None:
-            rundown = Rundown(say="", page_stamp=request.page_stamp, reason="error")
+            rundown = Rundown(say=template_say((), (), (), request.run), page_stamp=request.page_stamp,
+                              reason="error")
         self._made[key] = _Made(request, self._session(apply_prefs(rundown, self.prefs.entries())))
         while len(self._made) > 2:
             self._made.pop(next(iter(self._made)))
         logger.info("Rundown: ready (%s%s): %s", rundown.origin, f", {rundown.reason}" if rundown.reason else "",
                     rundown.counts)
+        if key in self._again:                  # a Forget / Clear all came while it was out: once more (not a loop)
+            self._again.discard(key)
+            self._run_again()
         self.readyChanged.emit(key)
 
     def _session(self, rundown: Rundown) -> Rundown:
@@ -507,10 +627,10 @@ class RundownController(QObject):
     def _raw(self, key: str) -> Rundown | None:
         """This page's rundown before the answers: the cached Claude one, else Jarvis's ranking made again."""
         made = self._made.get(key)
-        if made is None:
+        if made is None or made.request is None:
             return None
-        if made.shown.origin == ORIGIN_CLAUDE and made.request.page_stamp:
-            kept = self.cache.get(made.request.page_stamp)
+        if made.shown.origin == ORIGIN_CLAUDE:
+            kept = cached_rundown(made.request, self.cache, answers=False)
             if kept is not None:
                 return kept
         try:
@@ -572,10 +692,13 @@ class RundownController(QObject):
                 acts = item_acts(item, action, decided=decided)
                 waits = action is not None and not decided and action.kind in (REPLY, EMAIL) and bool(action.body)
                 text = _excerpt(action.body) if waits and action is not None else item.why
+                opens = (action.link if action is not None and not decided and action.kind == OPEN else item.link)
+                token = row_token("item", item.key)
                 rows.append(board_frames.BriefingRow(
                     chip=item.kind.upper(), due=f"DUE {item.when.upper()}" if item.when and not item.is_day else "",
-                    title=item.title, text=text, lines=item.lines, acts=acts, waits=waits))
-                keys.append(("item", item.key))
+                    title=item.title, text=text, lines=item.lines, acts=acts, waits=waits, token=token,
+                    host=link_note(opens) if ACT_OPEN in acts else ""))
+                keys.append(("item", item.key, token))
             count = len(rows)
             entries.append((SOURCE_ITEMS, self._builder(
                 keys, lambda frame_id, rows=rows, count=count: board_frames.from_briefing(
@@ -585,8 +708,10 @@ class RundownController(QObject):
             rows, keys = [], []
             for question in rundown.questions:
                 acts = tuple(QUESTION_ACTS[choice] for choice in question.choices if choice in QUESTION_ACTS)
-                rows.append(board_frames.BriefingRow(title=question.text, acts=acts or (ACT_YES, ACT_NOT_IMPORTANT)))
-                keys.append(("question", question.key))
+                token = row_token("question", question.key)
+                rows.append(board_frames.BriefingRow(title=question.text, acts=acts or (ACT_YES, ACT_NOT_IMPORTANT),
+                                                     token=token))
+                keys.append(("question", question.key, token))
             count = len(rows)
             entries.append((SOURCE_QUESTIONS, self._builder(
                 keys, lambda frame_id, rows=rows, count=count: board_frames.from_briefing(
@@ -598,9 +723,11 @@ class RundownController(QObject):
                 title = DOT.join(part for part in (opportunity.org, opportunity.role) if part) or opportunity.note
                 text = DOT.join(part for part in (opportunity.place, opportunity.note if title != opportunity.note
                                                   else "") if part)
+                token = row_token("opportunity", opportunity.key)
                 rows.append(board_frames.BriefingRow(title=title, text=text,
-                                                     acts=(ACT_OPEN,) if opportunity.link else ()))
-                keys.append(("opportunity", opportunity.key))
+                                                     acts=(ACT_OPEN,) if opportunity.link else (), token=token,
+                                                     host=link_note(opportunity.link)))
+                keys.append(("opportunity", opportunity.key, token))
             count = len(rows)
             foot = (ACT_OPEN_ALL,) if sum(1 for item in rundown.opportunities if item.link) > 1 else ()
             entries.append((SOURCE_OPPORTUNITIES, self._builder(
@@ -618,7 +745,7 @@ class RundownController(QObject):
                 listed, frame_id=frame_id, title="Newsletters in one line")))
         return entries
 
-    def _builder(self, keys: list[tuple[str, str]], build: Callable[[str], Any]) -> Callable[[str], Any]:
+    def _builder(self, keys: list[tuple[str, str, str]], build: Callable[[str], Any]) -> Callable[[str], Any]:
         def built(frame_id: str) -> Any:
             self._rows[frame_id] = list(keys)
             return build(frame_id)
@@ -627,9 +754,11 @@ class RundownController(QObject):
 
     # ---- a button on the group -----------------------------------------------------------------------------------
 
-    def on_request(self, frame_id: str, row: int, act: str) -> None:
-        """A button on the Briefing group (board.protocol's "briefing" request: a frame the app sent, a row index and
-        a fixed word). Nothing here sends, approves or adds anything: those stay the cards' own clicks."""
+    def on_request(self, frame_id: str, row: int, act: str, token: str = "") -> None:
+        """A button on the Briefing group (board.protocol's "briefing" request: a frame the app sent, a row index, that
+        row's token and a fixed word). A token that is not the row's now (a double press, a press before the frame
+        was drawn again) does nothing. Nothing here sends, approves or adds anything: those stay the cards' own
+        clicks."""
         self.counts[f"act:{act}"] = self.counts.get(f"act:{act}", 0) + 1
         rows = self._rows.get(frame_id)
         if rows is None:
@@ -638,13 +767,17 @@ class RundownController(QObject):
         rundown = self.current(getattr(self.app, "_briefing", None))
         if rundown is None:
             return
-        if act == ACT_OPEN_ALL:
-            self._open_all(rundown)
-            return
         if not 0 <= row < len(rows):
             logger.info("Rundown: a board button of a row that is gone (%s)", act)
             return
-        what, key = rows[row]
+        if not token or rows[row][2] != token:
+            self.counts["stale"] = self.counts.get("stale", 0) + 1
+            logger.info("Rundown: a board button of a row that changed (%s); nothing done", act)
+            return
+        if act == ACT_OPEN_ALL:
+            self._open_all(rundown)
+            return
+        what, key, _token = rows[row]
         logger.info("Rundown: board button %s on a %s", act, what)
         if what == "item":
             item = next((item for item in rundown.items if item.key == key), None)
@@ -698,7 +831,8 @@ class RundownController(QObject):
 
     def open_link(self, link: str) -> bool:
         """A link from the page, in the browser: only a public https site (actions.web_link_allowed), checked again
-        here. True when it was opened."""
+        here. The link itself was taken only from the item's own bullet or proposed action (rundown._item_link) and
+        its host shows on the row (with the IDN warning). True when it was opened."""
         url = QUrl(link, QUrl.ParsingMode.StrictMode)
         host = url.host(QUrl.ComponentFormattingOption.FullyEncoded).rstrip(".").casefold()
         if (not web_link_allowed(link) or not url.isValid() or url.scheme() != "https"
@@ -724,6 +858,7 @@ class RundownController(QObject):
 
     def _forget(self, key: str) -> None:
         if self.prefs.forget(key):
+            self._run_again()
             self.reapply(from_raw=True)
             self.app.on_rundown_answered()
         self.refresh_panel()
@@ -731,12 +866,39 @@ class RundownController(QObject):
     def _clear(self) -> None:
         if self.prefs.clear():
             logger.info("Briefing answers: cleared")
+            self._run_again()
             self.reapply(from_raw=True)
             self.app.on_rundown_answered()
         self.refresh_panel()
 
+    def _run_again(self) -> None:
+        """A Forget or Clear all: the run left answered items out of the shown page's rundown, so its kept rundown is
+        dropped and it is made again (one run; Jarvis's ranking shows meanwhile). While its run is still out, once more
+        after it. Only the owner's click starts this: a run that lands never starts another of itself."""
+        briefing = getattr(self.app, "_briefing", None)
+        if not self.enabled or briefing is None:
+            return
+        key = self.key_of(briefing)
+        if self._running == key:
+            self._again.add(key)
+            return
+        made = self._made.get(key)
+        if made is None or made.request is None:
+            return
+        self.cache.drop(made.request.cache_key)
+        try:
+            request = self._request(briefing)
+        except Exception as exc:  # noqa: BLE001 - not made again: the answers still apply to what shows
+            logger.warning("Rundown: not made again (%s)", type(exc).__name__)
+            return
+        made.final = False
+        self.counts["again"] = self.counts.get("again", 0) + 1
+        logger.info("Rundown: made again after an answer was forgotten")
+        self._start(key, request)
+
 
 __all__ = ["ACT_DONE", "ACT_EDIT", "ACT_NOT_IMPORTANT", "ACT_OPEN", "ACT_OPEN_ALL", "ACT_PLAN_TOMORROW",
            "ACT_REVIEW", "ACT_SEND", "ACT_YES", "BriefingAnswersPanel", "RUNDOWN_KEY", "RundownController",
-           "SOURCES", "TOPIC", "WAIT_TEXT", "heading", "item_acts", "kicker_text", "page_key", "run_rundown",
+           "SOURCES", "TOPIC", "WAIT_GRACE_S", "WAIT_TEXT", "heading", "item_acts", "kicker_text", "link_note",
+           "page_key", "row_token", "run_rundown",
            "rundown_body", "rundown_script", "say_seconds"]

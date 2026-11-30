@@ -1555,6 +1555,7 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
 .bf-title { margin: 0; color: var(--ink-1); font: 500 13px/18px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext; }
 .bf-text { margin: 3px 0 0; color: var(--ink-3); font: 400 12px/17px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext; }
 .bf-line { margin: 2px 0 0; color: var(--ink-2); font: 400 12px/17px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.bf-host { margin: 4px 0 0; color: var(--ink-3); overflow-wrap: anywhere; unicode-bidi: plaintext; }
 .bf-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .bf-act { height: 26px; padding: 0 10px; font-size: 12px; }
 .bf-rows.questions .bf-title { color: var(--amber-tx); }

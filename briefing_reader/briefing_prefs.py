@@ -7,21 +7,29 @@
         verdict_for(text)             the verdict of the newest answer that matches ``text`` (an item's key or
                                       title), or None
         entry_for(text)               that answer itself (PrefEntry), or None
-        entries()                     every answer, newest first
+        entries()                     every answer still in force, newest first (an expired "done" is left out)
         forget(key) / clear()         remove one answer (True when there was one) / every answer
         prompt_lines(limit=60)        the answers as short lines for the rundown run's request (newest first)
-    normalise_key(text)               "Acme Hackathon Round 2 submission (old date)" -> "acme hackathon round
-                                      submission old date": lowercase, links, addresses, dates, times, numbers and
-                                      punctuation removed, small words dropped, spaces collapsed
+    normalise_key(text)               "CS 161 Problem set 7 (due Dec 3, 5pm)" -> "cs 161 problem set 7 due":
+                                      lowercase, links, addresses, dates, times and punctuation removed, small words
+                                      dropped, spaces collapsed; other numbers are kept ("problem set 3" is not
+                                      "problem set 4")
     match_tokens(key)                 the words of a key that matching uses (normalise_key's, without the generic
                                       task words such as "round", "submission", "final", "due", "reply")
-    keys_match(first, second)         True when two keys mean the same thing (the rule below)
+    keys_match(answer, item)          True when an answer's key covers an item (the rule below)
+    answer_expired(entry, now)        True for a "done" answer older than DONE_DAYS
     prefs_path(data_dir)              <data dir>\\briefing_prefs.json
 
-The matching rule: an answer matches an item when the answer's match tokens are a subset of the item's, or the
-item's of the answer's, and the smaller set has at least 2 words; a key of a single word matches only that same
-single word. So "done" on "Acme Hackathon Round 2 submission (old date)" (tokens "acme hackathon") also covers
-"Acme Hackathon final submission", while "Example Corp" never matches "Example Labs".
+The matching rule (one way only): an answer covers an item when every match token of the answer's key is among the
+item's, and the answer has at least 2 match tokens; an answer of a single word covers only an item of that same
+single word. So "done: acme hackathon" covers both "Acme Hackathon Round 2 submission" and "Acme Hackathon final
+submission"; "done" on "CS 101 Problem set 3" never covers "CS 101 Problem set 4"; "not important" on "LinkedIn:
+Google recruiter viewed your profile" never covers a later "Google recruiter" item (the item's words are not all of
+the answer's); "Example Corp" never matches "Example Labs".
+
+Expiry: a "done" answer lasts DONE_DAYS (21) days from when it was given (``at``; one with no readable time counts as
+expired), then it no longer matches, is no longer listed or sent to the run, and is dropped from the file on the next
+write. "important" and "not_important" answers never expire.
 
 The file: ``{"version": 1, "entries": [{"key", "label", "verdict", "at"}, ...]}``, newest first, at most
 ``max_entries`` (the oldest dropped), ASCII-escaped JSON with LF line ends, written through a temporary file, fsync
@@ -43,7 +51,7 @@ import threading
 import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +65,8 @@ MAX_ENTRIES = 500
 MAX_FILE_BYTES = 1_000_000
 LABEL_CAP = 160
 KEY_WORDS_CAP = 12
+TEXT_WORDS_CAP = 200         # the words of a sentence or a bullet compared with a key
+DONE_DAYS = 21               # a "done" answer stops matching this many days after it was given
 
 VERDICT_IMPORTANT = "important"
 VERDICT_NOT_IMPORTANT = "not_important"
@@ -91,51 +101,78 @@ _URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _ADDRESS_RE = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w-]+(?:\.[\w-]+)+")
 _POSSESSIVE_RE = re.compile(r"['\u2019]s\b")
 _NON_WORD_RE = re.compile(r"[\W_]+")
+# Dates and times are removed before the words are taken (the numbers left are part of what a thing is).
+_MONTH_PATTERN = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+                  r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
+_DATE_TIME_RE = re.compile(
+    r"\b\d{4}-\d{1,2}-\d{1,2}(?:[t ]\d{1,2}:\d{2}(?::\d{2})?)?"           # 2026-12-03, 2026-12-03 23:59
+    r"|\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b"                                    # 12/3, 12/3/26
+    r"|\b\d{1,2}:\d{2}(?:\s*[ap]\.?m\b\.?)?"                                # 23:59, 9:30 am
+    r"|\b\d{1,2}\s*[ap]\.?m\b\.?"                                           # 5pm, 5 p.m.
+    rf"|\b{_MONTH_PATTERN}\.?\s+\d{{1,2}}(?:st|nd|rd|th)?\b(?:,?\s+\d{{4}}\b)?"   # Dec 3, Dec 3rd, Dec 3, 2026
+    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MONTH_PATTERN}\b",         # 3 Dec, 3rd of December
+    re.IGNORECASE)
 
 STATE_MISSING = "missing"
 STATE_OK = "ok"
 STATE_UNREADABLE = "unreadable"
 
 
-def normalise_key(text: Any) -> str:
-    """A thing's key: its words in lowercase, with links, addresses, dates, times, numbers, punctuation and small
-    words removed and spaces collapsed (at most KEY_WORDS_CAP words). "" when no word is left."""
+def normalise_key(text: Any, *, cap: int = KEY_WORDS_CAP) -> str:
+    """A thing's key: its words in lowercase, with links, addresses, dates, times, punctuation and small words
+    removed and spaces collapsed (at most ``cap`` words); other numbers are kept. "" when no word is left."""
     if not isinstance(text, str):
         return ""
     plain = unicodedata.normalize("NFKC", text).casefold()
     plain = _URL_RE.sub(" ", plain)
     plain = _ADDRESS_RE.sub(" ", plain)
+    plain = _DATE_TIME_RE.sub(" ", plain)
     plain = _POSSESSIVE_RE.sub("", plain)
     words: list[str] = []
     for word in _NON_WORD_RE.sub(" ", plain).split():
-        if len(word) < 2 or any(char.isdigit() for char in word):
+        if len(word) < 2 and not word.isdigit():
             continue
         if word in STOP_WORDS or word in _MONTH_WORDS or word in _DAY_WORDS:
             continue
         words.append(word)
-        if len(words) >= KEY_WORDS_CAP:
+        if len(words) >= cap:
             break
     return " ".join(words)
 
 
-def match_tokens(key: str) -> frozenset[str]:
-    """The words of ``key`` (normalised again) that matching compares: without the generic task words."""
-    return frozenset(word for word in normalise_key(key).split() if word not in GENERIC_WORDS)
+def match_tokens(key: str, *, cap: int = KEY_WORDS_CAP) -> frozenset[str]:
+    """The words of ``key`` (normalised again, at most ``cap``) that matching compares: without the generic task
+    words. A sentence or a bullet is read with a larger ``cap`` (TEXT_WORDS_CAP)."""
+    return frozenset(word for word in normalise_key(key, cap=cap).split() if word not in GENERIC_WORDS)
 
 
-def tokens_match(first: frozenset[str], second: frozenset[str]) -> bool:
-    """The matching rule on two token sets (see the module docs)."""
-    if not first or not second:
+def tokens_match(answer: frozenset[str], item: frozenset[str]) -> bool:
+    """The matching rule on two token sets, one way only (see the module docs): every token of ``answer`` is among
+    ``item``'s and ``answer`` has at least 2, or the two are the same single word."""
+    if not answer or not item:
         return False
-    if first == second:
+    if answer == item:
         return True
-    smaller = first if len(first) <= len(second) else second
-    return len(smaller) >= 2 and (first <= second or second <= first)
+    return len(answer) >= 2 and answer <= item
 
 
-def keys_match(first: str, second: str) -> bool:
-    """True when two keys (or titles) mean the same thing: tokens_match on their match tokens."""
-    return tokens_match(match_tokens(first), match_tokens(second))
+def keys_match(answer: str, item: str) -> bool:
+    """True when an answer's key covers an item's key or title: tokens_match on their match tokens."""
+    return tokens_match(match_tokens(answer), match_tokens(item))
+
+
+def answer_expired(entry: PrefEntry, now: datetime) -> bool:
+    """True for a "done" answer given more than DONE_DAYS days before ``now`` (or with no readable time)."""
+    if entry.verdict != VERDICT_DONE:
+        return False
+    try:
+        given = datetime.fromisoformat(entry.at)
+    except (TypeError, ValueError):
+        return True
+    if (given.tzinfo is None) != (now.tzinfo is None):
+        given = given.replace(tzinfo=None)
+        now = now.replace(tzinfo=None)
+    return now - given > timedelta(days=DONE_DAYS)
 
 
 def prefs_path(data_dir: Path) -> Path:
@@ -225,14 +262,19 @@ class BriefingPrefs:
     def read_only(self) -> bool:
         return self.state == STATE_UNREADABLE
 
+    def _live(self) -> list[PrefEntry]:
+        """The answers still in force (the lock is held): an expired "done" left out."""
+        now = self._clock()
+        return [entry for entry in self._entries if not answer_expired(entry, now)]
+
     def entries(self) -> tuple[PrefEntry, ...]:
-        """Every answer, newest first."""
+        """Every answer still in force, newest first."""
         with self._lock:
-            return tuple(self._entries)
+            return tuple(self._live())
 
     def __len__(self) -> int:
         with self._lock:
-            return len(self._entries)
+            return len(self._live())
 
     def entry_for(self, text: str) -> PrefEntry | None:
         """The newest answer that matches ``text`` (a key or a title), or None."""
@@ -240,7 +282,7 @@ class BriefingPrefs:
         if not tokens:
             return None
         with self._lock:
-            return next((entry for entry in self._entries if tokens_match(entry.tokens, tokens)), None)
+            return next((entry for entry in self._live() if tokens_match(entry.tokens, tokens)), None)
 
     def verdict_for(self, text: str) -> str | None:
         """The verdict of the newest answer that matches ``text``, or None."""
@@ -250,7 +292,7 @@ class BriefingPrefs:
     def prompt_lines(self, limit: int = 60) -> tuple[str, ...]:
         """The answers for the rundown run's request, newest first: "<verdict>: <key> (<label>)"."""
         with self._lock:
-            entries = self._entries[:max(0, int(limit))]
+            entries = self._live()[:max(0, int(limit))]
         lines = []
         for entry in entries:
             verdict = entry.verdict.replace("_", " ")
@@ -273,7 +315,7 @@ class BriefingPrefs:
             return None
         entry = PrefEntry(clean, _clean_label(label), verdict, self._clock().isoformat(timespec="seconds"))
         with self._lock:
-            self._entries = [entry, *(old for old in self._entries if old.key != clean)][:self.max_entries]
+            self._entries = [entry, *(old for old in self._live() if old.key != clean)][:self.max_entries]
             count = len(self._entries)
             self._save()
         logger.info("Briefing answers: kept a %s answer (%d in all)", verdict, count)
@@ -285,8 +327,9 @@ class BriefingPrefs:
         if not clean or self.read_only:
             return False
         with self._lock:
-            kept = [entry for entry in self._entries if entry.key != clean]
-            if len(kept) == len(self._entries):
+            live = self._live()
+            kept = [entry for entry in live if entry.key != clean]
+            if len(kept) == len(live):
                 return False
             self._entries = kept
             self._save()
@@ -337,6 +380,7 @@ class BriefingPrefs:
     def _save(self) -> bool:
         """Write the answers (the lock is held). False (kept for this run only) when the write failed."""
         part: str | None = None
+        self._entries = self._live()          # an expired "done" answer leaves the file here
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, part = tempfile.mkstemp(prefix=f"{self.path.name}.", suffix=".tmp", dir=self.path.parent)
