@@ -302,6 +302,14 @@ class _AheadJob:
     method: str
 
 
+@dataclasses.dataclass(frozen=True)
+class _SideJob:
+    """Other work that must never run beside an Ask (the briefing rundown's run: rundown_ui): ``call()`` on the ask
+    thread, in turn after what is queued; an Ask sent meanwhile waits behind it. ``call`` reports its own result."""
+
+    call: Callable[[], None] = dataclasses.field(repr=False)
+
+
 @dataclasses.dataclass
 class _Running:
     seq: int
@@ -375,6 +383,8 @@ class _AskWorker:
                     self._check(job)
                 elif isinstance(job, _AheadJob):
                     self._ahead(job.method)
+                elif isinstance(job, _SideJob):
+                    job.call()
             except Exception as exc:  # noqa: BLE001 - a bug must not end the thread (or take the app down)
                 logger.error("The Ask thread failed unexpectedly (%s)", type(exc).__name__)
                 if isinstance(job, (_PlanJob, _ModeJob)):
@@ -631,6 +641,20 @@ class AskController(QObject):
         last check failed) and which accounts' mail can be read, on the ask thread after anything queued."""
         if self._worker is not None and not self._stop.is_set():
             self._worker.put(_CheckJob(self._seq, full))
+
+    def run_side(self, call: Callable[[], None]) -> bool:
+        """``call()`` on the ask thread, in turn: never at the same moment as an Ask (one sent meanwhile waits behind
+        it). The briefing rundown's one run (rundown_ui). False when there is no ask thread (Jarvis is closing, or Ask
+        never started): the caller runs it elsewhere or not at all."""
+        if self._worker is None or self._stop.is_set() or not self._worker.is_alive():
+            return False
+        self._worker.put(_SideJob(call))
+        return True
+
+    @property
+    def usage(self) -> Any:
+        """The planner's UsageLog (ask/usage.py), or None: every Claude run counts in it, the rundown's too."""
+        return getattr(self.planner, "usage", None)
 
     def shutdown(self) -> None:
         running, self._running = self._running, None

@@ -3,7 +3,8 @@
    no address is ever opened. The app sends board.apply(<JSON text>), checked in Python first and checked here again;
    the page answers on its web channel with bridge.post(kind, <JSON text>), the short list Python accepts (ready, layout,
    focus, open, close, pin, bring_back, go_approvals, clear, restore, show_new, reading, focus_out, landed, big,
-   go, hold, retry - a failed frame's Try again, drawn only when the app sends the frame with "retry"). The canvas (PLAN-canvas part 1): the same page is Home itself - the orb and the corners' controls under
+   go, hold, retry - a failed frame's Try again, drawn only when the app sends the frame with "retry" - and briefing: a
+   button of the briefing rundown's frames, its frame, row and word only). The canvas (PLAN-canvas part 1): the same page is Home itself - the orb and the corners' controls under
    the board (makeCanvas, at the first orb or canvas message; a board beside a conversation has none of it). Part 2: on
    the canvas the frames are laid out over the whole screen on a 12-column grid (packCanvas), in the mock's glowing
    style, with the task card, the boot of an arriving frame, Tidy and Clear view's lines into the orb.
@@ -77,6 +78,18 @@
   var RESTING = {approvals: 999, count: 999};
   var AGENT_STATES = ['on', 'paused', 'off'];
   var AGENT_WORDS = {on: 'On', paused: 'Paused', off: 'Not on yet'};
+  // The briefing rundown (PLAN-briefing part 3): its frames' styles, caps and buttons (board.protocol's BRIEFING_*). Each
+  // button's words are the page's own; a press asks the app "briefing" with the frame, the row and the word - never a
+  // send, an approve or an add (Send and Review open the card on Approvals, where its own Send, hold and Undo are).
+  var BRIEFING = {title: 90, text: 200, line: 80, lines: 4, acts: 4, foot: 2, host: 120};
+  var BRIEFING_TOKEN = /^[0-9a-f]{8}$/;          // a row's token (board.protocol BRIEFING_TOKEN_LEN hex characters)
+  var BRIEFING_STYLES = ['items', 'questions', 'opportunities'];
+  var BRIEFING_ROW_ACTS = ['send', 'edit', 'review', 'open', 'plan_tomorrow', 'done', 'not_important', 'yes',
+                           'already_done'];
+  var BRIEFING_FOOT_ACTS = ['open_all'];
+  var BRIEFING_WORDS = {send: 'Send', edit: 'Edit', review: 'Review', open: 'Open', plan_tomorrow: 'Plan tomorrow',
+                        done: 'Done', not_important: 'Not important', yes: 'Yes', already_done: 'Already done',
+                        open_all: 'Open all'};
   var MATHS_OPS = Object.create(null);         // an op and how many arguments it takes (never a prototype's key)
   [['+', 2, 8], ['-', 1, 2], ['*', 2, 8], ['/', 2, 2], ['=', 2, 4], ['frac', 2, 2], ['pow', 2, 2], ['root', 1, 2],
    ['()', 1, 1], ['or', 2, 4]].forEach(function (op) { MATHS_OPS[op[0]] = [op[1], op[2]]; });
@@ -107,11 +120,11 @@
   // Each kind's glyph (holo's icons, drawn by tokens.css) and its name (the index strip's accessible names).
   var GLYPHS = {text: 'read-all', calendar: 'calendar', mail_thread: 'mail', mail_list: 'inbox', todos: 'todos',
                 picture: 'image', table: 'table', chart: 'chart', timeline: 'timeline', maths: 'maths',
-                number: 'chart', approvals: 'diamond', agents: 'board', capture: 'calendar'};
+                number: 'chart', approvals: 'diamond', agents: 'board', capture: 'calendar', briefing: 'todos'};
   var KIND_WORDS = {text: 'Answer', calendar: 'Calendar', mail_thread: 'Mail', mail_list: 'Mail list',
                     todos: 'To-dos', picture: 'Picture', table: 'Table', chart: 'Chart', timeline: 'Timeline',
                     maths: 'Maths', number: 'Number', approvals: 'Waits for your OK', agents: 'Agents',
-                    capture: 'Capture'};
+                    capture: 'Capture', briefing: 'Briefing'};
   // A capture's row states in words (build plan item 3): the non-colour cue of each.
   var CAPTURE_WORDS = {waits: 'Waits', on_calendar: 'On your calendar', decided: 'Decided', past: 'Past',
                        cant_add: "Can't add"};
@@ -601,6 +614,84 @@
     }
     body.append(rows, restingFoot(data.waits > 0 ? proposals(data.waits) : '', 'agents', WORDS.openAgents, false));
   };
+
+  // The briefing rundown's frames: the top items (a kind chip and a due chip, the title, one line - the why or a
+  // drafted reply's opening words -, a packed day's lines, its buttons), the quick questions (amber all through: the
+  // frame's own class) and the opportunities (Open each, Open all at the foot).
+  function briefingActs(value, allowed, cap) {
+    return list(value, cap) && value.every(function (act) { return allowed.indexOf(act) >= 0; })
+      && new Set(value).size === value.length;
+  }
+
+  KINDS.briefing = function (body, frame) {
+    var data = frame.body;
+    if (!exactKeys(data, ['style', 'rows', 'foot']) || BRIEFING_STYLES.indexOf(data.style) < 0
+        || !some(data.rows, CAPS.rows) || !briefingActs(data.foot, BRIEFING_FOOT_ACTS, BRIEFING.foot)
+        || !data.rows.every(function (row) {
+          return exactKeys(row, ['chip', 'due', 'title', 'text', 'lines', 'acts', 'waits', 'token', 'host'])
+            && words(row.chip, CAPS.meta) && words(row.due, CAPS.meta) && words(row.title, BRIEFING.title)
+            && words(row.text, BRIEFING.text) && list(row.lines, BRIEFING.lines)
+            && row.lines.every(function (line) { return words(line, BRIEFING.line); })
+            && briefingActs(row.acts, BRIEFING_ROW_ACTS, BRIEFING.acts) && typeof row.waits === 'boolean'
+            && typeof row.token === 'string' && (row.token === '' || BRIEFING_TOKEN.test(row.token))
+            && words(row.host, BRIEFING.host);
+        })) {
+      throw new TypeError('briefing');
+    }
+    var id = frame.id;
+    var rows = make('div', 'rs-rows bf-rows ' + data.style);
+    data.rows.forEach(function (row, index) {
+      var line = make('div', 'bf-row' + (row.waits ? ' waits' : ''));
+      if (row.chip || row.due) {
+        var chips = make('p', 'bf-chips t-badge');
+        if (row.waits) {
+          chips.appendChild(glyph('diamond', 'bf-dia', true));
+        }
+        if (row.chip) {
+          chips.appendChild(make('span', 'bf-chip', row.chip));
+        }
+        if (row.due) {
+          chips.appendChild(make('span', 'bf-due', row.due));
+        }
+        line.appendChild(chips);
+      }
+      line.appendChild(make('p', 'bf-title', row.title));
+      if (row.text) {
+        line.appendChild(make('p', 'bf-text', row.text));
+      }
+      row.lines.forEach(function (words) {
+        line.appendChild(make('p', 'bf-line', words));
+      });
+      if (row.host) {
+        line.appendChild(make('p', 'bf-host t-badge', row.host));   // where its Open goes (and the IDN warning)
+      }
+      if (row.acts.length && row.token) {
+        var acts = make('div', 'bf-acts');
+        row.acts.forEach(function (act) {
+          acts.appendChild(briefingButton(id, index, row.token, act));
+        });
+        line.appendChild(acts);
+      }
+      rows.appendChild(line);
+    });
+    body.appendChild(rows);
+    if (data.foot.length && data.rows[0].token) {
+      var foot = make('div', 'rs-foot bf-foot');
+      foot.appendChild(make('span', 'rs-waits t-badge', ''));
+      data.foot.forEach(function (act) {
+        foot.appendChild(briefingButton(id, 0, data.rows[0].token, act));
+      });
+      body.appendChild(foot);
+    }
+  };
+
+  function briefingButton(id, row, token, act) {   // its words are the page's own; it asks the app, nothing else
+    var node = button('f-act bf-act ' + act, '', function () {
+      post('briefing', {id: id, row: row, token: token, act: act});   // the row's token: a stale press does nothing
+    });
+    node.textContent = BRIEFING_WORDS[act];
+    return node;
+  }
 
   function proposals(count) {                  // "1 proposal waits", "3 proposals wait"
     return count === 1 ? WORDS.proposalWaits : count + WORDS.proposalsWait;
@@ -1341,8 +1432,9 @@
     rec.body = body;
     placePicture(rec);                         // an update in place keeps the frame's picture
     rec.waitWords.textContent = message.waits;
-    rec.el.classList.toggle('waits', message.waits !== '' || message.kind === 'approvals');   // what waits: amber
-    rec.el.classList.toggle('needs', message.kind === 'approvals');      // (its chip is its own button: no chip)
+    var asks = message.kind === 'briefing' && message.body.style === 'questions';   // the quick questions: amber
+    rec.el.classList.toggle('waits', message.waits !== '' || message.kind === 'approvals' || asks);   // what waits: amber
+    rec.el.classList.toggle('needs', message.kind === 'approvals' || asks);      // (its chip is its own button: no chip)
     rec.el.classList.toggle('failed', message.status === 'failed');
     rec.el.classList.toggle('empty', message.status === 'empty');
     rec.closedWhat.replaceChildren(document.createTextNode(WORDS.closed), make('b', '', message.title));
@@ -4925,7 +5017,7 @@
     });
   }
 
-  var SHORT_KINDS = {approvals: true, agents: true, todos: true, capture: true};   // part 5A: as tall as their rows
+  var SHORT_KINDS = {approvals: true, agents: true, todos: true, capture: true, briefing: true};   // as tall as their rows
 
   function frameLines(rec, m, headed, wide) { // the lines a frame takes: a row at least, more for what it holds
     var most = Math.min(m.rows, m.rows >= 4 ? 3 : 2) * m.sub;      // (its group's head over it counted; ``wide``:

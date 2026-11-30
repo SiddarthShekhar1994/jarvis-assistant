@@ -1540,3 +1540,24 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
 :root.canvas #board .frame.closed::before, :root.canvas #board .frame.closed::after { display: none; }
 :root.canvas #board .frame.closed > :not(.f-closed), :root.canvas #board .frame.sat > :not(.f-sat) { display: none; }
 :root.canvas #board .frame.closed > .f-closed { display: flex; }
+
+/* ---- the briefing rundown (PLAN-briefing part 3): the board's Briefing group. The top items each a kind chip and a due
+   chip in mono, the title, one line (a drafted reply's opening words in quotes), a packed day's lines, then its buttons;
+   a drafted reply that waits on Approvals has the amber diamond. The quick questions are amber all through (the frame's
+   own "waits needs" classes), as everything that waits on the owner is. ---- */
+.bf-row { padding: 8px 0; border-top: 1px solid var(--line-faint); }
+.rs-rows > .bf-row:first-child { border-top: 0; padding-top: 0; }
+.bf-chips { display: flex; align-items: center; gap: 8px; margin: 0 0 3px; color: var(--ink-3); }
+.bf-dia { flex: none; width: 9px; height: 9px; color: var(--amber); }
+.bf-chip { min-width: 0; color: var(--holo-hi); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.bf-row.waits .bf-chip { color: var(--amber); }
+.bf-due { min-width: 0; color: var(--ink-3); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.bf-title { margin: 0; color: var(--ink-1); font: 500 13px/18px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.bf-text { margin: 3px 0 0; color: var(--ink-3); font: 400 12px/17px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.bf-line { margin: 2px 0 0; color: var(--ink-2); font: 400 12px/17px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.bf-host { margin: 4px 0 0; color: var(--ink-3); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.bf-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.bf-act { height: 26px; padding: 0 10px; font-size: 12px; }
+.bf-rows.questions .bf-title { color: var(--amber-tx); }
+.bf-rows.questions .bf-act { border-color: color-mix(in srgb, var(--amber) 45%, transparent); color: var(--amber-tx); }
+.bf-foot { justify-content: flex-end; }

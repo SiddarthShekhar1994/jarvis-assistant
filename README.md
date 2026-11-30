@@ -1661,9 +1661,65 @@ Buttons:
   a section and Read everything from another screen switch to Briefing.
 - **Skip section** jumps to the next section.
 - **Read everything** also reads the Ignore section (shown dimmed with "(not read
-  aloud)" until then). It is disabled when the page has no Ignore section.
+  aloud)" until then). It is disabled when the page has no Ignore section. With
+  the short rundown on (below) it reads the whole page instead, its Ignore
+  section too.
 - **Open in Notion** opens the page's notion.so link.
 - **Done** is the header's close button: it closes the app.
+
+**The short rundown** (`[briefing] rundown`, on by default). Jarvis no longer
+reads the whole page by default. For each new page he picks the few things that
+matter (anything that benefits you: internships, jobs, extracurriculars,
+school; due within 48 hours first, then opportunities, then replies you owe) and
+says them in about 45 seconds:
+
+- **What you hear.** "Four things today, sir.", then a few sentences about those
+  things, ending with what else is on the board. Counts, logs, "Logged",
+  "Flags: nothing found" and the Ignore section are never spoken. The
+  announcement says the count too: "Sir, your morning briefing: four things."
+  (the toast: "Your morning briefing: 4 things, sir.").
+- **How he picks them.** One Claude run per new page, on your Claude Code plan,
+  text only and with no tools. It runs on Ask's thread, so never at the same
+  moment as an Ask, and it counts as one planner run in Ask's caps
+  (`ask_usage.json`). The answer is kept per page "Updated" stamp
+  (`rundown_cache.json`), so a page is never run twice. When Claude can't run
+  (Ask off, signed out, a limit, a failed run), Jarvis ranks the page himself:
+  "Needs action" and "Due" items, drafted replies, deadlines within 48 hours, a
+  packed tomorrow. He never falls back to reading the whole page.
+- **The BRIEFING screen** says "Putting your briefing together..." while the
+  rundown is made (about a minute at most). Then it shows the kicker (MORNING
+  BRIEFING · 4 THINGS · ABOUT 45 S), the heading and what Jarvis says, with
+  **Play**. While it plays, **Read everything** reads the whole page as before
+  (its Ignore section too), and **Open in Notion** opens the page. **Skip
+  section** and **Sections** work on the whole page: a section in the list starts
+  the whole page's reading there.
+- **The board's Briefing group** (with the board on) holds:
+  - **Top items**, most important first, each with its kind and when it is due,
+    one line on why (or the opening words of a drafted reply), and its buttons:
+    **Send** / **Edit** for a drafted reply, **Review** for another card, **Open**
+    for a link, **Plan tomorrow** for a packed day, then **Done** and **Not
+    important**. Send, Edit and Review only open that card on Approvals; nothing is
+    sent or added until you press the card's own Send or Add, with its hold and
+    Undo as always. Voice never approves anything. Open opens only a public https
+    link.
+  - **Quick questions** (amber), when Jarvis isn't sure something matters ("Contoso
+    Hackathon shows an old date. Still on?"): **Yes**, **Already done**, **Not
+    important**.
+  - **Opportunities worth a look**: each with **Open**, and **Open all**. There is
+    no "add to my sheet" button yet: Jarvis has no safe way to know which sheet
+    is your internships sheet.
+  - **Next 7 days**: the page's own deadlines, without the ones you marked done or
+    not important. The full list stays in the Day view.
+  - **Newsletters in one line.**
+- **Your answers are remembered** (`briefing_prefs.json`). Done and Not important
+  take the item off at once (the board and the words of the next Play, with no new
+  run), and they stay off on later pages; "Not important" ones are never spoken
+  again. Yes (important) ranks it first. Your answers also go into the next
+  page's run. **Settings > Briefing times > Briefing answers** lists them (what,
+  your answer, when) with **Forget** for one and **Clear all**. A packed day's
+  Done lasts for this session only.
+- **`[briefing] rundown = false`** reads the whole page as before; nothing above
+  runs then.
 
 Minimizing the reading screen (the minimize button in its header) keeps the
 briefing playing; TODAY waits until the window is visible again. A Send's hidden
@@ -5800,6 +5856,10 @@ file to go back to `config.toml` for all of them.
 | `[prompt] refocus_on_reprompt` | `false` | `true`: prompts after Later also take keyboard focus. |
 | `[polling] interval_seconds` | `60` | How often `--run` checks the page (10-3600). |
 | `[polling] timeout_minutes` | `15` | How long `--run` waits for a fresh page (1-720). |
+| `[briefing] rundown` | `true` | [The short rundown](#using-it): Jarvis says only the few things that matter and puts the rest on the board. `false`: the whole page is read, as before. |
+| `[briefing] max_items` | `5` | Top items in the rundown (1-5). |
+| `[briefing] max_questions` | `3` | Quick "is this important?" questions at most (0-3). |
+| `[briefing] timeout_s` | `90` | How long one rundown run may take before Jarvis ranks the page himself (30-300 s). |
 | `[sections] ignore` | `["Ignore"]` | Sections skipped unless you click Read everything. Matching ignores case, emoji and a trailing count, and catches headings that start with the name ("Ignore (14)", "Ignored"). A toggle or callout with such a title (its contents are skipped) and a short paragraph used as a title ("Ignore (2)", "Ignore:") count too. `[]` reads everything. |
 | `[sections.announce]` | the four headings | `"Heading on the page" = "What to say"`. Headings not listed are announced as written. |
 | `[notion] version` | `"2022-06-28"` | Notion API version header. |
@@ -6330,6 +6390,8 @@ Other files in `%LOCALAPPDATA%\briefing-reader`:
 | `runstate.json` | Per scheduled briefing: when it was first shown, when it was announced (`announced_at`) and first viewed (`viewed_at`), when and how a classic prompt was answered (read, dismissed, done), and (the productivity bundle) when the plan offer was posted for it (`plan_offered_at`) and when its day was planned (`planned_at`; an evening "plan tomorrow" marks tomorrow's AM slot), kept for 14 days. The catch-up task uses it, and it keeps a briefing from being announced twice; see [Catch-up and the hotkey](#catch-up-and-the-hotkey). Safe to delete (a briefing may then be announced once more). |
 | `settings.json` | The settings you changed with Change in Settings (`{"version": 1, "values": {...}}`, the keys listed under [Configuration](#configuration)); they win over `config.toml` from the next start. Never a secret, an address or a path. Safe to delete (`config.toml`'s values hold again). A file Jarvis could not use is kept as `settings.json.bak` before a Save replaces it; safe to delete too. |
 | `assistant.json` | Whether Jarvis's voice is muted, the ids of the last 5 greetings (so the next one differs), whether the briefings an older version read through its prompt were taken as viewed (done once, at the first start after the update, so they are not announced again), and, once you used it, where the LIVE pop-out window was and whether it was open, and `prod_hint_shown` once the "minimize instead of Done" hint was shown, and `followups_off` while the follow-up list is turned off on this PC, and `desktop_turned_on` (with `desktop_consent_version`, the card's version) once you turned [Jarvis on your desktop](#jarvis-on-your-desktop-the-hud) on, and `look`: whether you turned the soft sounds off or the second screen on or off in Settings > Look, and how many times the empty board's hint line was shown. Never any text. Safe to delete. |
+| `rundown_cache.json` | The [short rundown](#using-it) Claude made for the last 4 pages, each under its page's "Updated" stamp, so a page is never run twice: what Jarvis says, the top items, quick questions, opportunities and one line per newsletter (they come from your Notion page and mail, so it holds their words). Jarvis's own ranking is never kept. Safe to delete: the next page is run again. |
+| `briefing_prefs.json` | Your answers about briefing items (at most 500, newest first): a short key made from the item's words, its label, your answer (important, not important or done) and when. Listed in Settings > Briefing times > Briefing answers, with Forget and Clear all. Safe to delete: the rundown forgets your answers. |
 | `sounds\` | The [soft sounds](#soft-sounds), `sound_<name>_v<n>.wav` (13 short tones: the nine moments, the frame's sound in four steps), made by Jarvis the first time the sounds are on and written once (again only when a file is missing or their recipe changes; nothing while the sounds are off). Nothing is ever recorded. Safe to delete: they are made again. The board itself writes nothing to disk: its frames last for the session only. |
 | `desktop\` | Jarvis on your desktop's own records, on this PC only: `journal\<run id>.jsonl`, for each NEEDS YOUR OK card you clicked, every file it moved, copied, renamed, zipped or put in the Recycle Bin with its old and new path (Undo needs them; never logged, never sent to Claude; kept 30 days); `timers.json`, your running timers and reminders and their labels (so a restart keeps them); `focus.json` while focus mode runs. Safe to delete (Undo of those changes goes with it). |
 | `instant.json` | The weather town you set by saying or typing "my town is ..." ([Instant answers](#instant-answers)): the place Jarvis found, as shown, and its coordinates. Never logged. "Forget my town" clears it; safe to delete. |
@@ -7363,6 +7425,9 @@ briefing_reader/__main__.py   command line, single-instance lock, hand-off out o
 briefing_reader/activation.py "come forward" messages between launches (Qt local socket), Qt log forwarding
 briefing_reader/runstate.py   scheduled slots, briefing keys, which briefings were answered, announced or viewed (runstate.json), the catch-up window
 briefing_reader/prefs.py      Jarvis's small preferences (assistant.json): mute, the last greetings' ids
+briefing_reader/rundown.py    the short rundown (no Qt): the request, one text-only Claude run, its checked answer, Jarvis's own ranking, the answers applied, rundown_cache.json
+briefing_reader/briefing_prefs.py  your answers about briefing items (briefing_prefs.json; no Qt)
+briefing_reader/rundown_ui.py the short rundown in the app: made on Ask's thread, the rundown script, the board's Briefing group and its buttons, Settings > Briefing answers
 briefing_reader/memory.py     the productivity bundle's memory (memory.json; no Qt): notes, refusals, duplicates, dismissed suggestions as hashes, which notes a run gets (pick_notes), the suggestion and note-leak checks
 briefing_reader/conversation.py  the conversation of the last day kept on this PC (conversation.json; no Qt): what Ask is given as <conversation>
 briefing_reader/prepseries.py the productivity bundle's ignored repeating meetings (prep_series.json; hashes, counts and dates only; no Qt)

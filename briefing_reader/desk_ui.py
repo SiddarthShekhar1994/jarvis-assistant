@@ -273,6 +273,8 @@ class DeskController(QObject):
         self.pins = board_pins.PinStore(data_dir) if data_dir else None   # the pins kept across a restart
         self._pins_read = False             # board_pins.json was read (nothing is saved before that)
         self._pin_group = ""                # the group the kept pins came back in (no landing sounds)
+        self._briefing_key = 0              # the briefing rundown's group: its answer key (0 none yet) ...
+        self._briefing_ids: dict[str, str] = {}     # ... and its frames by source
         reading = self.reading
         reading.set_board_available(True)
         reading.set_board_hint(self._hints_left())
@@ -332,6 +334,9 @@ class DeskController(QObject):
         hold = getattr(view, "holdRequested", None)
         if hold is not None:
             hold.connect(self._on_hold)
+        briefing = getattr(view, "briefingRequested", None)
+        if briefing is not None:
+            briefing.connect(self._on_briefing_button)
         retry = getattr(view, "retryRequested", None)
         if retry is not None:
             retry.connect(self._on_retry)
@@ -1116,6 +1121,64 @@ class DeskController(QObject):
         self._sync_counts()
         logger.info("Board: a %s frame %s", key.partition(":")[0], "drawn again" if refresh else "went up")
         return made[0] if made else ""
+
+    def on_briefing(self, entries: list[tuple[str, Callable[[str], Any]]]) -> dict[str, str]:
+        """The briefing rundown's group "Briefing" (PLAN-briefing part 3; rundown_ui builds the entries: each (source,
+        build(frame_id) -> Built), in the group's order; the source is also the frame's key). The first time it is a
+        group of its own; after that the same frames are built again in place (CHANGED when what they say differs) and
+        a frame whose source is no longer given leaves (an answered question). Returns {source: frame id} of the frames
+        on the board. A button on a frame comes back to the app (host.on_briefing_button): it acts on nothing here."""
+        if self.ensure_board() is None:
+            return {}
+        feed = self.feed
+        answer = self._answers.get(self._briefing_key) if self._briefing_key else None
+        if answer is None or not feed.group_for(answer.key):
+            self._synthetic -= 1
+            answer = _Answer(self._synthetic, "", format_time(self._now(), hour24=self._hour24()), done=True, say="",
+                             topic="Briefing")
+            self._answers[answer.key] = answer
+            while len(self._answers) > ANSWERS_KEPT:
+                self._answers.pop(next(iter(self._answers)))
+            self._briefing_key = answer.key
+            self._briefing_ids = {}
+            first = True
+        else:
+            first = False
+        on_board = set(feed.frame_ids())
+        given = {source for source, _build in entries}
+        messages: list[dict[str, Any]] = []
+        for source, frame_id in list(self._briefing_ids.items()):
+            if source not in given or frame_id not in on_board:
+                if frame_id in on_board:
+                    messages += feed.remove(frame_id)       # nothing left to say: its frame goes
+                del self._briefing_ids[source]
+        for rank, (source, build) in enumerate(entries):
+            frame_id = feed.frame_id(answer.key, source, "", source)
+            try:
+                built = build(frame_id)
+            except Exception as exc:  # noqa: BLE001 - one frame that can't be built never stops the others
+                logger.debug("Board: a briefing frame was not built (%s)", type(exc).__name__)
+                continue
+            if built is None or not built.messages:
+                continue
+            messages += feed.put(answer.key, source, built.messages, when=answer.when, topic=answer.topic,
+                                 rank=float(rank), key=source, again=not first)
+            if frame_id in feed.frame_ids():
+                self._briefing_ids[source] = frame_id
+            self.counts[f"frame:{built.messages[0].get('kind', '')}"] += 1
+        self._send(messages)
+        self._sync_counts()
+        logger.info("Board: the briefing group %s (%d frame(s))", "went up" if first else "was drawn again",
+                    len(self._briefing_ids))
+        return dict(self._briefing_ids)
+
+    def _on_briefing_button(self, frame_id: str, row: int, act: str, token: str = "") -> None:
+        """A button on a briefing frame (board.protocol's "briefing" request, checked): to the app, which looks the row
+        up in its own table and checks the row's token. The log says the word only."""
+        self.counts[f"briefing:{act}"] += 1
+        handler = getattr(self.host, "on_briefing_button", None)
+        if callable(handler):
+            handler(frame_id, row, act, token)
 
     def _card_entries(self, outcome: Any) -> list[tuple[Any, ...]]:
         """The answer's cards that wait on Approvals: a Reply or Email as the mail it sends (a reply merges with the

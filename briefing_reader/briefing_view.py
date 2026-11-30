@@ -22,6 +22,10 @@ Public API
       transport row: Read everything (ghost), Pause / Play / Replay (56 px go), Skip section and Open in
       Notion (40 px icons). ``ENDED``: the label ``END \u00b7 BRIEFING READ`` and "That's the end of your
       briefing."
+    * The short rundown ([briefing] rundown; rundown_ui): ``set_rundown(kicker, heading, body)`` - the ready view's
+      kicker ``MORNING BRIEFING \u00b7 4 THINGS \u00b7 ABOUT 45 S``, the heading in greeting type ("Four things today,
+      sir.") and, under it, what Jarvis says in body type (ink-2, at most RUNDOWN_LINES lines, centred), in place of
+      the sections readout. ``set_rundown("", "", "")`` is the whole-page look again.
 
 Only the orb moves, and only while it speaks. Nothing here plays or opens anything by itself: the buttons
 are the reading view's (its signals reach the app).
@@ -59,6 +63,8 @@ LENS_MAX = 660
 # The lens's words while a line is read (HOLOGRAM_SPEC 14.3, Briefing.dc.html): said, being said, to come.
 WORD_COLORS = (holo.INK_1, holo.HOLO, holo.INK_3)
 ROW_MAX = 860
+RUNDOWN_LINES = 6                # what Jarvis says, under the heading of the ready view: at most this many lines
+RUNDOWN_MAX = 620                # ... in a column this wide at most
 TRACK_MAX = 820
 # Transport glyphs by the primary button's text (the text stays its name: "Play", "Pause", ...).
 _PRIMARY_ICONS = {"Pause": "pause", "Play": "play_lg", "Replay": "replay", "Retry": "replay"}
@@ -257,6 +263,7 @@ class BriefingStage(QWidget):
         self._previous = ""
         self._proposals = 0
         self._stale = ""
+        self._rundown = ("", "", "")      # the short rundown's kicker, heading and body ("": the whole-page look)
         self._word_ms = 0                 # the pace of the line being read (0: no line is being read)
         self._word_timer = QTimer(self)
         self._word_timer.timeout.connect(self._next_word)
@@ -288,7 +295,31 @@ class BriefingStage(QWidget):
         self.update()
 
     def kicker(self) -> str:
-        return self._kicker
+        return self._rundown[0].upper() if self._rundown[0] else self._kicker
+
+    def set_rundown(self, kicker: str, heading: str, body: str) -> None:
+        """The short rundown's ready view (see the module docstring); all three "" for the whole-page look."""
+        rundown = (kicker or "", heading or "", " ".join(str(body or "").split()))
+        if rundown != self._rundown:
+            self._rundown = rundown
+            self._schedule_place()
+            self.update()
+
+    def rundown(self) -> tuple[str, str, str]:
+        return self._rundown
+
+    def _body_lines(self, width: float) -> list[str]:
+        """What Jarvis says, wrapped for the ready view (at most RUNDOWN_LINES lines, the last one elided)."""
+        body = self._rundown[2]
+        if not body:
+            return []
+        font = holo.font("body")
+        lines = _wrap_count(body, font, width)
+        if len(lines) > RUNDOWN_LINES:
+            rest = " ".join(lines[RUNDOWN_LINES - 1:])
+            lines = lines[:RUNDOWN_LINES - 1] + [QFontMetricsF(font).elidedText(rest, Qt.TextElideMode.ElideRight,
+                                                                                width)]
+        return lines
 
     def set_new(self, new: bool) -> None:
         """The cyan NEW badge after the kicker (a fresh briefing nobody has seen; cyan, never amber)."""
@@ -302,7 +333,7 @@ class BriefingStage(QWidget):
         """The ready line, or the message while loading / after a failure."""
         if self._phase in (LOADING, FAILED) and self._message[0]:
             return self._message[0]
-        return greeting_for(self._title)
+        return self._rundown[1] or greeting_for(self._title)
 
     def set_message(self, text: str, error: bool = False) -> None:
         """While there is no briefing to play: the loading line or why it failed (in place of the greeting)."""
@@ -472,8 +503,12 @@ class BriefingStage(QWidget):
         width, height = self.width(), self.height()
         side = self.orb.width()
         play = self.play_button.sizeHint()
-        parts = [("orb", side, 0), ("kicker", 20, 30 - (side - orb_mod.COMPACT) / 2),
-                 ("greeting", 48, 12), ("summary", 16, 8)]
+        parts = [("orb", side, 0), ("kicker", 20, 30 - (side - orb_mod.COMPACT) / 2), ("greeting", 48, 12)]
+        body = self._body_lines(self._body_width()) if self._phase not in (LOADING, FAILED) else []
+        if body:
+            parts.append(("body", len(body) * holo.line_height("body"), 10))
+        elif not self._rundown[1]:
+            parts.append(("summary", 16, 8))
         if self.notice()[0]:
             parts.append(("status", 20, 8))
         parts.append(("play", play.height(), 36 - holo.HoloButton.MARGIN))
@@ -487,6 +522,9 @@ class BriefingStage(QWidget):
             rects[name] = QRectF(0, y, width, h)
             y += h
         return rects
+
+    def _body_width(self) -> float:
+        return float(max(120, min(RUNDOWN_MAX, self.width() - 96)))
 
     def _reading_layout(self) -> dict[str, QRectF]:
         """Where the reading view's parts go: the orb and the lens, the track, the transport row."""
@@ -608,7 +646,7 @@ class BriefingStage(QWidget):
         center = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
         # The kicker and the NEW badge, centred together.
         label_font = holo.font("label")
-        kicker = self._kicker
+        kicker = self.kicker()
         badge = holo.status_badge_width("NEW") if self._new else 0.0
         text_w = QFontMetricsF(label_font).horizontalAdvance(kicker)
         total = text_w + (12 + badge if badge else 0)
@@ -623,7 +661,7 @@ class BriefingStage(QWidget):
         # Jarvis's line (greeting type) on its soft cyan glow; a failure's message in coral text.
         line = rects["greeting"]
         message, error = self._message if self._phase in (LOADING, FAILED) else ("", False)
-        text = message or greeting_for(self._title)
+        text = message or self._rundown[1] or greeting_for(self._title)
         role = "greeting" if not message else "caption_sm"
         line_font = holo.font(role)
         line_w = min(width - 48, QFontMetricsF(line_font).horizontalAdvance(text) + 56)
@@ -647,7 +685,17 @@ class BriefingStage(QWidget):
         readout_font = holo.font("readout")
         painter.setFont(readout_font)
         painter.setPen(QColor(holo.INK_3))
-        painter.drawText(rects["summary"], int(center), self._summary)
+        if "summary" in rects:
+            painter.drawText(rects["summary"], int(center), self._summary)
+        if "body" in rects:                 # the short rundown: what Jarvis says, under the heading
+            body_font = holo.font("body")
+            painter.setFont(body_font)
+            painter.setPen(QColor(holo.INK_2))
+            body_w = self._body_width()
+            line_h = holo.line_height("body")
+            for number, words in enumerate(self._body_lines(body_w)):
+                painter.drawText(QRectF((width - body_w) / 2, rects["body"].top() + number * line_h, body_w, line_h),
+                                 int(center), words)
         if "status" in rects:
             self._paint_notice(painter, rects["status"])
         # The faint ring round Play (9 px outside it).
