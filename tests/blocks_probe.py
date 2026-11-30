@@ -9,6 +9,8 @@ Cases:
             dims, rest shows every block whole with its buttons); a button posts its act, part, row and token and nothing
             else, a forged request on a second channel is dropped; "Full text" asks for the full text; then the worst
             case, script running in the page itself, tries every way out and gets none; off motion plays the end state
+    canvas  the app in its canvas mode ([look] board = true), 1920x1080 and 1536x864: how the blocks lay out and fit, and the
+            screenshots blocks-canvas-reading.png / -rest.png
     shots   the whole app offscreen (tests.ui_fakes.AppHarness: nothing real reached) with the real page on the BRIEFING
             screen: the player's signals (fake) read a rundown, one screenshot mid-reading (a block open, a row filling)
             and one at rest, written to the folder given (made-up names only)
@@ -316,6 +318,114 @@ def main(case: str, shots: str = "") -> dict[str, Any]:
         report["shots"] = sorted(path.name for path in out.glob("briefing-blocks-*.png"))
         finish(*views)
         harness.close()
+    elif case == "canvas":
+        # The app in its canvas mode ([look] board = true: Home is the full-black canvas; the BRIEFING screen opens over it),
+        # 1920x1080: the page mid-reading and at rest (screenshots), and how the page fits at 1920x1080 and 1536x864.
+        from unittest import mock
+
+        from briefing_reader import canvas_now, ui
+        from dataclasses import replace
+        from datetime import timedelta
+        from tests import board_fakes
+        from tests import test_rundown_app as t
+        from tests.ui_fakes import AppHarness, settle
+
+        class Shim:
+            def __init__(self) -> None:
+                self.cleanups: list = []
+
+            def addCleanup(self, fn: Any, *args: Any) -> None:  # noqa: N802
+                self.cleanups.append((fn, args))
+
+        patcher = mock.patch.object(canvas_now.NowController, "start", lambda _self: None)
+        patcher.start()
+        boards: list = []
+        harness = AppHarness(Shim(), config_extra=t.RUNDOWN_ON + "\n[look]\nboard = true\n", lines=(),
+                             board_factory=board_fakes.stand_in_factory(boards, canvas=True))
+        c = harness.c
+        today = c._now().replace(tzinfo=None).date()
+        say = ("Northwind starts Tuesday and your account still isn't set up. Riley's essay draft needs your review today. "
+               "Monday is packed. Tailspin club dues are due Friday. This week has four deadlines. "
+               "The lab report is due Wednesday. Fabrikam's data role closes soon. Litware's fellowship is next. "
+               "One quick question is on the board. Tech Weekly says small teams ship faster.")
+        rundown = replace(t.RUNDOWN, say=say, deadlines=(
+            t.DeadlineRow("essay final", today + timedelta(days=1), "Essay final", "11 PM"),
+            t.DeadlineRow("lab report", today + timedelta(days=2), "Lab report", ""),
+            t.DeadlineRow("quiz two", today + timedelta(days=2), "Quiz two", ""),
+            t.DeadlineRow("club dues", today + timedelta(days=4), "Club dues", "")))
+
+        def maker(request: Any, _cancel: Any) -> Any:
+            made = replace(rundown, page_stamp=request.page_stamp, cache_key=request.cache_key)
+            c.rundown.cache.put(made)
+            return t.apply_prefs(made, request.prefs)
+
+        c.rundown.maker = maker
+        views: list[Any] = []
+
+        def make_view(stage: Any) -> Any:
+            made = blocks_view.BlocksView(stage, start_delay_ms=0)
+            views.append(made)
+            return made
+
+        c.blocks._factory = make_view
+        harness.reading(autoplay=False)
+        wait_until(lambda: c._script is not None, 15)
+        from PySide6.QtCore import Qt
+
+        c.window.setWindowState(Qt.WindowState.WindowNoState)
+        c.window.resize(1920, 1080)
+        c.window.reading.set_tab(ui.SCREEN_BRIEFING)
+        c.window.show()
+        settle(6)
+        report["canvas_on"] = bool(c.window.reading.canvas_on())
+        player = c.player
+        c.toggle_play()
+        player.current_section = 0
+        player.sectionStarted.emit(0)
+        wait_until(lambda: views and (views[0].is_ready() or views[0].unavailable_reason()), 40)
+        report["ready"] = bool(views and views[0].is_ready())
+        pump(0.5)
+        items = c._script.sections[0].items
+        out = Path(shots)
+        out.mkdir(parents=True, exist_ok=True)
+        report["blocks_shown"] = c.window.reading.briefing_stage.blocks_shown()
+        texts = [i for i, item in enumerate(items) if item.kind in ("intro", "text")]
+        for index in texts[:6]:                 # the intro, then the four items and "This week has four deadlines."
+            player.itemChanged.emit(0, index)
+            pump(0.12)
+        player.itemChanged.emit(0, texts[6])    # the lab report: a week marker drops
+        pump(0.35)
+        c.window.grab().save(str(out / "blocks-canvas-reading.png"))
+        measure = """JSON.stringify((function () {
+          function box(sel) { var n = document.querySelector(sel); if (!n) { return null; } var r = n.getBoundingClientRect();
+            return {l: Math.round(r.left), t: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom)}; }
+          var board = document.getElementById('board');
+          var rows = Array.prototype.map.call(document.querySelectorAll('.blk:first-of-type .r'), function (n) { return Math.round(n.getBoundingClientRect().height); });
+          return {scroll: board.scrollHeight, client: board.clientHeight, width: board.clientWidth, areas: board.style.gridTemplateAreas,
+                  open: document.querySelectorAll('.blk.open').length, on: document.querySelectorAll('.r.on, .day.dropped, .op.on').length,
+                  items: box('.blk:nth-child(1)'), week: box('.blk:nth-child(2)'), opps: box('.blk:nth-child(3)'),
+                  ask: box('.blk:nth-child(4)'), news: box('.blk:nth-child(5)'), item_rows: rows};
+        })())"""
+        report["mid"] = json.loads(world(views[0], measure))
+        for index in texts[7:]:
+            player.itemChanged.emit(0, index)
+            pump(0.15)
+        player.current_section = None
+        player._set("finished")
+        pump(1.6)
+        c.window.grab().save(str(out / "blocks-canvas-rest.png"))
+        report["rest_1920"] = json.loads(world(views[0], measure))
+        c.window.resize(1536, 864)
+        settle(6)
+        pump(0.6)
+        report["rest_1536"] = json.loads(world(views[0], measure))
+        c.window.grab().save(str(out / "blocks-canvas-rest-1536.png"))
+        c.window.resize(1920, 1080)
+        settle(4)
+        report["shots"] = sorted(path.name for path in out.glob("blocks-canvas-*.png"))
+        finish(*views)
+        harness.close()
+        patcher.stop()
     else:
         raise SystemExit(f"unknown case {case}")
     return report

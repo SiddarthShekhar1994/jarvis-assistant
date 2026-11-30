@@ -65,8 +65,10 @@
     tx.appendChild(make('span', 'line', text(row.line, 200)));
     tx.appendChild(make('span', 'sub', text(row.sub, 240)));
     node.appendChild(tx);
-    node.appendChild(make('span', 'chip ' + (row.tone === 'a' ? 'a' : row.tone === 'g' ? 'g' : 'c'), text(row.chip, 30)));
-    node.appendChild(actsOf(part, row, index));
+    var side = make('span', 'rt');
+    side.appendChild(make('span', 'chip ' + (row.tone === 'a' ? 'a' : row.tone === 'g' ? 'g' : 'c'), text(row.chip, 30)));
+    side.appendChild(actsOf(part, row, index));
+    node.appendChild(side);
     return node;
   }
 
@@ -89,7 +91,7 @@
         mark.appendChild(make('small', 'mono', text(day.name, 6)));
         mark.appendChild(document.createTextNode(text(day.mark, 40)));
         col.appendChild(mark);
-        node.style.setProperty('--lift', (Math.min(day.n, 4) * 24 + 40) + 'px');
+        node.style.setProperty('--lift', (Math.min(day.n, 3) * 18 + 26) + 'px');
       }
       node.appendChild(col);
       node.appendChild(make('div', 'dl', text(day.name, 6)));
@@ -121,7 +123,8 @@
 
   function buildPart(part) {
     var b = {id: part.id, part: part, rows: [], opened: false, filled: {}, el: null, h: null, count: null, days: null};
-    var node = make('section', 'blk' + (part.amber ? ' ask' : '') + (part.id === 'week' || part.id === 'opps' ? ' wide' : ''));
+    var node = make('section', 'blk' + (part.amber ? ' ask' : ''));
+    node.style.gridArea = part.id;
     node.setAttribute('aria-label', text(part.title, 90));
     node.appendChild(make('div', 'bg'));
     node.appendChild(make('div', 'glow'));
@@ -231,7 +234,38 @@
       segsEl.appendChild(segFor(b));
     });
     board.scrollTop = 0;
+    place();
     setState('Starting', '');
+  }
+
+  // The parts on the grid like the mock: row 1 items | week (4 / 6 of ten columns), row 2 opportunities | question over
+  // newsletters (5 / 5). A part that is not there gives its room to the other; below 900 px one column.
+  function place() {
+    var has = {};
+    parts.forEach(function (b) { has[b.id] = true; });
+    var narrow = window.matchMedia && window.matchMedia('(max-width: 899px)').matches;
+    var rows = [];
+    function cells(name, n) { return new Array(n + 1).join(name + ' ').trim(); }
+    function pair(a, b, left) {
+      if (a && b) { return cells(a, left) + ' ' + cells(b, 10 - left); }
+      return cells(a || b, 10);
+    }
+    if (narrow) {
+      parts.forEach(function (b) { rows.push(b.id); });
+    } else {
+      if (has.items || has.week) { rows.push(pair(has.items && 'items', has.week && 'week', 4)); }
+      var right = [has.ask && 'ask', has.news && 'news'].filter(Boolean);
+      if (has.opps && right.length) {
+        right.forEach(function (name) { rows.push(pair('opps', name, 5)); });
+      } else if (has.opps) {
+        rows.push(cells('opps', 10));
+      } else if (right.length === 2) {
+        rows.push(pair('ask', 'news', 5));
+      } else if (right.length === 1) {
+        rows.push(cells(right[0], 10));
+      }
+    }
+    board.style.gridTemplateAreas = rows.map(function (row) { return '"' + row + '"'; }).join(' ');
   }
 
   function decode(b, instant) {
@@ -456,6 +490,10 @@
     if (!board || !strip || !beams) { return; }
     buildStrip();
     document.addEventListener('dragstart', function (event) { event.preventDefault(); });
+    if (window.matchMedia) {
+      var narrow = window.matchMedia('(max-width: 899px)');
+      if (narrow.addEventListener) { narrow.addEventListener('change', place); }
+    }
     requestAnimationFrame(tick);
     connect();
   }

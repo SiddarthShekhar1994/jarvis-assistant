@@ -26,7 +26,7 @@ from briefing_reader import snapshot_engine, snapshots
 
 PROBE = Path(__file__).with_name("blocks_probe.py")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CASES = ("page", "shots")
+CASES = ("page", "shots", "canvas")
 REPORTS: dict[str, dict] = {}
 FAILURES: dict[str, str] = {}
 SHOTS = tempfile.TemporaryDirectory()
@@ -199,6 +199,47 @@ class ScreenTests(BlocksProbeCase):
         self.assertEqual((rest["open"], rest["acts"], rest["live"]), (5, 5, 0))
         self.assertEqual(rest["state"], "Briefing // Done · 1 question waits")
         self.assertEqual(report["shots"], ["briefing-blocks-reading.png", "briefing-blocks-rest.png"])
+        for name in report["shots"]:
+            self.assertGreater((Path(SHOTS.name) / name).stat().st_size, 10_000, name)
+
+
+class CanvasTests(BlocksProbeCase):
+    """The app in its canvas mode ([look] board = true: the full-black Home; the BRIEFING screen opens over it)."""
+
+    def test_the_parts_lie_like_the_mock_and_size_to_their_content(self) -> None:
+        report = self.report("canvas")
+        self.assertTrue(report["canvas_on"])
+        self.assertTrue(report["blocks_shown"])
+        rest = report["rest_1920"]
+        items, week, opps, ask, news = (rest[name] for name in ("items", "week", "opps", "ask", "news"))
+        self.assertEqual(items["t"], week["t"])                       # row 1: items | week ...
+        self.assertGreaterEqual(week["l"], items["r"])
+        self.assertLess(items["r"] - items["l"], week["r"] - week["l"])   # ... 4 / 6 of ten columns
+        self.assertGreater(opps["t"], items["b"])                    # row 2: opportunities | question over newsletters
+        self.assertGreaterEqual(ask["l"], opps["r"])
+        self.assertEqual(ask["l"], news["l"])
+        self.assertGreater(news["t"], ask["b"])
+        self.assertAlmostEqual(opps["r"] - opps["l"], ask["r"] - ask["l"], delta=14)    # 5 / 5
+        self.assertTrue(all(height < 80 for height in rest["item_rows"]), rest["item_rows"])   # packed, not spread
+        self.assertLess(week["b"] - week["t"], 270)                   # the week strip a modest, fixed height
+        self.assertIn("items items items items week", rest["areas"])
+
+    def test_two_parts_are_open_mid_reading(self) -> None:
+        mid = self.report("canvas")["mid"]
+        self.assertEqual(mid["open"], 2)
+        self.assertGreaterEqual(mid["on"], 2)
+
+    def test_all_five_parts_fit_without_scrolling_at_1920x1080_and_1536x864(self) -> None:
+        report = self.report("canvas")
+        for name in ("rest_1920", "rest_1536"):
+            rest = report[name]
+            self.assertEqual(rest["open"], 5, name)
+            self.assertLessEqual(rest["scroll"], rest["client"] + 1, name)
+
+    def test_the_canvas_screenshots_were_taken(self) -> None:
+        report = self.report("canvas")
+        self.assertEqual(report["shots"], ["blocks-canvas-reading.png", "blocks-canvas-rest-1536.png",
+                                           "blocks-canvas-rest.png"])
         for name in report["shots"]:
             self.assertGreater((Path(SHOTS.name) / name).stat().st_size, 10_000, name)
 
