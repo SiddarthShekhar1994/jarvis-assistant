@@ -124,6 +124,21 @@ class PageMessages(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaises(blocks.Refused):
                 blocks.check_request(kind, payload, {})
 
+    def test_the_size_request_is_a_content_height_and_nothing_else(self) -> None:
+        self.assertEqual(blocks.check_request("size", '{"h":330}', {}), blocks.Request("size", height=330))
+        self.assertEqual(blocks.check_request("size", '{"h":0}', {}).height, 0)
+        for payload in ('{"h":-1}', '{"h":20001}', '{"h":"330"}', '{"h":12.5}', '{"h":true}', "{}", "[]", "x" * 500):
+            with self.subTest(payload=payload[:20]), self.assertRaises(blocks.Refused):
+                blocks.check_request("size", payload, {})
+
+    def test_the_view_reports_the_pages_size(self) -> None:
+        view = BlocksView(None, runner=lambda _js: None)
+        self.addCleanup(view.shutdown)
+        heights: list[int] = []
+        view.sizeRequested.connect(heights.append)
+        view._on_request(blocks.Request("size", height=412))                     # noqa: SLF001 - what the bridge delivers
+        self.assertEqual(heights, [412])
+
     def test_the_view_keeps_the_layout_for_a_page_that_starts_later_and_reports_close(self) -> None:
         sent: list[str] = []
         view = BlocksView(None, runner=sent.append)
@@ -153,6 +168,28 @@ class ColumnWindow(unittest.TestCase):
         self.assertEqual(blocks_hud.rect_for(second).left(), 1920 + 1356)
         small = QRect(0, 0, 400, 600)
         self.assertEqual((blocks_hud.rect_for(small).width(), blocks_hud.rect_for(small).left()), (360, 16))
+
+    def test_the_window_is_as_tall_as_the_pages_content_within_its_place_and_the_top_stays_put(self) -> None:
+        column = blocks_hud.HudColumn(native=FakeNative(), chrome=FakeChrome())
+        self.addCleanup(column.deleteLater)
+        column.place_in(QRect(0, 0, 1920, 1040))
+        self.assertEqual(column.geometry(), QRect(1356, 16, 540, blocks_hud.MIN_FIT))      # nothing said yet: the header
+        column.fit(330)
+        self.assertEqual(column.geometry(), QRect(1356, 16, 540, 330))
+        column.fit(863)                                                                    # a block opens
+        self.assertEqual(column.geometry(), QRect(1356, 16, 540, 863))
+        column.fit(50)                                                                     # less than the header: the header
+        self.assertEqual(column.geometry(), QRect(1356, 16, 540, blocks_hud.MIN_FIT))
+        column.fit(5000)                                                                   # more than the screen: all of it
+        self.assertEqual(column.geometry(), QRect(1356, 16, 540, 1008))
+        column.fit(400)
+        column.place_in(QRect(0, 0, 1920, 1040))                                           # the HUD moved: the fit stays
+        self.assertEqual(column.geometry(), QRect(1356, 16, 540, 400))
+        column.place_in(QRect(0, 0, 1280, 680))                                            # a smaller screen: its room caps it
+        column.fit(900)
+        self.assertEqual(column.geometry(), QRect(716, 16, 540, 648))
+        column.reset_fit()                                                                 # a fresh page
+        self.assertEqual(column.height(), blocks_hud.MIN_FIT)
 
     def test_the_window_is_solid_always_on_top_frameless_and_never_layered(self) -> None:
         native = FakeNative()

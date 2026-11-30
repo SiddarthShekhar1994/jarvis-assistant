@@ -15,12 +15,12 @@ is the web page, blocks_ui.py the app's side); this module is what both agree on
         What Python sends the page (load, open, fill, acts, rest, amp, motion), each a small dict with a "type", sent
         as one JSON text.
     ``check_request(kind, payload, known)``
-        What the page may ask back (ready, act, full, close), checked: a part and row that were sent, an act on the
+        What the page may ask back (ready, act, full, close, size), checked: a part and row that were sent, an act on the
         list (board.protocol.BRIEFING_ACTS and "open_week"), and the row's own token. Anything else raises Refused.
 
 Part B (the desktop HUD): the same page in a column over the desktop. ``msg_layout("hud")`` switches the page to that look
 (blocks folded to one line as they are read, the question and the top items open at the end, a close control); "close" is the
-page's Close button or Esc there.
+page's Close button or Esc there, and "size" its content height (header and blocks), which the column's window is fitted to.
 
 Logs (blocks_ui): counts, part ids and reason words only; never a row's words.
 """
@@ -376,7 +376,8 @@ def encode(message: dict[str, Any]) -> str:
 # What the page may ask
 # --------------------------------------------------------------------------
 
-REQUEST_KINDS = ("ready", "act", "full", "close")
+REQUEST_KINDS = ("ready", "act", "full", "close", "size")
+MAX_HEIGHT = 20_000                 # a content height the page may report (the column's window is fitted to it)
 
 
 @dataclass(frozen=True)
@@ -386,6 +387,7 @@ class Request:
     row: int = 0
     act: str = ""
     token: str = ""
+    height: int = 0                   # "size": the page's content height in px
 
 
 def check_request(kind: Any, payload: Any, known: dict[str, int]) -> Request:
@@ -398,6 +400,11 @@ def check_request(kind: Any, payload: Any, known: dict[str, int]) -> Request:
         raise Refused("json") from None
     if not isinstance(value, dict):
         raise Refused("shape")
+    if kind == "size":
+        height = value.get("h")
+        if not isinstance(height, int) or isinstance(height, bool) or not 0 <= height <= MAX_HEIGHT:
+            raise Refused("size")
+        return Request("size", height=height)
     if kind != "act":
         return Request(kind)
     part, row, act, token = value.get("part"), value.get("row"), value.get("act"), value.get("token")

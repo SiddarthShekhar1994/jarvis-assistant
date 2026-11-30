@@ -11,6 +11,10 @@ window can keep the page's size, its web view and its own close control apart fr
         place_on(screen, avoid=None) its place on ``screen``'s work area: the right edge, 24 px in, 16 px from the top and the
                                      bottom; below ``avoid`` (the HUD's own rect, global) when the two would overlap on a
                                      narrow screen. Returns the rect (global). ``rect_for(area, avoid)`` is the pure rule.
+                                     That rect is the most the window may take: it is only as tall as its content.
+        fit(height)                  the page's content height (header and blocks): the window is that tall - at least the
+                                     header, at most the place above - with its top fixed, so below the last block the desktop
+                                     shows (the page reports it at every change: a block opening, folding, a row filling)
         show_column() / put_away()   show it without the focus (a click on it takes the keyboard, for Esc) / hide it
         closeRequested()             Esc in the window (the page's own Close button and Esc come through the view)
         is_solid()                   the window is drawn solid: no WA_TranslucentBackground, and on a real Windows window no
@@ -43,7 +47,8 @@ MIN_WIDTH = 360             # on a narrow screen, never below this
 MARGIN_RIGHT = 24
 MARGIN_TOP = 16
 MARGIN_BOTTOM = 16          # above the taskbar: the work area ends there
-MIN_HEIGHT = 300
+MIN_HEIGHT = 300            # the least a place may have (a tiny screen)
+MIN_FIT = 84                # the window's least height: the header
 GAP = 12                    # under the HUD's bar when the column has to go below it
 GROUND = QColor("#02080b")  # the page's own backdrop, painted before the page is up
 
@@ -88,6 +93,8 @@ class HudColumn(hud_overlay._OverlayWindow):  # noqa: SLF001 - the HUD's own win
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(0)
         self._screen: QScreen | None = None
+        self._room = QRect()                  # the most the window may take (rect_for)
+        self._content = 0                     # the page's content height, as it last said
         self._solid_logged = False
         self._solid_timer = QTimer(self)
         self._solid_timer.setInterval(window_chrome.REMOTE_CHECK_MS)
@@ -116,8 +123,31 @@ class HudColumn(hud_overlay._OverlayWindow):  # noqa: SLF001 - the HUD's own win
     def place_on(self, screen: QScreen | None, avoid: QRect | None = None) -> QRect:
         screen = screen if screen is not None else QGuiApplication.primaryScreen()
         self._screen = screen
-        rect = rect_for(screen.availableGeometry(), avoid)
-        self.setGeometry(rect)
+        return self.place_in(screen.availableGeometry(), avoid)
+
+    def place_in(self, area: QRect, avoid: QRect | None = None) -> QRect:
+        """As ``place_on``, in the work area ``area`` (global px)."""
+        self._room = rect_for(area, avoid)
+        return self._apply()
+
+    def fit(self, height: int) -> QRect:
+        """The window as tall as the page's content (``height``, px), within the room it has."""
+        self._content = max(0, int(height))
+        return self._apply()
+
+    def reset_fit(self) -> None:
+        """A fresh page: only the header until it says what it holds."""
+        self._content = 0
+        self._apply()
+
+    def _apply(self) -> QRect:
+        room = self._room
+        if not room.isValid():
+            return self.geometry()
+        height = max(MIN_FIT, min(self._content, room.height()))
+        rect = QRect(room.x(), room.y(), room.width(), height)
+        if rect != self.geometry():
+            self.setGeometry(rect)
         return rect
 
     def show_column(self) -> None:

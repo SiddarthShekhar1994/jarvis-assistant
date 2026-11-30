@@ -260,7 +260,8 @@ class HudTests(BlocksProbeCase):
         self.assertEqual(report["views"], 2)                          # the BRIEFING screen's page and the column's
         self.assertTrue(report["column_up"])
         self.assertTrue(report["ready"])
-        self.assertEqual(report["column_rect"], [1356, 16, 540, 1008])     # 24 px in from the right, 16 from the top
+        self.assertEqual(report["room"], [1356, 16, 540, 1008])            # 24 px in from the right, 16 from the top: its most
+        self.assertEqual(report["column_start"], [1356, 16, 540, 84])      # until the page says what it holds: the header only
         self.assertTrue(report["solid"])
         self.assertFalse(report["translucent"])                       # never a layered window that can go blank
         self.assertEqual(report["starts"], [[0]])                     # the rundown section, as the tab's Play starts it
@@ -271,7 +272,7 @@ class HudTests(BlocksProbeCase):
         self.assertEqual(mid["bg"], "rgb(2, 8, 11)")                  # the page paints its own dark backdrop
         self.assertEqual(mid["segs_display"], "none")                 # no progress strip
         self.assertEqual(dict(mid["buttons"]), {"Full text": "none", "Close": "block"})
-        self.assertEqual((mid["width"], mid["height"]), (540, 1008))
+        self.assertEqual(mid["width"], 540)
         self.assertLessEqual(mid["scroll"], mid["client"] + 1)
 
     def test_a_read_part_folds_to_a_strip_and_the_part_being_read_is_full(self) -> None:
@@ -281,10 +282,31 @@ class HudTests(BlocksProbeCase):
             self.assertTrue(strip["mini"] and strip["read"] and strip["here"], strip)
             self.assertLessEqual(strip["h"], 60)
             self.assertEqual((strip["role"], strip["expanded"]), ("button", "false"))     # a keyboard can open it
-        self.assertTrue(opps["live"] and not opps["mini"] and opps["h"] > 150, opps)
+        self.assertTrue(opps["live"] and not opps["mini"] and opps["h"] > 90, opps)       # open, and as tall as what shows
         self.assertFalse(ask["here"] or news["here"])                 # not yet read: they take no room
         self.assertEqual(report["mid"]["state"], "Briefing // Reading Opportunities")
         self.assertEqual(report["caption_mid"], "Fabrikam's data role closes soon.")   # the HUD's own caption line
+
+    def test_the_window_is_fitted_to_the_content_and_the_desktop_shows_below_it(self) -> None:
+        report = self.report("hud")
+        room = report["room"]
+        mid, rest, opened = report["column_mid"], report["column_rest"], report["column_after_click"]
+        for rect in (mid, rest, opened):
+            self.assertEqual(rect[:3], room[:3])                      # the top stays at 16 px, the width and the place do not move
+        self.assertEqual(mid[3], report["mid"]["height"])             # the page is as tall as its window
+        self.assertLess(mid[3], 450)                                  # two strips and the block being read: not a slab
+        self.assertLess(mid[3], rest[3])                              # more shows at the end ...
+        self.assertLess(rest[3], room[3] - 100)                       # ... and the desktop still shows below it
+        self.assertEqual(rest[3], report["rest"]["height"])
+        self.assertEqual(opened[3], room[3])                          # a click opens a block: past the most, it fills the place
+        self.assertGreater(report["sizes"], 5)                        # the page reported at the changes (open, fold, fill, end)
+        self.assertLess(report["sizes"], 120)                         # ... a few a second, not a flood
+
+    def test_an_open_block_is_only_as_tall_as_what_has_been_said(self) -> None:
+        report = self.report("hud")
+        opps = report["mid"]["blocks"]["2"]
+        self.assertTrue(opps["live"])
+        self.assertLess(opps["h"], 140)                               # its first card only: the second takes no room yet
 
     def test_the_end_keeps_the_question_and_the_top_items_open_with_their_buttons(self) -> None:
         report = self.report("hud")

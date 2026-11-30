@@ -448,6 +448,7 @@ class BlocksController(QObject):
         view.ready.connect(lambda: self._on_page_ready(view))
         view.actRequested.connect(self.on_act)
         view.closeRequested.connect(self.close_hud)
+        view.sizeRequested.connect(column.fit)
         view.unavailable.connect(self._on_hud_unavailable)
         column.closeRequested.connect(self.close_hud)
         if overlay is not None:
@@ -465,6 +466,7 @@ class BlocksController(QObject):
             return False
         overlay = self._overlay()
         column.place_on(overlay.hud_screen() if overlay is not None else None, self._avoid())
+        column.reset_fit()
         self._hud_up = True
         self._hud_waiting = True
         self._send_load(self.hud_view)

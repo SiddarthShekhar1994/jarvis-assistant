@@ -226,9 +226,27 @@ button{font:inherit}
 .layout-hud .days{gap:3px}
 .layout-hud .day .mk{font-size:10px;line-height:12px;padding:3px 2px;left:1px;right:1px;overflow-wrap:break-word}
 .layout-hud .day .mk small{display:block}
-.layout-hud .opps{grid-template-columns:minmax(0,1fr)}
+.layout-hud .opps{display:flex;flex-direction:column;gap:0}
 /* a row's buttons go under its words (the column is narrow: the words keep the whole line), its chip stays at the right */
 .layout-hud .rt{display:contents}
 .layout-hud .r .chip{grid-column:3;grid-row:1;align-self:start;justify-self:end}
 .layout-hud .r .ra{grid-column:2 / 4;grid-row:2;justify-content:flex-start;margin-top:5px}
 .layout-hud .blk.mini .cn{opacity:0}
+/* An open block is only as tall as what shows: a row or card that has not been said, buttons not yet offered, take no room;
+   they slide open to their own height as they come (blocks.js grow() sets the height to slide to). */
+.layout-hud #board{overflow-y:hidden}
+.layout-hud #board.scrolls{overflow-y:auto}
+.layout-hud .r{overflow:hidden;transition:border-color .4s,max-height .5s cubic-bezier(.2,.8,.2,1),padding .5s cubic-bezier(.2,.8,.2,1)}
+.layout-hud .r:not(.on){max-height:0;padding-top:0;padding-bottom:0}
+.layout-hud .op{margin-top:8px;overflow:hidden;transition:opacity .4s,transform .6s cubic-bezier(.2,1.3,.3,1),border-color .3s,max-height .5s cubic-bezier(.2,.8,.2,1),padding .5s,margin .5s,border-width .5s}
+.layout-hud .op:first-child{margin-top:0}
+.layout-hud .op:not(.on){max-height:0;margin-top:0;padding-top:0;padding-bottom:0;border-width:0}
+.layout-hud .blk .ft{overflow:hidden;transition:max-height .4s cubic-bezier(.2,.8,.2,1),padding .4s}
+.layout-hud .blk:not(.acts) .ft{max-height:0;padding-top:0}
+.layout-hud .blk.acts .ft{max-height:90px}
+.layout-hud .r .ra{overflow:hidden;transition:max-height .4s cubic-bezier(.2,.8,.2,1),margin .4s}
+.layout-hud .blk:not(.acts) .r .ra{max-height:0;margin-top:0}
+.layout-hud .blk.acts .r .ra{max-height:90px}
+.layout-hud .op .ra{overflow:hidden;transition:max-height .4s cubic-bezier(.2,.8,.2,1),margin .4s}
+.layout-hud .blk:not(.acts) .op .ra{max-height:0;margin-top:0}
+.layout-hud .blk.acts .op .ra{max-height:90px}

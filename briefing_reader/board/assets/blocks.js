@@ -9,7 +9,9 @@
 
    Layout "hud" (part B: the column over the desktop): a block that is not open takes no room, a part that has been read
    folds to a one-line strip (its kicker, its title, "Read"), the part being read is full, a click on a strip opens it, and
-   at the end only the question and the top items stay open. */
+   at the end only the question and the top items stay open. An open block is only as tall as what shows (a row that has
+   not been said takes no room), and the page tells Python its content height at every change (post "size": the column's
+   window is fitted to it, the desktop shows below the last block). */
 (function () {
   'use strict';
   var NS = 'http://www.w3.org/2000/svg';
@@ -252,6 +254,9 @@
     board.scrollTop = 0;
     place();
     setState('Starting', '');
+    lastSize = -1;
+    watchSizes();
+    scheduleSize();
   }
 
   // The parts on the grid like the mock: row 1 items | week (4 / 6 of ten columns), row 2 opportunities | question over
@@ -335,6 +340,47 @@
     })();
   }
 
+  // ---- the content height, for the column's window (layout "hud") ------------------------------------------------------
+
+  var sizeTimer = 0, scrollTimer = 0, lastSize = -1, lastPost = 0, sizeWatch = null;
+
+  function contentHeight() {
+    var bottom = strip.getBoundingClientRect().bottom;
+    parts.forEach(function (b) {
+      if (b.el.classList.contains('here')) { bottom = Math.max(bottom, b.el.getBoundingClientRect().bottom + board.scrollTop); }
+    });
+    var pad = parseFloat(getComputedStyle(board).paddingBottom) || 0;
+    return Math.ceil(bottom + pad + 1);
+  }
+
+  function scheduleSize() {
+    if (layoutMode !== 'hud' || sizeTimer) { return; }
+    var wait = Math.max(0, 50 - (performance.now() - lastPost));      // at most about 20 a second (the bridge allows 40)
+    sizeTimer = setTimeout(function () {
+      sizeTimer = 0;
+      var height = contentHeight();
+      if (height !== lastSize) {
+        lastSize = height;
+        lastPost = performance.now();
+        post('size', {h: height});
+      }
+      if (scrollTimer) { clearTimeout(scrollTimer); }
+      // a scroll bar only where the content stays taller than the window (the window's most): not while it catches up
+      scrollTimer = setTimeout(function () {
+        scrollTimer = 0;
+        board.classList.toggle('scrolls', board.scrollHeight > board.clientHeight + 2);
+      }, 450);
+    }, wait);
+  }
+
+  function watchSizes() {
+    if (!window.ResizeObserver) { return; }
+    if (!sizeWatch) { sizeWatch = new ResizeObserver(scheduleSize); }
+    sizeWatch.disconnect();
+    sizeWatch.observe(strip);
+    parts.forEach(function (b) { sizeWatch.observe(b.el); });
+  }
+
   // Layout "hud": a part folds to a one-line strip and opens again (a click on the strip). The height animates between
   // the two sizes as pixels (a max-height of "none" can't be animated); no animation when motion is off or ``instant``.
   function fold(b, on, instant) {
@@ -411,6 +457,14 @@
     }
   }
 
+  // Layout "hud": a row (or card) that has not been said takes no room; it slides open to its own height as it is said.
+  function grow(node, quick) {
+    if (layoutMode !== 'hud' || quick || node.classList.contains('on')) { return; }
+    var pad = 20;                                               // the padding it has not got yet while it waits
+    node.style.maxHeight = (node.scrollHeight + pad + 4) + 'px';
+    setTimeout(function () { node.style.maxHeight = ''; }, 700);
+  }
+
   function fill(id, row, ms, instant) {
     var b = byId[id];
     if (!b) { return; }
@@ -427,6 +481,7 @@
       var node = b.rows[row];
       b.rows.forEach(function (other) { other.classList.remove('now'); });
       node.style.setProperty('--d', (quick ? 0 : Math.max(0.15, ms * 0.00085)) + 's');
+      grow(node, quick);
       node.classList.add('on');
       if (!instant) { node.classList.add('now'); }
     }
@@ -517,6 +572,8 @@
       parts.forEach(function (b) { fold(b, false, true); b.el.classList.remove('here'); });
     }
     place();
+    lastSize = -1;
+    scheduleSize();
   }
 
   function apply(raw) {
@@ -574,6 +631,9 @@
     if (window.matchMedia) {
       var narrow = window.matchMedia('(max-width: 899px)');
       if (narrow.addEventListener) { narrow.addEventListener('change', place); }
+    }
+    if (window.MutationObserver) {
+      new MutationObserver(scheduleSize).observe(board, {attributes: true, subtree: true, attributeFilter: ['class']});
     }
     requestAnimationFrame(tick);
     connect();

@@ -494,9 +494,12 @@ def main(case: str, shots: str = "") -> dict[str, Any]:
         hud_view = c.blocks.hud_view
         report["column_up"] = bool(column is not None and column.isVisible())
         stand_in = QRect(0, 0, 1920, 1040)                 # the work area of a 1920x1080 screen above its taskbar
-        column.setGeometry(blocks_hud.rect_for(stand_in))
-        column.place_on = lambda *_args, **_kwargs: column.geometry()    # the offscreen screen is 800x800: keep the 1920x1080 place
-        report["column_rect"] = [column.geometry().x(), column.geometry().y(), column.geometry().width(), column.geometry().height()]
+        column.place_in(stand_in)
+        column.place_on = lambda *_args, **_kwargs: column.place_in(stand_in)   # the offscreen screen is 800x800: keep the 1920x1080 place
+        report["room"] = [column._room.x(), column._room.y(), column._room.width(), column._room.height()]
+        report["column_start"] = [column.geometry().x(), column.geometry().y(), column.geometry().width(), column.geometry().height()]
+        sizes: list[int] = []
+        hud_view.sizeRequested.connect(sizes.append)     # what the page says its content is: the window follows it
         report["solid"] = bool(column.is_solid())
         report["translucent"] = bool(column.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
         report["starts"] = player.starts
@@ -529,6 +532,7 @@ def main(case: str, shots: str = "") -> dict[str, Any]:
             pump(0.2)
         pump(1.2)                                  # the folds and the fill settle
         report["mid"] = json.loads(world(hud_view, state))
+        report["column_mid"] = [column.x(), column.y(), column.width(), column.height()]
         report["caption_mid"] = c.desktop.overlay.hud.caption_text()
 
         def compose(name: str) -> None:
@@ -549,12 +553,15 @@ def main(case: str, shots: str = "") -> dict[str, Any]:
         player._set("finished")                    # the section ends: the end state
         pump(1.6)
         report["rest"] = json.loads(world(hud_view, state))
+        report["column_rest"] = [column.x(), column.y(), column.width(), column.height()]
         report["caption_rest"] = c.desktop.overlay.hud.caption_text()
         compose("blocks-hud-rest.png")
         # a click on a folded strip opens it
         world(hud_view, "document.querySelectorAll('.blk')[1].click(); 1")
         pump(1.2)
         report["after_click"] = json.loads(world(hud_view, state))
+        report["column_after_click"] = [column.x(), column.y(), column.width(), column.height()]
+        report["sizes"] = len(sizes)
         compose("blocks-hud-opened.png")
         # a button of an open block posts its act (the app's handler: rundown.on_request); the Close button and Esc
         acted: list[Any] = []

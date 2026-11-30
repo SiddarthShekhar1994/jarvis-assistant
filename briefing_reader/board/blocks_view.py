@@ -15,7 +15,8 @@ and it is only a smaller thing:
                              own lens. ``reason`` is a fixed word
         set_motion(level)    "lively", "calm" or "off" (holo.motion_level)
         set_layout(mode)     "tab" (over the BRIEFING screen, the default) or "hud" (part B: the column over the desktop:
-                             blocks fold to a strip as they are read, a Close button); closeRequested(): that Close, or Esc
+                             blocks fold to a strip as they are read, a Close button); closeRequested(): that Close, or Esc;
+                             sizeRequested(px): the page's content height there (the column's window is fitted to it)
         shutdown()           the page, its renderer, profile and channel go now
     ``runner(text)`` (tests): no web engine at all; the view says it is ready at once and every message goes to the runner.
 
@@ -116,6 +117,7 @@ class BlocksView(QWidget):
     actRequested = Signal(str, int, str, str)
     fullTextRequested = Signal()
     closeRequested = Signal()
+    sizeRequested = Signal(int)
     unavailable = Signal(str)
 
     def __init__(self, parent: QWidget | None = None, *, start_delay_ms: int = START_DELAY_MS,
@@ -418,6 +420,8 @@ class BlocksView(QWidget):
             self.fullTextRequested.emit()
         elif request.kind == "close":
             self.closeRequested.emit()
+        elif request.kind == "size":
+            self.sizeRequested.emit(request.height)
 
     def _on_ready(self) -> None:
         if self._phase != _LOADING or self._load_pending:
