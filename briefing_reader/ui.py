@@ -414,7 +414,7 @@ from .runstate import ANSWER_MAX_AGE, RunState, briefing_key, handled_slot_key, 
 from .speech import (KIND_ACK, KIND_ANNOUNCE, KIND_GREETING, KIND_NOTICE, KIND_REPLY, KIND_RESULT, SayWorker,
                      SilentVoice, Voice)
 from .text_prep import ACTIONS_KEY, build_script, describe_updated, format_time, updated_label
-from . import rundown_ui
+from . import blocks_ui, rundown_ui
 from .local_voice import is_local, voice_label
 from .tts import LOCAL, ONLINE, SAPI, SpeechSynthesizer, TtsWorker
 
@@ -4505,8 +4505,9 @@ class BriefingWindow(hud.HudWindowFrame):
         # The window brief: in canvas mode on real Windows the window behaves as any Windows window (window_chrome).
         self._chrome = window_chrome.NativeChrome(self)
         self._page_chrome: Any = None         # the page's top band (board.protocol "chrome"), for Windows' hit-test
-        # Remote Desktop: the window is drawn solid there, or it shows nothing (window_chrome.solid_ex_style). A shown
-        # window looks again now and then: a fade or a flag change makes Qt layer it again.
+        # The window is drawn solid (window_chrome.solid_ex_style): layered, it showed nothing in Remote Desktop and
+        # at the PC after a graphics driver reset. A shown window looks again now and then: a fade or a flag change
+        # makes Qt layer it again (a fade keeps its layer at the PC until it is whole).
         self._solid_timer = QTimer(self)
         self._solid_timer.setInterval(window_chrome.REMOTE_CHECK_MS)
         self._solid_timer.timeout.connect(self._keep_solid)
@@ -4543,15 +4544,17 @@ class BriefingWindow(hud.HudWindowFrame):
         self.visibilityChanged.emit()
 
     def _keep_solid(self) -> None:
-        """In a Remote Desktop session the window is drawn solid (window_chrome.solid_ex_style): layered, it shows
-        nothing there. On real Windows only, while it is shown."""
+        """The window is drawn solid (window_chrome.solid_ex_style): layered, it showed nothing in a Remote Desktop
+        session and at the PC after a graphics driver reset. A fade (opacity under 1) keeps its layer at the PC. On
+        real Windows only, while it is shown."""
         if (not _native_windows() or not self.isVisible()
                 or not self.testAttribute(Qt.WidgetAttribute.WA_WState_Created)):
             return
         try:
-            if self._chrome.keep_solid(int(self.winId())) and not self._solid_logged:
+            if (self._chrome.keep_solid(int(self.winId()), fading=self.windowOpacity() < 1.0)
+                    and not self._solid_logged):
                 self._solid_logged = True
-                logger.info("Window: drawn solid for a remote session")
+                logger.info("Window: drawn solid")
         except Exception as exc:  # noqa: BLE001 - the window stays as Qt has it
             logger.debug("Window: not drawn solid (%s)", type(exc).__name__)
 
@@ -6886,6 +6889,7 @@ class AppController(QObject):
         self.task_feed: Any = None                     # the task's panel and cards (agent_feed), with the agent
         self.site_signins: Any = self._create_site_signins()   # Settings > LIVE and privacy: sites used signed in
         self.rundown: Any = self._create_rundown()      # [briefing] rundown: the short spoken briefing and its board group
+        self.blocks: Any = blocks_ui.BlocksController(self)   # the rundown as blocks on the BRIEFING screen (blocks_ui)
         self.agent: Any = self._create_agent(agent_factory)   # [agent]: a task worked through, or None while it is off
         self.talk: Any = self._create_talk()            # [talk]: the talk key's listening, or None while it is off
         self.wake: Any = self._create_wake()            # "Hey Jarvis" (wake_ui) beside the talk, or None without it
@@ -7288,6 +7292,7 @@ class AppController(QObject):
         self._ask_task_id = 0                      # the running (or last) Ask's LIVE task
         self._ask_desktop = False                  # the running request is a desktop one (its HUD caption answers)
         self._ask_you_entry = 0                    # ... and its YOU entry in the conversation
+        self._ask_web_only = False                 # ... and it is a "web:" request (never given to a later Ask)
         self._live_peeks = [0, 0, 0]               # event checks on their way: jobs, cards, problems
         # The calendar days Jarvis already read (today's agenda, Ask's reads): a day picture draws a
         # day's other events only from these (memory only; never a Google call for a picture).
@@ -8102,6 +8107,7 @@ class AppController(QObject):
         run = self._run_label()
         reading.set_header(f"{run} briefing" if run else "Briefing", "")
         reading.set_rundown("", "", "")
+        self.blocks.clear()
         reading.show_message(rundown_ui.WAIT_TEXT)
         reading.set_status("Putting it together")
         self._set_briefing_speech("")
@@ -11203,7 +11209,8 @@ class AppController(QObject):
             return
         kind = (self.ask.running_kind if self.ask is not None else "") or _live.TASK_ASK
         # A "web:" request is never given to a later Ask as the conversation (ISO-4), nor is its answer.
-        self._ask_you_entry = self._you(text, context=kind != _live.TASK_WEB)
+        self._ask_web_only = kind == _live.TASK_WEB
+        self._ask_you_entry = self._you(text, context=not self._ask_web_only)
         self._ask_task_id = self.ask.task_id if self.ask is not None else 0
         self._look_call("on_answer_started", self._ask_task_id, text)   # the new look: its group on the board
         self._mode_auto_opened = 0
@@ -11451,9 +11458,11 @@ class AppController(QObject):
         sub.append(steps_words(report))
         task_id = self._ask_task_id
         link = (SEE_STEPS_TEXT, f"live:{task_id}") if self.live.enabled and task_id else ("", "")
-        # Nothing the research was asked or found reaches a later Ask (ISO-4): its answer and the request it
-        # answers (also one the planner handed over) stay out of the conversation Ask is given.
-        if self._ask_you_entry:
+        # Nothing the web research found ever reaches a later Ask (ISO-4, both ways: web text must not get to the
+        # planner, which reads mail and the calendar): its answer stays out of the conversation Ask is given, always.
+        # A "web:" request stays out too. A request the planner handed over is the owner's own words in his own
+        # conversation (his "yes" and follow-ups refer to it), so that YOU entry stays context for the next Ask.
+        if self._ask_you_entry and getattr(self, "_ask_web_only", False):
             self.window.reading.conversation.update(self._ask_you_entry, context=False)
         self._jarvis(text, tone=hud.TONE_DONE, sub=f" {DOT} ".join(sub), link=link, context=False)
         if assistant.speak_replies:
@@ -15965,6 +15974,7 @@ class AppController(QObject):
         reading = self.window.reading
         reading.show_message("")   # the next briefing renders from the top
         reading.set_rundown("", "", "")
+        self.blocks.clear()
         self._rundown_rescript_due = False
         reading.set_sections([], "")
         reading.set_steps([])
@@ -16513,6 +16523,7 @@ class AppController(QObject):
                                 rundown_ui.rundown_body(made))
         else:
             reading.set_rundown("", "", "")
+        self.blocks.on_script(script)             # the rundown as blocks over the lens (or the lens, with none)
         self._set_briefing_speech("")
         self._update_read_everything()
         self._update_reading_controls()
@@ -16738,6 +16749,7 @@ class AppController(QObject):
         except Exception:  # noqa: BLE001 - no timing: the estimated pace
             self._briefing_caption_ms = 0
         self._set_briefing_speech(self._item_text(section_index, item_index))
+        self.blocks.on_item(section_index, item_index)
 
     def _item_spoken(self, section_index: int, item_index: int) -> str:
         """What the voice says for that item (Home's caption shows what is spoken)."""
@@ -16769,6 +16781,7 @@ class AppController(QObject):
         self._skip_pending = False
         self._last_section = section_index
         self._sections_started.add(section_index)
+        self.blocks.on_section_started(section_index)
         order = script.section_indices(self._include_ignored)
         position = order.index(section_index) + 1 if section_index in order else len(order)
         self._activity(hud.TAG_RUN, f"Reading {_section_title(script.sections[section_index])}",
@@ -16776,6 +16789,7 @@ class AppController(QObject):
         self._update_reading_controls()
 
     def _on_player_state(self, state: str) -> None:
+        self.blocks.on_state(state)
         self._look_call("on_speaking")           # the soft sounds never play over a briefing
         self._pump_voice()
         self._wake_call("refresh_holds")         # "Hey Jarvis" pauses while the briefing plays (any player, as it is
@@ -17799,6 +17813,8 @@ class AppController(QObject):
             self.agent.shutdown()  # a running task is killed and stamped: no process is left
         if getattr(self, "site_signins", None) is not None:
             self.site_signins.shutdown()   # the sign-in window closes, then the sign-in profile goes
+        if getattr(self, "blocks", None) is not None:
+            self.blocks.shutdown()    # the blocks' page, its renderer and profile go
         if getattr(self, "rundown", None) is not None:
             self.rundown.shutdown()   # a rundown being made is never shown
             self._rundown_announce_timer.stop()

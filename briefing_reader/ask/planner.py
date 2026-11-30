@@ -231,8 +231,11 @@ from .research import (
     ResearchLimits,
     build_research_prompt,
     check_question,
+    confirmation_extra,
+    confirmed_question,
     forced_question,
     hint_text,
+    owner_words,
     question_text,
     run_research,
     same_question,
@@ -1761,8 +1764,11 @@ class AskPlanner:
                 and not (plan.search is not None and allow_search)):
             # The owner's own words go to the task, whatever the planner wrote; none of the context does.
             logger.info("Agent: handed over by the planner (%d line(s) left out)", len(plan.lines))
+            # A bare "yes, go ahead" says nothing to work on: the task starts from the owner's own earlier words
+            # (and what he added), never Jarvis's or the planner's.
+            task = confirmed_question(command, owner_words(ctx.conversation, now)) or command
             return AskOutcome(True, "ok", "", say=plan.say or with_address(AGENT_TASK_WORDS, self._owner()), runs=1,
-                              init=first.init, stats=(first.stats,), mail=report(ctx.mail), agent_task=command)
+                              init=first.init, stats=(first.stats,), mail=report(ctx.mail), agent_task=task)
         if (allow_standing and plan.standing and not plan.question
                 and not (plan.search is not None and allow_search)):
             # The owner's own words go to the setup, whatever the planner wrote; none of the context does.
@@ -2940,12 +2946,28 @@ class AskPlanner:
                          on_stage: Callable[[str], None], live: LiveTask) -> AskOutcome:
         """Planner run 1 asked for web research: it gets the owner's command as typed; the planner's
         shorter question goes along as a search hint only when every word in it is the owner's (or a
-        date or a plain word): nothing from the calendar, mail or briefing reaches the research."""
+        date or a plain word): nothing from the calendar, mail or briefing reaches the research. The
+        owner's own words of the last half hour (never Jarvis's) count as his too. When the command is
+        only a "yes" or "go ahead", the research is asked what he was asked about instead: the planner's
+        question when it passes, else his own earlier words (and what he added, "but no blocks")."""
         assert plan.web is not None
-        check = check_question(plan.web.question, command, now)
-        hint = check.text if check.ok and not same_question(check.text, command) else ""
-        logger.info("Research: handed over by the planner (its question %s)", "used" if hint else "not used")
-        return self._research(command, hint, forced=False, page_ids=page_ids, cancel=cancel, on_stage=on_stage,
+        earlier = owner_words(ctx.conversation, now)
+        check = check_question(plan.web.question, command, now, earlier)
+        question, hint = command, check.text if check.ok and not same_question(check.text, command) else ""
+        if confirmation_extra(command) is not None:   # "Yes, go ahead": the command alone says nothing to look up
+            extra = confirmation_extra(command)
+            if check.ok:
+                question, hint = (f"{check.text} Also: {extra}" if extra else check.text), ""
+                logger.info("Research: the planner's question used (owner's earlier words)")
+            else:
+                asked = confirmed_question(command, earlier)
+                if asked is not None:
+                    question, hint = asked, ""
+                logger.info("Research: the owner's earlier words used (the planner's question did not pass)"
+                            if asked is not None else "Research: a yes with no earlier words (sent as typed)")
+        else:
+            logger.info("Research: handed over by the planner (its question %s)", "used" if hint else "not used")
+        return self._research(question, hint, forced=False, page_ids=page_ids, cancel=cancel, on_stage=on_stage,
                               live=live, runs=1, stats=(first.stats,), init=first.init, mail=report(ctx.mail),
                               notes=notes, check=check, planner_question=plan.web.question,
                               planner_why=plan.web.why, lines_left=len(plan.lines))

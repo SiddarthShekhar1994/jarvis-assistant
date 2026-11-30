@@ -62,7 +62,8 @@ class StyleTests(unittest.TestCase):
 
     def test_remote_desktop_draws_the_window_solid(self) -> None:
         self.assertEqual(wc.solid_ex_style(QT_LAYERED, True), 0x00000100)    # layered off, the rest kept
-        self.assertIsNone(wc.solid_ex_style(QT_LAYERED, False))              # at the PC: as Qt has it
+        self.assertEqual(wc.solid_ex_style(QT_LAYERED, False), 0x00000100)   # at the PC too (a driver reset)
+        self.assertIsNone(wc.solid_ex_style(QT_LAYERED, False, fading=True))  # ... but a fade keeps its layer
         self.assertIsNone(wc.solid_ex_style(0x00000100, True))               # not layered: nothing to change
 
     def test_the_system_menu_follows_the_state(self) -> None:
@@ -356,16 +357,23 @@ class NativeChromeTests(unittest.TestCase):
         self.assertIsNone(native.handle(msg(wc.WM_SYSCOMMAND, wc.SC_KEYMENU, ord(" "))))
         self.assertIsNone(native.handle(msg(wc.WM_SYSCOMMAND, wc.SC_MAXIMIZE)))   # Win+Up and the rest: Windows'
 
-    def test_keep_solid_only_in_a_remote_session_and_once(self) -> None:
+    def test_keep_solid_at_the_pc_and_remote_and_once(self) -> None:
         native, api, _window = self.make(wanted=False)
-        self.assertFalse(native.keep_solid(7))                            # at the PC: never touched
-        api.remote = True
-        self.assertTrue(native.keep_solid(7))
+        self.assertFalse(native.keep_solid(7, fading=True))               # at the PC a fade keeps its layer
+        self.assertEqual(api.set_ex, [])
+        self.assertTrue(native.keep_solid(7))                             # at the PC, whole: solid
         self.assertEqual(api.set_ex, [(7, 0x00000100)])
         self.assertFalse(native.keep_solid(7))                            # solid already: nothing asked again
+        api.remote = True
         api.ex_styles[7] = QT_LAYERED                                      # a fade layered it again
-        self.assertTrue(native.keep_solid(7))
+        self.assertTrue(native.keep_solid(7, fading=True))                # remote: solid even while it fades
         self.assertFalse(native.keep_solid(0))                            # no window yet
+
+    def test_solid_ex_style(self) -> None:
+        self.assertEqual(wc.solid_ex_style(QT_LAYERED, False), 0x00000100)
+        self.assertIsNone(wc.solid_ex_style(QT_LAYERED, False, fading=True))
+        self.assertEqual(wc.solid_ex_style(QT_LAYERED, True, fading=True), 0x00000100)
+        self.assertIsNone(wc.solid_ex_style(0x00000100, True))            # not layered: nothing to change
 
     def test_other_messages_are_qts(self) -> None:
         native, _api, _window = self.make()
@@ -476,9 +484,9 @@ class WindowAppTests(test_canvas.CanvasApp):
             self.assertEqual(api.ex_styles[hwnd], 0x00000100)
             self.window.hide()
             self.assertFalse(self.window._solid_timer.isActive())
-        self.assertEqual(sum("drawn solid for a remote session" in line for line in logs.output), 1)
+        self.assertEqual(sum("Window: drawn solid" in line for line in logs.output), 1)
 
-    def test_at_the_pc_the_window_is_never_touched(self) -> None:
+    def test_at_the_pc_the_whole_window_is_drawn_solid_but_a_fade_keeps_its_layer(self) -> None:
         self.make()
         api = FakeApi()
         self.window.native_chrome()._api = api
@@ -486,8 +494,14 @@ class WindowAppTests(test_canvas.CanvasApp):
             self.window.hide()
             self.window.show()
             settle(2)
-            self.window._solid_timer.timeout.emit()
-        self.assertEqual(api.set_ex, [])
+            hwnd = int(self.window.winId())
+            self.assertEqual(api.set_ex, [(hwnd, 0x00000100)])             # a driver reset can't hide it
+            api.ex_styles[hwnd] = QT_LAYERED                                 # a fade layered it again ...
+            with mock.patch.object(self.window, "windowOpacity", return_value=0.5):
+                self.window._solid_timer.timeout.emit()
+            self.assertEqual(api.ex_styles[hwnd], QT_LAYERED)                # ... and keeps it while it fades
+            self.window._solid_timer.timeout.emit()                          # whole again: solid
+            self.assertEqual(api.ex_styles[hwnd], 0x00000100)
 
     def test_without_the_canvas_the_window_is_as_before(self) -> None:
         self.make(extra="\n[look]\nboard = false\n")

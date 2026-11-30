@@ -246,6 +246,7 @@ class BriefingStage(QWidget):
     """The Briefing screen; see the module docstring."""
 
     approvalsClicked = Signal()
+    blocksRequested = Signal()          # the "Blocks" button over the full text: the blocks again
 
     def __init__(self, speech: hud.SpeechLabel, play_button: TransportButton, skip_button: TransportButton,
                  everything_button: holo.HoloButton, notion_button: TransportButton,
@@ -283,6 +284,13 @@ class BriefingStage(QWidget):
         self.approvals_link.clicked.connect(self.approvalsClicked)
         self.approvals_link.hide()
         self._place_pending = False
+        self._blocks_view: QWidget | None = None      # the briefing blocks' page (blocks_ui), over the lens
+        self._blocks_allowed = False                  # ... that may show now (while the screen reads or has read)
+        self._blocks_toggle = False                   # ... or the full text shows, with a Blocks button back
+        self.blocks_button = holo.HoloButton("Blocks", holo.GHOST, size=holo.SIZE_SM, parent=self)
+        self.blocks_button.setAccessibleName("Show the briefing blocks")
+        self.blocks_button.clicked.connect(lambda _checked=False: self.blocksRequested.emit())
+        self.blocks_button.hide()
         self.set_phase(LOADING)
 
     # ---- content ---------------------------------------------------------------------------
@@ -458,13 +466,39 @@ class BriefingStage(QWidget):
         """The lens shows (playing, paused or ended)."""
         return self._phase in (PLAYING, PAUSED, ENDED)
 
+    def set_blocks_view(self, view: QWidget) -> None:
+        """The briefing blocks' page (blocks_ui): it stands over the lens's place while blocks_shown()."""
+        self._blocks_view = view
+        view.setParent(self)
+        view.hide()
+        self._sync_visibility()
+        self._schedule_place()
+
+    def set_blocks(self, allowed: bool, toggle: bool) -> None:
+        """The blocks may show while the screen reads or has read (``allowed``); ``toggle``: the full text shows and a
+        "Blocks" button offers them again."""
+        allowed, toggle = bool(allowed), bool(toggle)
+        if (allowed, toggle) != (self._blocks_allowed, self._blocks_toggle):
+            self._blocks_allowed, self._blocks_toggle = allowed, toggle
+            self._sync_visibility()
+            self._schedule_place()
+            self.update()
+
+    def blocks_shown(self) -> bool:
+        return self._blocks_allowed and self._blocks_view is not None and self.reading()
+
     def _sync_visibility(self) -> None:
         reading = self.reading()
+        shown = self.blocks_shown()
         for widget in (self.skip_button, self.everything_button, self.notion_button, self.sections_button,
                        self.track):
             widget.setVisible(reading)
-        self.speech.setVisible(reading and self._phase != ENDED)
-        self.approvals_link.setVisible(bool(self._proposals) and self._phase in (READY, ENDED))
+        self.speech.setVisible(reading and self._phase != ENDED and not shown)
+        if self._blocks_view is not None:
+            self._blocks_view.setVisible(shown)
+        self.orb.setVisible(not shown)
+        self.blocks_button.setVisible(reading and self._blocks_toggle and not shown)
+        self.approvals_link.setVisible(bool(self._proposals) and self._phase in (READY, ENDED) and not shown)
 
     # ---- geometry --------------------------------------------------------------------------
 
@@ -564,15 +598,25 @@ class BriefingStage(QWidget):
         if self.reading():
             rects = self._reading_layout()
             orb = rects["orb"]
-            self._move_orb(orb.left() - (self.orb.width() - orb.width()) / 2, orb.top())
             lens = rects["lens"]
             line_h = holo.line_height("lens")
             lines = self._lens_lines()
-            if self.speech.width() != round(lens.width() - 20):
+            if self.blocks_shown():
+                # The blocks' page fills the lens's place, from the top to just over the section track.
+                view = self._blocks_view
+                top = 6
+                view.setGeometry(0, top, self.width(), max(60, round(rects["track"].top()) - 10 - top))
+                view.raise_()
+            else:
+                self._move_orb(orb.left() - (self.orb.width() - orb.width()) / 2, orb.top())
+                if self.speech.width() != round(lens.width() - 20):
+                    self.speech.set_max_lines(lines)
+                self.speech.setGeometry(round(lens.left() + 20), round(lens.top() + 14 + 16 + line_h + 10),
+                                        round(lens.width() - 20), lines * line_h + 6)
                 self.speech.set_max_lines(lines)
-            self.speech.setGeometry(round(lens.left() + 20), round(lens.top() + 14 + 16 + line_h + 10),
-                                    round(lens.width() - 20), lines * line_h + 6)
-            self.speech.set_max_lines(lines)
+            blocks_button = self.blocks_button.sizeHint()
+            self.blocks_button.setGeometry(self.width() - 24 - blocks_button.width(), 8, blocks_button.width(),
+                                           blocks_button.height())
             track = rects["track"]
             sections = self.sections_button.sizeHint()
             self.sections_button.setGeometry(round(track.left()) - holo.HoloButton.MARGIN,
@@ -622,7 +666,8 @@ class BriefingStage(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             self._paint_brackets(painter)
             if self.reading():
-                self._paint_lens(painter)
+                if not self.blocks_shown():
+                    self._paint_lens(painter)
             else:
                 self._paint_ready(painter)
         finally:

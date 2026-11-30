@@ -104,7 +104,10 @@ class ConversationContextTests(ConversationAppCase):
         kept = json.loads(self.path(app).read_text(encoding="ascii"))["turns"]
         self.assertEqual([turn.get("context", True) for turn in kept], [True, True, False, False, True, True])
 
-    def test_a_request_the_planner_hands_to_web_research_leaves_it_too(self) -> None:
+    def test_a_request_the_planner_hands_to_web_research_is_given_but_never_its_answer(self) -> None:
+        """ISO-4 both ways: what the web research found never reaches a later Ask's planner (it reads mail and the
+        calendar). The owner's own request that the planner handed over is his words: it stays context, so his
+        follow-ups can refer to it. A "web:" request stays fully out (the test above)."""
         from tests.ask_fakes import plan_stream
 
         handed = plan_stream({"say": "I'll look that up.", "question": "", "lines": [],
@@ -114,11 +117,39 @@ class ConversationContextTests(ConversationAppCase):
         self.submit(app, FIRST)
         self.submit(app, "what time does the Example Museum open on Saturday")
         self.assertIn(FIRST, conversation_of(app.factory.runner.started[1].stdin))   # the planner run got it
+        self.assertNotIn("<conversation>", app.factory.runner.started[2].stdin)      # the research did not
+        texts = [entry[2] for entry in app.c.window.reading.conversation.entries()]
         self.submit(app, "and move it to 8 PM")
         later = conversation_of(app.factory.runner.started[3].stdin)
         self.assertIn(FIRST, later)
-        self.assertNotIn("Example Museum", later)                         # neither the question nor the answer
-        self.assertEqual(self.request_fields(app)["Conversation given"], "1 earlier exchange")
+        self.assertIn("what time does the Example Museum open on Saturday", later)   # his request ...
+        self.assertNotIn(texts[3][:30], later)                                       # ... but never the answer
+        self.assertNotIn(texts[3][-30:], later)
+        self.assertEqual(self.request_fields(app)["Conversation given"], "2 earlier exchanges")
+        app.c._save_conversation()
+        kept = json.loads(self.path(app).read_text(encoding="ascii"))["turns"]
+        self.assertEqual([turn.get("context", True) for turn in kept], [True, True, True, False, True, True])
+
+    def test_yes_after_a_question_researches_what_the_owner_asked(self) -> None:
+        """The Japan-trip test (2026-11-29): the planner asks, the owner says "Yes, go ahead", and the web research
+        gets his own earlier words (and what the planner asked, when it is made of them), never a bare "yes"."""
+        from tests.ask_fakes import plan_stream
+
+        ask = plan_stream({"say": "I can look into that, sir.", "question": "Shall I research a ten-day trip?",
+                           "lines": []})
+        handed = plan_stream({"say": "I'll look that up.", "question": "", "lines": [],
+                              "web_research": {"question": "10-day trip to Japan in December 14th to 23rd",
+                                               "why": "a trip"}})
+        app = self.make(ask, handed, stream("research_success"), plan(lines=(CAL_LINE,)))
+        self.submit(app, "plan a 10-day trip to Japan")
+        self.submit(app, "Yes, go ahead")
+        research = app.factory.runner.started[2].stdin
+        self.assertIn("<question>\n10-day trip to Japan in December 14th to 23rd\n</question>", research)
+        self.assertNotIn("<conversation>", research)
+        self.submit(app, "and what about the second week")
+        later = conversation_of(app.factory.runner.started[3].stdin)
+        self.assertIn("plan a 10-day trip to Japan", later)
+        self.assertIn("Yes, go ahead", later)
 
     def test_a_memory_shortcut_stays_on_screen_only(self) -> None:
         app = self.make(plan(lines=(CAL_LINE,)), config_extra=MEMORY_ON)

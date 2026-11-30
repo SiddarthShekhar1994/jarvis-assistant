@@ -627,6 +627,18 @@ def _flat_field(outcome: Any, name: str) -> str:
     return _end_sentence(" ".join(str(getattr(outcome, name, "") or "").split()))
 
 
+def say_asks(say: Any) -> bool:
+    """The say already ends with a question (``Shall I research it?``, also inside quotes or brackets)."""
+    return " ".join(str(say or "").split()).rstrip("\"'\u201d\u2019) ").endswith("?")
+
+
+def question_left(outcome: Any) -> str:
+    """The question field of ``outcome`` as one line, "" when there is none or its say already asks a question:
+    the owner is asked once (the say's own question stands; a second one after it would repeat it)."""
+    question = _flat_field(outcome, "question")
+    return "" if question and say_asks(getattr(outcome, "say", "")) else question
+
+
 def _read_mail(outcome: Any) -> bool:
     """The planner had email text (a thread named in the briefing, or a Gmail search) for this answer."""
     mail = getattr(outcome, "mail", None)
@@ -707,7 +719,7 @@ def ask_reply_rest(outcome: Any, early: str, address: str = "sir", *, notes: Seq
     something was done), or that there is one on screen when it repeats a memory note."""
     if ask_say_speech(getattr(outcome, "say", ""), read_mail=_read_mail(outcome), address=address, notes=notes) != early:
         return None
-    question = _flat_field(outcome, "question")
+    question = question_left(outcome)
     if not question or claims_done(question):
         return ""
     asked = SimpleNamespace(say="", question=question, cards=())
@@ -744,7 +756,7 @@ def ask_reply_speech(outcome: Any, address: str = "sir") -> ReplySpeech:
     left of the 400 characters, cut after a sentence. After mail was read the say is cut to
     ``MAIL_SAY_LIMIT`` and a sentence quoting a passage in double quotes is left out, so an email is
     never read aloud. Always through ``scrub_for_speech``; the JARVIS tab shows the full words."""
-    say, question = _flat_field(outcome, "say"), _flat_field(outcome, "question")
+    say, question = _flat_field(outcome, "say"), question_left(outcome)
     count = sum(1 for card in (getattr(outcome, "cards", ()) or ()) if not getattr(card, "error", ""))
     read_mail = _read_mail(outcome)
     guarded = False

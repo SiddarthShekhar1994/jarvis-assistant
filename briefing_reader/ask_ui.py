@@ -155,7 +155,7 @@ from .ask.stream import CANCELLED, LIMIT, RESEARCH_CAP
 from .config import Config
 from .desktop import executor as desktop_executor
 from .google_auth import PROBLEM_EXPIRED, PROBLEM_SCOPE, PROBLEM_SIGNED_OUT, logged_alias
-from .persona import ask_final_shown, ask_say_shown, with_address
+from .persona import ask_final_shown, ask_say_shown, say_asks, with_address
 from .live import (
     ASK_CARDS,
     ASK_REQUEST,
@@ -1133,7 +1133,8 @@ class AskController(QObject):
             return " ".join(part for part in (outcome.say, DOC_DONE_TEXT) if part)
         if getattr(outcome, "note_kind", ""):
             return outcome.message
-        parts = [part for part in (outcome.say, outcome.question) if part]
+        # The question is asked once: a say that already ends with one stands alone (persona.say_asks).
+        parts = [part for part in (outcome.say, "" if say_asks(outcome.say) else outcome.question) if part]
         if not parts and getattr(outcome, "research", None) is not None:
             parts.append(NO_ANSWER)
         if not parts and not outcome.cards:

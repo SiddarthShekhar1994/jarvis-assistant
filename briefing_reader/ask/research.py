@@ -6,7 +6,12 @@ are WebSearch and WebFetch, isolated from every personal datum.
                                     along as <search_hint>? Only when every word in it (as sent) is
                                     one the owner typed (or it with a plain ending), a date word, a
                                     number he typed (or up to two days / years) or a plain word
-                                    (NEUTRAL_WORDS)
+                                    (NEUTRAL_WORDS); ``earlier``: his own words of the last half hour
+                                    (owner_words) count as typed too, never Jarvis's
+    owner_words(turns, now)         the owner's own recent turns (role "you", for Ask's context, <= 30 min)
+    confirmation_extra(command)     None unless the command is a short "yes" / "go ahead"; else the words
+                                    he added ("" for none)
+    confirmed_question(command, earlier)   what a "yes" is asking for: his earlier words, or None
     build_research_prompt(question, hint=, now=, time_zone=, limits=)   the research run's stdin:
                                     <today>, <limits>, <search_hint> (optional), <question>; these
                                     parameters are all it can be given (no context, no config)
@@ -40,7 +45,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -48,6 +53,7 @@ from urllib.parse import urlsplit
 
 from ..actions import public_host_problem
 from ..board import ask_frames
+from ..conversation import ROLE_YOU
 from . import mail
 from .cli import WEB_FETCH_TOOL, WEB_SEARCH_TOOL, Runner
 from .context import COMMAND_CAP, data, now_line
@@ -126,6 +132,13 @@ class QuestionCheck:
 _ENDINGS = ("s", "es", "d", "ed", "ing")
 MAX_LOOSE_NUMBERS = 2   # numbers the owner didn't type: a year next to now's, a day next to a date word
 _WORD_RE = re.compile(r"[^\W_]+")
+_ORDINAL_RE = re.compile(r"(\d{1,2})(?:st|nd|rd|th)")
+MAX_ORDINALS = 4        # "14th", "23rd": a day of the month needs no date word next to it, but never many
+RECENT = timedelta(minutes=30)   # how far back the owner's own earlier words count
+MAX_EARLIER = 3         # how many of his earlier requests a "yes" may stand for
+_NUMBER_WORDS = {name: number for number, name in enumerate(
+    "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen "
+    "eighteen nineteen twenty".split(), 1)}
 
 
 def inflected(word: str, typed: str) -> bool:
@@ -143,32 +156,45 @@ def inflected(word: str, typed: str) -> bool:
     return False
 
 
-def check_question(question: str, command: str, now: datetime) -> QuestionCheck:
+def check_question(question: str, command: str, now: datetime, earlier: Sequence[str] = ()) -> QuestionCheck:
     """May the planner's ``question`` go to the web research (as <search_hint>)? Each word of the
     hint as it would be sent (hint_text: invisible characters removed first, so they cannot split
     or join words) must be a word of ``command`` as the research gets it (or that word with a
     plain ending: s, es, d, ed, ing), a plain word (NEUTRAL_WORDS), a weekday or month name or
     "am" / "pm", or a number the owner typed; besides those, at most two numbers: a year next to
     ``now``'s, or a day (1-31) right next to a weekday, month, "am" or "pm". Never an address, a
-    link or "www." the command does not hold, never over 200 characters. Nothing from the
-    calendar, mail or briefing can pass: the owner never typed it."""
+    link or "www." the command does not hold, never over 200 characters. A day of the month with
+    its ending ("14th", "23rd": at most MAX_ORDINALS) and a number word for a number he typed ("ten"
+    for 10) pass too. ``earlier``: the owner's own words from his recent turns (owner_words): they
+    count as typed, so a "yes, go ahead" can still carry the question it answers. Nothing from the
+    calendar, mail or briefing can pass: the owner never typed it, and ``earlier`` is never
+    Jarvis's words."""
     flat = " ".join(str(question or "").split())
     text = data(flat, HINT_CAP)
     if not flat or not text:
         return QuestionCheck(False, "", reason="it is empty")
     if len(flat) > HINT_CAP:
         return QuestionCheck(False, text, reason=f"it is longer than {HINT_CAP} characters")
-    typed_text = question_text(command).casefold()
+    typed_text = " ".join(question_text(words).casefold() for words in (command, *earlier))
     for mark in _LINKISH:
         if (mark in flat.casefold() or mark in text.casefold()) and mark not in typed_text:
             return QuestionCheck(False, text, reason="it names an address or a link you didn't type")
     typed = mail.search_words(typed_text)
+    for name, number in _NUMBER_WORDS.items():   # "ten" and "10" are the same word to him
+        if name in typed:
+            typed.add(str(number))
+        elif str(number) in typed:
+            typed.add(name)
     years = {str(year) for year in (now.year - 1, now.year, now.year + 1)}
     words = _WORD_RE.findall(text.casefold())
     unknown: set[str] = set()
-    loose = 0
+    loose = ordinals = 0
     for index, word in enumerate(words):
         if word in NEUTRAL_WORDS or word in _DATE_WORDS or word in typed:
+            continue
+        day = _ORDINAL_RE.fullmatch(word)
+        if day is not None and 1 <= int(day.group(1)) <= 31 and ordinals < MAX_ORDINALS:
+            ordinals += 1
             continue
         if word.isdigit():
             next_to = {words[spot] for spot in (index - 1, index + 1) if 0 <= spot < len(words)}
@@ -182,6 +208,68 @@ def check_question(question: str, command: str, now: datetime) -> QuestionCheck:
         shown = tuple(sorted(unknown)[:MAX_UNKNOWN_SHOWN])
         return QuestionCheck(False, text, shown, f"it named words you didn't type ({', '.join(shown)})")
     return QuestionCheck(True, text)
+
+
+def owner_words(turns: Sequence[Any], now: datetime) -> tuple[str, ...]:
+    """The owner's own words from ``turns`` (conversation.Turn, oldest first): his requests (role "you")
+    that Ask may be given (not a "web:" one) from the last half hour, oldest first. Never what Jarvis said,
+    never anything else: the only words besides the command that check_question lets through."""
+    found: list[str] = []
+    for turn in turns:
+        at = getattr(turn, "at", None)
+        text = str(getattr(turn, "text", "") or "")
+        if (getattr(turn, "role", "") != ROLE_YOU or not getattr(turn, "context", True) or not text.strip()
+                or not isinstance(at, datetime) or at.tzinfo is None or now.tzinfo is None
+                or not timedelta(0) <= now - at <= RECENT):
+            continue
+        found.append(question_text(text))
+    return tuple(found)
+
+
+# A short "yes": words of agreement and politeness, then (only after "yes ...", "go ahead" or "do it") what he adds.
+_YES_WORDS = frozenset("yes yeah yep yup sure ok okay please absolutely definitely".split())
+_FILLER_WORDS = _YES_WORDS | frozenset(
+    "go ahead do it proceed correct right alright fine thanks thank you that thats sir jarvis sounds good great "
+    "lets let s and then now".split())
+_JOINERS = frozenset("but and just only".split())
+_STARTS = (("go", "ahead"), ("do", "it"))
+MAX_YES_WORDS = 14
+
+
+def confirmation_extra(command: str) -> str | None:
+    """None unless ``command`` is a short confirmation ("yes", "Yes, go ahead", "do it", "sure, but no
+    blocks"); else the words he added to it ("" for none: "but no blocks" is "no blocks"). It starts with a word
+    of agreement or "go ahead" / "do it"; a request that only starts with "do" ("do the dishes") is not one."""
+    words = _WORD_RE.findall(" ".join(str(command or "").split()).casefold().replace("'", ""))
+    if not words or len(words) > MAX_YES_WORDS:
+        return None
+    if words[0] not in _YES_WORDS and tuple(words[:2]) not in _STARTS and any(word not in _FILLER_WORDS for word in words):
+        return None
+    start, end = 0, len(words)
+    while start < end and words[start] in _FILLER_WORDS:
+        start += 1
+    while end > start and words[end - 1] in _FILLER_WORDS:
+        end -= 1
+    extra = words[start:end]
+    while extra and extra[0] in _JOINERS:
+        extra.pop(0)
+    return " ".join(extra)
+
+
+def confirmed_question(command: str, earlier: Sequence[str]) -> str | None:
+    """What a confirmation asks the web: the owner's own last requests (``earlier``: owner_words, at most
+    MAX_EARLIER, the ones that are not confirmations themselves), then what he added ("Also: no blocks").
+    None when ``command`` is no confirmation or there are no such words (the command goes as typed)."""
+    extra = confirmation_extra(command)
+    if extra is None:
+        return None
+    asked = [words for words in earlier if confirmation_extra(words) is None][-MAX_EARLIER:]
+    if not asked:
+        return None
+    parts = [". ".join(words.rstrip(". ") for words in asked)]
+    if extra:
+        parts.append(f"Also: {extra}")
+    return ". ".join(parts)
 
 
 def same_question(first: str, second: str) -> bool:
@@ -964,6 +1052,6 @@ def run_research(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mappi
 __all__ = [
     "FETCH", "FOUND_OTHER", "FOUND_OWNER", "FOUND_SEARCH", "NEUTRAL_WORDS", "QuestionCheck", "ResearchAnswer",
     "ResearchLimits", "SEARCH", "WebCall", "WebLog", "WebResult", "WebTracker", "build_research_prompt",
-    "check_question", "check_research_init", "fetch_url_problem", "forced_question", "normalize_url",
-    "read_research_result", "run_research",
+    "check_question", "check_research_init", "confirmation_extra", "confirmed_question", "fetch_url_problem",
+    "forced_question", "normalize_url", "owner_words", "read_research_result", "run_research",
 ]
