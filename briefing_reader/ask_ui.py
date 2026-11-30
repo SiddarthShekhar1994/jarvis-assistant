@@ -698,6 +698,12 @@ class AskController(QObject):
             self._read_ahead_at = now
             self._worker.put(_AheadJob("read_ahead"))
 
+    def note_listening(self) -> None:
+        """The microphone opens (the talk key, "Hey Jarvis"): the question is coming, so the calendars it would read are
+        read now, behind the listening - as when the owner starts typing (``_on_typing``): on the ask thread, at most
+        every READ_AHEAD_EVERY_S, and a read still fresh (GoogleSources.recent_event_briefs) makes no request at all."""
+        self._on_typing(True)
+
     @property
     def busy(self) -> bool:
         return self._running is not None

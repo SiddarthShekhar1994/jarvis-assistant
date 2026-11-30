@@ -32,7 +32,7 @@ import logging
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -164,6 +164,7 @@ class Utterance:
     key: str = ""
     created: float = 0.0
     audio: Any = None
+    open: bool = False      # ``audio`` is its first sentences only: the rest is still being made (SayWorker parts)
 
     @property
     def ready(self) -> bool:
@@ -312,6 +313,9 @@ def say_section(seq: int, text: str) -> Section:
     return Section(key=f"say-{seq}", title="", items=(ScriptItem(ITEM_TEXT, text, text),))
 
 
+_WAKE = (0, "", None)       # a job that only makes the worker look at its warm list (a real seq is 1 or more)
+
+
 class SayWorker(threading.Thread):
     """Daemon thread "tts-say" that owns its own speech synthesizer and processes ``(seq, text)``
     jobs first in, first out.
@@ -322,24 +326,49 @@ class SayWorker(threading.Thread):
     synthesizer or callback never ends the thread. ``submit``'s ``within_s``: the job's audio is wanted within this many
     seconds of the submit (its utterance's limit, wait_limit_s); a synthesizer with ``set_wait_limit`` is told what is
     left of it when the job starts, so a wait for the local voice never outlasts the utterance.
+
+    ``stream_parts(seq)`` before ``submit``: a synthesizer that ``streams_parts`` (tts.SpeechSynthesizer on the local
+    voice) hands each finished sentence group to ``on_result(seq, audio, None, False)`` (the audio so far) while it
+    makes the next, and the whole at the end as ``on_result(seq, audio, error)``; ``forget(seq)`` meanwhile ends it
+    after the group in hand. ``warm(texts)``: lines whose audio is made while nothing else waits (an acknowledgement,
+    at start-up), the result thrown away: the synthesizer keeps it (``prewarm``).
     """
 
+    WARM_EVERY_S = 2.0                     # a warm-up that could not be made yet (the voice still loading) is tried again
+    WARM_TRIES = 90
+
     def __init__(self, synth_factory: Callable[[], Any],
-                 on_result: Callable[[int, Any, str | None], None]) -> None:
+                 on_result: Callable[..., None]) -> None:
         super().__init__(name="tts-say", daemon=True)
         self._synth_factory = synth_factory
         self._on_result = on_result
         self._jobs: queue.Queue[tuple[int, str, float | None] | None] = queue.Queue()
         self._lock = threading.Lock()
         self._forgotten: set[int] = set()
+        self._streaming: set[int] = set()
+        self._warming: list[str] = []
+        self._warm_tries = 0
         self._stop_requested = threading.Event()
 
     def submit(self, seq: int, text: str, within_s: float | None = None) -> None:
         deadline = None if within_s is None else time.monotonic() + max(0.0, float(within_s))
         self._jobs.put((int(seq), str(text), deadline))
 
+    def stream_parts(self, seq: int) -> None:
+        """The next ``submit`` of ``seq`` may be handed over sentence by sentence."""
+        with self._lock:
+            self._streaming.add(int(seq))
+
+    def warm(self, texts: Sequence[str]) -> None:
+        """Make these lines' audio once nothing else waits (no result is delivered); see the class docs."""
+        with self._lock:
+            self._warming = [str(text) for text in texts if str(text).strip()]
+            self._warm_tries = 0
+        self._jobs.put(_WAKE)                  # (a job that only looks at the warm list)
+
     def forget(self, seq: int) -> None:
-        """Skip this job if it has not started (its utterance was dropped)."""
+        """Skip this job if it has not started (its utterance was dropped); one under way stops after the sentence
+        group it is making."""
         with self._lock:
             self._forgotten.add(int(seq))
 
@@ -352,18 +381,36 @@ class SayWorker(threading.Thread):
         synth, startup_error = self._create_synth()
         try:
             while not self._stop_requested.is_set():
-                job = self._jobs.get()
+                with self._lock:
+                    waiting = bool(self._warming)
+                try:
+                    job = self._jobs.get(timeout=self.WARM_EVERY_S if waiting else None)
+                except queue.Empty:
+                    self._warm_one(synth)           # nothing else waits: one line's audio made ahead
+                    continue
                 if job is None or self._stop_requested.is_set():
                     break
                 seq, text, deadline = job
+                if seq == _WAKE[0]:
+                    self._warm_one(synth)           # (a warm list was set; nothing else waits)
+                    continue
                 with self._lock:
                     if seq in self._forgotten:
                         self._forgotten.discard(seq)
+                        self._streaming.discard(seq)
                         continue
+                    streaming = seq in self._streaming
+                    self._streaming.discard(seq)
                 limit = getattr(synth, "set_wait_limit", None)
                 if callable(limit):
                     limit(None if deadline is None else max(0.0, deadline - time.monotonic()))
-                audio, error = self._process(synth, startup_error, seq, text)
+                part = None
+                if streaming and getattr(synth, "streams_parts", False):
+                    def part(audio: Any, seq: int = seq) -> bool:
+                        return self._deliver_part(seq, audio)
+                audio, error = self._process(synth, startup_error, seq, text, part)
+                with self._lock:
+                    self._forgotten.discard(seq)
                 if self._stop_requested.is_set():
                     break
                 self._deliver(seq, audio, error)
@@ -382,17 +429,62 @@ class SayWorker(threading.Thread):
             return None, f"Could not start the speech engine ({type(exc).__name__})"
 
     @staticmethod
-    def _process(synth: Any, startup_error: str | None, seq: int, text: str) -> tuple[Any, str | None]:
+    def _process(synth: Any, startup_error: str | None, seq: int, text: str,
+                 on_part: Callable[[Any], bool] | None = None) -> tuple[Any, str | None]:
         if synth is None:
             return None, startup_error or "The speech engine is not available"
         try:
-            return synth.synthesize_section(say_section(seq, text)), None
+            section = say_section(seq, text)
+            if on_part is not None:
+                return synth.synthesize_section(section, on_part=on_part), None
+            return synth.synthesize_section(section), None
         except Exception as exc:  # noqa: BLE001 - keep the worker alive; never the text in the log
             logger.warning("Say synthesis failed for say-%d (%s)", seq, type(exc).__name__)
             return None, f"Speech synthesis failed ({type(exc).__name__})"
 
-    def _deliver(self, seq: int, audio: Any, error: str | None) -> None:
+    def _warm_one(self, synth: Any) -> None:
+        """The next warm-up line, when the synthesizer can make it now (``prewarm`` says so); else tried again later,
+        up to WARM_TRIES times."""
+        with self._lock:
+            if not self._warming:
+                return
+            line = self._warming[0]
+        prewarm = getattr(synth, "prewarm", None)
+        made = False
+        if callable(prewarm):
+            try:
+                made = bool(prewarm(line))
+            except Exception as exc:  # noqa: BLE001 - only a head start
+                logger.info("Say warm-up failed (%s)", type(exc).__name__)
+                made = True                        # this line is not tried again
+        with self._lock:
+            if not callable(prewarm):
+                self._warming.clear()
+                return
+            self._warm_tries += 1
+            if made:
+                if self._warming and self._warming[0] == line:
+                    self._warming.pop(0)
+                self._warm_tries = 0
+            elif self._warm_tries >= self.WARM_TRIES:
+                self._warming.clear()
+
+    def _deliver_part(self, seq: int, audio: Any) -> bool:
+        """The audio made so far goes on; False when the utterance was dropped or the worker stops (make no more)."""
+        if self._wanted(seq):
+            self._deliver(seq, audio, None, final=False)
+        return self._wanted(seq)               # (it may have been dropped while this part went on)
+
+    def _wanted(self, seq: int) -> bool:
+        with self._lock:
+            forgotten = seq in self._forgotten
+        return not forgotten and not self._stop_requested.is_set()
+
+    def _deliver(self, seq: int, audio: Any, error: str | None, *, final: bool = True) -> None:
         try:
-            self._on_result(seq, audio, error)
+            if final:
+                self._on_result(seq, audio, error)
+            else:
+                self._on_result(seq, audio, error, False)
         except Exception:  # noqa: BLE001 - a broken callback must not kill the worker
             logger.warning("The result of say-%d could not be delivered", seq)

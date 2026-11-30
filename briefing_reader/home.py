@@ -616,6 +616,12 @@ class CaptionView(QWidget):
         """When each word of the line is said (ms into the audio); [] when not timed by the voice."""
         return list(self._times)
 
+    def retime(self, timeline: voice_fx.VoiceTimeline | None) -> None:
+        """The voice's audio grew (a reply is made sentence by sentence): when each word is said again, from the longer
+        timeline; the words and pages stay as they are. Nothing when the line is not timed by the voice."""
+        if timeline is not None and self.is_timed():
+            self._times = voice_fx.word_times(self._full.split(), timeline)
+
     def is_timed(self) -> bool:
         return bool(self._times) and self._position is not None
 

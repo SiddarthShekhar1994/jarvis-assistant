@@ -26,6 +26,12 @@ speaks through (speech.Voice).
           again (the controller calls it when a hold starts, ends or is undone);
         * ``set_muted(True)`` stops speaking, drops the queue and is remembered in assistant.json
           (prefs.AssistantPrefs); while muted ``say()`` returns False and nothing is synthesized;
+        * a reply (KIND_REPLY) is made and played sentence by sentence when the worker can (the local voice): its
+          first sentences' audio (``on_audio(..., final=False)``) starts playing at once while the rest is made, the
+          player waits for each next part (``UtterancePlayer.hold_open`` / ``extend``) and the line is still one
+          utterance - one key, one text, one ``speakingChanged``; ``audioGrew(text)`` says more of it was made;
+          ``stop_key`` / ``stop`` / ``cancel_key`` end it and the worker makes no more of it;
+        * ``prewarm(texts)``: lines whose audio is made ahead, once nothing else waits (the acknowledgements);
         * every text goes through persona.scrub_for_speech; the log names kinds, lengths, the
           engine and timings, never the text.
         ``speakingChanged(text)``: the utterance being said ("" when none), for the orb and the
@@ -85,6 +91,8 @@ class UtterancePlayer(QObject):
         self._offsets: tuple[int, ...] = ()       # where each segment starts in the utterance (ms)
         self._anchor: tuple[float, int] | None = None   # (monotonic, position) of the last position report
         self._gap_from = 0.0
+        self._more = False                        # the utterance's audio is still being made (extend / hold_open)
+        self._waiting_more = False                # ... and the player has played all there is meanwhile
         self._player.positionChanged.connect(self._on_position)
 
     @property
@@ -100,6 +108,11 @@ class UtterancePlayer(QObject):
         self._seq = int(seq)
         self._segments = tuple(getattr(audio, "segments", ()) or ())
         self._index = 0
+        self._more = self._waiting_more = False
+        self._measure(audio)
+        self._play_segment()
+
+    def _measure(self, audio: Any) -> None:
         offsets, base = [], 0
         for segment in self._segments:
             offsets.append(base)
@@ -110,7 +123,30 @@ class UtterancePlayer(QObject):
             self._timeline = voice_fx.timeline_from_audio(audio)
         except Exception:  # noqa: BLE001 - the timing only animates; the audio still plays
             self._timeline = None
-        self._play_segment()
+
+    def hold_open(self, seq: int) -> None:
+        """Right after ``play(seq, audio)`` of the first sentences of an utterance: more audio is on its way
+        (``extend``). Played to its end meanwhile, the player waits for it instead of finishing."""
+        if self._seq == int(seq):
+            self._more = True
+
+    def extend(self, seq: int, audio: Any, final: bool) -> None:
+        """The audio of utterance ``seq`` grew (``audio``: all of it so far, the same segments first); ``final``: nothing
+        more comes. A player that had played all there was goes on with the new segments, or ends with ``final``."""
+        if self._seq is None or self._seq != int(seq):
+            return
+        segments = tuple(getattr(audio, "segments", ()) or ())
+        if len(segments) >= len(self._segments):
+            self._segments = segments
+            self._measure(audio)
+        self._more = not final
+        if self._waiting_more:
+            if self._index < len(self._segments):
+                self._waiting_more = False
+                self._play_segment()
+            elif final:
+                self._waiting_more = False
+                self._finish()
 
     def timeline(self) -> voice_fx.VoiceTimeline | None:
         """The utterance's word boundaries / level envelope (None when nothing plays)."""
@@ -118,7 +154,12 @@ class UtterancePlayer(QObject):
 
     def position_ms(self) -> int:
         """See the module docstring."""
-        if self._seq is None or self._index >= len(self._offsets):
+        if self._seq is None:
+            return -1
+        if self._index >= len(self._offsets):
+            if self._waiting_more and self._segments:      # played all there is: the end of what was made
+                last = self._segments[-1]
+                return self._offsets[-1] + int(getattr(last, "duration_ms", 0) or 0)
             return -1
         base = self._offsets[self._index]
         if self._gap.isActive():
@@ -141,12 +182,17 @@ class UtterancePlayer(QObject):
         self._seq = None
         self._segments = ()
         self._timeline = None
+        self._more = self._waiting_more = False
         self._release()
 
     def _play_segment(self) -> None:
         if self._seq is None:
             return
         if self._index >= len(self._segments):
+            if self._more:                  # the next sentences are still being made: wait for them
+                self._waiting_more = True
+                self._release()
+                return
             self._finish()
             return
         path = Path(self._segments[self._index].path)
@@ -179,6 +225,7 @@ class UtterancePlayer(QObject):
         seq, self._seq = self._seq, None
         self._segments = ()
         self._timeline = None
+        self._more = self._waiting_more = False
         self._release()
         if seq is not None:
             self.finished.emit(seq)
@@ -225,6 +272,7 @@ class AssistantVoice(QObject):
     """speech.Voice for the app (see the module docs). Every method runs on the GUI thread."""
 
     speakingChanged = Signal(str)   # the utterance being said, "" when none
+    audioGrew = Signal(str)         # more of the utterance being said was made (its sentences come one by one): its text
 
     def __init__(self, *, worker: Any, player: Any, briefing_player: Callable[[], Any],
                  hold_active: Callable[[], bool] = lambda: False, prefs: Any = None,
@@ -273,6 +321,9 @@ class AssistantVoice(QObject):
         self._forget(dropped)
         if utterance is None:
             return False
+        stream = getattr(self._worker, "stream_parts", None)
+        if kind == KIND_REPLY and callable(stream):
+            stream(utterance.seq)       # a reply starts playing with its first sentence while the next is made
         self._worker.submit(utterance.seq, utterance.text, within_s=wait_limit_s(utterance.kind))
         if not self._tick.isActive():
             self._tick.start()
@@ -285,7 +336,10 @@ class AssistantVoice(QObject):
         if current is None or current.audio is None:
             return None
         try:   # from the utterance's own audio: known as soon as it starts (before the player has it)
-            return voice_fx.timeline_from_audio(current.audio)
+            timeline = voice_fx.timeline_from_audio(current.audio)
+            if timeline is not None and current.open:   # its later sentences are not made yet: paced as these were
+                timeline = voice_fx.with_rest_estimated(timeline, current.text)
+            return timeline
         except Exception:  # noqa: BLE001 - the timing only animates
             return None
 
@@ -308,6 +362,7 @@ class AssistantVoice(QObject):
 
     def _end_current(self, current: Utterance) -> None:
         self._lane.finish(current.seq)
+        self._forget([current])         # (its later sentences are not made)
         self._player.stop()
         self.speakingChanged.emit("")
         self.pump()
@@ -341,12 +396,28 @@ class AssistantVoice(QObject):
             return
         self._resume_timer.stop()
         self._pause_briefing()
-        logger.info("Say: kind=%s chars=%d engine=%s %.1f s", utterance.kind, len(utterance.text),
-                    getattr(utterance.audio, "engine", "?"), self._synth_s.pop(utterance.seq, 0.0))
+        logger.info("Say: kind=%s chars=%d engine=%s %.1f s%s", utterance.kind, len(utterance.text),
+                    getattr(utterance.audio, "engine", "?"), self._synth_s.pop(utterance.seq, 0.0),
+                    " (first sentences)" if utterance.open else "")
         # Said before play(): a player that cannot play the file reports ``finished`` at once, and its
         # "" must come after the text, or the orb would stay on SPEAKING.
         self.speakingChanged.emit(utterance.text)
         self._player.play(utterance.seq, utterance.audio)
+        if utterance.open:
+            hold_open = getattr(self._player, "hold_open", None)
+            if callable(hold_open):
+                hold_open(utterance.seq)    # (the rest is on its way)
+
+    def prewarm(self, texts: list[str]) -> None:
+        """Lines Jarvis will probably say soon (the acknowledgements): their audio is made once nothing else waits, so
+        saying one needs no making then. A worker that cannot (a test's) does nothing."""
+        warm = getattr(self._worker, "warm", None)
+        if self._closed or not callable(warm):
+            return
+        try:
+            warm([scrub_for_speech(text) for text in texts])
+        except Exception as exc:  # noqa: BLE001 - only a head start
+            logger.info("Jarvis's voice could not warm up (%s)", type(exc).__name__)
 
     def owner_acted(self) -> None:
         self._paused = None
@@ -381,20 +452,44 @@ class AssistantVoice(QObject):
 
     # ---- the worker's results (GUI thread, through the controller's bridge) ---------------
 
-    def on_audio(self, seq: int, audio: Any, error: Any = None) -> None:
-        """The audio of utterance ``seq`` (models.SectionAudio), or None with ``error``."""
+    def on_audio(self, seq: int, audio: Any, error: Any = None, final: bool = True) -> None:
+        """The audio of utterance ``seq`` (models.SectionAudio), or None with ``error``. ``final`` False: the first
+        sentences of a reply, the rest still being made (more calls follow, the last one final): it starts playing
+        now."""
         if self._closed:
             return
         item = self._lane.find(seq)
-        if item is None or item is self._lane.current:
+        if item is None:
             return   # dropped meanwhile (stale, cancelled, muted, stopped)
-        if audio is None or not getattr(audio, "segments", ()):
+        made = audio is not None and bool(getattr(audio, "segments", ()))
+        if item is self._lane.current:
+            if item.open:                   # a later part of the sentences being said
+                self._more_audio(item, audio if made else None, final)
+            return
+        if not made:
+            if item.audio is not None:      # the later sentences failed: what is made is all he says
+                item.open = False
+                return
             self._lane.fail(seq)
             logger.info("Say failed (%s)", item.kind)
         else:
-            self._synth_s[seq] = max(0.0, self._clock() - item.created)
+            if item.audio is None:
+                self._synth_s[seq] = max(0.0, self._clock() - item.created)
             self._lane.set_audio(seq, audio)
+            item.open = not final
         self.pump()
+
+    def _more_audio(self, item: Utterance, audio: Any, final: bool) -> None:
+        """More of the utterance being said was made (or, ``audio`` None, its making failed: what is made is all)."""
+        grew = audio is not None and len(audio.segments) >= len(getattr(item.audio, "segments", ()))
+        if grew:
+            item.audio = audio
+        item.open = not final and grew
+        extend = getattr(self._player, "extend", None)
+        if callable(extend):
+            extend(item.seq, item.audio, not item.open)
+        if grew:
+            self.audioGrew.emit(item.text)
 
     # ---- internals -------------------------------------------------------------------------
 
