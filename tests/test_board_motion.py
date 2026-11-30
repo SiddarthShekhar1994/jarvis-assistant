@@ -8,7 +8,8 @@ A1  One source of truth for reduced motion: the app (holo.motion_level, "off" wh
 A2  Frames that come while the page is hidden stay pending and draw in (boot, then land with their sounds) when it is shown.
 A3  A frame filled again while it boots keeps its body: the new body goes on from where the old one was.
 A4  A frame is not folded to a tile while it boots; it folds when its boot ends.
-B1  The blocks page's small orb is flat (no 3D tilt: that layer drew the page at 14-23 fps) and breathes in the plane.
+B1  The blocks page's small orb is a crisp canvas (no 3D tilt, no turning CSS layers: they drew the page at 14-23 fps or soft);
+    a read part dims by opacity (no filter), the beams glow without a filter (C1).
 B2  The board's ring orb keeps its normal rate in the "needs you" state when the window is away.
 B3  The CHANGED light of a frame filled again is never cut: a refill meanwhile lets it finish, and a frame is not folded
     to a tile under it.
@@ -220,27 +221,34 @@ class WindowRereadTests(test_canvas.CanvasApp):
 # ---- B1, B2, B4: the sources and the caption's timer -----------------------------------------------------------------
 
 class SmoothSourceTests(unittest.TestCase):
-    def test_the_blocks_orb_is_flat_and_breathes_with_transform_and_opacity_only(self) -> None:
-        sheet = _asset("blocks.css")
-        for word in ("preserve-3d", "perspective", "translateZ", "rotateX", "rotateY", "wob"):
-            self.assertNotIn(word, sheet, word)                              # the tilted layer is gone
-        group = re.search(r"\.orb \.gy\{([^}]*)\}", sheet)
-        self.assertIsNotNone(group)
-        self.assertIn("animation:breathe", group.group(1))                    # still alive: the whole orb breathes in the plane
-        breath = re.search(r"@keyframes breathe\{(.*?\})\}", sheet, re.S)
-        self.assertIsNotNone(breath)
-        self.assertEqual(set(re.findall(r"([a-z-]+):", breath.group(1))), {"transform", "opacity"})
-        for ring in ("r2", "r3", "r6"):                                       # the rings turn: spin, spin3, spin6 (transform)
-            self.assertRegex(sheet, rf"\.{ring}\{{width:[^}}]*animation:spin")
-        for name in ("spin", "spin3", "spin6"):
-            keys = re.search(rf"@keyframes {name}\{{(.*?)\}}\}}?\n", sheet)
-            self.assertIsNotNone(keys, name)
-            self.assertEqual(set(re.findall(r"([a-z-]+):", keys.group(1))), {"transform"}, name)
-        for ring in ("r1", "r2", "r3", "r4", "r5", "r6"):                    # the same six rings, the same cyan
-            self.assertRegex(sheet, rf"\.{ring}\{{width:")
+    def test_the_blocks_orb_is_a_canvas_with_no_css_layers_and_no_3d(self) -> None:
+        sheet, script = _asset("blocks.css"), _asset("blocks.js")
+        for word in ("preserve-3d", "perspective", "translateZ", "rotateX", "rotateY", "wob", "@keyframes breathe", "@keyframes spin"):
+            self.assertNotIn(word, sheet, word)                              # the tilted / turning CSS layers are gone
+        self.assertRegex(sheet, r"\.orbc\{position:absolute;[^}]*width:64px;height:64px")
+        self.assertIn("make('canvas', 'orbc')", script)
+        self.assertIn("getContext('2d')", script)
+        self.assertIn("devicePixelRatio", script)                             # drawn at the screen's own pixels
+        body = script[script.index("  function drawOrbFrame"):script.index("  function amp(value)")]
+        self.assertIn("document.hidden", body)                                # nothing drawn while hidden
+        self.assertIn("ORB_MS", body)                                         # a rate limit (28 ms: 30 Hz at most)
+        self.assertRegex(script, r"ORB_MS = 28;")
+        self.assertIn("reduced()", body)                                      # motion off: one still picture
+        self.assertIn("level === 'calm' ? 1.5 : 1", body)                     # calm turns 1.5x slower
+        for turn in ("/ 40", "/ 5", "/ 9", "/ 7"):                            # the installed orb's own cycles
+            self.assertIn(turn, body)
+        picture = script[script.index("  function drawOrbPicture"):script.index("  function drawOrbFrame")]
+        for colour in ("CYAN", "ICE", "WHITE", "TICK"):
+            self.assertIn(colour, picture)
         self.assertIn("--cyan:#35D3F0", sheet)
-        self.assertIn("@keyframes spin3", sheet)
-        self.assertIn("@keyframes spin6", sheet)
+
+    def test_a_read_part_dims_by_opacity_not_by_a_filter(self) -> None:
+        sheet = _asset("blocks.css")
+        self.assertNotRegex(sheet, r"\.blk\.read\{[^}]*filter")
+        self.assertIn(".blk.read{opacity:.8}", sheet)
+        self.assertIn(".blk.read:hover{opacity:1}", sheet)
+        self.assertNotRegex(sheet, r"transition:[^;}]*filter")           # no filter transition anywhere (it was .5 s)
+        self.assertNotIn("drop-shadow", sheet)                                # the beams glow with a wider faint copy
 
     def test_the_ring_orb_keeps_its_rate_in_the_needs_you_state_when_away(self) -> None:
         script = _asset("board.js")

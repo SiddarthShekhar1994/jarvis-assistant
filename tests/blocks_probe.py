@@ -9,6 +9,9 @@ Cases:
             dims, rest shows every block whole with its buttons); a button posts its act, part, row and token and nothing
             else, a forged request on a second channel is dropped; "Full text" asks for the full text; then the worst
             case, script running in the page itself, tries every way out and gets none; off motion plays the end state
+    orb     motion fixes part C1: the strip's small orb is a canvas drawn crisp (its pixels are the screen's), drawn at 30 Hz at
+            most, not while the page is hidden, one still picture with motion off; and a part that has been read dims by
+            opacity alone (no filter)
     canvas  the app in its canvas mode ([look] board = true), 1920x1080 and 1536x864: how the blocks lay out and fit, and the
             screenshots blocks-canvas-reading.png / -rest.png
     shots   the whole app offscreen (tests.ui_fakes.AppHarness: nothing real reached) with the real page on the BRIEFING
@@ -323,6 +326,62 @@ def main(case: str, shots: str = "") -> dict[str, Any]:
         report["shots"] = sorted(path.name for path in out.glob("briefing-blocks-*.png"))
         finish(*views)
         harness.close()
+    elif case == "orb":
+        host = QWidget()
+        host.resize(1100, 640)
+        view = blocks_view.BlocksView(host, start_delay_ms=0)
+        view.setGeometry(0, 0, 1100, 640)
+        host.show()
+        wait_until(lambda: view.is_ready() or view.unavailable_reason(), 40)
+        pump(0.6)
+        ink = r"""(function () {
+          var c = document.querySelector('canvas.orbc'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, s = 0, h = 0;
+          for (var i = 0; i < d.length; i += 4) { s += d[i + 3]; h = (h * 31 + d[i] + 7 * d[i + 1] + 13 * d[i + 2] + 17 * d[i + 3]) % 1000003; }
+          var r = c.getBoundingClientRect(), b = c.parentNode.getBoundingClientRect();
+          return JSON.stringify({alpha: s, hash: h, css: [r.width, r.height], px: [c.width, c.height], box: [b.width, b.height],
+                                 dpr: window.devicePixelRatio, look: window.blocks.orb(), orbs: document.querySelectorAll('.orbc').length,
+                                 old_layers: document.querySelectorAll('.orb, .ring, .gy').length});
+        })()"""
+        draws = "window.blocks.orb().draws"
+        view.send(blocks.msg_load(sample_parts()))
+        view.send(blocks.msg_amp(0.5))
+        pump(0.6)
+        report["first"] = json.loads(world(view, ink))
+        n0 = world(view, draws)
+        pump(1.0)
+        n1 = world(view, draws)
+        report["draws_per_second"] = n1 - n0
+        report["second"] = json.loads(world(view, ink))
+        view.send(blocks.msg_amp(0.0))
+        pump(0.2)
+        report["quiet"] = json.loads(world(view, ink))
+        view.hide()
+        pump(0.4)
+        h0 = world(view, draws)
+        pump(1.0)
+        report["hidden_draws"] = world(view, draws) - h0
+        report["hidden_flag"] = world(view, "document.hidden")
+        view.show()
+        pump(0.5)
+        report["shown_draws"] = world(view, draws) - h0
+        view.send(blocks.msg_motion("off"))
+        pump(0.4)
+        report["off_a"] = json.loads(world(view, ink))
+        pump(1.0)
+        report["off_b"] = json.loads(world(view, ink))
+        view.send(blocks.msg_motion("lively"))
+        view.send(blocks.msg_open("items"))
+        view.send(blocks.msg_fill("items", 0, 300))
+        pump(0.5)
+        view.send(blocks.msg_open("week"))
+        pump(1.5)
+        report["read_look"] = json.loads(world(view, """JSON.stringify((function () {
+          var n = document.querySelector('.blk.read'), cs = n ? getComputedStyle(n) : null;
+          return {found: !!n, filter: cs ? cs.filter : '', opacity: cs ? cs.opacity : '',
+                  beam_filters: Array.prototype.map.call(document.querySelectorAll('#beams *'), function (e) { return getComputedStyle(e).filter; })};
+        })())"""))
+        finish(view)
+        host.close()
     elif case == "canvas":
         # The app in its canvas mode ([look] board = true: Home is the full-black canvas; the BRIEFING screen opens over it),
         # 1920x1080: the page mid-reading and at rest (screenshots), and how the page fits at 1920x1080 and 1536x864.

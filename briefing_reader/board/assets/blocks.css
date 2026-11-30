@@ -5,7 +5,7 @@
   --line:rgba(175,240,255,.82); --panel:rgba(3,10,13,.92); --amber:#F5B14A; --amberInk:#FFE2B0; --ok:#6CF0B0;
   --display:var(--font-display,"Chakra Petch",sans-serif); --body:var(--font-body,Sora,sans-serif);
   --mono:var(--font-mono,"JetBrains Mono",monospace);
-  --amp:0; color-scheme:dark;
+  color-scheme:dark;
 }
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--black);color:var(--ink);height:100%;overflow:hidden}
@@ -23,24 +23,10 @@ button{font:inherit}
 /* the progress strip, with the small orb the beams leave from */
 #strip{flex:0 0 auto;display:flex;align-items:center;gap:14px;margin:6px 16px 0;height:52px;border-top:1px solid rgba(143,235,255,.18);border-bottom:1px solid rgba(143,235,255,.18);padding:0 2px}
 .orbbox{position:relative;width:46px;height:46px;flex:0 0 46px}
-.orb{position:absolute;left:0;top:0;width:300px;height:300px;transform:scale(.153);transform-origin:0 0}
-.orb .bloom{position:absolute;inset:-30px;border-radius:50%;background:radial-gradient(circle,rgba(53,211,240,calc(.22 + var(--amp)*.25)),rgba(53,211,240,.06) 45%,transparent 70%)}
-/* flat, no 3D tilt (a tilted layer drew the whole page at 14-23 fps in software): the depth the tilt gave the rings is baked in
-   as a scale (what the 900px viewing distance made of their depth). The orb stays alive in the plane, with transform and opacity
-   only: the rings turn and the whole orb breathes. The rings are ONE layer (.gy): measured, rings that are layers of their own
-   (the bloom animated, rings painted over each other) drew the page at 20 fps, this at 34 (the tilted orb: 13). */
-.orb .gy{position:absolute;inset:0;animation:breathe 7s ease-in-out infinite}
-@keyframes breathe{0%,100%{transform:scale(1);opacity:.92}50%{transform:scale(1.045);opacity:1}}
-.ring{position:absolute;left:50%;top:50%;border-radius:50%}
-.r1{width:290px;height:290px;margin:-145px 0 0 -145px;border:1.5px dashed rgba(143,235,255,.5);transform:scale(.938)}
-.r2{width:252px;height:252px;margin:-126px 0 0 -126px;background:repeating-conic-gradient(#BFF4FF 0 .8deg,transparent .8deg 6deg);-webkit-mask:radial-gradient(circle,transparent 62%,#000 63%,#000 69%,transparent 70%);mask:radial-gradient(circle,transparent 62%,#000 63%,#000 69%,transparent 70%);animation:spin 40s linear infinite}
-.r3{width:220px;height:220px;margin:-110px 0 0 -110px;border:3px solid;border-color:var(--cyan) transparent transparent transparent;box-shadow:0 0 14px rgba(53,211,240,.5);animation:spin3 5s linear infinite;transform:scale(1.034)}
-.r4{width:180px;height:180px;margin:-90px 0 0 -90px;border:7px solid var(--cyan);box-shadow:0 0 calc(24px + var(--amp)*40px) calc(4px + var(--amp)*8px) rgba(53,211,240,.85),inset 0 0 24px 2px rgba(53,211,240,.7);transform:scale(calc(1 + var(--amp)*.07))}
-.r5{width:136px;height:136px;margin:-68px 0 0 -68px;border:2px solid #F2FDFF;box-shadow:0 0 14px rgba(143,235,255,.9)}
-.r6{width:156px;height:156px;margin:-78px 0 0 -78px;border:2px solid;border-color:#F2FDFF #F2FDFF transparent #F2FDFF;animation:spin6 9s linear infinite reverse;transform:scale(1.059)}
-@keyframes spin{to{transform:rotate(360deg)}}
-@keyframes spin3{from{transform:scale(1.034) rotate(0)}to{transform:scale(1.034) rotate(360deg)}}
-@keyframes spin6{from{transform:scale(1.059) rotate(0)}to{transform:scale(1.059) rotate(360deg)}}
+/* the small orb is a <canvas> that blocks.js draws (crisp at the screen's pixels, 30 Hz at most; a CSS layer that turned or tilted
+   was drawn soft, and a tilted one slowed the whole page to 14-23 fps in software). It is a little larger than its box: the glow
+   spills over the strip, as the installed orb's did. */
+.orbc{position:absolute;left:-9px;top:-9px;width:64px;height:64px;pointer-events:none}
 .state{color:var(--white);white-space:nowrap}
 .state em{font-style:normal;color:var(--ice)}
 .state em.wait{color:var(--amber)}
@@ -60,7 +46,7 @@ button{font:inherit}
 #board{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:12px;padding:10px 16px 14px;align-content:start;align-items:start;scrollbar-width:thin;scrollbar-color:#1c4d5a transparent}
 #board::-webkit-scrollbar{width:6px}
 #board::-webkit-scrollbar-thumb{background:#1c4d5a}
-.blk{position:relative;padding:11px 14px 10px;display:flex;flex-direction:column;min-width:0;opacity:0;pointer-events:none;transition:opacity .4s,filter .5s}
+.blk{position:relative;padding:11px 14px 10px;display:flex;flex-direction:column;min-width:0;opacity:0;pointer-events:none;transition:opacity .4s}
 .blk.open{opacity:1;pointer-events:auto}
 .blk .bg{position:absolute;inset:0;background:var(--panel);opacity:0;transition:opacity .45s .25s}
 .blk.open .bg{opacity:1}
@@ -72,8 +58,10 @@ button{font:inherit}
 .blk svg.edge rect{x:.5px;y:.5px;width:calc(100% - 1px);height:calc(100% - 1px);fill:none;stroke:var(--line);stroke-width:1;stroke-dasharray:1;stroke-dashoffset:1;transition:stroke-dashoffset .75s cubic-bezier(.6,0,.2,1)}
 .blk.open svg.edge rect{stroke-dashoffset:0}
 .blk.live svg.edge rect{stroke:#E9FCFF}
-.blk.read{filter:saturate(.75) brightness(.82)}
-.blk.read:hover{filter:none}
+/* a part that has been read dims: opacity alone (on the black page it reads as the old saturate .75 / brightness .82 and is a
+   compositor-only change; the filter, animated over .5 s, was the dearest thing left while reading) */
+.blk.read{opacity:.8}
+.blk.read:hover{opacity:1}
 .cn{position:absolute;width:12px;height:12px;border-color:var(--ice);border-style:solid;border-width:0;opacity:0;transition:transform .5s cubic-bezier(.2,1.4,.3,1),opacity .2s}
 .cn.a{left:-4px;top:-4px;border-left-width:2px;border-top-width:2px;transform:translate(-16px,-16px)}
 .cn.b{right:-4px;top:-4px;border-right-width:2px;border-top-width:2px;transform:translate(16px,-16px)}
@@ -179,8 +167,10 @@ button{font:inherit}
 .blk.ask .r.on .tick{background:var(--amber);border-color:var(--amber);box-shadow:0 0 8px var(--amber)}
 
 #beams{position:fixed;left:0;top:0;width:100vw;height:100vh;pointer-events:none;overflow:visible}
-#beams line{stroke:var(--ice);stroke-width:1.2;filter:drop-shadow(0 0 4px var(--cyan))}
-#beams circle{fill:#fff;filter:drop-shadow(0 0 6px var(--cyan))}
+#beams line{stroke:var(--ice);stroke-width:1.2}
+#beams line.g{stroke:var(--cyan);stroke-width:5;opacity:.25}
+#beams circle{fill:#fff}
+#beams circle.g{fill:var(--cyan);opacity:.3}
 
 @media (max-width:899px){#board{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:760px){.week{grid-template-columns:78px 1fr}.big .n{font-size:52px;line-height:50px}}
@@ -215,7 +205,7 @@ button{font:inherit}
 .layout-hud #strip .state{flex:1;overflow:hidden;text-overflow:ellipsis}
 .layout-hud #strip .close{display:inline-block}
 .layout-hud #board{display:flex;flex-direction:column;gap:10px;padding:10px 12px 14px;align-content:normal;align-items:stretch}
-.layout-hud .blk{display:none;flex:0 0 auto;transition:max-height .6s cubic-bezier(.2,.8,.2,1),opacity .4s,filter .5s}
+.layout-hud .blk{display:none;flex:0 0 auto;transition:max-height .6s cubic-bezier(.2,.8,.2,1),opacity .4s}
 .layout-hud .blk.here{display:flex}
 .layout-hud .blk .in{overflow:hidden}
 .layout-hud .blk .bg{background:rgba(2,8,11,.9)}

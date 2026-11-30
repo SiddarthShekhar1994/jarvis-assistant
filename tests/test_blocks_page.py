@@ -29,7 +29,7 @@ from briefing_reader import snapshot_engine, snapshots
 
 PROBE = Path(__file__).with_name("blocks_probe.py")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CASES = ("page", "shots", "canvas", "hud")
+CASES = ("page", "shots", "canvas", "hud", "orb")
 REPORTS: dict[str, dict] = {}
 FAILURES: dict[str, str] = {}
 SHOTS = tempfile.TemporaryDirectory()
@@ -345,6 +345,48 @@ class HudTests(BlocksProbeCase):
         self.assertEqual(report["shots"], ["blocks-hud-opened.png", "blocks-hud-reading.png", "blocks-hud-rest.png"])
         for name in report["shots"]:
             self.assertGreater((Path(SHOTS.name) / name).stat().st_size, 10_000, name)
+
+
+class SmallOrbTests(BlocksProbeCase):
+    """Motion fixes part C1: the strip's small orb is a crisp canvas; a part that has been read dims by opacity alone."""
+
+    def test_the_orb_is_one_canvas_at_the_screens_pixels_with_no_css_layers_left(self) -> None:
+        first = self.report("orb")["first"]
+        self.assertEqual((first["orbs"], first["old_layers"]), (1, 0))
+        self.assertEqual(first["css"], [64.0, 64.0])                       # a little larger than its 46 px box: the glow spills
+        self.assertEqual(first["box"], [46.0, 46.0])
+        self.assertEqual(first["px"], [round(64 * first["dpr"])] * 2)      # one canvas pixel per screen pixel
+        self.assertGreater(first["alpha"], 20000)                          # something is drawn
+
+    def test_it_turns_and_breathes_at_30_hz_at_most(self) -> None:
+        report = self.report("orb")
+        self.assertNotEqual(report["first"]["hash"], report["second"]["hash"])          # the rings turn
+        self.assertGreaterEqual(report["draws_per_second"], 10)
+        self.assertLessEqual(report["draws_per_second"], 38)              # ~30 a second (a 60 Hz page would give 60)
+
+    def test_his_voice_swells_it(self) -> None:
+        report = self.report("orb")
+        self.assertGreater(report["second"]["alpha"], report["quiet"]["alpha"])         # amp 0.5 (glow, ring) against 0
+
+    def test_nothing_is_drawn_while_the_page_is_hidden_and_it_draws_again_when_shown(self) -> None:
+        report = self.report("orb")
+        self.assertTrue(report["hidden_flag"])
+        self.assertEqual(report["hidden_draws"], 0)
+        self.assertGreater(report["shown_draws"], 0)
+
+    def test_motion_off_is_one_still_picture(self) -> None:
+        report = self.report("orb")
+        self.assertTrue(report["off_a"]["look"]["still"])
+        self.assertEqual(report["off_a"]["hash"], report["off_b"]["hash"])
+        self.assertEqual(report["off_a"]["look"]["draws"], report["off_b"]["look"]["draws"])
+
+    def test_a_read_part_dims_by_opacity_with_no_filter(self) -> None:
+        look = self.report("orb")["read_look"]
+        self.assertTrue(look["found"])
+        self.assertEqual(look["filter"], "none")
+        self.assertAlmostEqual(float(look["opacity"]), 0.8, places=2)
+        for filtered in look["beam_filters"]:
+            self.assertEqual(filtered, "none")                              # the beams glow without a filter either
 
 
 if __name__ == "__main__":
