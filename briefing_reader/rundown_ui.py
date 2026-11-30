@@ -56,7 +56,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from . import holo, hud
+from . import blocks, holo, hud
 from .actions import EMAIL, IDN_WARNING, OPEN, REPLY, ProposedAction, idn_host, link_host, web_link_allowed
 from .briefing_prefs import (VERDICT_DONE, VERDICT_IMPORTANT, VERDICT_NOT_IMPORTANT, BriefingPrefs, PrefEntry,
                              prefs_path)
@@ -426,6 +426,7 @@ class RundownController(QObject):
         self._cancel = threading.Event()
         self._rows: dict[str, list[tuple[str, str, str]]] = {}   # board frame id -> per row (what, key, token)
         self._frames: dict[str, str] = {}               # board frame id -> its source
+        self._block_rows: dict[str, list[tuple[str, str, str]]] = {}   # a briefing block's frame id -> its rows (as _rows)
         self.counts: dict[str, int] = {}
         self.panel: BriefingAnswersPanel | None = None
 
@@ -748,6 +749,25 @@ class RundownController(QObject):
                 "opportunities", letters, frame_id=frame_id, title="Newsletters in one line")))
         return entries
 
+    def block_parts(self, rundown: Rundown) -> list[blocks.BlockPart]:
+        """The rundown as the BRIEFING screen's blocks (blocks.build_parts), with each block's rows kept for ``on_request``
+        under the block's frame id ("blocks:items"): its buttons are the board's, with the same acts and row tokens."""
+        app = self.app
+
+        def item_view(item: RundownItem) -> tuple[tuple[str, ...], str, str]:
+            action = app._action(item.action_ref) if item.action_ref else None
+            decided = action is not None and app._store.is_decided(action.id)
+            acts = item_acts(item, action, decided=decided)
+            waits = action is not None and not decided and action.kind in (REPLY, EMAIL) and bool(action.body)
+            text = _excerpt(action.body) if waits and action is not None else item.why
+            opens = action.link if action is not None and not decided and action.kind == OPEN else item.link
+            return acts, text, link_note(opens) if ACT_OPEN in acts else ""
+
+        parts = blocks.build_parts(rundown, app._now().replace(tzinfo=None).date(), item_view=item_view,
+                                   token=row_token, link_host=lambda link: link_note(link) if link else "")
+        self._block_rows = {part.frame_id: [(row.what, row.key, row.token) for row in part.rows] for part in parts}
+        return parts
+
     def _builder(self, keys: list[tuple[str, str, str]], build: Callable[[str], Any]) -> Callable[[str], Any]:
         def built(frame_id: str) -> Any:
             self._rows[frame_id] = list(keys)
@@ -764,6 +784,8 @@ class RundownController(QObject):
         clicks."""
         self.counts[f"act:{act}"] = self.counts.get(f"act:{act}", 0) + 1
         rows = self._rows.get(frame_id)
+        if rows is None:
+            rows = self._block_rows.get(frame_id)      # a button of the BRIEFING screen's blocks: the same rows, acts, tokens
         if rows is None:
             logger.info("Rundown: a board button of a frame that is gone (%s)", act)
             return

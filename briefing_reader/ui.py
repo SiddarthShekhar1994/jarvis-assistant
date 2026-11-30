@@ -414,7 +414,7 @@ from .runstate import ANSWER_MAX_AGE, RunState, briefing_key, handled_slot_key, 
 from .speech import (KIND_ACK, KIND_ANNOUNCE, KIND_GREETING, KIND_NOTICE, KIND_REPLY, KIND_RESULT, SayWorker,
                      SilentVoice, Voice)
 from .text_prep import ACTIONS_KEY, build_script, describe_updated, format_time, updated_label
-from . import rundown_ui
+from . import blocks_ui, rundown_ui
 from .local_voice import is_local, voice_label
 from .tts import LOCAL, ONLINE, SAPI, SpeechSynthesizer, TtsWorker
 
@@ -6889,6 +6889,7 @@ class AppController(QObject):
         self.task_feed: Any = None                     # the task's panel and cards (agent_feed), with the agent
         self.site_signins: Any = self._create_site_signins()   # Settings > LIVE and privacy: sites used signed in
         self.rundown: Any = self._create_rundown()      # [briefing] rundown: the short spoken briefing and its board group
+        self.blocks: Any = blocks_ui.BlocksController(self)   # the rundown as blocks on the BRIEFING screen (blocks_ui)
         self.agent: Any = self._create_agent(agent_factory)   # [agent]: a task worked through, or None while it is off
         self.talk: Any = self._create_talk()            # [talk]: the talk key's listening, or None while it is off
         self.wake: Any = self._create_wake()            # "Hey Jarvis" (wake_ui) beside the talk, or None without it
@@ -8106,6 +8107,7 @@ class AppController(QObject):
         run = self._run_label()
         reading.set_header(f"{run} briefing" if run else "Briefing", "")
         reading.set_rundown("", "", "")
+        self.blocks.clear()
         reading.show_message(rundown_ui.WAIT_TEXT)
         reading.set_status("Putting it together")
         self._set_briefing_speech("")
@@ -15972,6 +15974,7 @@ class AppController(QObject):
         reading = self.window.reading
         reading.show_message("")   # the next briefing renders from the top
         reading.set_rundown("", "", "")
+        self.blocks.clear()
         self._rundown_rescript_due = False
         reading.set_sections([], "")
         reading.set_steps([])
@@ -16520,6 +16523,7 @@ class AppController(QObject):
                                 rundown_ui.rundown_body(made))
         else:
             reading.set_rundown("", "", "")
+        self.blocks.on_script(script)             # the rundown as blocks over the lens (or the lens, with none)
         self._set_briefing_speech("")
         self._update_read_everything()
         self._update_reading_controls()
@@ -16745,6 +16749,7 @@ class AppController(QObject):
         except Exception:  # noqa: BLE001 - no timing: the estimated pace
             self._briefing_caption_ms = 0
         self._set_briefing_speech(self._item_text(section_index, item_index))
+        self.blocks.on_item(section_index, item_index)
 
     def _item_spoken(self, section_index: int, item_index: int) -> str:
         """What the voice says for that item (Home's caption shows what is spoken)."""
@@ -16776,6 +16781,7 @@ class AppController(QObject):
         self._skip_pending = False
         self._last_section = section_index
         self._sections_started.add(section_index)
+        self.blocks.on_section_started(section_index)
         order = script.section_indices(self._include_ignored)
         position = order.index(section_index) + 1 if section_index in order else len(order)
         self._activity(hud.TAG_RUN, f"Reading {_section_title(script.sections[section_index])}",
@@ -16783,6 +16789,7 @@ class AppController(QObject):
         self._update_reading_controls()
 
     def _on_player_state(self, state: str) -> None:
+        self.blocks.on_state(state)
         self._look_call("on_speaking")           # the soft sounds never play over a briefing
         self._pump_voice()
         self._wake_call("refresh_holds")         # "Hey Jarvis" pauses while the briefing plays (any player, as it is
@@ -17806,6 +17813,8 @@ class AppController(QObject):
             self.agent.shutdown()  # a running task is killed and stamped: no process is left
         if getattr(self, "site_signins", None) is not None:
             self.site_signins.shutdown()   # the sign-in window closes, then the sign-in profile goes
+        if getattr(self, "blocks", None) is not None:
+            self.blocks.shutdown()    # the blocks' page, its renderer and profile go
         if getattr(self, "rundown", None) is not None:
             self.rundown.shutdown()   # a rundown being made is never shown
             self._rundown_announce_timer.stop()

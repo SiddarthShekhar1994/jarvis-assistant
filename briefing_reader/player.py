@@ -29,7 +29,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 
-from .models import SectionAudio
+from .models import AudioSegment, SectionAudio
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +133,19 @@ class BriefingPlayer(QObject):
         end = (self._mark_starts[i + 1] if i + 1 < len(self._mark_starts)
                else audio.segments[self._segment_index].duration_ms)
         return max(0, int(end) - int(self._mark_starts[i]))
+
+    def position_ms(self) -> int:
+        """How far the segment now playing is (ms); -1 when none is (the briefing blocks' voice level)."""
+        if self._phase != _PHASE_SEGMENT or self._current_audio is None:
+            return -1
+        return max(0, int(self._player.position()))
+
+    def current_segment(self) -> AudioSegment | None:
+        """The AudioSegment now loaded (its words and envelope time the voice's level), or None."""
+        audio = self._current_audio
+        if audio is None or not 0 <= self._segment_index < len(audio.segments) or self._phase != _PHASE_SEGMENT:
+            return None
+        return audio.segments[self._segment_index]
 
     # ------------------------------------------------------------------ public API
 

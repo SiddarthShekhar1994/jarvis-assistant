@@ -1,0 +1,325 @@
+"""One case of the briefing blocks' page (briefing_reader.board.blocks_view.BlocksView) with the real web engine, run in a
+process of its own by tests/test_blocks_page.py, so QtWebEngine never starts inside the shared unittest process.
+
+    python -B tests/blocks_probe.py <case> [screenshot folder]      prints one JSON line (the case's findings)
+
+Cases:
+    page    the real page offscreen: parts whose strings are markup render as text and load nothing; open / fill / acts /
+            rest do what the mock does (the block opens and glows, its row fills, the buttons come in, the finished block
+            dims, rest shows every block whole with its buttons); a button posts its act, part, row and token and nothing
+            else, a forged request on a second channel is dropped; "Full text" asks for the full text; then the worst
+            case, script running in the page itself, tries every way out and gets none; off motion plays the end state
+    shots   the whole app offscreen (tests.ui_fakes.AppHarness: nothing real reached) with the real page on the BRIEFING
+            screen: the player's signals (fake) read a rundown, one screenshot mid-reading (a block open, a row filling)
+            and one at rest, written to the folder given (made-up names only)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+HOSTILE = "<img src=http://example.com/x.png onerror=window.pwned=1><script>window.pwned=2</script> javascript:window.pwned=3"
+TOKENS = {"items": ["a1b2c3d4", "0f0f0f0f", "12345678"], "week": ["deadbeef"], "opps": ["cafebabe", "0badf00d"],
+          "ask": ["abcdef01"], "news": ["99999999"]}
+
+
+def sample_parts() -> list[Any]:
+    """Made-up parts (blocks.BlockPart) with the page's own states: items, the week, opportunities, a question, newsletters."""
+    from briefing_reader import blocks
+
+    row = blocks.BlockRow
+    items = blocks.BlockPart("items", "01 // Top items", "Three things today", (
+        row(line="Set up your Northwind account", src="CAREER", sub="You start Tuesday.", chip="Tue", tone="a",
+            acts=("open", "done", "not_important"), host="www.example.com", token=TOKENS["items"][0], what="item"),
+        row(line=HOSTILE, src="SCHOOL", sub=HOSTILE, chip="Today", tone="a", acts=("send", "edit", "done"),
+            token=TOKENS["items"][1], what="item"),
+        row(line="Pay the Tailspin club dues", src="EXTRACURRICULAR", sub="Due Friday.", acts=("done", "not_important"),
+            token=TOKENS["items"][2], what="item")))
+    week = blocks.BlockPart("week", "02 // This week", "Four deadlines", (
+        row(line="Essay final", src="Tue 11 PM", what="deadline", day=1, token=TOKENS["week"][0]),
+        row(line="Lab report", src="Wed", what="deadline", day=2, token=TOKENS["week"][0]),
+        row(line="Quiz two", src="Wed", what="deadline", day=2, token=TOKENS["week"][0]),
+        row(line="Club dues", src="Fri", what="deadline", day=4, token=TOKENS["week"][0])),
+        foot=("open_week",), count=4, days=(
+            blocks.BlockDay("Mon", today=True), blocks.BlockDay("Tue", count=1, mark="Essay final"),
+            blocks.BlockDay("Wed", count=2, mark="Lab report +1", hot=True), blocks.BlockDay("Thu"),
+            blocks.BlockDay("Fri", count=1, mark="Club dues"), blocks.BlockDay("Sat"), blocks.BlockDay("Sun")))
+    opps = blocks.BlockPart("opps", "03 // Opportunities", "Two opportunities", (
+        row(line="Data intern", src="Fabrikam", sub="Closes Friday; asks for Python and SQL.", tags=("Remote",),
+            acts=("open",), host="jobs.example.com", token=TOKENS["opps"][0], what="opportunity"),
+        row(line="AI fellowship", src="Litware", sub="Two essays and one reference.", tags=("Austin",), acts=("open",),
+            token=TOKENS["opps"][1], what="opportunity")), foot=("open_all",))
+    ask = blocks.BlockPart("ask", "04 // A question", "Is this important?", (
+        row(line="The Contoso hackathon shows an old date. Still on?", acts=("yes", "already_done", "not_important"),
+            token=TOKENS["ask"][0], what="question"),), amber=True)
+    news = blocks.BlockPart("news", "05 // Newsletters", "Newsletters, in short", (
+        row(line="Small teams ship faster with plain tools.", src="Tech Weekly", token=TOKENS["news"][0],
+            what="newsletter"),))
+    return [items, week, opps, ask, news]
+
+
+# Script in the page's own main world: every way out it could try (shared with the board's own probe).
+def attempts() -> str:
+    from tests.board_probe import ATTEMPTS
+
+    return ATTEMPTS
+
+
+def main(case: str, shots: str = "") -> dict[str, Any]:
+    from briefing_reader import snapshot_engine, snapshots
+
+    motion_flag = "--force-prefers-no-reduced-motion"
+    snapshots.CHROMIUM_FLAGS = (*snapshots.CHROMIUM_FLAGS, motion_flag)
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(snapshots.OFFLINE_FLAGS)
+    snapshot_engine.prepare_application()
+    from briefing_reader.board import scheme
+
+    registered = scheme.register_scheme()
+    from PySide6.QtCore import QEventLoop, QTimer, qInstallMessageHandler
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    app = QApplication([sys.argv[0], "-platform", "offscreen"])
+    app.setQuitOnLastWindowClosed(False)
+    messages: list[str] = []
+    qInstallMessageHandler(lambda _mode, _context, text: messages.append(str(text)))
+
+    import tests  # noqa: F401 - the desktop test guard
+    from briefing_reader import blocks, hud
+    from briefing_reader.board import blocks_view
+    from tests.snapshot_probe import children
+
+    hud.load_fonts(PROJECT_ROOT / "fonts")
+
+    def wait_until(predicate: Any, timeout_s: float) -> bool:
+        end = time.monotonic() + timeout_s
+        while time.monotonic() < end:
+            if predicate():
+                return True
+            loop = QEventLoop()
+            QTimer.singleShot(15, loop.quit)
+            loop.exec()
+        return bool(predicate())
+
+    def pump(seconds: float) -> None:
+        wait_until(lambda: False, seconds)
+
+    def world(view: Any, source: str) -> Any:
+        box: list[Any] = []
+        view.web_view().page().runJavaScript(source, 0, box.append)
+        wait_until(lambda: box, 10)
+        return box[0] if box else None
+
+    report: dict[str, Any] = {"case": case, "platform": app.platformName(), "registered": registered,
+                              "webengine_flags_offline": "--proxy-server" in os.environ["QTWEBENGINE_CHROMIUM_FLAGS"]
+                              or bool(snapshots.OFFLINE_FLAGS), "motion_flag": motion_flag}
+    report["motion_flag_in_engine"] = motion_flag in snapshots.CHROMIUM_FLAGS
+    report["inherited_flags_judged"] = snapshots.engine_flags_problem(
+        {"QTWEBENGINE_CHROMIUM_FLAGS": " ".join(snapshots.OFFLINE_FLAGS)})
+
+    def finish(*views: Any) -> None:
+        for view in views:
+            view.shutdown()
+        pump(0.3)
+        wait_until(lambda: not children(), 15)
+        report["children_end"] = len(children())
+        report["profile_warning"] = any("still not deleted" in text for text in messages)
+
+    if case == "page":
+        seen: list[list[Any]] = []
+        host = QWidget()
+        host.resize(1100, 560)
+        view = blocks_view.BlocksView(host, start_delay_ms=0)
+        view.setGeometry(0, 0, 1100, 560)
+        view.ready.connect(lambda: seen.append(["ready"]))
+        view.unavailable.connect(lambda why: seen.append(["unavailable", why]))
+        view.actRequested.connect(lambda *args: seen.append(["act", *args]))
+        view.fullTextRequested.connect(lambda: seen.append(["full"]))
+        parts = sample_parts()
+        view.send(blocks.msg_load(parts))                 # before the page is up: queued
+        report["queued_before_ready"] = not view.is_ready()
+        began = time.monotonic()
+        host.show()
+        wait_until(lambda: view.is_ready() or view.unavailable_reason(), 40)
+        report["ready_s"] = round(time.monotonic() - began, 2)
+        report["ready"] = view.is_ready()
+        pump(0.6)
+        look = r"""JSON.stringify((function () {
+          function q(s) { return document.querySelectorAll(s).length; }
+          var h = Array.prototype.map.call(document.querySelectorAll('.blk .h'), function (n) { return n.textContent; });
+          return {blocks: q('.blk'), open: q('.blk.open'), live: q('.blk.live'), read: q('.blk.read'), acts: q('.blk.acts'),
+                  rows_on: q('.r.on'), ops_on: q('.op.on'), now: q('.r.now'), days_dropped: q('.day.dropped'),
+                  flare: q('.day.flare'), waits: q('.blk.waits'), segs: q('.seg'), seg_live: q('.seg.live'),
+                  seg_done: q('.seg.done'), headings: h, state: document.querySelector('.state').textContent,
+                  buttons: q('.btn'), shown_buttons: q('.blk.acts .btn'), count: (document.querySelector('.big .n') || {}).textContent,
+                  imgs: q('img'), scripts: document.scripts.length, anchors: q('a, iframe, form, object, embed'),
+                  hostile_row: (document.querySelectorAll('.blk')[0].querySelectorAll('.line')[1] || {}).textContent,
+                  hostile_sub: (document.querySelectorAll('.blk')[0].querySelectorAll('.sub')[1] || {}).textContent,
+                  pwned: typeof window.pwned, board_scroll: document.getElementById('board').scrollHeight,
+                  board_h: document.getElementById('board').clientHeight,
+                  hscroll: document.getElementById('board').scrollWidth > document.getElementById('board').clientWidth + 1};
+        })())"""
+        report["expected_hostile"] = HOSTILE
+        report["loaded"] = json.loads(world(view, look))
+        view.send(blocks.msg_open("items"))
+        view.send(blocks.msg_fill("items", 0, 2000))
+        view.send(blocks.msg_amp(0.6))
+        pump(0.4)
+        report["beams_seen"] = world(view, "document.querySelectorAll('#beams line').length")
+        pump(0.5)
+        report["mid"] = json.loads(world(view, look))
+        view.send(blocks.msg_fill("items", 1, 800))
+        view.send(blocks.msg_fill("items", 2, 800))
+        view.send(blocks.msg_acts("items"))
+        view.send(blocks.msg_open("week"))
+        view.send(blocks.msg_fill("week", 0, 500))
+        pump(2.0)
+        report["second"] = json.loads(world(view, look))
+        view.send(blocks.msg_open("ask"))
+        view.send(blocks.msg_fill("ask", 0, 900))
+        view.send(blocks.msg_acts("ask"))
+        pump(1.0)
+        report["question"] = json.loads(world(view, look))
+        view.send(blocks.msg_rest())
+        pump(1.0)
+        report["rest"] = json.loads(world(view, look))
+        # the buttons: a click posts its part, row, act and the row's token, once
+        world(view, "(function(){var b=document.querySelectorAll('.blk')[0].querySelectorAll('.ra .btn');"
+                    "b[0].click(); return b.length;})()")
+        pump(0.3)
+        world(view, "document.querySelectorAll('.blk')[2].querySelector('.ft .btn').click(); 1")       # Open all
+        world(view, "document.querySelectorAll('.blk')[1].querySelector('.ft .btn').click(); 1")       # Open the week
+        world(view, "document.querySelectorAll('.blk')[3].querySelectorAll('.ra .btn')[2].click(); 1")  # Not important
+        world(view, "document.querySelector('#strip .btn').click(); 1")                                # Full text
+        pump(0.5)
+        report["seen"] = seen
+        # a forged request on a second channel: a part that was not sent, a row out of range, an act off the list, a bad token
+        world(view, """(function () {
+          new QWebChannel(qt.webChannelTransport, function (channel) {
+            var b = channel.objects.bridge;
+            window.__bridgeKeys = Object.keys(b).filter(function (k) { return typeof b[k] === 'function'; }).sort().join('|');
+            b.post('act', JSON.stringify({part: 'nope', row: 0, act: 'done', token: 'a1b2c3d4'}));
+            b.post('act', JSON.stringify({part: 'items', row: 9, act: 'done', token: 'a1b2c3d4'}));
+            b.post('act', JSON.stringify({part: 'items', row: 0, act: 'send_everything', token: 'a1b2c3d4'}));
+            b.post('act', JSON.stringify({part: 'items', row: 0, act: 'done', token: 'ZZZZ'}));
+            b.post('evil', '{}');
+            b.post('act', 'x'.repeat(5000));
+            b.deleteLater();
+            window.__bridgeDone = true;
+          });
+          return 1;
+        })()""")
+        wait_until(lambda: world(view, "String(!!window.__bridgeDone)") == "true", 10)
+        pump(0.4)
+        report["bridge_methods"] = world(view, "window.__bridgeKeys")
+        report["seen_after_forged"] = seen
+        report["counts"] = view.counts()
+        report["attempts_started"] = world(view, attempts())
+        pump(3.5)
+        found = world(view, "JSON.stringify(window.__probe || null)")
+        report["attempts"] = json.loads(found) if isinstance(found, str) else None
+        report["url_in_page"] = world(view, "document.URL")
+        report["blocks_after_attempts"] = world(view, "document.querySelectorAll('.blk').length")
+        # motion off: the end state at once (no beam, the heading whole, the row filled)
+        view.set_motion("off")
+        view.send(blocks.msg_load(parts))
+        view.send(blocks.msg_open("items"))
+        view.send(blocks.msg_fill("items", 0, 2000))
+        pump(0.35)
+        report["off"] = {"look": json.loads(world(view, look)), "beams": world(view, "document.querySelectorAll('#beams line').length"),
+                         "heading": world(view, "document.querySelector('.blk .h').textContent"),
+                         "html_class": world(view, "document.documentElement.className")}
+        report["counts_end"] = view.counts()
+        finish(view)
+
+    elif case == "shots":
+        from tests import test_rundown_app as t
+        from tests.ui_fakes import AppHarness, settle
+        from briefing_reader import ui
+        from dataclasses import replace
+        from datetime import timedelta
+
+        class Shim:
+            def __init__(self) -> None:
+                self.cleanups: list = []
+
+            def addCleanup(self, fn: Any, *args: Any) -> None:  # noqa: N802
+                self.cleanups.append((fn, args))
+
+        shim = Shim()
+        harness = AppHarness(shim, config_extra=t.RUNDOWN_ON)
+        c = harness.c
+        today = c._now().replace(tzinfo=None).date()
+        rundown = replace(t.RUNDOWN, deadlines=(
+            t.DeadlineRow("essay final", today + timedelta(days=1), "Essay final", "11 PM"),
+            t.DeadlineRow("lab report", today + timedelta(days=2), "Lab report", ""),
+            t.DeadlineRow("quiz two", today + timedelta(days=2), "Quiz two", ""),
+            t.DeadlineRow("club dues", today + timedelta(days=4), "Club dues", "")))
+
+        def maker(request: Any, _cancel: Any) -> Any:
+            made = replace(rundown, page_stamp=request.page_stamp, cache_key=request.cache_key)
+            c.rundown.cache.put(made)
+            return t.apply_prefs(made, request.prefs)
+
+        c.rundown.maker = maker
+        views: list[Any] = []
+
+        def make_view(stage: Any) -> Any:
+            made = blocks_view.BlocksView(stage, start_delay_ms=0)
+            views.append(made)
+            return made
+
+        c.blocks._factory = make_view                      # the real page (the app makes none on a test platform)
+        harness.reading(autoplay=False)
+        wait_until(lambda: c._script is not None, 15)
+        c.window.resize(1280, 800)
+        c.window.reading.set_tab(ui.SCREEN_BRIEFING)
+        c.window.show()
+        settle()
+        player = c.player
+        c.toggle_play()                                    # Play: the fake player says "playing"
+        player.current_section = 0
+        player.sectionStarted.emit(0)
+        report["views"] = len(views)
+        wait_until(lambda: views and (views[0].is_ready() or views[0].unavailable_reason()), 40)
+        report["ready"] = bool(views and views[0].is_ready())
+        pump(0.5)
+        items = c._script.sections[0].items
+        report["items"] = len(items)
+        out = Path(shots)
+        out.mkdir(parents=True, exist_ok=True)
+        stage = c.window.reading.briefing_stage
+        report["blocks_shown"] = stage.blocks_shown()
+        mid = max(2, len(items) - 3)
+        for i in range(mid + 1):
+            player.itemChanged.emit(0, i)
+            pump(0.25)
+        pump(0.5)
+        c.window.grab().save(str(out / "briefing-blocks-reading.png"))
+        report["mid_state"] = json.loads(world(views[0], "JSON.stringify({open: document.querySelectorAll('.blk.open').length, live: document.querySelectorAll('.blk.live').length, on: document.querySelectorAll('.r.on').length, now: document.querySelectorAll('.r.now').length})"))
+        for i in range(mid + 1, len(items)):
+            player.itemChanged.emit(0, i)
+            pump(0.2)
+        player.current_section = None
+        player._set("finished")                            # the section ends: every block at rest
+        pump(1.6)
+        c.window.grab().save(str(out / "briefing-blocks-rest.png"))
+        report["rest_state"] = json.loads(world(views[0], "JSON.stringify({open: document.querySelectorAll('.blk.open').length, acts: document.querySelectorAll('.blk.acts').length, live: document.querySelectorAll('.blk.live').length, state: document.querySelector('.state').textContent})"))
+        report["shots"] = sorted(path.name for path in out.glob("briefing-blocks-*.png"))
+        finish(*views)
+        harness.close()
+    else:
+        raise SystemExit(f"unknown case {case}")
+    return report
+
+
+if __name__ == "__main__":
+    print(json.dumps(main(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else ""), default=str))

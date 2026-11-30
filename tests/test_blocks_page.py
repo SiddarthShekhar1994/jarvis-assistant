@@ -1,0 +1,207 @@
+"""The briefing blocks' page with the real web engine (PLAN-blocks part A). Each case runs in a process of its own
+(tests/blocks_probe.py), as the board's do (tests/test_board_lockdown.py), so QtWebEngine never starts inside the shared
+unittest process: offscreen, with Chromium's proxy at a dead address (nothing can reach the network whatever happens).
+
+What it proves: the page is up soon after the engine starts and takes what Python sent before it was ready; parts whose
+strings are markup render as text and load nothing; open / fill / acts / rest do what the mock does (the block opens with a
+beam, glows with its Reading tag, its row fills, the buttons come in, a finished block dims, the question is amber and
+waits, rest shows every block whole with its buttons and the progress strip done); a button posts its part, row, act and
+the row's token, "Full text" asks for the full text, and a forged request on a second channel is dropped with its reason;
+script running in the page itself can't get out by any way it tries; motion "off" shows the end state at once with no beam;
+and the whole app's BRIEFING screen (fake player signals, no sound) shows the page mid-reading and at rest, with a
+screenshot of each. Skipped when this PySide6 has no QtWebEngine 6.8+."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from briefing_reader import snapshot_engine, snapshots
+
+PROBE = Path(__file__).with_name("blocks_probe.py")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+CASES = ("page", "shots")
+REPORTS: dict[str, dict] = {}
+FAILURES: dict[str, str] = {}
+SHOTS = tempfile.TemporaryDirectory()
+NETWORK_TRIES = ("fetch_http", "fetch_https", "fetch_lan", "fetch_loopback", "xhr_http", "xhr_lan", "websocket",
+                 "image_http", "image_https", "image_lan", "image_file", "image_task", "css_remote",
+                 "css_outside_allowlist", "font_remote")
+HOSTILE = ("<img src=http://example.com/x.png onerror=window.pwned=1><script>window.pwned=2</script> "
+           "javascript:window.pwned=3")
+
+
+def _run(case: str) -> tuple[str, dict | None, str]:
+    env = {key: value for key, value in os.environ.items() if key not in ("QTWEBENGINE_DISABLE_SANDBOX",
+                                                                          "QTWEBENGINE_CHROMIUM_FLAGS")}
+    env.update(QT_QPA_PLATFORM="offscreen", JARVIS_DESKTOP_TEST_GUARD="1", PYTHONIOENCODING="utf-8")
+    env["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(snapshots.OFFLINE_FLAGS)
+    env.pop("QT_SCALE_FACTOR", None)
+    try:
+        done = subprocess.run([sys.executable, "-B", str(PROBE), case, SHOTS.name], cwd=PROJECT_ROOT, env=env,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=150)
+    except subprocess.TimeoutExpired:
+        return case, None, "the probe did not finish within 150 s"
+    lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
+    if done.returncode != 0 or not lines:
+        tail = "\n".join(line for line in done.stderr.splitlines() if "gpu_channel_manager" not in line)[-2000:]
+        return case, None, f"rc={done.returncode}\n{tail}"
+    return case, json.loads(lines[-1]), ""
+
+
+def setUpModule() -> None:
+    if not snapshot_engine.webengine_available():
+        return
+    with ThreadPoolExecutor(max_workers=len(CASES)) as pool:
+        for case, report, failure in pool.map(_run, CASES):
+            if report is not None:
+                REPORTS[case] = report
+            else:
+                FAILURES[case] = failure
+    for case in list(FAILURES):                # a machine busy with the whole suite: once more, alone
+        case, report, failure = _run(case)
+        if report is not None:
+            REPORTS[case] = report
+            del FAILURES[case]
+        else:
+            FAILURES[case] = failure
+
+
+def tearDownModule() -> None:
+    SHOTS.cleanup()
+
+
+@unittest.skipUnless(snapshot_engine.webengine_available(), "this PySide6 has no QtWebEngine 6.8+")
+class BlocksProbeCase(unittest.TestCase):
+    def report(self, case: str) -> dict:
+        if case in FAILURES:
+            self.fail(f"probe {case} failed: {FAILURES[case]}")
+        self.assertIn(case, REPORTS)
+        report = REPORTS[case]
+        self.assertEqual(report["platform"], "offscreen")
+        self.assertTrue(report["registered"], "jarvis-board: is registered before the QApplication")
+        self.assertTrue(report["webengine_flags_offline"], "Chromium runs with the dead proxy in tests")
+        self.assertTrue(report["motion_flag_in_engine"])
+        self.assertEqual(report["inherited_flags_judged"], "")
+        self.assertEqual(report["children_end"], 0, "no Chromium process is left")
+        self.assertFalse(report["profile_warning"], "the profile always goes after its page")
+        return report
+
+
+class PageTests(BlocksProbeCase):
+    def test_the_page_is_up_and_takes_what_was_sent_before_it_was(self) -> None:
+        report = self.report("page")
+        self.assertTrue(report["queued_before_ready"])
+        self.assertTrue(report["ready"])
+        self.assertLess(report["ready_s"], 15)
+        loaded = report["loaded"]
+        self.assertEqual((loaded["blocks"], loaded["segs"], loaded["open"], loaded["live"]), (5, 5, 0, 0))
+        self.assertEqual(loaded["state"], "Briefing // Starting")
+
+    def test_markup_in_a_row_is_text_and_loads_nothing(self) -> None:
+        report = self.report("page")
+        loaded = report["loaded"]
+        self.assertEqual(loaded["hostile_row"], HOSTILE)
+        self.assertEqual(loaded["hostile_sub"], HOSTILE)
+        self.assertEqual(report["expected_hostile"], HOSTILE)
+        self.assertEqual((loaded["imgs"], loaded["anchors"], loaded["pwned"]), (0, 0, "undefined"))
+        self.assertEqual(loaded["scripts"], 2)                         # blocks.js and qwebchannel.js, nothing else
+        for state in ("loaded", "mid", "second", "question", "rest"):
+            self.assertEqual(report[state]["pwned"], "undefined", state)
+
+    def test_a_part_opens_a_row_fills_the_buttons_come_in_and_a_finished_block_dims(self) -> None:
+        report = self.report("page")
+        mid = report["mid"]
+        self.assertEqual((mid["open"], mid["live"], mid["rows_on"], mid["now"], mid["seg_live"]), (1, 1, 1, 1, 1))
+        self.assertEqual(mid["headings"][0], "Three things today")
+        self.assertEqual(mid["state"], "Briefing // Reading Top items")
+        self.assertEqual(mid["acts"], 0)
+        self.assertGreaterEqual(report["beams_seen"], 1)               # the beam from the orb
+        second = report["second"]
+        self.assertEqual((second["open"], second["live"], second["read"], second["seg_done"]), (2, 1, 1, 1))
+        self.assertGreaterEqual(second["acts"], 1)
+        self.assertGreaterEqual(second["shown_buttons"], 1)
+        self.assertEqual((second["days_dropped"], second["count"]), (1, "4"))   # the week's number counts up to four
+        self.assertEqual(second["headings"][:2], ["Three things today", "Four deadlines"])
+
+    def test_the_question_is_amber_and_waits(self) -> None:
+        report = self.report("page")
+        question = report["question"]
+        self.assertEqual((question["waits"], question["open"], question["read"]), (1, 3, 2))
+        self.assertEqual(question["headings"][3], "Is this important?")
+
+    def test_rest_shows_every_block_whole_with_its_buttons(self) -> None:
+        rest = self.report("page")["rest"]
+        self.assertEqual((rest["open"], rest["acts"], rest["live"], rest["read"], rest["seg_done"]), (5, 5, 0, 0, 5))
+        self.assertEqual(rest["ops_on"], 2)
+        self.assertEqual(rest["rows_on"], 5)
+        self.assertEqual(rest["headings"], ["Three things today", "Four deadlines", "Two opportunities",
+                                            "Is this important?", "Newsletters, in short"])
+        self.assertEqual(rest["state"], "Briefing // Done · 1 question waits")
+        self.assertEqual(rest["count"], "4")
+        self.assertEqual(rest["shown_buttons"], rest["buttons"] - 1)    # every button but the strip's Full text
+        self.assertEqual(rest["waits"], 1)
+
+    def test_a_button_posts_its_part_row_act_and_token_and_nothing_else(self) -> None:
+        report = self.report("page")
+        self.assertEqual(report["seen"], [
+            ["ready"], ["act", "items", 0, "open", "a1b2c3d4"], ["act", "opps", 0, "open_all", "cafebabe"],
+            ["act", "week", 0, "open_week", "deadbeef"], ["act", "ask", 0, "not_important", "abcdef01"], ["full"]])
+
+    def test_a_forged_request_is_dropped_with_its_reason(self) -> None:
+        report = self.report("page")
+        self.assertEqual(report["seen_after_forged"], report["seen"])   # none of the forged ones reached the app
+        counts = report["counts"]
+        for reason in ("part", "row", "act", "token"):
+            self.assertEqual(counts.get(f"dropped:{reason}"), 1, reason)
+        self.assertEqual(counts.get("dropped:kind"), 2)
+        self.assertEqual(counts.get("refused:delete"), 1)               # bridge.deleteLater() is refused
+        builtin = {"deleteLater", "deleteLater()", "post", "post(QString,QString)", "propertyUpdate", "signalEmitted",
+                   "unwrapProperties", "unwrapQObject"}
+        self.assertEqual(set(report["bridge_methods"].split("|")), builtin)   # one slot of ours: post
+
+    def test_every_way_out_fails(self) -> None:
+        report = self.report("page")
+        results = report["attempts"]["results"]
+        for name in NETWORK_TRIES:
+            self.assertNotRegex(results.get(name, "missing"), r"^(resolved|loaded|open|position)", name)
+        self.assertEqual(results["window_open"], "null")
+        self.assertEqual(results["base"], "jarvis-board://board/blocks.html")
+        self.assertEqual(report["url_in_page"], "jarvis-board://board/blocks.html")
+        self.assertEqual(report["blocks_after_attempts"], 5)
+        self.assertGreaterEqual(report["counts_end"].get("refused:navigation", 0), 1)    # its own navigations refused
+        self.assertEqual(report["counts_end"].get("allowed:other", 0), 0)
+
+    def test_motion_off_plays_the_end_state_at_once(self) -> None:
+        off = self.report("page")["off"]
+        self.assertEqual(off["html_class"], "motion-off")
+        self.assertEqual(off["beams"], 0)
+        self.assertEqual(off["heading"], "Three things today")
+        self.assertEqual((off["look"]["open"], off["look"]["rows_on"]), (1, 1))
+
+
+class ScreenTests(BlocksProbeCase):
+    def test_the_briefing_screen_shows_the_page_mid_reading_and_at_rest(self) -> None:
+        report = self.report("shots")
+        self.assertEqual(report["views"], 1)
+        self.assertTrue(report["ready"])
+        self.assertTrue(report["blocks_shown"])
+        mid = report["mid_state"]
+        self.assertEqual((mid["open"], mid["live"]), (1, 1))
+        self.assertGreaterEqual(mid["on"], 1)                          # a row filling
+        rest = report["rest_state"]
+        self.assertEqual((rest["open"], rest["acts"], rest["live"]), (5, 5, 0))
+        self.assertEqual(rest["state"], "Briefing // Done · 1 question waits")
+        self.assertEqual(report["shots"], ["briefing-blocks-reading.png", "briefing-blocks-rest.png"])
+        for name in report["shots"]:
+            self.assertGreater((Path(SHOTS.name) / name).stat().st_size, 10_000, name)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -62,6 +62,11 @@ FILES: dict[str, str] = {
     **{name: _FONT for name in FONTS},
 }
 _PAGE_ASSETS = frozenset({PAGE, "board.css", "board.js"})
+# The briefing blocks' page (PLAN-blocks part A): the same scheme and host, its own three files. Only a handler made with
+# ``blocks=True`` (board.blocks_view) serves them: the board's own handler and interceptor know FILES alone.
+BLOCKS_PAGE = "blocks.html"
+BLOCKS_URL = f"{SCHEME}://{HOST}/{BLOCKS_PAGE}"
+BLOCKS_FILES: dict[str, str] = {BLOCKS_PAGE: _HTML, "blocks.css": _CSS, "blocks.js": _JS}
 
 
 # --------------------------------------------------------------------------
@@ -103,8 +108,9 @@ def scheme_ready() -> bool:
         return False
 
 
-def board_file(url: QUrl | str) -> str:
-    """The name in FILES that ``url`` asks for, or "" (not exactly jarvis-board://board/<name>)."""
+def board_file(url: QUrl | str, *, blocks: bool = False) -> str:
+    """The name in FILES that ``url`` asks for, or "" (not exactly jarvis-board://board/<name>). ``blocks``: the names of
+    BLOCKS_FILES too (the blocks page's own view)."""
     try:
         address = url if isinstance(url, QUrl) else QUrl(str(url))
         if (not address.isValid() or address.scheme().casefold() != SCHEME or address.host() != HOST
@@ -112,7 +118,7 @@ def board_file(url: QUrl | str) -> str:
             return ""
         path = address.path(QUrl.ComponentFormattingOption.FullyEncoded)
         name = path[1:] if path.startswith("/") else ""
-        return name if name in FILES else ""
+        return name if name in FILES or (blocks and name in BLOCKS_FILES) else ""
     except Exception:  # noqa: BLE001 - unsure: refused
         return ""
 
@@ -135,13 +141,13 @@ def _qwebchannel() -> bytes | None:
 
 
 def body(name: str) -> tuple[str, bytes] | None:
-    """(content type, bytes) of ``name`` (a key of FILES), read now; None for anything else or a file that can't be
-    read. Never raises."""
+    """(content type, bytes) of ``name`` (a key of FILES or BLOCKS_FILES), read now; None for anything else or a file that
+    can't be read. Never raises."""
     try:
-        kind = FILES.get(name) if isinstance(name, str) else None
+        kind = (FILES.get(name) or BLOCKS_FILES.get(name)) if isinstance(name, str) else None
         if kind is None:
             return None
-        if name in _PAGE_ASSETS:
+        if name in _PAGE_ASSETS or name in BLOCKS_FILES:
             data = (ASSETS / name).read_bytes()
         elif name == "tokens.css":
             data = tokens_css().encode("utf-8")
@@ -221,13 +227,13 @@ def tokens_css() -> str:
 # The handler
 # --------------------------------------------------------------------------
 
-def serve(job: Any, counts: Counter[str] | None = None) -> None:
-    """One request of the page: the file it names when it is a GET of a name in FILES, read now; else UrlNotFound.
-    Never raises (a request that went wrong is refused)."""
+def serve(job: Any, counts: Counter[str] | None = None, *, blocks: bool = False) -> None:
+    """One request of the page: the file it names when it is a GET of a name in FILES (and BLOCKS_FILES for the blocks
+    page's own handler), read now; else UrlNotFound. Never raises (a request that went wrong is refused)."""
     tally = counts if counts is not None else Counter()
     try:
         method = bytes(job.requestMethod().data()).upper()
-        name = board_file(job.requestUrl()) if method == b"GET" else ""
+        name = board_file(job.requestUrl(), blocks=blocks) if method == b"GET" else ""
         item = body(name) if name else None
         if item is None:
             tally["refused"] += 1
@@ -251,25 +257,27 @@ def serve(job: Any, counts: Counter[str] | None = None) -> None:
 _HANDLER: list[Any] = []
 
 
-def handler(parent: QObject) -> Any:
+def handler(parent: QObject, *, blocks: bool = False) -> Any:
     """The scheme's handler for one profile (made on first use: nothing here imports QtWebEngine at import). Its
-    ``counts`` say how many requests were served and refused."""
+    ``counts`` say how many requests were served and refused. ``blocks``: it serves the blocks page's files too."""
     if not _HANDLER:
         from PySide6.QtWebEngineCore import QWebEngineUrlSchemeHandler
 
         class Handler(QWebEngineUrlSchemeHandler):
             """Serves the board's FILES and nothing else (serve)."""
 
-            def __init__(self, owner: QObject) -> None:
+            def __init__(self, owner: QObject, blocks: bool = False) -> None:
                 super().__init__(owner)
                 self.counts: Counter[str] = Counter()
+                self.blocks = bool(blocks)
 
             def requestStarted(self, job: Any) -> None:  # noqa: N802 - Qt's name
-                serve(job, self.counts)
+                serve(job, self.counts, blocks=self.blocks)
 
         _HANDLER.append(Handler)
-    return _HANDLER[0](parent)
+    return _HANDLER[0](parent, blocks)
 
 
-__all__ = ["BOARD_URL", "FILES", "FONTS", "HOST", "QWEBCHANNEL_RESOURCE", "SCHEME", "SCHEME_BYTES", "board_file", "body",
-           "handler", "register_scheme", "scheme_ready", "serve", "tokens_css"]
+__all__ = ["BLOCKS_FILES", "BLOCKS_PAGE", "BLOCKS_URL", "BOARD_URL", "FILES", "FONTS", "HOST", "QWEBCHANNEL_RESOURCE",
+           "SCHEME", "SCHEME_BYTES", "board_file", "body", "handler", "register_scheme", "scheme_ready", "serve",
+           "tokens_css"]

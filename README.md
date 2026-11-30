@@ -7430,6 +7430,8 @@ briefing_reader/prefs.py      Jarvis's small preferences (assistant.json): mute,
 briefing_reader/rundown.py    the short rundown (no Qt): the request, one text-only Claude run, its checked answer, Jarvis's own ranking, the answers applied, rundown_cache.json
 briefing_reader/briefing_prefs.py  your answers about briefing items (briefing_prefs.json; no Qt)
 briefing_reader/rundown_ui.py the short rundown in the app: made on Ask's thread, the rundown script, the board's Briefing group and its buttons, Settings > Briefing answers
+briefing_reader/blocks.py    the briefing blocks' model (no Qt): the rundown as one block per part, which block and row each spoken sentence is about (shared words), the messages to the page and the requests it may make
+briefing_reader/blocks_ui.py the briefing blocks on the BRIEFING screen: the player's signals open and fill the blocks, Stop / Skip / the end put them at rest, a block's buttons reach the board's Briefing handler
 briefing_reader/memory.py     the productivity bundle's memory (memory.json; no Qt): notes, refusals, duplicates, dismissed suggestions as hashes, which notes a run gets (pick_notes), the suggestion and note-leak checks
 briefing_reader/conversation.py  the conversation of the last day kept on this PC (conversation.json; no Qt): what Ask is given as <conversation>
 briefing_reader/prepseries.py the productivity bundle's ignored repeating meetings (prep_series.json; hashes, counts and dates only; no Qt)
@@ -7491,7 +7493,9 @@ briefing_reader/board/        the board: its own address scheme (scheme), the me
                               (protocol), the one web view with its fallback and read-only tiles (view), the frames
                               from what Jarvis already knows (frames) and from Ask (ask_frames), what it holds (feed),
                               a satellite's fact (facts), which frame a sentence is about (lit), the glance painter
-                              (glance), the pins kept across a restart (pins); board/assets: its page, style and script
+                              (glance), the pins kept across a restart (pins); board/assets: its page, style and script;
+                              blocks_view: the briefing blocks' page in a web view of its own (same lockdown, same scheme;
+                              assets blocks.html / blocks.css / blocks.js)
 briefing_reader/desk_view.py  Home as a desk: its geometry, the conversation column and its ring head, the cue line's native part, the hint line
 briefing_reader/desk_ui.py    the desk's controller: makes and feeds the board, its ways, parking
 briefing_reader/canvas_ui.py  Home as the canvas: starts its page with the window, tells it the orb and the corners, takes its buttons' words
