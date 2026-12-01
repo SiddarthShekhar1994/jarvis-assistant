@@ -5783,7 +5783,7 @@
       rec.retraceTimer = setTimeout(function () {
         el.classList.remove('retrace');
         el.style.removeProperty('--rd');
-      }, ((RETRACE.spread - 1) * RETRACE.stagger + RETRACE.total) * K + 80);
+      }, ((RETRACE.spread - 1) * RETRACE.stagger + RETRACE.total) * K + 400);   // (a busy page delivers an animation's end late: the class waits)
     });
   }
 
