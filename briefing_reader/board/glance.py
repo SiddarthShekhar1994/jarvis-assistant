@@ -66,12 +66,15 @@ ELLIPSIS = "…"
 GLYPHS = {"text": "read_all", "calendar": "calendar", "mail_thread": "mail", "mail_list": "inbox", "todos": "todos",
           "picture": "image", "table": "table", "chart": "chart", "timeline": "timeline", "maths": "maths",
           "approvals": "approvals", "agents": "agents",            # part 3B: the resting frames
-          "briefing": "todos"}                                     # the briefing rundown's frames
+          "briefing": "todos",                                     # the briefing rundown's frames
+          "settings": "settings"}                                  # the settings card (Windows settings by recipe)
 # Part 3B: the resting frames' words on a plain tile (the page's own words, as board.js says them).
 AGENT_WORDS = {"on": "On", "paused": "Paused", "off": "Not on yet"}
 WAIT_WORDS = ("{count} waits for your OK", "{count} wait for your OK")
 PROPOSAL_WORDS = ("{count} proposal waits", "{count} proposals wait")
 AGENTS_WORDS = ("{count} agent", "{count} agents")
+SETTING_WORDS = {"ticked": "Will change", "unticked": "Left as it is", "already": "Already fine",
+                 "checking": "Checking", "done": "Done", "failed": "Didn't stick", "back": "Put back"}
 TODAY_WORD = "Today"                                           # part 6: a timeline's TODAY marker (badge role: caps)
 STATE_WORDS = {"done": "Done", "next": "Next", "due": "Due"}   # ... and its nodes' states
 ROW_NODES = 4                    # a timeline lines its nodes up in a row with at most this many ...
@@ -434,7 +437,7 @@ class _Builder:
                  "mail_list": self.mail_list, "todos": self.todos, "picture": self.picture_body,
                  "table": self.table, "chart": self.chart, "timeline": self.timeline, "maths": self.maths,
                  "number": self.number, "approvals": self.approvals, "agents": self.agents,
-                 "briefing": self.briefing}
+                 "briefing": self.briefing, "settings": self.settings}
         blocks = kinds.get(kind, self.text)(data)
         if self.waits:
             blocks.append(self.waits_chip())
@@ -513,6 +516,19 @@ class _Builder:
             if row.get("text") and not self.private:
                 listed.append({"lead": "", "text": str(row.get("text", "")), "meta": ""})
         return self.text({"rows": listed[:8]})
+
+    def settings(self, data: Mapping[str, Any]) -> list[_Block]:
+        """The settings card as a plain tile (read only: its buttons are the page's): its lead as the count line, then
+        (not on the second screen) each row's words with its state as its meta."""
+        waiting = str(data.get("state", "")) in ("waits", "running", "undo_waits", "flip")
+        rows = [row for row in (data.get("rows") or []) if isinstance(row, Mapping)]
+        lead = str(data.get("lead", "")) or _plural(("{count} setting", "{count} settings"), len(rows))
+        blocks = [self.count_line(lead, holo.AMBER_TX if waiting else holo.INK_2)]
+        if self.private or not rows:
+            return blocks
+        listed = [{"lead": "", "text": str(row.get("what", "")), "meta": SETTING_WORDS.get(str(row.get("state", "")), "")}
+                  for row in rows]
+        return blocks + self.text({"rows": listed})
 
     def approvals(self, data: Mapping[str, Any]) -> list[_Block]:
         """Part 3B: "waits for your OK" as a plain tile - how many wait, then (not on the second screen) the first

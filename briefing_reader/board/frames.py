@@ -44,6 +44,13 @@ raises for odd data; only a frame id that is not one raises ValueError (the call
         one account's unread mail (the Gmail metadata shape; an Outlook account's, outlook.OutlookMailReader.unread) as
         a mail list "Unread · <account>": sender's name, subject, age; never the snippet. Built() when none
 
+    from_settings(view, *, frame_id)
+        the settings card (plan "Jarvis changes Windows settings", part 3): ``view`` is the app's own plain data - a dict
+        with "state" (protocol.SETTING_STATES), "title", "meta", "lead", "rows" ({"n", "what", "from", "to", "state",
+        "why"}), "note" and "acts" ({"key", "words", "style", "disabled"}) - as settings_ui.SettingsUi.view() makes it.
+        The frame is amber (the page's waits class) in the states that ask or run; every word cleaned and cut, a row
+        or a button that is not one the checker takes left out. None of the owner's values is more than words here
+
 Each returns Built: ``messages`` in order (the frame, then its picture when it has one) and ``refused`` (pictures left
 out). Every string from outside goes through live.clean_line / clean_block (secrets redacted; control, bidi and invisible
 characters shown as "<U+202E>"), then is cut to its cap as the page counts it (UTF-16 code units, never inside a
@@ -93,6 +100,7 @@ _KIND_FOR = {pictures.KIND_EMAIL: "mail_thread", pictures.KIND_OUTGOING: "mail_t
 _EMPTY_BODIES: dict[str, dict[str, Any]] = {
     "mail_thread": {"sender": "", "time": "", "text": ""}, "calendar": {"rows": []}, "picture": {"caption": ""},
     "text": {"text": ""}, "todos": {"rows": []}, "mail_list": {"rows": []}, "capture": {"rows": [], "note": ""},
+    "settings": {"state": "waits", "lead": "", "rows": [], "note": "", "acts": []},
 }
 CAPTURE_TITLE = "Capture"
 CAPTURE_EMPTY = "Nothing to add: no events or to-dos found."
@@ -1063,8 +1071,42 @@ def from_briefing_list(rows: Iterable[tuple[str, str, str]], *, frame_id: str, t
                                                          "rows": _capped(listed, _text_more)}),))
 
 
+def from_settings(view: Any, *, frame_id: str) -> Built:
+    """The settings card as a "settings" frame (see the module doc). Built() when ``view`` is not a card."""
+    frame_id = _check_id(frame_id)
+    if not isinstance(view, Mapping) or view.get("state") not in protocol.SETTING_STATES:
+        return Built()
+    rows: list[dict[str, Any]] = []
+    numbers: set[int] = set()
+    for row in list(view.get("rows") or ())[:protocol.ROWS_CAP]:
+        if not isinstance(row, Mapping) or row.get("state") not in protocol.SETTING_ROW_STATES:
+            continue
+        what = clean(row.get("what"), protocol.SETTING_WORDS_CAP)
+        number = row.get("n")
+        if not isinstance(number, int) or isinstance(number, bool) or not 0 <= number <= protocol.SETTING_N_MAX                 or number in numbers or row["state"] not in ("ticked", "unticked"):
+            number = 0
+        if number:
+            numbers.add(number)
+        if what:
+            rows.append({"n": number, "what": what, "from": clean(row.get("from"), protocol.SETTING_WORDS_CAP),
+                         "to": clean(row.get("to"), protocol.SETTING_WORDS_CAP), "state": row["state"],
+                         "why": clean(row.get("why"), protocol.WORDS_CAP)})
+    acts: list[dict[str, Any]] = []
+    for act in list(view.get("acts") or ()):
+        if not isinstance(act, Mapping) or act.get("key") not in protocol.SETTING_ACTS or act.get("style") not in                 protocol.SETTING_STYLES or any(item["key"] == act["key"] for item in acts):
+            continue
+        words = clean(act.get("words"), protocol.SETTING_ACT_CAP)
+        if words and len(acts) < protocol.SETTING_ACTS_CAP:
+            acts.append({"key": act["key"], "words": words, "style": act["style"],
+                         "disabled": act.get("disabled") is True})
+    body = {"state": view["state"], "lead": clean(view.get("lead"), protocol.TEXT_CAP), "rows": rows,
+            "note": clean(view.get("note"), protocol.TEXT_CAP), "acts": acts}
+    return Built((_frame(frame_id, "settings", clean(view.get("title")), meta=clean(view.get("meta")), body=body),))
+
+
 __all__ = ["BriefingRow", "Built", "DOT", "ELLIPSIS", "FOLLOWUPS_TITLE", "FREE_TITLE", "MORE", "PICTURE_WIDTH",
            "REDIRECTED", "RESEARCH_TITLE", "TODOS_EMPTY", "TODOS_TITLE", "TOO_BIG", "WAITS_EMAIL", "WAITS_REPLY",
            "board_jpeg", "clean", "clean_text", "cut", "cut_host", "from_briefing", "from_briefing_list",
-           "from_capture", "from_doc", "from_followups", "from_picture", "from_research", "from_sheet", "from_todos",
+           "from_capture", "from_doc", "from_followups", "from_picture", "from_research", "from_settings", "from_sheet",
+           "from_todos",
            "jpeg_size"]

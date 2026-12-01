@@ -1624,3 +1624,90 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
 .bf-rows.questions .bf-title { color: var(--amber-tx); }
 .bf-rows.questions .bf-act { border-color: color-mix(in srgb, var(--amber) 45%, transparent); color: var(--amber-tx); }
 .bf-foot { justify-content: flex-end; }
+
+/* ---- the settings card (plan "Jarvis changes Windows settings", part 3; the owner-approved mock work/pc-settings/mock):
+   Windows settings changed by recipe. A row per setting - a box, what it is, what it is now -> what it would become
+   in mono, the page's own state line, a reason when it did not stick - then a note and buttons. The frame itself is
+   amber (the page's waits class) while it asks or runs, the canvas's cyan when done. Every duration is multiplied by
+   --k, so motion "off" changes states with no movement. The buttons never go under the frame's cut edge. ---- */
+:root.canvas #board .frame > .f-body.st-body, :root.canvas .big-card > .f-body.st-body { display: flex; flex-direction: column; }
+:root.canvas .st-main { flex: 0 1 auto; min-height: 0; overflow: hidden; }
+:root.canvas #board .frame.cut > .f-body.st-body { -webkit-mask-image: none; mask-image: none; }
+:root.canvas .big-card .st-main { overflow: visible; }
+:root.canvas .st-lead { margin: 0 0 8px; color: var(--ink-2); font: 400 13px/19px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+:root.canvas .frame.waits .st-lead { color: var(--amber-tx2); }
+:root.canvas .st-row {
+  display: grid; grid-template-columns: 16px minmax(0, 1fr); column-gap: 10px; row-gap: 2px; align-items: start;
+  padding: 6px 0; border-top: 1px solid var(--line-faint);
+}
+:root.canvas .frame.waits .st-row { border-top-color: rgba(var(--ga), .16); }
+:root.canvas .st-row:first-of-type { border-top: 0; }
+:root.canvas .st-box {
+  position: relative; display: grid; place-items: center; width: 14px; height: 14px; margin: 2px 0 0; padding: 0;
+  border: 1px solid var(--amber); border-radius: 1px; background: transparent; color: var(--amber-ink); font: inherit;
+  transition: background-color calc(140ms * var(--k)) var(--ease-out), border-color calc(140ms * var(--k)) var(--ease-out),
+              transform calc(120ms * var(--k)) var(--ease-out);
+}
+:root.canvas button.st-box { cursor: pointer; }
+:root.canvas button.st-box::before { content: ""; position: absolute; inset: -11px; }      /* a hit area of 32 px or more */
+:root.canvas button.st-box:hover { border-color: #fff; }
+:root.canvas button.st-box:active { transform: scale(.86); }
+:root.canvas button.st-box:focus-visible, :root.keys button.st-box:focus { outline: 2px solid var(--focus); outline-offset: 3px; }
+:root.canvas .st-box .glyph { width: 11px; height: 11px; stroke-width: 2.6; opacity: 0; }
+:root.canvas .st-box .st-tick { transition: opacity calc(140ms * var(--k)) var(--ease-out); }
+:root.canvas .st-row.ticked .st-box { background: var(--amber); }
+:root.canvas .st-row.ticked .st-box .st-tick { opacity: 1; }
+:root.canvas .st-what { min-width: 0; color: #fff; font: 400 13px/19px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+:root.canvas .frame.waits .st-what { color: #FFE9C7; }
+:root.canvas .st-change {
+  grid-column: 2; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0;
+  font: 500 11px/15px var(--font-mono); letter-spacing: .04em;
+}
+:root.canvas .st-from { color: var(--ink-4); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+:root.canvas .frame.waits .st-from { color: rgba(243, 217, 174, .62); }
+:root.canvas .st-arrow { color: var(--amber); }
+:root.canvas .st-to { color: var(--amber-tx); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+:root.canvas .st-why { grid-column: 2; color: var(--ink-4); font: 500 10px/13px var(--font-mono); letter-spacing: .16em; text-transform: uppercase; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+:root.canvas .st-state { grid-column: 2; color: var(--ink-4); font: 500 10px/13px var(--font-mono); letter-spacing: .16em; text-transform: uppercase; }
+/* a row already right: a dim mint tick, never pressed */
+:root.canvas .st-row.already .st-box { border-color: transparent; color: var(--ok); }
+:root.canvas .st-row.already .st-box .st-tick { opacity: 1; }
+:root.canvas .st-row.already .st-what { color: var(--ink-3); }
+:root.canvas .st-row.already .st-from { color: var(--ink-4); }
+/* while it is made, and after: checked rows go mint */
+:root.canvas .st-row.checking .st-state { color: var(--amber); }
+:root.canvas .st-row.done .st-box { background: var(--ok); border-color: var(--ok); color: var(--ok-ink); }
+:root.canvas .st-row.done .st-box .st-tick { opacity: 1; }
+:root.canvas .st-row.done .st-to, :root.canvas .st-row.done .st-state { color: var(--ok); }
+:root.canvas .st-row.failed .st-box { border-color: var(--alert); color: var(--alert); }
+:root.canvas .st-row.failed .st-box .st-tick { display: none; }
+:root.canvas .st-row.failed .st-box .st-cross { opacity: 1; }
+:root.canvas .st-row.failed .st-state { color: var(--alert); }
+:root.canvas .st-row.failed .st-why { color: var(--alert-tx2); font: 400 12px/17px var(--font-body); letter-spacing: 0; text-transform: none; }
+:root.canvas .st-row.back .st-box { border-color: var(--ink-4); }
+:root.canvas .st-row.back .st-to { color: var(--ink-2); }
+/* the note and the buttons */
+:root.canvas .st-note {
+  margin: 8px 0 0; padding-top: 8px; border-top: 1px solid var(--line-faint); color: var(--ink-3);
+  font: 400 12px/17px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext;
+}
+:root.canvas .st-note b { font-weight: 600; color: #fff; }
+:root.canvas .frame.waits .st-note { border-top-color: rgba(var(--ga), .16); color: var(--amber-tx2); }
+:root.canvas .frame.waits .st-note b { color: var(--amber-tx); }
+:root.canvas .st-acts { flex: none; display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; padding-top: 12px; }
+:root.canvas .f-act.st-act {
+  height: 30px; padding: 0 12px; gap: 7px; border: 1px solid var(--line); border-radius: 1px; background: rgba(var(--g), .07);
+  color: #fff; box-shadow: none; font: 600 12px/16px var(--font-display); letter-spacing: .14em; text-transform: uppercase;
+  transition: border-color calc(120ms * var(--k)), background-color calc(120ms * var(--k)), transform calc(90ms * var(--k));
+}
+:root.canvas .f-act.st-act:hover { border-color: #fff; background: rgba(var(--g), .14); color: #fff; }
+:root.canvas .f-act.st-act:active { transform: translateY(1px); }
+:root.canvas .f-act.st-act.go { border-color: var(--amber); background: var(--amber); color: #1a1204; }
+:root.canvas .f-act.st-act.go:hover { background: var(--amber-hi); border-color: var(--amber-hi); }
+:root.canvas .f-act.st-act.quiet { border-color: rgba(var(--ga), .55); background: rgba(var(--ga), .05); color: var(--amber-tx); }
+:root.canvas .f-act.st-act.quiet:hover { border-color: var(--amber-tx); }
+:root.canvas .f-act.st-act[disabled] { opacity: .45; cursor: default; }
+:root.canvas .f-act.st-act .glyph { width: 13px; height: 13px; stroke-width: 1.8; }
+/* the done frame's meta: mint; one that did not all stick: amber */
+:root.canvas .frame:has(> .f-body.st-done) .f-meta, :root.canvas .frame:has(> .f-body.st-undone) .f-meta { color: var(--ok); }
+:root.canvas .frame:has(> .f-body.st-partial) .f-meta { color: var(--amber); }

@@ -911,8 +911,11 @@ class SettingsControl:
 
     # ---- making the changes ---------------------------------------------------------------------------------------
 
-    def carry_out(self, card: SettingsCard, ticked: Collection[int] = (), cancel: Any = None) -> SettingsRun:
-        """Make the ticked rows of ``card`` (only ones that change something), one by one (see the module docstring)."""
+    def carry_out(self, card: SettingsCard, ticked: Collection[int] = (), cancel: Any = None,
+                  progress: Callable[[RowEnd], None] | None = None) -> SettingsRun:
+        """Make the ticked rows of ``card`` (only ones that change something), one by one (see the module docstring).
+        ``progress(end)``: told, on this thread, as each ticked row ends (done or failed), so a card can tick them off
+        one by one; what it raises is ignored."""
         with self._lock:
             ticked_rows = {int(number) for number in ticked if isinstance(number, int) and not isinstance(number, bool)}
             ends: list[RowEnd] = []
@@ -939,6 +942,11 @@ class SettingsControl:
                     end = self._change_row(backend, journal, card, row)
                     ends.append(end)
                     system_changed = system_changed or (end.outcome == DONE and row.key != KEY_RDP)
+                    if progress is not None:
+                        try:
+                            progress(end)
+                        except Exception as exc:  # noqa: BLE001 - a card that can't follow changes nothing here
+                            logger.info("settings: the progress call failed (%s)", type(exc).__name__)
             if system_changed:
                 self._broadcast(backend)
             if any(end.key == KEY_CLIENT and end.outcome == DONE for end in ends):

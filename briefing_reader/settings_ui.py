@@ -1,0 +1,761 @@
+"""The settings card: Jarvis changing the owner's Windows settings by recipe, from the canvas (plan "Jarvis changes Windows
+settings", part 3). Qt, GUI thread; the work goes to one worker thread.
+
+``SettingsUi(host, ...)`` is made by ui.AppController (``host.settings_ui``) and holds the ONE card the owner is shown:
+
+* a typed or said request ("turn animations back on", ask.routes ROUTE_SETTING) reaches ``on_route``: the recipe is
+  proposed on the worker thread (desktop.settings_recipes.SettingsControl.propose reads what is set now) and the card
+  waits in Now - every change a row, ticked, each with Undo - while Jarvis says one line. Nothing is changed until the
+  owner CLICKS "Make these changes" on that card: a click is the only thing that changes or undoes anything (the page's
+  "setting" request: desk_ui, then ``on_setting`` and ``on_click`` here); voice never does - words said while a card
+  waits that only say yes get "It's on the card" (``take_spoken``, ask_ui's settings gate) and nothing else.
+* a click's key is "tick:<n>" (a row's box) or a button's word (board.protocol.SETTING_ACTS); every click is checked
+  against the card's state now (a stale one is refused, the frame says so; one while the card runs is dropped).
+  "go" carries the ticked rows out (carry_out on the worker; each row ends - done or failed - and the card follows
+  it), "not_now" drops the card, "undo" puts the done rows back (undo), "undo_force" puts back the ticked rows Windows
+  moved since (a .rdp file is never forced: the owner's own edits stay), "leave" drops that card, "retry" makes the
+  rows that did not stick again, "turn_on" (the quiet card) asks for the full card.
+* a done card stays in Now with Undo until the owner closes it or ``undo_days`` pass (an undone one for an hour); Activity
+  gets one Done row (counts only).
+* the watch: every 30 s while Jarvis runs the worker reads Windows' "Animation effects" and feeds the
+  settings_watch.AnimationWatch; when Windows switched them off again and no card waits, the quiet "flip" card shows
+  in Now (no voice, no sound, nothing changes until the owner says so). Never while the tests run unless a backend is
+  injected, and then only when a test asks (``poll_now``).
+
+``view()`` is the card as plain data (board.frames.from_settings turns it into the frame; canvas_now puts it up first
+in Now); ``changed(fresh)`` says it changed (``fresh``: a new card). Logs: recipe ids, run ids, kinds, counts, states and
+exception types only - never a value, a file name or a path.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import logging
+import re
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from PySide6.QtCore import QObject, QTimer, Signal
+
+from . import hud
+from .desktop import settings_recipes as sr
+from .persona import with_address
+from .speech import KIND_RESULT
+
+logger = logging.getLogger(__name__)
+
+# The card's states (board.protocol.SETTING_STATES) that ask the owner or run, and the ones that are results.
+WAITS, RUNNING, DONE, PARTIAL, UNDONE, UNDO_WAITS, FLIP = ("waits", "running", "done", "partial", "undone", "undo_waits",
+                                                           "flip")
+ASKING = (WAITS, UNDO_WAITS, FLIP)
+UNDONE_SHOWN_S = 3600.0          # an Undo's own card goes after an hour (a done one stays undo_days)
+POLL_EVERY_MS = 30_000           # the watch reads Windows' animation setting this often while Jarvis runs
+POLL_FIRST_MS = 3_000
+
+TITLE_UNDO_WAITS = "Undo: {count} changed since"
+LEAD = "Remote Desktop switched them off. {count}, each with Undo."
+FLIP_TITLE = "Animations are off again"
+FLIP_LEAD = ("Windows switched them off, likely after a Remote Desktop session. Nothing changes until you say so.")
+NOTE = ("Connecting from another PC? On that one: Remote Desktop Connection › Show Options › Experience "
+        "› **LAN**, tick **Menu and window animation**, then Save.")
+DONE_NOTE = "I'll tell you if Windows switches them off again."
+STALE = "That was for an older card, so nothing was changed."
+NEED_TICK = "Tick at least one row first."
+ALREADY_WORDS = "They're already on, {sir}."
+ON_THE_CARD = {WAITS: "It's on the card, {sir}. Click Make these changes.",
+               UNDO_WAITS: "It's on the card, {sir}. Click Put back.", FLIP: "It's on the card, {sir}. Click Turn back on."}
+# What a spoken yes is: it never carries anything out (see the module doc).
+_YES = re.compile(r"(?:jarvis[,:]?\s+)?(?:please\s+)?(?:yes|yeah|yep|yup|sure|ok|okay|alright|do it|go ahead|go for it|"
+                  r"make it so|approve(?:d)?|confirm(?:ed)?|proceed|make (?:the|these|those) changes|apply (?:them|it|the "
+                  r"changes)|change them|yes please|please do|put (?:it|them) back)(?:,?\s+please)?[.!]?", re.IGNORECASE)
+_NUMBER_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
+
+_WHY = {
+    sr.DIDNT_STICK: "Windows didn't keep the change. Try again.", sr.OS_ERROR: "Windows said no. Try again.",
+    sr.NOT_SAVED: "It couldn't be saved to the journal first, so it was left alone.",
+    sr.REFUSED: "Jarvis isn't allowed to change that one.", sr.UNREADABLE: "The file couldn't be read, so it was left alone.",
+    sr.GONE: "The file is gone.", sr.NO_BACKUP: "The kept copy is missing, so there is nothing to put back.",
+    sr.UNAVAILABLE: "Jarvis couldn't reach the settings on this PC.", sr.INTERRUPTED: "It was interrupted.",
+    sr.CHANGED: "It changed since the card was made, so it was left alone.",
+}
+_WHY_RDP_OPEN = "The file may be open in Remote Desktop, so it wasn't changed. Close it and try again."
+_RETRY_REASONS = (sr.DIDNT_STICK, sr.OS_ERROR, sr.NOT_SAVED, sr.UNAVAILABLE)
+
+
+def _word(number: int) -> str:
+    return _NUMBER_WORDS[number].capitalize() if 0 <= number < len(_NUMBER_WORDS) else str(number)
+
+
+def _changes(number: int) -> str:
+    return f"{_word(number)} change{'' if number == 1 else 's'}"
+
+
+def ordinal(number: int) -> str:
+    """1 -> "1st", 2 -> "2nd", 11 -> "11th"."""
+    suffix = "th" if 10 <= number % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(number % 10, "th")
+    return f"{number}{suffix}"
+
+
+def _from_words(row: sr.SettingRow) -> str:
+    if row.key == sr.KEY_RDP and row.before == "-,-":      # an empty file: nothing set at all
+        return "Not set"
+    return row.before_words or sr.value_words(row.key, row.before)
+
+
+def _why(end: sr.RowEnd) -> str:
+    if end.key == sr.KEY_RDP and end.reason == sr.OS_ERROR:
+        return _WHY_RDP_OPEN
+    return _WHY.get(end.reason, "It didn't work.")
+
+
+class _Delivery(QObject):
+    """Results of the worker thread: emitted there, delivered (queued) on the GUI thread."""
+
+    delivered = Signal(object, object)       # (the callback, its argument)
+    progressed = Signal(object)              # (a row's end) while a change runs
+
+
+class SettingsUi(QObject):
+    """See the module doc. ``host``: the app (``_say``, ``_you``, ``_jarvis``, ``_activity``, ``_address``, ``state``);
+    ``backend_factory``: makes the settings seam on the worker (None: settings_recipes.Win32Settings, which refuses to be
+    made while the tests run - the card then says Jarvis can't reach the settings); ``journal_folder``: where the runs'
+    journals go (a callable; None: the app's desktop journal folder); ``watch``: the settings_watch.AnimationWatch;
+    ``inline``: run the worker's calls on the GUI thread at once (tests); ``poll``: the 30 s watch runs once ``start()``
+    is called (the app: only when the real settings can be reached)."""
+
+    changed = Signal(bool)                   # the card changed (True: a new card, or the quiet one appearing)
+
+    def __init__(self, host: Any, *, backend_factory: Callable[[], Any] | None = None,
+                 journal_folder: Callable[[], Any] | None = None, clock: Callable[[], float] = time.time,
+                 watch: Any = None, inline: bool = False, poll: bool = False, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.host = host
+        self._backend_factory = backend_factory
+        self._journal_folder = journal_folder
+        self._clock = clock
+        self._watch = watch
+        self._inline = bool(inline)
+        self._poll_on = bool(poll)
+        self._ctl: sr.SettingsControl | None = None
+        self._ctl_failed = False
+        self._pool: concurrent.futures.ThreadPoolExecutor | None = None
+        self._delivery = _Delivery(self)
+        self._delivery.delivered.connect(self._deliver)
+        self._delivery.progressed.connect(self._on_progress)
+        self._closed = False
+        self._op = 0                                       # each thing handed to the worker: its number
+        self._polling = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(POLL_EVERY_MS)
+        self._timer.timeout.connect(self.poll_now)
+        # The card.
+        self._state = ""                                   # "" none, else one of the module's states
+        self._card: sr.SettingsCard | None = None
+        self._ticks: set[int] = set()
+        self._ends: dict[int, sr.RowEnd] = {}              # the change's rows that ended (seq -> end)
+        self._undo_ends: dict[int, sr.RowEnd] = {}         # the Undo's rows that ended
+        self._undo_ticks: set[int] = set()
+        self._running_kind = ""                            # "change", "retry" or "undo" while RUNNING
+        self._flips = 0
+        self._notice = ""
+        self._finished_at = 0.0
+        self.counts: dict[str, int] = {}
+
+    # ---- the worker ------------------------------------------------------------------------------------------------
+
+    def _count(self, word: str) -> None:
+        self.counts[word] = self.counts.get(word, 0) + 1
+
+    def _control(self) -> sr.SettingsControl | None:
+        """The settings control, made at its first use (on the worker); None when it can't be."""
+        if self._ctl is None and not self._ctl_failed:
+            try:
+                if self._journal_folder is not None:
+                    folder = self._journal_folder()
+                else:
+                    from .desktop import journal as desktop_journal
+
+                    folder = desktop_journal.default_folder()
+                self._ctl = sr.SettingsControl(self._backend_factory or sr.Win32Settings, folder, clock=self._clock,
+                                               watch=self._watch)
+            except Exception as exc:  # noqa: BLE001 - RealBackendInTests in the tests; anything else: no settings
+                self._ctl_failed = True
+                logger.warning("Settings: the control can't be made (%s)", type(exc).__name__)
+        return self._ctl
+
+    def _submit(self, work: Callable[[], Any], done: Callable[[Any], None]) -> None:
+        """``work()`` on the worker thread; ``done(result)`` on the GUI thread (an exception comes back as itself)."""
+        def run() -> Any:
+            try:
+                return work()
+            except Exception as exc:  # noqa: BLE001 - handed to the GUI thread, which decides what it means
+                return exc
+
+        if self._inline:
+            done(run())
+            return
+        if self._pool is None:
+            self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="settings")
+
+        def finish(future: concurrent.futures.Future[Any]) -> None:
+            try:
+                result = future.result()
+            except Exception as exc:  # noqa: BLE001
+                result = exc
+            if not self._closed:
+                try:
+                    self._delivery.delivered.emit(done, result)
+                except RuntimeError:
+                    pass                                    # the signal's object is gone (shutdown)
+
+        self._pool.submit(run).add_done_callback(finish)
+
+    def _deliver(self, done: Callable[[Any], None], result: Any) -> None:
+        if not self._closed:
+            done(result)
+
+    def join(self, timeout: float = 5.0) -> None:
+        """Tests: wait for what is on the worker."""
+        pool = self._pool
+        if pool is not None:
+            marker = threading.Event()
+            pool.submit(marker.set)
+            marker.wait(timeout)
+
+    def start(self) -> None:
+        """The app started: the watch runs from now (when it may)."""
+        if self._poll_on and not self._closed and not self._timer.isActive():
+            QTimer.singleShot(POLL_FIRST_MS, self, self.poll_now)
+            self._timer.start()
+
+    def shutdown(self) -> None:
+        self._closed = True
+        self._timer.stop()
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+
+    # ---- the card as plain data ------------------------------------------------------------------------------------
+
+    def waiting(self) -> bool:
+        """A card asks for the owner's OK (it is on the canvas)."""
+        return self._state in ASKING
+
+    def card_state(self) -> str:
+        return self._state
+
+    def _expire(self) -> None:
+        if self._state in (DONE, PARTIAL, UNDONE) and self._finished_at:
+            days = self._days()
+            if self._clock() - self._finished_at > (UNDONE_SHOWN_S if self._state == UNDONE else days * 86_400.0):
+                self._drop("expired")
+
+    def _days(self) -> int:
+        control = self._ctl
+        return control.undo_days if control is not None else sr.UNDO_DAYS
+
+    def view(self) -> dict[str, Any] | None:
+        """The card as plain data for board.frames.from_settings: ``state``, ``title``, ``meta``, ``lead``, ``rows``,
+        ``note`` and ``acts``; None when there is no card."""
+        self._expire()
+        state, card = self._state, self._card
+        if not state:
+            return None
+        title = sr.RECIPES[card.recipe_id].title if card is not None and card.recipe_id in sr.RECIPES else ""
+        if state == FLIP:
+            return self._frame(FLIP, FLIP_TITLE, self._flip_meta(), [], lead=FLIP_LEAD,
+                               acts=[self._act("turn_on", "Turn back on", "go"), self._act("not_now", "Not now", "quiet")])
+        if card is None:
+            return None
+        if state == WAITS:
+            return self._waits_view(card, title)
+        if state == RUNNING:
+            return self._running_view(card, title)
+        if state in (DONE, PARTIAL):
+            return self._result_view(card, state)
+        return self._undo_view(card, state)
+
+    @staticmethod
+    def _act(key: str, words: str, style: str, disabled: bool = False) -> dict[str, Any]:
+        return {"key": key, "words": words, "style": style, "disabled": disabled}
+
+    def _frame(self, state: str, title: str, meta: str, rows: list[dict[str, Any]], *, lead: str = "", note: str = "",
+               acts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        if self._notice and state in ASKING + (DONE, PARTIAL, UNDONE):
+            note = self._notice
+        return {"state": state, "title": title, "meta": meta, "lead": lead, "rows": rows, "note": note,
+                "acts": acts or []}
+
+    @staticmethod
+    def _row(n: int, what: str, before: str, after: str, state: str, why: str = "") -> dict[str, Any]:
+        return {"n": n, "what": what, "from": before, "to": after, "state": state, "why": why}
+
+    def _fine_row(self, row: sr.SettingRow) -> dict[str, Any]:
+        return self._row(0, row.label, f"{_from_words(row)} · already fine", "", "already")
+
+    def _waits_view(self, card: sr.SettingsCard, title: str) -> dict[str, Any]:
+        rows = []
+        for row in card.rows:
+            if row.changes:
+                rows.append(self._row(row.seq, row.label, _from_words(row), row.after_words,
+                                      "ticked" if row.seq in self._ticks else "unticked"))
+            else:
+                rows.append(self._fine_row(row))
+        count = len(card.changing())
+        return self._frame(WAITS, title, "Waits for your OK", rows, lead=LEAD.format(count=_changes(count)), note=NOTE,
+                           acts=[self._act("go", "Make these changes", "go", not self._ticks),
+                                 self._act("not_now", "Not now", "quiet")])
+
+    def _change_rows(self, card: sr.SettingsCard, running: bool) -> list[dict[str, Any]]:
+        """The card's rows after (or while) a change was made: each ticked row as its end says."""
+        rows: list[dict[str, Any]] = []
+        current = self._next_pending(card) if running else 0
+        for row in card.rows:
+            end = self._ends.get(row.seq)
+            if not row.changes:
+                rows.append(self._fine_row(row))
+            elif end is not None and end.outcome == sr.DONE:
+                rows.append(self._row(0, row.label, _from_words(row), row.after_words, "done"))
+            elif end is not None and end.outcome == sr.FAILED:
+                rows.append(self._row(0, row.label, _from_words(row), row.after_words, "failed", _why(end)))
+            elif row.seq == current:
+                rows.append(self._row(0, row.label, _from_words(row), row.after_words, "checking"))
+            else:
+                waiting = row.seq in self._ticks
+                rows.append(self._row(0, row.label, _from_words(row), row.after_words, "unticked",
+                                      "" if waiting or running else "Left as it is"))
+        return rows
+
+    def _next_pending(self, card: sr.SettingsCard) -> int:
+        for row in sorted(card.changing(), key=lambda each: each.seq):
+            if row.seq in self._ticks and row.seq not in self._ends:
+                return row.seq
+        return 0
+
+    def _running_view(self, card: sr.SettingsCard, title: str) -> dict[str, Any]:
+        ticked = [row for row in card.changing() if row.seq in self._ticks]
+        if self._running_kind == "undo":
+            rows = self._undo_rows(card)
+            return self._frame(RUNNING, "Put back", "Putting back", rows,
+                               acts=[self._act("go", "Working", "quiet", True)])
+        finished = sum(1 for row in ticked if row.seq in self._ends)
+        meta = f"Changing · {min(len(ticked), finished + 1)} of {len(ticked)}"
+        return self._frame(RUNNING, title, meta, self._change_rows(card, True),
+                           lead=LEAD.format(count=_changes(len(card.changing()))),
+                           acts=[self._act("go", "Working", "quiet", True)])
+
+    def _result_view(self, card: sr.SettingsCard, state: str) -> dict[str, Any]:
+        recipe = sr.RECIPES.get(card.recipe_id)
+        done_words = (recipe.done_words if recipe is not None else "").rstrip(".")
+        ticked = [row for row in card.changing() if row.seq in self._ticks]
+        done = sum(1 for end in self._ends.values() if end.outcome == sr.DONE)
+        failed = [end for end in self._ends.values() if end.outcome == sr.FAILED]
+        changing = len(card.changing())
+        rows = self._change_rows(card, False)
+        acts: list[dict[str, Any]] = []
+        if done:
+            acts.append(self._act("undo", "Undo", "plain"))
+        if state == DONE:
+            title = done_words if done == changing else "Changes made"
+            meta = f"Done · {done} of {changing} checked"
+            return self._frame(DONE, title, meta, rows, note=DONE_NOTE, acts=acts)
+        retry = any(end.reason in _RETRY_REASONS for end in failed)
+        if retry:
+            acts.append(self._act("retry", "Try the last one again" if len(failed) == 1 else "Try the failed ones again",
+                                  "plain"))
+        title = done_words if done else "Couldn't change them"
+        meta = f"{done} of {len(ticked)} · {len(failed)} didn't stick"
+        return self._frame(PARTIAL, title, meta, rows, acts=acts)
+
+    def _undo_rows(self, card: sr.SettingsCard) -> list[dict[str, Any]]:
+        """Each row of the card the Undo asked about, as its end says."""
+        rows: list[dict[str, Any]] = []
+        for row in card.rows:
+            end = self._undo_ends.get(row.seq)
+            if end is None:
+                if self._state == RUNNING and self._ends.get(row.seq) is not None \
+                        and self._ends[row.seq].outcome == sr.DONE:
+                    rows.append(self._row(0, row.label, row.after_words, row.before_words, "checking"))
+                continue
+            if end.outcome == sr.UNDONE and end.reason == sr.ALREADY_BACK:
+                said = ("Already as it was · nothing to put back" if row.key == sr.KEY_RDP else
+                        f"Already {row.before_words.lower()} (Windows did it) · nothing to put back")
+                rows.append(self._row(0, row.label, said, "", "already"))
+            elif end.outcome == sr.UNDONE:
+                rows.append(self._row(0, row.label, row.after_words, row.before_words, "back"))
+            elif end.outcome == sr.CHANGED and row.key == sr.KEY_RDP:
+                rows.append(self._row(0, row.label, "Saved again since, left as it is", "", "unticked"))
+            elif end.outcome == sr.CHANGED:
+                rows.append(self._row(row.seq if self._state != RUNNING else 0, row.label, end.now_words, "",
+                                      "ticked" if row.seq in self._undo_ticks else "unticked",
+                                      "" if row.seq in self._undo_ticks else "Unticked: Windows changed it since"))
+            else:
+                rows.append(self._row(0, row.label, row.after_words, row.before_words, "failed", _why(end)))
+        return rows
+
+    def _forceable(self) -> list[int]:
+        return [seq for seq, end in self._undo_ends.items() if end.outcome == sr.CHANGED and end.key != sr.KEY_RDP]
+
+    def _undo_view(self, card: sr.SettingsCard, state: str) -> dict[str, Any]:
+        rows = self._undo_rows(card)
+        ends = list(self._undo_ends.values())
+        put = sum(1 for end in ends if end.outcome == sr.UNDONE)
+        asked = sum(1 for end in ends if end.outcome in (sr.UNDONE, sr.CHANGED, sr.FAILED))
+        if state == UNDO_WAITS:
+            forceable = len(self._forceable())
+            title = ("Undo: one changed since" if forceable == 1 else TITLE_UNDO_WAITS.format(count=_word(forceable).lower()))
+            return self._frame(UNDO_WAITS, title, "Waits for your OK", rows,
+                               acts=[self._act("undo_force", "Put back", "go", not self._undo_ticks),
+                                     self._act("leave", "Leave it", "quiet")])
+        if not asked:
+            return self._frame(UNDONE, "Nothing to put back", "", rows)
+        left = asked - put
+        meta = f"{put} of {asked}" + (f" · {left} left" if left else "")
+        return self._frame(UNDONE, "Put back", meta, rows)
+
+    def _flip_meta(self) -> str:
+        return f"{ordinal(max(self._flips, 1))} time"
+
+    # ---- the owner's words ------------------------------------------------------------------------------------------
+
+    def _sir(self, template: str) -> str:
+        return with_address(template, self.host._address())  # noqa: SLF001 - the app's own address word
+
+    def _tell(self, template: str, *, tone: str = hud.TONE_DONE) -> None:
+        """One line from Jarvis: in the conversation and in his voice (which keeps to captions when muted)."""
+        words = self._sir(template)
+        try:
+            self.host._jarvis(words, tone=tone)  # noqa: SLF001
+            self.host._say(KIND_RESULT, words)  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001 - his words never stop a card
+            logger.warning("Settings: a line was not said (%s)", type(exc).__name__)
+
+    def on_route(self, recipe_id: str, value: str, text: str = "") -> None:
+        """A typed or said request for a recipe (ask_ui's settingRequested): the owner's words in the conversation, the
+        recipe proposed. Nothing is changed here."""
+        if self._closed:
+            return
+        if text:
+            try:
+                self.host._you(text)  # noqa: SLF001
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Settings: the words were not shown (%s)", type(exc).__name__)
+        if self._state == RUNNING:
+            self._tell("I'm still changing settings, {sir}.", tone=hud.TONE_WARN)
+            return
+        self._count("route")
+        self._propose(recipe_id, value, speak=True)
+
+    def _propose(self, recipe_id: str, value: str, *, speak: bool) -> None:
+        self._op += 1
+        op = self._op
+
+        def work() -> Any:
+            control = self._control()
+            if control is None:
+                raise sr.SettingsUnavailable("the settings can't be reached")
+            return control.propose(recipe_id, value)
+
+        self._submit(work, lambda result: self._proposed(op, result, speak))
+
+    def _proposed(self, op: int, result: Any, speak: bool) -> None:
+        if op != self._op or self._state == RUNNING:
+            return
+        if isinstance(result, sr.SettingsUnavailable):
+            logger.info("Settings: a card could not be made (unavailable)")
+            if speak:
+                self._tell("I can't reach the settings on this PC, {sir}.", tone=hud.TONE_WARN)
+            return
+        if isinstance(result, BaseException) or not isinstance(result, sr.SettingsCard):
+            logger.info("Settings: a card could not be made (%s)", type(result).__name__)
+            if speak:
+                self._tell("I can't change that one, {sir}.", tone=hud.TONE_WARN)
+            return
+        changing = result.changing()
+        if not changing:
+            if self._state == FLIP:
+                self._drop("already_on")
+            if speak:
+                self._tell(ALREADY_WORDS)
+            return
+        self._state, self._card = WAITS, result
+        self._ticks = {row.seq for row in changing}
+        self._ends, self._undo_ends, self._undo_ticks = {}, {}, set()
+        self._notice, self._finished_at = "", 0.0
+        self._count("card")
+        logger.info("Settings: a card waits (%s, %d rows, %d changing)", result.run_id, len(result.rows), len(changing))
+        self.changed.emit(True)
+        if speak:
+            self._tell("Remote Desktop keeps switching them off, {sir}. " + _changes(len(changing)) + ", on the card.")
+
+    def take_spoken(self, text: str) -> bool:
+        """Words SAID (never typed) while a card waits: one that only says yes is answered ("It's on the card") and
+        nothing is carried out - voice never approves. True when it was answered here."""
+        if self._closed or self._state not in ASKING or not _YES.fullmatch(" ".join(str(text or "").split())):
+            return False
+        self._count("voice_yes")
+        logger.info("Settings: spoken words were not taken as the owner's OK (%s)", self._state)
+        try:
+            self.host._you(text)  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Settings: the words were not shown (%s)", type(exc).__name__)
+        self._tell(ON_THE_CARD[self._state], tone=hud.TONE_WARN)
+        return True
+
+    # ---- the clicks -------------------------------------------------------------------------------------------------
+
+    def on_setting(self, key: str, on: bool = False) -> bool:
+        """A press on the card (desk_ui, after the page's "setting" request and its checks). True: it was taken."""
+        return self.on_click(key, on)
+
+    def on_click(self, key: str, on: bool = False) -> bool:
+        if self._closed or not isinstance(key, str):
+            return False
+        state = self._state
+        if not state or state == RUNNING:                 # no card, or it is being made: the press does nothing
+            self._count("click:ignored")
+            return False
+        taken = self._take(state, key, bool(on))
+        self._count("click:taken" if taken else "click:stale")
+        if not taken:
+            logger.info("Settings: a click was not taken (%s)", state)
+            self._notice = STALE
+            self.changed.emit(False)
+        return taken
+
+    def _take(self, state: str, key: str, on: bool) -> bool:
+        self._notice = ""
+        if key.startswith("tick:"):
+            number = int(key[5:]) if key[5:].isdigit() else 0
+            wanted = {row.seq for row in self._card.changing()} if self._card is not None and state == WAITS else (
+                set(self._forceable()) if state == UNDO_WAITS else set())
+            if number not in wanted:
+                return False
+            target = self._ticks if state == WAITS else self._undo_ticks
+            (target.add if on else target.discard)(number)
+            self.changed.emit(False)
+            return True
+        if state == WAITS and key == "go":
+            return self._go()
+        if state == WAITS and key == "not_now":
+            self._drop("not_now")
+            return True
+        if state == FLIP and key == "turn_on":
+            self._propose(sr.ANIMATIONS, "on", speak=False)
+            return True
+        if state == FLIP and key == "not_now":
+            self._drop("not_now")
+            return True
+        if state in (DONE, PARTIAL) and key == "undo":
+            return self._undo(False)
+        if state == PARTIAL and key == "retry":
+            return self._retry()
+        if state == UNDO_WAITS and key == "undo_force":
+            return self._undo(True)
+        if state == UNDO_WAITS and key == "leave":
+            self._drop("leave")
+            return True
+        return False
+
+    def _drop(self, why: str) -> None:
+        logger.info("Settings: the card was put away (%s)", why)
+        self._state, self._card = "", None
+        self._ticks, self._ends, self._undo_ends, self._undo_ticks = set(), {}, {}, set()
+        self._notice, self._running_kind = "", ""
+        self._op += 1                                       # an answer still on its way is not wanted
+        self.changed.emit(False)
+
+    # ---- making the changes -----------------------------------------------------------------------------------------
+
+    def _go(self) -> bool:
+        card = self._card
+        if card is None or not self._ticks:
+            self._notice = NEED_TICK
+            self.changed.emit(False)
+            return True                                     # taken: the card says what is missing
+        self._ends, self._undo_ends = {}, {}
+        return self._run_change(card, sorted(self._ticks), "change")
+
+    def _retry(self) -> bool:
+        card = self._card
+        again = sorted(seq for seq, end in self._ends.items() if end.outcome == sr.FAILED
+                       and end.reason in _RETRY_REASONS)
+        if card is None or not again:
+            return False
+        for seq in again:
+            del self._ends[seq]
+        self._ticks = set(again) | {seq for seq in self._ticks if seq in self._ends}
+        return self._run_change(card, again, "retry")
+
+    def _run_change(self, card: sr.SettingsCard, seqs: list[int], kind: str) -> bool:
+        self._state, self._running_kind = RUNNING, kind
+        self._op += 1
+        op = self._op
+        self._count(kind)
+        logger.info("Settings: %s begins (%s, %d rows)", kind, card.run_id, len(seqs))
+        self.changed.emit(False)
+        progress = self._delivery.progressed
+
+        def work() -> Any:
+            control = self._control()
+            if control is None:
+                raise sr.SettingsUnavailable("the settings can't be reached")
+            return control.carry_out(card, seqs, progress=lambda end: progress.emit(end))
+
+        self._submit(work, lambda result: self._changed_done(op, card, seqs, result))
+        return True
+
+    def _on_progress(self, end: sr.RowEnd) -> None:
+        if self._state == RUNNING and self._running_kind != "undo":
+            self._ends[end.seq] = end
+            self.changed.emit(False)
+
+    def _changed_done(self, op: int, card: sr.SettingsCard, seqs: list[int], result: Any) -> None:
+        if op != self._op or self._state != RUNNING:
+            return
+        if isinstance(result, sr.SettingsRun):
+            for end in result.ends:
+                if end.seq in seqs and end.outcome in (sr.DONE, sr.FAILED):
+                    self._ends[end.seq] = end
+        else:                                               # the worker could not run it: nothing was changed
+            logger.info("Settings: the change could not be run (%s)", type(result).__name__)
+        for seq in seqs:
+            row = next((each for each in card.rows if each.seq == seq), None)
+            if seq not in self._ends and row is not None:
+                self._ends[seq] = sr.RowEnd(seq, row.key, sr.FAILED, sr.UNAVAILABLE, row.label)
+        done = sum(1 for end in self._ends.values() if end.outcome == sr.DONE)
+        failed = sum(1 for end in self._ends.values() if end.outcome == sr.FAILED)
+        self._running_kind = ""
+        self._state = PARTIAL if failed else DONE
+        self._finished_at = self._clock()
+        logger.info("Settings: %s ended (%s, done=%d failed=%d)", card.run_id, self._state, done, failed)
+        self._activity_done(done, failed, len(card.changing()))
+        self.changed.emit(False)
+        self._tell_result(card, done, failed)
+
+    def _activity_done(self, done: int, failed: int, total: int) -> None:
+        try:
+            self.host._activity(hud.TAG_DONE if not failed else hud.TAG_STOP, "Changed Windows settings",  # noqa: SLF001
+                                f"{done} OF {total} · UNDO {self._days()} DAYS")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Settings: Activity was not told (%s)", type(exc).__name__)
+
+    def _tell_result(self, card: sr.SettingsCard, done: int, failed: int) -> None:
+        recipe = sr.RECIPES.get(card.recipe_id)
+        said = (recipe.done_words if recipe is not None else "Done.").rstrip(".")
+        total = len(self._ends)
+        if not failed:
+            self._tell(f"{said}, {{sir}}. " + ("All " + _word(done).lower() + " checked." if done > 1 else "Checked."))
+        elif done:
+            self._tell(f"{_word(done)} of {_word(total).lower()} changed, {{sir}}. {_word(failed)} didn't stick; "
+                       "it's on the card.", tone=hud.TONE_WARN)
+        else:
+            self._tell("Nothing changed, {sir}. They didn't stick; it's on the card.", tone=hud.TONE_WARN)
+
+    # ---- putting it back --------------------------------------------------------------------------------------------
+
+    def _undo(self, force: bool) -> bool:
+        card = self._card
+        if card is None:
+            return False
+        if force:
+            seqs: list[int] | None = sorted(self._undo_ticks)
+            if not seqs:
+                self._notice = NEED_TICK
+                self.changed.emit(False)
+                return True
+        else:
+            seqs = None
+            self._undo_ends = {}
+        self._state, self._running_kind = RUNNING, "undo"
+        self._op += 1
+        op = self._op
+        self._count("undo_force" if force else "undo")
+        logger.info("Settings: undo begins (%s%s)", card.run_id, ", forced" if force else "")
+        self.changed.emit(False)
+
+        def work() -> Any:
+            control = self._control()
+            if control is None:
+                raise sr.SettingsUnavailable("the settings can't be reached")
+            return control.undo(card.run_id, seqs, force=force)
+
+        self._submit(work, lambda result: self._undone(op, card, force, result))
+        return True
+
+    def _undone(self, op: int, card: sr.SettingsCard, force: bool, result: Any) -> None:
+        if op != self._op or self._state != RUNNING:
+            return
+        self._running_kind = ""
+        if isinstance(result, sr.SettingsRun):
+            for end in result.ends:
+                self._undo_ends[end.seq] = end
+            counts = result.counts()
+            logger.info("Settings: undo ended (%s, undone=%d changed=%d failed=%d)", card.run_id,
+                        counts[sr.UNDONE], counts[sr.CHANGED], counts[sr.FAILED])
+        else:
+            logger.info("Settings: the undo could not be run (%s)", type(result).__name__)
+            for seq, end in self._ends.items():
+                if end.outcome == sr.DONE and seq not in self._undo_ends:
+                    self._undo_ends[seq] = sr.RowEnd(seq, end.key, sr.FAILED, sr.UNAVAILABLE, end.label)
+        self._undo_ticks = set()
+        self._finished_at = self._clock()
+        forceable = self._forceable()
+        self._state = UNDO_WAITS if forceable else UNDONE
+        put = sum(1 for end in self._undo_ends.values() if end.outcome == sr.UNDONE)
+        self._activity_undone(put, len(self._undo_ends))
+        self.changed.emit(False)
+        if forceable:
+            self._tell(f"{_word(len(forceable))} changed since, {{sir}}. It's on the card.", tone=hud.TONE_WARN)
+        elif put == len(self._undo_ends) and put:
+            self._tell("They're back as they were, {sir}.")
+        else:
+            self._tell("I put back what I could, {sir}. The rest is on the card.", tone=hud.TONE_WARN)
+
+    def _activity_undone(self, put: int, asked: int) -> None:
+        try:
+            self.host._activity(hud.TAG_DONE, "Put back Windows settings", f"{put} OF {asked}")  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Settings: Activity was not told (%s)", type(exc).__name__)
+
+    # ---- the watch --------------------------------------------------------------------------------------------------
+
+    def poll_now(self) -> None:
+        """Read Windows' "Animation effects" on the worker and tell the watch; one at a time. Not on its own while the tests
+        run (``start`` runs it only when the real settings can be reached); a test calls this with its fake."""
+        if self._closed or self._polling or self._watch is None:
+            return
+        self._polling = True
+
+        def work() -> Any:
+            control = self._control()
+            backend = control.backend() if control is not None else None
+            if backend is None:
+                return None
+            return bool(self._watch.observe(bool(backend.client_area_animation()), self._clock()))
+
+        self._submit(work, self._polled)
+
+    def _polled(self, result: Any) -> None:
+        self._polling = False
+        if isinstance(result, BaseException):
+            logger.info("Settings: the watch could not read (%s)", type(result).__name__)
+            return
+        if result is True:
+            self.flipped()
+
+    def flipped(self) -> None:
+        """Windows switched animations off again (the watch counted it): the quiet card, unless one waits or runs."""
+        if self._closed or self._state in (WAITS, RUNNING, UNDO_WAITS):
+            return
+        self._flips = int(getattr(self._watch, "flips", 1) or 1)
+        self._state, self._card = FLIP, None
+        self._ticks, self._ends, self._undo_ends, self._undo_ticks = set(), {}, {}, set()
+        self._notice, self._finished_at = "", 0.0
+        self._count("flip")
+        logger.info("Settings: Windows switched animations off again (flips=%d)", self._flips)
+        self.changed.emit(True)
+
+
+__all__ = ["ASKING", "DONE", "FLIP", "PARTIAL", "RUNNING", "SettingsUi", "UNDONE", "UNDO_WAITS", "WAITS", "ordinal"]

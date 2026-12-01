@@ -1,0 +1,847 @@
+"""The settings card on the canvas (plan "Jarvis changes Windows settings", part 3): the "settings" frame kind and the
+"setting" request (board.protocol), the builder (board.frames.from_settings), the controller that holds the card
+(settings_ui.SettingsUi: propose -> the card waits -> a click carries it out -> done with Undo / a row that didn't
+stick -> Try again -> Undo, and the Undo that asks first), the voice that never approves, the quiet card when Windows
+switches animations off again, and the card in Now (canvas_now, the harness's stand-in board).
+
+Offscreen. Every OS call goes through tests.desktop_fakes.FakeSettings over a temporary folder; nothing reaches the real
+PC and the real settings are never made. The page itself (board.js, board.css) is checked in tests/test_board_settings.py.
+Every name is invented.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import tempfile
+import unittest
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from PySide6.QtWidgets import QApplication
+
+from briefing_reader import canvas_now, settings_ui
+from briefing_reader.board import frames as board_frames
+from briefing_reader.board import protocol, view
+from briefing_reader.desktop import settings_recipes as sr
+from briefing_reader.desktop import settings_watch as sw
+from tests.desktop_fakes import FakeSettings
+from tests.test_canvas import CARDS, CanvasApp
+from tests.ui_fakes import fonts, settle
+
+_app: QApplication | None = None
+
+HOME = "Home PC.rdp"
+RDP_TEXT = "screen mode id:i:2\r\nconnection type:i:7\r\ndisable menu anims:i:1\r\nusername:s:owner\r\n"
+START = 1_700_000_000.0
+
+
+def setUpModule() -> None:
+    global _app
+    _app = QApplication.instance() or QApplication(["test_settings_ui", "-platform", "offscreen"])
+    fonts()
+
+
+def frame_of(body: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    return {"type": "frame", "id": "s1", "kind": "settings", "title": "Turn animations back on", "meta": "Waits for your OK",
+            "body": body, **changes}
+
+
+def good_body(**changes: Any) -> dict[str, Any]:
+    body = {"state": "waits", "lead": "Remote Desktop switched them off. Two changes, each with Undo.",
+            "rows": [{"n": 1, "what": "Animation effects", "from": "Off", "to": "On", "state": "ticked", "why": ""},
+                     {"n": 0, "what": "Visual effects preset", "from": "Let Windows choose · already fine", "to": "",
+                      "state": "already", "why": ""}],
+            "note": "Connecting from another PC? On that one: **LAN**.",
+            "acts": [{"key": "go", "words": "Make these changes", "style": "go", "disabled": False},
+                     {"key": "not_now", "words": "Not now", "style": "quiet", "disabled": False}]}
+    body.update(changes)
+    return body
+
+
+# --------------------------------------------------------------------------
+# The frame kind, the request and the builder
+# --------------------------------------------------------------------------
+
+class FrameKindTests(unittest.TestCase):
+    def refused(self, body: Any) -> str:
+        with self.assertRaises(protocol.Refused) as caught:
+            protocol.check_message(frame_of(body))
+        return caught.exception.reason
+
+    def test_a_good_body_passes_rebuilt_and_every_state_is_known(self) -> None:
+        checked = json.loads(protocol.check_message(frame_of(good_body())).text)
+        self.assertEqual(checked["body"], good_body())
+        for state in protocol.SETTING_STATES:
+            protocol.check_message(frame_of(good_body(state=state)))
+        self.assertEqual(set(protocol.SETTING_STATES), {"waits", "running", "done", "partial", "undone", "undo_waits", "flip"})
+
+    def test_hostile_bodies_are_refused(self) -> None:
+        row = good_body()["rows"][0]
+        act = good_body()["acts"][0]
+        self.assertEqual(self.refused(good_body(state="approve")), protocol.R_FIELD)
+        self.assertEqual(self.refused({k: v for k, v in good_body().items() if k != "note"}), protocol.R_FIELD)
+        self.assertEqual(self.refused(good_body(html="<b>x</b>")), protocol.R_FIELD)
+        self.assertEqual(self.refused(good_body(rows=[row] * 9)), protocol.R_TOO_LONG)
+        self.assertEqual(self.refused(good_body(rows=[dict(row, state="evil")])), protocol.R_FIELD)
+        self.assertEqual(self.refused(good_body(rows=[dict(row, what="x" * 61)])), protocol.R_TOO_LONG)
+        self.assertEqual(self.refused(good_body(rows=[dict(row, what="")])), protocol.R_SHAPE)
+        self.assertEqual(self.refused(good_body(rows=[dict(row, n=100)])), protocol.R_SHAPE)
+        self.assertEqual(self.refused(good_body(rows=[dict(row, n=True)])), protocol.R_SHAPE)
+        self.assertEqual(self.refused(good_body(rows=[dict(row, n=2, state="done")])), protocol.R_SHAPE)   # only a box presses
+        self.assertEqual(self.refused(good_body(rows=[row, dict(row, what="Other")])), protocol.R_SHAPE)   # the same n twice
+        self.assertEqual(self.refused(good_body(rows=[dict(row, onclick="x")])), protocol.R_FIELD)
+        self.assertEqual(self.refused(good_body(acts=[act] * 2)), protocol.R_SHAPE)
+        self.assertEqual(self.refused(good_body(acts=[dict(act, key="approve")])), protocol.R_FIELD)
+        self.assertEqual(self.refused(good_body(acts=[dict(act, style="red")])), protocol.R_FIELD)
+        self.assertEqual(self.refused(good_body(acts=[dict(act, words="")])), protocol.R_SHAPE)
+        self.assertEqual(self.refused(good_body(acts=[dict(act, disabled="no")])), protocol.R_SHAPE)
+        self.assertEqual(self.refused(good_body(acts=[dict(act, key=key) for key in ("go", "undo", "retry", "leave")])),
+                         protocol.R_TOO_LONG)
+        self.assertEqual(self.refused(good_body(note="x" * 401)), protocol.R_TOO_LONG)
+
+    def test_markup_stays_words(self) -> None:
+        hostile = "<img src=x onerror=1> Animation"
+        rows = [dict(good_body()["rows"][0], what=hostile, **{"from": "<script>1</script>"})]
+        checked = json.loads(protocol.check_message(frame_of(good_body(rows=rows))).text)
+        self.assertEqual(checked["body"]["rows"][0]["what"], hostile)          # kept as text: the page sets it as text
+
+
+class RequestTests(unittest.TestCase):
+    known = frozenset({"s1", "f2"})
+
+    def refused(self, payload: str) -> str:
+        with self.assertRaises(protocol.Refused) as caught:
+            protocol.check_request("setting", payload, self.known)
+        return caught.exception.reason
+
+    def test_a_tick_is_the_frame_its_row_and_whether_it_is_ticked(self) -> None:
+        self.assertEqual(protocol.check_request("setting", '{"id":"s1","key":"tick:3","on":true}', self.known),
+                         protocol.Request("setting", "s1", key="tick:3", on=True))
+        self.assertEqual(protocol.check_request("setting", '{"id":"f2","key":"tick:12","on":false}', self.known).key,
+                         "tick:12")
+
+    def test_a_button_is_one_of_its_words(self) -> None:
+        for word in protocol.SETTING_ACTS:
+            self.assertEqual(protocol.check_request("setting", json.dumps({"id": "s1", "key": word}), self.known),
+                             protocol.Request("setting", "s1", key=word))
+
+    def test_anything_else_is_refused(self) -> None:
+        self.assertEqual(self.refused('{"id":"zz","key":"go"}'), protocol.R_ID)
+        self.assertEqual(self.refused('{"id":"s1","key":"approve"}'), protocol.R_FIELD)
+        self.assertEqual(self.refused('{"id":"s1","key":"go","on":true}'), protocol.R_FIELD)       # a button has no "on"
+        self.assertEqual(self.refused('{"id":"s1","key":"tick:1"}'), protocol.R_FIELD)             # a tick needs it
+        self.assertEqual(self.refused('{"id":"s1","key":"tick:0","on":true}'), protocol.R_FIELD)
+        self.assertEqual(self.refused('{"id":"s1","key":"tick:100","on":true}'), protocol.R_FIELD)
+        self.assertEqual(self.refused('{"id":"s1","key":"tick:01","on":true}'), protocol.R_FIELD)
+        self.assertEqual(self.refused('{"id":"s1","key":"tick:1","on":1}'), protocol.R_SHAPE)
+        self.assertEqual(self.refused('{"id":"s1","key":7}'), protocol.R_SHAPE)
+        self.assertEqual(self.refused('{"id":"s1"}'), protocol.R_FIELD)
+        self.assertEqual(self.refused('{"id":"s1","key":"go","value":"on"}'), protocol.R_FIELD)
+
+    def test_the_bridge_delivers_it_and_drops_the_rest(self) -> None:
+        delivered: list[protocol.Request] = []
+        counts: Counter[str] = Counter()
+        bridge = view.BoardBridge(known=lambda: self.known, deliver=delivered.append, counts=counts)
+        try:
+            bridge.post("setting", '{"id":"s1","key":"go"}')
+            bridge.post("setting", '{"id":"s1","key":"tick:2","on":false}')
+            bridge.post("setting", '{"id":"s1","key":"do_it"}')
+        finally:
+            bridge.release()
+            bridge.deleteLater()
+        self.assertEqual(delivered, [protocol.Request("setting", "s1", key="go"),
+                                     protocol.Request("setting", "s1", key="tick:2", on=False)])
+        self.assertEqual(counts["accepted:setting"], 2)
+        self.assertEqual(counts["dropped:setting"], 1)
+
+
+class BuilderTests(unittest.TestCase):
+    def test_a_card_is_a_frame_that_passes_the_checker(self) -> None:
+        card = {"state": "waits", "title": "Turn animations back on", "meta": "Waits for your OK", "lead": "Lead.",
+                "rows": good_body()["rows"], "note": "A **note**.", "acts": good_body()["acts"]}
+        built = board_frames.from_settings(card, frame_id="s1")
+        message = built.frame
+        self.assertEqual((message["kind"], message["title"], message["meta"]), ("settings", "Turn animations back on",
+                                                                                 "Waits for your OK"))
+        self.assertEqual(json.loads(protocol.check_message(message).text)["body"]["rows"], good_body()["rows"])
+
+    def test_what_is_not_a_card_is_nothing_and_bad_pieces_are_left_out(self) -> None:
+        self.assertEqual(board_frames.from_settings(None, frame_id="s1").messages, ())
+        self.assertEqual(board_frames.from_settings({"state": "evil"}, frame_id="s1").messages, ())
+        with self.assertRaises(ValueError):
+            board_frames.from_settings({"state": "waits"}, frame_id="a b")
+        row = good_body()["rows"][0]
+        card = {"state": "done", "title": "T" * 90, "meta": "M" * 60, "lead": "", "note": "",
+                "rows": [dict(row, what="W" * 90), dict(row, what="Dup", n=1), dict(row, what="", n=2),
+                         dict(row, what="Sick", state="evil"), dict(row, what="Done", state="done", n=3), "x"],
+                "acts": [dict(good_body()["acts"][0], key="approve"), dict(good_body()["acts"][0]),
+                         dict(good_body()["acts"][0], words="Again")]}
+        message = board_frames.from_settings(card, frame_id="s1").frame
+        protocol.check_message(message)
+        body = message["body"]
+        self.assertEqual([item["what"][-1] for item in body["rows"]], ["…", "p", "e"])      # cut; "Dup", "Done"
+        self.assertEqual([item["n"] for item in body["rows"]], [1, 0, 0])      # a number only on a box; each once
+        self.assertEqual([item["key"] for item in body["acts"]], ["go"])       # not "approve", and each key once
+        self.assertLessEqual(len(message["title"]), protocol.TITLE_CAP)
+
+    def test_every_outside_word_is_cleaned(self) -> None:
+        row = dict(good_body()["rows"][0], what="Animation‮effects")
+        message = board_frames.from_settings({"state": "waits", "title": "T", "meta": "", "lead": "", "note": "",
+                                              "rows": [row], "acts": []}, frame_id="s1").frame
+        self.assertIn("<U+202E>", message["body"]["rows"][0]["what"])
+
+    def test_the_group_puts_it_first(self) -> None:
+        self.assertEqual(canvas_now.SOURCES[0], "settings")
+
+
+# --------------------------------------------------------------------------
+# The controller
+# --------------------------------------------------------------------------
+
+class StubHost:
+    """What SettingsUi asks of the app: the conversation, Jarvis's voice, Activity and his address."""
+
+    def __init__(self) -> None:
+        self.said: list[str] = []
+        self.shown: list[str] = []
+        self.you: list[str] = []
+        self.activity: list[tuple[str, str, str]] = []
+
+    def _address(self) -> str:
+        return "sir"
+
+    def _you(self, text: str, **_options: Any) -> None:
+        self.you.append(text)
+
+    def _jarvis(self, text: str, **_options: Any) -> None:
+        self.shown.append(text)
+
+    def _say(self, kind: str, text: str, **_options: Any) -> bool:
+        self.said.append(text)
+        return True
+
+    def _activity(self, tag: str, message: str, sub: str = "") -> None:
+        self.activity.append((tag, message, sub))
+
+
+class CardCase(unittest.TestCase):
+    """A SettingsUi over a FakeSettings (one Remote Desktop file, the preset already fine) in a temporary folder, run on
+    the GUI thread."""
+
+    visual_fx = 0
+    rdp = True
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.fake = FakeSettings(self.base, visual_fx=self.visual_fx)
+        self.rdp_path = self.fake.add_rdp(HOME, b"\xff\xfe" + RDP_TEXT.encode("utf-16-le")) if self.rdp else ""
+        self.host = StubHost()
+        self.now = START
+        self.watch = sw.AnimationWatch(self.base / "flips.json", clock=lambda: self.now)
+        self.ui = settings_ui.SettingsUi(self.host, backend_factory=lambda: self.fake,
+                                         journal_folder=lambda: self.base / "journal", clock=lambda: self.now,
+                                         watch=self.watch, inline=True)
+        self.addCleanup(self.ui.shutdown)
+        self.changes: list[bool] = []
+        self.ui.changed.connect(self.changes.append)
+
+    def ask(self) -> dict[str, Any]:
+        self.ui.on_route("animations", "on", "turn animations back on")
+        card = self.ui.view()
+        assert card is not None
+        return card
+
+    def rows(self) -> list[tuple[int, str]]:
+        return [(row["n"], row["state"]) for row in (self.ui.view() or {})["rows"]]
+
+    def acts(self) -> list[str]:
+        return [act["key"] for act in (self.ui.view() or {})["acts"]]
+
+    def sets(self) -> list[str]:
+        return [method for method in self.fake.methods() if method.startswith("set_") or method == "write_file"]
+
+    def valid(self) -> None:
+        """The card as a frame passes the checker, as the board gets it."""
+        built = board_frames.from_settings(self.ui.view(), frame_id="s1")
+        protocol.check_message(built.frame)
+
+
+class RouteTests(CardCase):
+    def test_the_request_shows_the_card_and_changes_nothing(self) -> None:
+        card = self.ask()
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("waits", "Turn animations back on",
+                                                                        "Waits for your OK"))
+        self.assertEqual(card["lead"], "Remote Desktop switched them off. Three changes, each with Undo.")
+        self.assertEqual(self.rows(), [(1, "ticked"), (2, "ticked"), (0, "already"), (4, "ticked")])
+        self.assertEqual([(row["what"], row["from"], row["to"]) for row in card["rows"]],
+                         [("Animation effects", "Off", "On"),
+                          ("Animate windows when minimizing and maximizing", "Off", "On"),
+                          ("Visual effects preset", "Let Windows choose · already fine", ""),
+                          ("Remote Desktop (Home PC.rdp)", "Auto-detect, menu animation off", "LAN, menu animation on")])
+        self.assertIn("**LAN**", card["note"])
+        self.assertEqual([(act["key"], act["words"], act["style"], act["disabled"]) for act in card["acts"]],
+                         [("go", "Make these changes", "go", False), ("not_now", "Not now", "quiet", False)])
+        self.assertEqual(self.sets(), [])                               # nothing was changed
+        self.assertEqual(self.host.you, ["turn animations back on"])
+        self.assertEqual(self.host.said, ["Remote Desktop keeps switching them off, sir. Three changes, on the card."])
+        self.assertEqual(self.host.shown, self.host.said)
+        self.assertEqual(self.changes, [True])                          # a new card: Now brings itself up
+        self.valid()
+
+    def test_an_empty_remote_desktop_file_reads_sensibly(self) -> None:
+        Path(self.rdp_path).write_bytes(b"")
+        card = self.ask()
+        row = card["rows"][-1]
+        self.assertEqual((row["from"], row["to"]), ("Not set", "LAN, menu animation on"))
+        self.valid()
+
+    def test_when_everything_is_already_on_there_is_no_card(self) -> None:
+        self.fake.client = self.fake.minmax = True
+        Path(self.rdp_path).write_bytes(b"\xff\xfe" + "connection type:i:6\r\ndisable menu anims:i:0\r\n".encode("utf-16-le"))
+        self.ui.on_route("animations", "on", "turn animations back on")
+        self.assertIsNone(self.ui.view())
+        self.assertEqual(self.host.said, ["They're already on, sir."])
+        self.assertEqual(self.changes, [])
+
+    def test_when_the_settings_cannot_be_reached_it_says_so(self) -> None:
+        ui = settings_ui.SettingsUi(self.host, journal_folder=lambda: self.base / "journal2", clock=lambda: self.now,
+                                    inline=True)                       # the real seam: refused while the tests run
+        self.addCleanup(ui.shutdown)
+        ui.on_route("animations", "on", "turn animations back on")
+        self.assertIsNone(ui.view())
+        self.assertEqual(self.host.said, ["I can't reach the settings on this PC, sir."])
+        self.assertEqual(self.sets(), [])
+
+    def test_a_recipe_that_is_not_one_is_refused(self) -> None:
+        self.ui.on_route("format_disk", "now", "x")
+        self.assertIsNone(self.ui.view())
+        self.assertEqual(self.host.said, ["I can't change that one, sir."])
+        self.assertEqual(self.fake.calls, [])
+
+    def test_a_running_change_is_not_started_twice(self) -> None:
+        seen: list[Any] = []
+
+        def hook(method: str, _argument: Any) -> None:
+            if method == "set_client_area_animation" and not seen:
+                seen.append(self.ui.on_click("go"))
+                self.ui.on_route("animations", "on", "again")
+
+        self.ask()
+        self.fake.before_call = hook
+        self.assertTrue(self.ui.on_click("go"))
+        self.assertEqual(seen, [False])                                 # a press while it runs does nothing
+        self.assertEqual(self.host.said[1], "I'm still changing settings, sir.")
+
+
+class TickTests(CardCase):
+    def test_a_tick_toggles_a_row_and_go_follows_the_ticks(self) -> None:
+        self.ask()
+        self.assertTrue(self.ui.on_click("tick:1", False))
+        self.assertEqual(self.rows()[0], (1, "unticked"))
+        self.assertEqual(self.acts(), ["go", "not_now"])
+        self.assertFalse(self.ui.view()["acts"][0]["disabled"])
+        for number in (2, 4):
+            self.ui.on_click(f"tick:{number}", False)
+        self.assertTrue(self.ui.view()["acts"][0]["disabled"])          # nothing ticked: Make these changes waits
+        self.assertTrue(self.ui.on_click("go"))                         # (a forged press) taken, and says what is missing
+        self.assertEqual(self.ui.card_state(), "waits")
+        self.assertEqual(self.ui.view()["note"], settings_ui.NEED_TICK)
+        self.assertEqual(self.sets(), [])
+        self.ui.on_click("tick:1", True)
+        self.assertEqual(self.rows()[0], (1, "ticked"))
+        self.assertTrue(self.ui.on_click("tick:1", True))               # the same again: the same
+        self.assertEqual(self.rows()[0], (1, "ticked"))
+        self.valid()
+
+    def test_a_row_that_is_not_a_box_cannot_be_ticked(self) -> None:
+        self.ask()
+        self.assertFalse(self.ui.on_click("tick:3", True))              # the preset row (already fine) is only said
+        self.assertFalse(self.ui.on_click("tick:9", True))
+        self.assertEqual(self.ui.view()["note"], settings_ui.STALE)
+
+
+class ChangeTests(CardCase):
+    def test_go_checks_each_row_then_is_done_with_undo(self) -> None:
+        views: list[tuple[str, str, list[str]]] = []
+
+        def hook(method: str, _argument: Any) -> None:
+            if method.startswith("set_") or method == "write_file":
+                shown = self.ui.view()
+                views.append((shown["state"], shown["meta"], [row["state"] for row in shown["rows"]]))
+
+        self.ask()
+        self.fake.before_call = hook
+        self.assertTrue(self.ui.on_click("go"))
+        self.assertEqual(views[0], ("running", "Changing · 1 of 3", ["checking", "unticked", "already", "unticked"]))
+        self.assertEqual(views[1], ("running", "Changing · 2 of 3", ["done", "checking", "already", "unticked"]))
+        self.assertEqual(views[2][2], ["done", "done", "already", "checking"])
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("done", "Animations are back on",
+                                                                        "Done · 3 of 3 checked"))
+        self.assertEqual([row["state"] for row in card["rows"]], ["done", "done", "already", "done"])
+        self.assertEqual(card["note"], "I'll tell you if Windows switches them off again.")
+        self.assertEqual([(act["key"], act["words"]) for act in card["acts"]], [("undo", "Undo")])
+        self.assertTrue(self.fake.client and self.fake.minmax)
+        self.assertEqual(self.fake.broadcasts, 1)
+        self.assertEqual(self.host.said[-1], "Animations are back on, sir. All three checked.")
+        self.assertEqual(self.host.activity, [("done", "Changed Windows settings", "3 OF 3 · UNDO 7 DAYS")])
+        self.valid()
+
+    def test_an_unticked_row_is_left_alone(self) -> None:
+        self.ask()
+        self.ui.on_click("tick:2", False)
+        self.ui.on_click("go")
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("done", "Changes made", "Done · 2 of 3 checked"))
+        self.assertEqual([row["state"] for row in card["rows"]], ["done", "unticked", "already", "done"])
+        self.assertEqual(card["rows"][1]["why"], "Left as it is")
+        self.assertFalse(self.fake.minmax)
+
+    def test_a_row_that_did_not_stick_says_so_and_try_again_makes_it(self) -> None:
+        self.fake.stuck = {"set_minmax_animation"}
+        self.ask()
+        self.ui.on_click("go")
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["meta"]), ("partial", "2 of 3 · 1 didn't stick"))
+        self.assertEqual([row["state"] for row in card["rows"]], ["done", "failed", "already", "done"])
+        self.assertEqual(card["rows"][1]["why"], "Windows didn't keep the change. Try again.")
+        self.assertEqual([(act["key"], act["words"]) for act in card["acts"]],
+                         [("undo", "Undo"), ("retry", "Try the last one again")])
+        self.assertTrue(self.host.said[-1].startswith("Two of three changed, sir. One didn't stick"))
+        self.valid()
+        self.fake.stuck.clear()
+        self.assertTrue(self.ui.on_click("retry"))
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["meta"]), ("done", "Done · 3 of 3 checked"))
+        self.assertTrue(self.fake.minmax)
+        self.assertEqual(self.fake.methods().count("set_client_area_animation"), 1)   # the done rows were not made again
+
+    def test_nothing_that_stuck_is_not_called_done(self) -> None:
+        self.fake.stuck = {"set_client_area_animation", "set_minmax_animation", "write_file"}
+        self.ask()
+        self.ui.on_click("go")
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("partial", "Couldn't change them",
+                                                                        "0 of 3 · 3 didn't stick"))
+        self.assertEqual([act["key"] for act in card["acts"]], ["retry"])        # nothing to put back
+        self.assertEqual(card["acts"][0]["words"], "Try the failed ones again")
+        self.assertEqual(self.host.said[-1], "Nothing changed, sir. They didn't stick; it's on the card.")
+        self.assertEqual(card["rows"][3]["why"], "Windows didn't keep the change. Try again.")
+
+    def test_not_now_puts_the_card_away_and_changes_nothing(self) -> None:
+        self.ask()
+        self.assertTrue(self.ui.on_click("not_now"))
+        self.assertIsNone(self.ui.view())
+        self.assertEqual(self.sets(), [])
+        self.assertFalse(self.ui.on_click("go"))                        # a press on a card that is gone
+
+    def test_a_stale_press_is_refused_and_the_frame_says_so(self) -> None:
+        self.ask()
+        self.ui.on_click("go")
+        before = self.fake.methods().count("set_client_area_animation")
+        self.assertFalse(self.ui.on_click("go"))                        # Make these changes on a card that is done
+        self.assertFalse(self.ui.on_click("tick:1", True))
+        self.assertFalse(self.ui.on_click("undo_force"))
+        self.assertFalse(self.ui.on_click("turn_on"))
+        self.assertFalse(self.ui.on_click(7))                           # (never a non-word)
+        self.assertEqual(self.ui.view()["note"], settings_ui.STALE)
+        self.assertEqual(self.fake.methods().count("set_client_area_animation"), before)
+        self.assertEqual(self.ui.view()["state"], "done")
+        self.valid()
+
+    def test_a_new_request_replaces_the_card_with_what_is_set_now(self) -> None:
+        self.ask()
+        self.ui.on_click("tick:1", False)
+        self.fake.client = True                                         # (set meanwhile)
+        card = self.ask()
+        self.assertEqual([row["state"] for row in card["rows"]], ["already", "ticked", "already", "ticked"])
+
+    def test_a_done_card_goes_when_the_undo_days_pass(self) -> None:
+        self.ask()
+        self.ui.on_click("go")
+        self.now += 6 * 86_400
+        self.assertEqual(self.ui.view()["state"], "done")
+        self.now += 2 * 86_400
+        self.assertIsNone(self.ui.view())
+
+
+class UndoTests(CardCase):
+    def done(self) -> None:
+        self.ask()
+        self.ui.on_click("go")
+        self.assertEqual(self.ui.card_state(), "done")
+
+    def test_undo_puts_every_row_back(self) -> None:
+        self.done()
+        self.assertTrue(self.ui.on_click("undo"))
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("undone", "Put back", "3 of 3"))
+        self.assertEqual([(row["state"], row["from"], row["to"]) for row in card["rows"]],
+                         [("back", "On", "Off"), ("back", "On", "Off"),
+                          ("back", "LAN, menu animation on", "Auto-detect, menu animation off")])
+        self.assertEqual(card["acts"], [])
+        self.assertFalse(self.fake.client or self.fake.minmax)
+        self.assertEqual(Path(self.rdp_path).read_bytes(), b"\xff\xfe" + RDP_TEXT.encode("utf-16-le"))
+        self.assertEqual(self.host.said[-1], "They're back as they were, sir.")
+        self.assertEqual(self.host.activity[-1], ("done", "Put back Windows settings", "3 OF 3"))
+        self.valid()
+
+    def test_a_row_windows_already_put_back_says_so(self) -> None:
+        self.done()
+        self.fake.client = False                                         # Windows switched it off again itself
+        self.ui.on_click("undo")
+        card = self.ui.view()
+        self.assertEqual(card["state"], "undone")
+        first = card["rows"][0]
+        self.assertEqual((first["state"], first["from"], first["to"]),
+                         ("already", "Already off (Windows did it) · nothing to put back", ""))
+        self.assertEqual(card["meta"], "3 of 3")
+        self.valid()
+
+
+class ForcedUndoTests(CardCase):
+    visual_fx = 2                                                        # "Best performance" becomes "Custom"
+    rdp = False
+
+    def test_a_row_windows_moved_since_asks_first_and_is_put_back_only_when_ticked(self) -> None:
+        self.ask()
+        self.ui.on_click("go")
+        self.assertEqual(self.fake.visual_fx, 3)
+        self.fake.visual_fx = 1                                          # Windows moved it to "Best appearance"
+        self.assertTrue(self.ui.on_click("undo"))
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("undo_waits", "Undo: one changed since",
+                                                                        "Waits for your OK"))
+        self.assertEqual([(row["n"], row["state"]) for row in card["rows"]], [(0, "back"), (0, "back"), (3, "unticked")])
+        self.assertEqual(card["rows"][2]["from"], "Now Best appearance, put back to Best performance?")
+        self.assertEqual(card["rows"][2]["why"], "Unticked: Windows changed it since")
+        self.assertEqual([(act["key"], act["words"], act["disabled"]) for act in card["acts"]],
+                         [("undo_force", "Put back", True), ("leave", "Leave it", False)])
+        self.assertEqual(self.fake.visual_fx, 1)                         # asked first: nothing forced
+        self.assertEqual(self.host.said[-1], "One changed since, sir. It's on the card.")
+        self.valid()
+        self.assertTrue(self.ui.on_click("undo_force") is True and self.ui.card_state() == "undo_waits")   # (nothing ticked)
+        self.assertEqual(self.fake.visual_fx, 1)
+        self.assertTrue(self.ui.on_click("tick:3", True))
+        self.assertEqual(self.ui.view()["rows"][2]["state"], "ticked")
+        self.assertFalse(self.ui.view()["acts"][0]["disabled"])
+        self.assertTrue(self.ui.on_click("undo_force"))
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["meta"]), ("undone", "3 of 3"))
+        self.assertEqual(self.fake.visual_fx, 2)
+        self.valid()
+
+    def test_leave_it_drops_the_card_and_forces_nothing(self) -> None:
+        self.ask()
+        self.ui.on_click("go")
+        self.fake.visual_fx = 1
+        self.ui.on_click("undo")
+        self.assertTrue(self.ui.on_click("leave"))
+        self.assertIsNone(self.ui.view())
+        self.assertEqual(self.fake.visual_fx, 1)
+
+
+class RdpNeverForcedTests(CardCase):
+    def test_a_file_saved_again_since_is_left_as_it_is_and_never_offered(self) -> None:
+        self.ask()
+        self.ui.on_click("go")
+        mine = b"\xff\xfe" + "connection type:i:2\r\nusername:s:owner\r\n".encode("utf-16-le")
+        Path(self.rdp_path).write_bytes(mine)                            # the owner saved the file again
+        self.assertTrue(self.ui.on_click("undo"))
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["title"]), ("undone", "Put back"))   # no card that waits: nothing to force
+        self.assertEqual(card["meta"], "2 of 3 · 1 left")
+        last = card["rows"][-1]
+        self.assertEqual((last["n"], last["state"], last["from"], last["to"]),
+                         (0, "unticked", "Saved again since, left as it is", ""))
+        self.assertEqual(card["acts"], [])
+        self.assertEqual(Path(self.rdp_path).read_bytes(), mine)
+        self.assertFalse(self.ui.on_click("undo_force"))
+        self.valid()
+
+
+# --------------------------------------------------------------------------
+# Voice never approves
+# --------------------------------------------------------------------------
+
+class VoiceTests(CardCase):
+    def test_a_said_yes_is_answered_and_nothing_is_changed(self) -> None:
+        self.ask()
+        said = len(self.host.said)
+        for words in ("yes", "Yes, please", "do it", "Jarvis, make the changes.", "go ahead", "okay", "approve"):
+            with self.subTest(words=words):
+                self.assertTrue(self.ui.take_spoken(words))
+                self.assertEqual(self.host.said[-1], "It's on the card, sir. Click Make these changes.")
+        self.assertEqual(len(self.host.said), said + 7)
+        self.assertEqual(self.ui.card_state(), "waits")
+        self.assertEqual(self.sets(), [])
+
+    def test_other_words_and_no_card_are_not_taken(self) -> None:
+        self.assertFalse(self.ui.take_spoken("yes"))                    # no card: an ordinary word
+        self.ask()
+        for words in ("what's the weather", "turn animations back on", "yes and email Ana", ""):
+            with self.subTest(words=words):
+                self.assertFalse(self.ui.take_spoken(words))
+        self.assertEqual(self.sets(), [])
+
+    def test_the_other_cards_are_answered_with_their_own_button(self) -> None:
+        self.ask()
+        self.ui.on_click("go")
+        self.assertFalse(self.ui.take_spoken("yes"))                    # a done card asks nothing
+        self.assertEqual(self.ui.view()["state"], "done")
+
+    def test_the_quiet_card_is_answered_with_its_own_button(self) -> None:
+        self.fake.client = True
+        self.ui.poll_now()
+        self.fake.client = False
+        self.ui.poll_now()
+        self.assertEqual(self.ui.card_state(), "flip")
+        self.assertTrue(self.ui.take_spoken("yes"))
+        self.assertEqual(self.host.said[-1], "It's on the card, sir. Click Turn back on.")
+        self.assertEqual(self.ui.card_state(), "flip")
+        self.assertEqual(self.sets(), [])
+
+
+# --------------------------------------------------------------------------
+# The watch: Windows switched animations off again
+# --------------------------------------------------------------------------
+
+class WatchTests(CardCase):
+    def flip(self) -> None:
+        self.fake.client = True
+        self.ui.poll_now()
+        self.fake.client = False
+        self.ui.poll_now()
+
+    def test_a_flip_shows_the_quiet_card_with_no_voice(self) -> None:
+        self.fake.client = True
+        self.ui.poll_now()
+        self.assertIsNone(self.ui.view())                               # the first look only records it
+        self.fake.client = False
+        self.ui.poll_now()
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("flip", "Animations are off again", "1st time"))
+        self.assertEqual(card["lead"], "Windows switched them off, likely after a Remote Desktop session. Nothing changes "
+                                       "until you say so.")
+        self.assertEqual([(act["key"], act["words"], act["style"]) for act in card["acts"]],
+                         [("turn_on", "Turn back on", "go"), ("not_now", "Not now", "quiet")])
+        self.assertEqual((self.host.said, self.host.shown), ([], []))   # quiet: no voice, no line
+        self.assertEqual(self.changes, [True])
+        self.assertEqual(self.sets(), [])
+        self.valid()
+
+    def test_the_second_time_is_counted(self) -> None:
+        self.flip()
+        self.assertEqual(self.ui.on_click("not_now"), True)
+        self.flip()
+        self.assertEqual(self.ui.view()["meta"], "2nd time")
+        self.assertEqual(self.watch.flips, 2)
+
+    def test_turn_back_on_makes_the_full_card_without_a_word(self) -> None:
+        self.flip()
+        self.assertTrue(self.ui.on_click("turn_on"))
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["title"]), ("waits", "Turn animations back on"))
+        self.assertEqual(self.host.said, [])                            # (the owner pressed a button: no line)
+        self.assertEqual(self.sets(), [])                               # and nothing is changed until Make these changes
+
+    def test_a_card_that_waits_is_not_replaced(self) -> None:
+        self.ask()
+        self.flip()
+        self.assertEqual(self.ui.card_state(), "waits")
+        self.assertEqual(self.watch.flips, 1)                           # (still counted)
+
+    def test_jarvis_own_change_and_undo_are_never_a_flip(self) -> None:
+        self.fake.client = True
+        self.ui.poll_now()
+        self.fake.client = False
+        self.ui.poll_now()                                               # a flip: the quiet card
+        self.ui.on_click("turn_on")
+        self.ui.on_click("go")
+        self.ui.poll_now()
+        self.ui.on_click("undo")                                        # Jarvis turns it off itself
+        self.ui.poll_now()
+        self.assertEqual(self.watch.flips, 1)
+        self.assertEqual(self.ui.card_state(), "undone")
+
+    def test_turn_back_on_when_it_is_on_again_drops_the_card(self) -> None:
+        self.flip()
+        self.fake.client = self.fake.minmax = True
+        Path(self.rdp_path).write_bytes(b"\xff\xfe" + "connection type:i:6\r\ndisable menu anims:i:0\r\n".encode("utf-16-le"))
+        self.ui.on_click("turn_on")
+        self.assertIsNone(self.ui.view())
+
+
+class LogTests(CardCase):
+    def test_the_logs_carry_no_value_name_or_path(self) -> None:
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            self.ask()
+            self.ui.on_click("go")
+            self.ui.on_click("undo")
+            self.ui.take_spoken("yes")
+            self.ask()
+            self.ui.take_spoken("yes")
+            self.ui.on_click("go")
+            self.ui.on_click("go")
+        text = "\n".join(record.getMessage() for record in logs.records)
+        for forbidden in ("Home PC", ".rdp", str(self.base), "Animation effects", "Best performance", "LAN", "@"):
+            self.assertNotIn(forbidden, text)
+        self.assertIn("Settings: a card waits", text)
+
+
+# --------------------------------------------------------------------------
+# The worker thread
+# --------------------------------------------------------------------------
+
+class ThreadTests(unittest.TestCase):
+    def test_the_card_goes_through_the_worker_thread_and_comes_back_on_the_gui_thread(self) -> None:
+        import threading
+
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        fake = FakeSettings(base, visual_fx=0)
+        where: list[str] = []
+        real = fake.client_area_animation
+
+        def noting() -> bool:
+            where.append(threading.current_thread().name)
+            return real()
+
+        fake.client_area_animation = noting                              # type: ignore[method-assign]
+        host = StubHost()
+        ui = settings_ui.SettingsUi(host, backend_factory=lambda: fake, journal_folder=lambda: base / "journal")
+        self.addCleanup(ui.shutdown)
+        ui.on_route("animations", "on", "turn animations back on")
+        ui.join()
+        settle(6)
+        self.assertEqual(ui.card_state(), "waits")
+        self.assertTrue(where and all(name.startswith("settings") for name in where))
+        ui.on_click("go")
+        ui.join()
+        settle(6)
+        self.assertEqual(ui.card_state(), "done")
+        self.assertTrue(fake.client)
+        self.assertEqual(host.said[-1], "Animations are back on, sir. All two checked.")
+
+
+# --------------------------------------------------------------------------
+# The card in Now, with the app (the harness's stand-in board)
+# --------------------------------------------------------------------------
+
+class NowTests(CanvasApp):
+    def make_app(self) -> tuple[Any, FakeSettings]:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        fake = FakeSettings(self.base, visual_fx=0)
+        fake.add_rdp(HOME, b"\xff\xfe" + RDP_TEXT.encode("utf-16-le"))
+        harness = self.make(resting=True, lines=CARDS, settings_backend=lambda: fake,
+                            settings_folder=lambda: self.base / "journal")
+        self.started()
+        return harness, fake
+
+    def group(self) -> tuple[list[str], dict[str, Any]]:
+        desk = self.c.look.desk
+        group = desk.feed.group_for(self.canvas().now._answer)                                 # noqa: SLF001
+        frames = [desk.feed.frame_message(frame_id) for frame_id in desk.feed.group_order(group)] if group else []
+        return [frame["kind"] for frame in frames], {frame["kind"]: frame for frame in frames}
+
+    def test_a_typed_request_puts_the_card_first_in_now_and_a_click_carries_it_out(self) -> None:
+        harness, fake = self.make_app()
+        kinds, _frames = self.group()
+        self.assertNotIn("settings", kinds)                              # nothing to show until it is asked for
+        self.c.ask.submit("turn animations back on")
+        settle(4)
+        kinds, frames = self.group()
+        self.assertEqual(kinds[0], "settings")                           # what waits on the owner comes first
+        self.assertEqual(kinds[1:], ["approvals", "calendar", "todos"])
+        card = frames["settings"]
+        self.assertEqual((card["title"], card["meta"], card["body"]["state"]), ("Turn animations back on",
+                                                                                 "Waits for your OK", "waits"))
+        protocol.check_message(dict(card), {card["id"]}, {card["group"]})
+        self.assertEqual(harness.voice.texts()[-1], "Remote Desktop keeps switching them off, sir. Three changes, on the card.")
+        desk = self.c.look.desk
+        self.assertFalse(fake.client)                                    # asked, not done
+        desk._on_setting(card["id"], "go", False)                        # noqa: SLF001 - the page's press
+        settle(4)
+        self.assertTrue(fake.client and fake.minmax)
+        _kinds, frames = self.group()
+        self.assertEqual((frames["settings"]["body"]["state"], frames["settings"]["meta"]),
+                         ("done", "Done · 3 of 3 checked"))
+        self.assertEqual(desk.counts["setting:taken"], 1)
+        desk._on_setting(card["id"], "go", False)                        # noqa: SLF001 - a second press: stale
+        self.assertEqual(desk.counts["setting:refused"], 1)
+
+    def test_a_press_on_any_other_frame_goes_nowhere(self) -> None:
+        harness, fake = self.make_app()
+        self.c.ask.submit("turn animations back on")
+        settle(4)
+        _kinds, frames = self.group()
+        desk = self.c.look.desk
+        desk._on_setting(frames["todos"]["id"], "go", False)             # noqa: SLF001
+        desk._on_setting("nothing-1", "go", False)                       # noqa: SLF001
+        self.assertEqual(desk.counts["setting:refused"], 2)
+        self.assertFalse(fake.client)
+
+    def test_not_now_takes_the_frame_away(self) -> None:
+        harness, fake = self.make_app()
+        board = self.boards[0]
+        self.c.ask.submit("turn animations back on")
+        settle(4)
+        _kinds, frames = self.group()
+        self.c.look.desk._on_setting(frames["settings"]["id"], "not_now", False)   # noqa: SLF001
+        self.canvas().now.refresh()
+        settle(4)
+        self.assertNotIn("settings", self.group()[0])
+        self.assertIn({"type": "remove", "id": frames["settings"]["id"]}, board.of_type("remove"))
+        self.assertFalse(fake.client)
+
+    def test_a_card_the_owner_closed_comes_back_as_a_new_one_on_a_new_request(self) -> None:
+        harness, _fake = self.make_app()
+        self.c.ask.submit("turn animations back on")
+        settle(4)
+        desk, now = self.c.look.desk, self.canvas().now
+        first = self.group()[1]["settings"]["id"]
+        desk._on_close(first)                                            # noqa: SLF001 - the frame's Close
+        now.refresh()
+        self.assertNotIn("settings", now._ids)                           # noqa: SLF001
+        self.c.ask.submit("fix the animations")
+        settle(4)
+        kinds, frames = self.group()
+        self.assertIn("settings", kinds)
+        self.assertFalse(desk.feed.flags(frames["settings"]["id"]).get("closed"))
+
+    def test_a_said_yes_never_carries_it_out(self) -> None:
+        harness, fake = self.make_app()
+        self.c.ask.submit("turn animations back on")
+        settle(4)
+        self.c.ask.submit_spoken("yes")
+        self.c.ask.submit_spoken("make the changes")
+        settle(4)
+        self.assertEqual(self.c.settings_ui.card_state(), "waits")
+        self.assertFalse(fake.client or fake.minmax)
+        self.assertEqual([call for call in fake.methods() if call.startswith("set_")], [])
+        self.assertEqual(harness.voice.texts()[-1], "It's on the card, sir. Click Make these changes.")
+
+    def test_a_flip_puts_the_quiet_card_up_first_in_now(self) -> None:
+        harness, fake = self.make_app()
+        fake.client = True
+        self.c.settings_ui.poll_now()
+        fake.client = False
+        self.c.settings_ui.poll_now()
+        settle(4)
+        kinds, frames = self.group()
+        self.assertEqual(kinds[0], "settings")
+        self.assertEqual((frames["settings"]["title"], frames["settings"]["body"]["state"]),
+                         ("Animations are off again", "flip"))
+        self.assertEqual([text for text in harness.voice.texts() if "off again" in text or "switched" in text], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
