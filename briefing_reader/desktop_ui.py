@@ -9,7 +9,8 @@ hook). It keeps the owner's rules:
   is on. ``leave_hud(screen)`` hides the HUD and brings the window back on ``screen`` (a chip's), else on the screen
   an automatic change asked for meanwhile, else Home. ``is_hud()`` says which: true from the moment the switch to the
   HUD starts until the window shows again on the way back. A second enter or leave, or one during a switch
-  (``is_switching()``), changes nothing.
+  (``is_switching()``), changes nothing - except that a "back" asked while the flight TO the HUD is on its way is not
+  lost: it is queued (``back_queued()``) and runs when that flight has landed, with one log line.
 * The switch flies (SPEC 8.2, Switch.dc.html; alive.WindowFlight in a click-through window of its own that never
   takes the focus): to the HUD the window's content fades, its frame folds into its orb, the orb flies to the HUD's
   place and becomes the HUD's live orb as it lands, the bar opens from it with the scan line along the top of the
@@ -19,8 +20,11 @@ hook). It keeps the owner's rules:
   home and the window's frame grows back out of it (the hidden window rendered anew on its screen - if that comes out
   blank, its frame as it left); then the window shows under the flight - at opacity 0, then 1 - brought forward on the
   owner's click, its screen assembling (ReadingView.replay_screen), and the flight fades off it (1.42 s). Calm: 1.5 x
-  slower; [ui] motion off, Windows' reduced motion, a window not shown (or minimised), the HUD on another screen or a
-  flight that cannot be set up: the instant swap, and no flight window is made at all. One flight per switch: hidden
+  slower; [ui] motion off or Windows' reduced motion: the instant swap, and no flight window is made at all. A window
+  not shown (or minimised), the HUD on another screen or a flight that cannot be set up, with motion on: the swap is
+  still instant (the real windows are there and live at once) but what appears fades and grows in over ~200 ms (a
+  picture of it in a click-through window, ``alive.SwitchFade``; calm 1.5 x; the real windows take over at its end;
+  a switch asked meanwhile ends it first). One flight per switch: hidden
   and deleted as it ends, no timer left (hard rule 17: only the orb loops).
 * Only the owner starts it: the Dock's Desktop or the Find list's (``desktopRequested``), the HUD key (the hotkey
   agent's "desktop" message; AppController.handle_activation decides by SPEC 9's table) and a desktop request typed
@@ -663,6 +667,12 @@ class DesktopController(QObject):
         self._flight: alive.WindowFlight | None = None       # the switch on its way (one per switch)
         self._spent: alive.WindowFlight | None = None        # the last one, deleted (deleteLater), its wrapper kept
         self._flight_screen: Any = None
+        self._fade: alive.SwitchFade | None = None           # the instant swap's short fade-in, while it plays
+        self._spent_fade: alive.SwitchFade | None = None     # the last one (a window made here keeps its wrapper)
+        self._fade_windows: list[QWidget] = []               # what appears under it: at opacity 0 until it ends
+        self._fade_done: Callable[[], None] | None = None    # what waits for it (the cards that waited for the HUD)
+        self._back_queued = False                            # "back" asked while the flight to the HUD was on its way ...
+        self._back_screen: int | None = None                 # ... and the screen a chip asked for
         self._flight_clock = flight_clock or time.monotonic
         self._left_frame: QPixmap | None = None              # the window's frame as it left: the way back's fallback
         self._keyboard_wanted = False                        # the HUD key on the way in: the bar takes it as it shows
@@ -736,6 +746,16 @@ class DesktopController(QObject):
         self._flight_clock = clock
         if self._flight is not None:
             self._flight.set_clock(clock)
+        if self._fade is not None:
+            self._fade.set_clock(clock)
+
+    def fade(self) -> alive.SwitchFade | None:
+        """The instant swap's short fade-in while it plays, else None (tests and the harness step it)."""
+        return self._fade
+
+    def back_queued(self) -> bool:
+        """"Back" was asked while the flight to the HUD was on its way: it runs when the flight has landed."""
+        return self._back_queued
 
     def return_screen(self) -> int:
         """Where the window comes back without a chip's screen: the screen an automatic change asked for while on
@@ -748,6 +768,8 @@ class DesktopController(QObject):
         not cancelled, and nothing switches or comes forward any more; a switch on its way stops at once."""
         if not self._quitting:
             self._quitting = True
+            self._back_queued = False
+            self._end_fade(run_done=False)
             self._drop_flight()
             logger.info("Desktop: the application quits")
 
@@ -984,8 +1006,10 @@ class DesktopController(QObject):
             logger.info("Desktop: the HUD was refused (not turned on)")
             return False
         screen = hud_overlay.screen_for(self.window)         # the screen the window is on
+        self._end_fade()                                     # (a fade-in still playing lands first)
         self._switching = True
         flying = False
+        fading = False
         try:
             # On the HUD first, then hidden: the window's hide is then neither a minimise nor an absence, and an
             # automatic screen change from here on only records its screen.
@@ -1000,6 +1024,7 @@ class DesktopController(QObject):
                 self._read_dnd()                             # P2.5: Do Not Disturb's chip as Windows has it now
             flying = self._fly_to_hud(screen)
             if not flying:
+                fading = self._fade_hud_in(screen)           # motion on: it fades and grows in (200 ms), else at once
                 self.window.hide()                           # never close(): closing the window quits Jarvis
                 self.overlay.show_on(screen)
         finally:
@@ -1007,6 +1032,9 @@ class DesktopController(QObject):
                 self._switching = False
         if flying and self._flight is not None:
             logger.info("Desktop: switching to the HUD (%d ms)", self._flight.total_ms())
+        elif fading and self._fade is not None:
+            logger.info("Desktop: on the HUD (instant switch, fading in %d ms)", self._fade.total_ms())
+            self._fade_done = self._show_held                # the cards that waited show once it has faded in
         else:
             logger.info("Desktop: on the HUD (instant switch)")
             self._show_held()                                # the HUD shows: the cards that waited show with it
@@ -1020,12 +1048,23 @@ class DesktopController(QObject):
         brought forward on that click or key, never with a synthetic Alt, once it shows at the end of the flight. Not
         a restore: no greeting, no start-up. False when not on the HUD, during a switch, while the application quits
         (nothing comes forward then) or while Jarvis is in control (``in_control``: Esc or Stop first)."""
-        if self._shut or self._quitting or not self._hud or self._switching:
+        if self._shut or self._quitting or not self._hud:
             return False
         if self.in_control():
             logger.info("Desktop: Jarvis is in control; the window waits (Esc or Stop first)")
             return False
+        if self._switching:
+            flight = self._flight
+            if flight is not None and flight.direction() == alive.TO_HUD:
+                # Asked while the flight to the HUD is on its way (the tray's item, the window key): never lost - it
+                # runs when the flight has landed (_drop_flight).
+                self._back_queued = True
+                self._back_screen = None if screen is None else int(screen)
+                logger.info("Desktop: the way back was asked mid-flight; it runs when the flight has landed")
+                return True
+            return False
         target = self.return_screen() if screen is None else int(screen)
+        self._end_fade()                                     # (a fade-in still playing lands first)
         self.hudLeaving.emit()
         self._keep_task_cards()
         self.results.clear()                                 # the result cards are the HUD's: they go with it
@@ -1033,6 +1072,7 @@ class DesktopController(QObject):
         self.overlay.hud.give_back_keyboard(False, "back to the window")    # the window takes it, on the owner's click
         self._switching = True
         flying = False
+        fading = False
         try:
             flying = self._fly_to_window(target)
             if not flying:
@@ -1042,6 +1082,7 @@ class DesktopController(QObject):
                 self._left_frame = None
                 self.reading.hold_screens(None)
                 self.reading.set_tab(target)
+                fading = self._fade_window_in()              # motion on: it fades and grows in (200 ms), else at once
                 self._bring_forward(self.window)
                 self.reading.set_hud_present(False)
         finally:
@@ -1050,7 +1091,11 @@ class DesktopController(QObject):
         if flying and self._flight is not None:
             logger.info("Desktop: switching back to the window (screen %d, %d ms)", target, self._flight.total_ms())
             return True
-        logger.info("Desktop: back in the window (screen %d)", target)
+        if fading and self._fade is not None:
+            logger.info("Desktop: back in the window (screen %d, instant switch, fading in %d ms)", target,
+                        self._fade.total_ms())
+        else:
+            logger.info("Desktop: back in the window (screen %d)", target)
         self.hudChanged.emit(False)
         return True
 
@@ -1082,6 +1127,69 @@ class DesktopController(QObject):
             QTimer.singleShot(0, self._on_bring_back)
             return True
         return False
+
+    # ---- the instant swap's fade-in (motion fixes, part C) ------------------------------------------------------
+
+    def _fade_hud_in(self, screen: Any) -> bool:
+        """The HUD appears with no flight (the window minimised or hidden, no flight could be set up) and motion is on:
+        its windows show at opacity 0 and a picture of the bar fades and grows in over them for ~200 ms; the real
+        windows are live under it all along and take over at its end (``_end_fade``). False: at once (motion off)."""
+        if not self._may_fly():
+            return False
+        try:
+            self.overlay.prepare(screen)                     # the HUD placed, still hidden
+            picture = render(self.overlay.hud, QWidget.RenderFlag.DrawChildren)
+            if is_blank(picture):
+                return False                                 # nothing to fade in: at once
+            return self._start_fade(picture, QRect(self.overlay.hud.geometry()), screen, self.overlay.windows())
+        except Exception as exc:  # noqa: BLE001 - the plain instant swap instead
+            logger.warning("Desktop: the fade-in could not play (%s); instant instead", type(exc).__name__)
+            self._end_fade(run_done=False)
+            return False
+
+    def _fade_window_in(self) -> bool:
+        """The window comes back with no flight (the HUD on another screen, a flight that could not be set up) while it
+        is hidden or minimised and motion is on: it shows at opacity 0 and a picture of it fades and grows in over it."""
+        window = self.window
+        if not self._may_fly() or (window.isVisible() and not window.isMinimized()):
+            return False
+        try:
+            picture = render(window, QWidget.RenderFlag.DrawChildren)
+            if is_blank(picture):
+                return False                                 # (a hidden window can render blank): at once
+            return self._start_fade(picture, QRect(window.geometry()), hud_overlay.screen_for(window), [window])
+        except Exception as exc:  # noqa: BLE001 - the plain instant swap instead
+            logger.warning("Desktop: the fade-in could not play (%s); instant instead", type(exc).__name__)
+            self._end_fade(run_done=False)
+            return False
+
+    def _start_fade(self, picture: QPixmap, rect: QRect, screen: Any, windows: list[QWidget]) -> bool:
+        fade = alive.SwitchFade(clock=self._flight_clock)
+        if not fade.play(picture, rect, screen):
+            return False
+        self._fade, self._fade_windows = fade, [w for w in windows if shiboken6.isValid(w)]
+        for widget in self._fade_windows:
+            widget.setWindowOpacity(0.0)                     # shown by the caller, seen as the picture meanwhile
+        fade.finished.connect(self._end_fade)
+        fade.interrupted.connect(self._end_fade)
+        self._exclude(fade)
+        return True
+
+    def _end_fade(self, run_done: bool = True) -> None:
+        """The fade-in is over (or a new switch, a shutdown, ends it): the real windows take its place at full opacity;
+        what waited for it runs (never at a shutdown)."""
+        fade, self._fade = self._fade, None
+        windows, self._fade_windows = self._fade_windows, []
+        done, self._fade_done = self._fade_done, None
+        if fade is not None and shiboken6.isValid(fade):
+            fade.stop()                                      # stopped, it signals nothing more
+            fade.deleteLater()
+            self._spent_fade = fade
+        for widget in windows:
+            if shiboken6.isValid(widget):
+                widget.setWindowOpacity(1.0)
+        if run_done and done is not None and not (self._shut or self._quitting):
+            done()
 
     # ---- the flight (SPEC 8.2; alive.WindowFlight) ---------------------------------------------------------
 
@@ -1194,8 +1302,8 @@ class DesktopController(QObject):
             rect = rect.intersected(screen.geometry())
         return rect
 
-    def _exclude(self, flight: alive.WindowFlight) -> None:
-        """[desktop] hide_from_capture: the flight too is left out of capture, as every HUD window is."""
+    def _exclude(self, flight: QWidget) -> None:
+        """[desktop] hide_from_capture: the flight (and the fade-in) too is left out of capture, as every HUD window is."""
         if self.overlay.hides_from_capture():
             try:
                 self.overlay.native().exclude_from_capture(int(flight.winId()))
@@ -1291,6 +1399,20 @@ class DesktopController(QObject):
             # letting go of it now (often from the flight's own timer) would destroy it there - not at deleteLater's.
             self._spent = flight
         self._opaque_window()
+        if not keep_switching and self._back_queued:
+            if self._shut or self._quitting:
+                self._back_queued = False                    # nothing switches any more
+            else:
+                QTimer.singleShot(0, self._run_queued_back)  # not from the flight's own timer
+
+    def _run_queued_back(self) -> None:
+        """The flight to the HUD has landed and "back" was asked meanwhile: the way back runs now (one log line)."""
+        queued, self._back_queued = self._back_queued, False
+        screen, self._back_screen = self._back_screen, None
+        if not queued or self._shut or self._quitting or not self._hud or self._switching:
+            return
+        logger.info("Desktop: the queued way back runs (the flight to the HUD has landed)")
+        self.leave_hud(screen)
 
     def _on_hud_shape(self) -> None:
         """The HUD's window changed shape (its caption's lines, a chip) while it flies in: the flight takes it anew."""
@@ -2590,6 +2712,8 @@ class DesktopController(QObject):
         self.results.clear()                                 # the cards, their brackets, hooks and timers go
         if self._worker is not None:
             self._worker.stop()                              # the job running ends as it is; nothing new starts
+        self._back_queued = False
+        self._end_fade(run_done=False)
         self._drop_flight()
         self._hud = False
         if shiboken6.isValid(self.reading):
