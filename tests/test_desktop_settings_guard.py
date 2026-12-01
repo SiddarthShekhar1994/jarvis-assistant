@@ -15,8 +15,10 @@ import os
 import re
 import tempfile
 import threading
+import time
 import unittest
 import winreg
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -34,9 +36,14 @@ _CALLS: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {
     "set_minmax_animation": ((True,), {}), "visual_fx_setting": ((), {}), "set_visual_fx_setting": ((3,), {}),
     "broadcast_change": ((), {}), "rdp_files": ((), {}), "read_file": (("C:\\Pretend\\Home PC.rdp",), {}),
     "write_file": (("C:\\Pretend\\Home PC.rdp", b"x"), {}),
+    "app_theme": ((), {}), "set_app_theme": ((0,), {}), "system_theme": ((), {}), "set_system_theme": ((0,), {}),
+    "file_ext_hidden": ((), {}), "set_file_ext_hidden": ((0,), {}), "hidden_items": ((), {}),
+    "set_hidden_items": ((1,), {}), "awake_until": ((), {}), "hold_awake": ((2_000_000_000,), {}),
+    "release_awake": ((), {}), "notify_shell_change": ((), {}),
 }
 _HELPERS = ("_spi_function", "_spi_bool", "_spi_set_bool", "_animation_info", "_registry_read", "_registry_write",
-            "_broadcast", "_documents_folder", "_scan_rdp", "_read_small", "_atomic_write")
+            "_broadcast", "_documents_folder", "_scan_rdp", "_read_small", "_atomic_write", "_kernel32", "_power_hold",
+            "_power_release", "_notify_shell")
 
 
 def _public(cls: type) -> set[str]:
@@ -150,6 +157,42 @@ class RealSettingsGuardTests(unittest.TestCase):
     def test_write_file_raises_under_the_guard(self) -> None:
         self.call_refused("write_file")
 
+    def test_app_theme_raises_under_the_guard(self) -> None:
+        self.call_refused("app_theme")
+
+    def test_set_app_theme_raises_under_the_guard(self) -> None:
+        self.call_refused("set_app_theme")
+
+    def test_system_theme_raises_under_the_guard(self) -> None:
+        self.call_refused("system_theme")
+
+    def test_set_system_theme_raises_under_the_guard(self) -> None:
+        self.call_refused("set_system_theme")
+
+    def test_file_ext_hidden_raises_under_the_guard(self) -> None:
+        self.call_refused("file_ext_hidden")
+
+    def test_set_file_ext_hidden_raises_under_the_guard(self) -> None:
+        self.call_refused("set_file_ext_hidden")
+
+    def test_hidden_items_raises_under_the_guard(self) -> None:
+        self.call_refused("hidden_items")
+
+    def test_set_hidden_items_raises_under_the_guard(self) -> None:
+        self.call_refused("set_hidden_items")
+
+    def test_awake_until_raises_under_the_guard(self) -> None:
+        self.call_refused("awake_until")
+
+    def test_hold_awake_raises_under_the_guard(self) -> None:
+        self.call_refused("hold_awake")
+
+    def test_release_awake_raises_under_the_guard(self) -> None:
+        self.call_refused("release_awake")
+
+    def test_notify_shell_change_raises_under_the_guard(self) -> None:
+        self.call_refused("notify_shell_change")
+
 
 class RealSettingsArgumentTests(unittest.TestCase):
     """With the test guard switched off - and every OS entry point booby-trapped - each real method still refuses what it
@@ -180,6 +223,28 @@ class RealSettingsArgumentTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 self.settings.set_visual_fx_setting(value)
 
+    def test_the_new_registry_setters_take_their_own_numbers_only(self) -> None:
+        for name, bad in (("set_app_theme", (-1, 2, 5, True, False, "0", None, 1.0)),
+                          ("set_system_theme", (-1, 2, 5, True, False, "1", None, 0.0)),
+                          ("set_file_ext_hidden", (-1, 2, 5, True, False, "0", None)),
+                          ("set_hidden_items", (-1, 0, 3, True, False, "1", None, 2.0))):
+            for value in bad:
+                with self.subTest(method=name, value=value), self.assertRaises(ValueError):
+                    getattr(self.settings, name)(value)
+
+    def test_a_hold_is_for_a_whole_second_in_the_next_twelve_hours_only(self) -> None:
+        now = time.time()
+        for until in (0, -5, int(now) - 10, int(now) + 13 * 3600 + 1, int(now) + 10 ** 9, True, float(now) + 60, "99999",
+                      None):
+            with self.subTest(until=until), self.assertRaises(ValueError):
+                self.settings.hold_awake(until)                                    # type: ignore[arg-type]
+
+    def test_a_broadcast_area_is_one_of_three(self) -> None:
+        for area in ("", "Policy", "intl", "Environment", "visualeffects", None, 7, "ShellState "):
+            with self.subTest(area=area), self.assertRaises(ValueError):
+                self.settings.broadcast_change(area)                               # type: ignore[arg-type]
+        self.assertEqual(sr.BROADCAST_AREAS, ("VisualEffects", "ImmersiveColorSet", "ShellState"))
+
     def test_a_file_is_written_only_as_bytes_within_the_size_cap(self) -> None:
         for data in ("text", bytearray(b"x"), None, b"x" * (sr.MAX_RDP_BYTES + 1)):
             with self.subTest(data=type(data).__name__), self.assertRaises(ValueError):
@@ -195,6 +260,79 @@ class RealSettingsArgumentTests(unittest.TestCase):
                         self.settings.read_file(path)                         # type: ignore[arg-type]
                     with self.assertRaises(ValueError):
                         self.settings.write_file(path, b"x")                  # type: ignore[arg-type]
+
+
+class RegistryPlacesTests(unittest.TestCase):
+    def test_the_registry_helpers_only_take_a_place_a_recipe_lists(self) -> None:
+        places = sr._registry_places()
+        self.assertEqual(len(places), 5)
+        for key, name in (("Software\\Made Up", "Value"), (sr.THEME_KEY, "HideFileExt"), (sr.ADVANCED_KEY, "AppsUseLightTheme"),
+                          (sr.ADVANCED_KEY, "EnableLUA"), (sr.ADVANCED_KEY, "Start_TrackProgs"), ("", ""), (sr.VFX_KEY, "Other"),
+                          ("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "NoDrives")):
+            with self.subTest(key=key, name=name):
+                self.assertNotIn((key, name), places)
+        # the real helpers (not booby-trapped by name here: only the OS entry points are) refuse them before the OS
+        started = _Trapped(self).patches(())
+        for patch in started:
+            patch.start()
+            self.addCleanup(patch.stop)
+        for key, name in (("Software\\Made Up", "Value"), (sr.THEME_KEY, "HideFileExt")):
+            with self.assertRaises(ValueError):
+                sr._registry_read(key, name)
+            with self.assertRaises(ValueError):
+                sr._registry_write(key, name, 1)
+
+
+class RealHoldLogicTests(unittest.TestCase):
+    """The real seam's one hold on the PC, with the two OS helpers (make and let go of the power request) replaced by
+    pretend ones that only count: at most one hold, a new one replaces the end time, a hold never outlives its end, and
+    letting go twice is harmless."""
+
+    def setUp(self) -> None:
+        self.made: list[object] = []
+        self.let_go: list[object] = []
+
+        def hold() -> object:
+            handle = object()
+            self.made.append(handle)
+            return handle
+
+        for patch in (mock.patch.dict(os.environ, {dbk.TEST_GUARD_ENV: ""}), mock.patch.object(sr, "_power_hold", hold),
+                      mock.patch.object(sr, "_power_release", self.let_go.append)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.settings = object.__new__(sr.Win32Settings)
+        self.start = int(time.time())
+
+    def test_nothing_is_held_to_begin_with(self) -> None:
+        self.assertIsNone(self.settings.awake_until())
+        self.settings.release_awake()                                              # nothing: nothing happens
+        self.assertEqual((self.made, self.let_go), ([], []))
+
+    def test_one_hold_at_most_and_a_new_one_replaces_the_end(self) -> None:
+        self.settings.hold_awake(self.start + 3600)
+        self.assertEqual(self.settings.awake_until(), self.start + 3600)
+        self.settings.hold_awake(self.start + 7200)
+        self.assertEqual(self.settings.awake_until(), self.start + 7200)
+        self.assertEqual(len(self.made), 1)                                        # the same request, a new end
+        self.settings.release_awake()
+        self.assertIsNone(self.settings.awake_until())
+        self.assertEqual(self.let_go, self.made)
+        self.settings.release_awake()                                              # twice is harmless
+        self.assertEqual(len(self.let_go), 1)
+        self.settings.hold_awake(self.start + 60)
+        self.assertEqual(len(self.made), 2)                                        # a new request after letting go
+
+    def test_a_hold_never_outlives_its_end(self) -> None:
+        self.settings.hold_awake(self.start + 60)
+        with mock.patch.object(time, "time", lambda: self.start + 61):
+            self.assertIsNone(self.settings.awake_until())
+        self.assertEqual(self.let_go, self.made)
+
+    def test_two_instances_do_not_share_a_hold(self) -> None:
+        other = object.__new__(sr.Win32Settings)
+        self.settings.hold_awake(self.start + 3600)
+        self.assertIsNone(other.awake_until())
 
 
 class RealFilesInATemporaryFolderTests(unittest.TestCase):
@@ -310,6 +448,19 @@ class SourceTests(unittest.TestCase):
                           "REG_DWORD", "SetValueEx"])
         self.assertEqual(sr.VFX_WHERE, "HKCU\\" + sr.VFX_KEY + "\\" + sr.VFX_VALUE)
         self.assertEqual(guard.setting_touch_problem(Touch(sr.HKCU, sr.VFX_WHERE)), "")
+        for where in (sr.APPS_THEME_WHERE, sr.SYSTEM_THEME_WHERE, sr.FILE_EXT_WHERE, sr.HIDDEN_WHERE):
+            self.assertEqual(guard.setting_touch_problem(Touch(sr.HKCU, where)), "")
+        self.assertEqual(sr.APPS_THEME_WHERE, "HKCU\\" + sr.THEME_KEY + "\\AppsUseLightTheme")
+        self.assertEqual(sr.HIDDEN_WHERE, "HKCU\\" + sr.ADVANCED_KEY + "\\Hidden")
+
+    def test_the_power_request_is_the_one_system_required_request(self) -> None:
+        source = self.source(sr)
+        self.assertEqual(sr.POWER_REQUEST_SYSTEM_REQUIRED, 1)                        # PowerRequestSystemRequired
+        self.assertEqual(sorted(set(re.findall(r"kernel\.(Power\w+|CloseHandle)", source))),
+                         ["CloseHandle", "PowerClearRequest", "PowerCreateRequest", "PowerSetRequest"])
+        self.assertNotRegex(source, r"SetThreadExecutionState|PowerRequestDisplayRequired|PowerRequestAwayMode|"
+                                    r"PowerRequestExecutionRequired|powercfg|subprocess|os\.system")
+        self.assertEqual(sr.POWER_REASON, "Jarvis: the owner asked to keep the PC awake")
 
     def test_the_settings_modules_do_not_import_validate(self) -> None:
         for module in (sr, sj, sw):
@@ -441,6 +592,75 @@ class HkcuOnlyTests(unittest.TestCase):
         self.assertEqual(guard.never_app("Settings"), "system")
         self.assertEqual(guard.url_problem("ms-settings:display"), guard.URL_SCHEME)
         self.assertEqual(guard.url_problem(guard.DND_OPENER_URI), guard.URL_SCHEME)
+
+
+class PowerRequestGuardTests(unittest.TestCase):
+    def test_only_the_one_exact_request_passes(self) -> None:
+        self.assertEqual(guard.POWER_REQUEST_WHERE, "PowerSetRequest SystemRequired")
+        self.assertEqual(guard.setting_touch_problem(Touch(sr.POWER_REQUEST, guard.POWER_REQUEST_WHERE)), "")
+        for where in ("PowerSetRequest DisplayRequired", "PowerSetRequest SystemRequired ", "powersetrequest systemrequired",
+                      "PowerSetRequest AwayModeRequired", "SetThreadExecutionState", "HKCU\\Software\\Made Up\\Colors",
+                      "HKLM\\SOFTWARE\\Made Up"):
+            with self.subTest(where=where):
+                self.assertNotEqual(guard.setting_touch_problem(Touch(sr.POWER_REQUEST, where)), "")
+        self.assertEqual(guard.setting_touch_problem(Touch("power_request", "")), "bad_touch")
+        self.assertEqual(guard.setting_touch_problem(Touch("power", guard.POWER_REQUEST_WHERE)), "unknown_kind")
+
+    def test_the_exact_text_is_not_a_way_in_for_another_kind(self) -> None:
+        for kind in (sr.HKCU, sr.SPI, sr.RDP_FILE, sr.BROADCAST):
+            with self.subTest(kind=kind):
+                problem = guard.setting_touch_problem(Touch(kind, guard.POWER_REQUEST_WHERE))
+                self.assertIn(problem, ("", "not_hkcu"))                             # (only a registry touch needs HKCU)
+        self.assertEqual(guard.setting_touch_problem(Touch(sr.HKCU, guard.POWER_REQUEST_WHERE)), "not_hkcu")
+
+
+class Part4RecipeGuardTests(unittest.TestCase):
+    """Each new recipe's touch list is checked as a whole; one more touch outside it - another key, another hive, an
+    off-limits area, another power request - is refused by the guard, and so is the recipe."""
+
+    EXTRAS = {
+        "another hive": Touch(sr.HKCU, "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\\X"),
+        "no hive": Touch(sr.HKCU, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\\AppsUseLightTheme"),
+        "defender": Touch(sr.HKCU, "HKCU\\Software\\Microsoft\\Windows Defender\\Features\\TamperProtection"),
+        "policies": Touch(sr.HKCU, "HKCU\\Software\\Policies\\Microsoft\\Windows\\Explorer\\NoDrives"),
+        "uac": Touch(sr.HKCU, "HKCU\\Software\\Made Up\\System\\EnableLUA"),
+        "another power request": Touch(sr.POWER_REQUEST, "PowerSetRequest DisplayRequired"),
+        "a service": Touch(sr.BROADCAST, "Windows Update service start"),
+    }
+
+    def test_every_new_recipe_passes_as_listed_and_refuses_an_extra_touch(self) -> None:
+        for recipe_id in (sr.DARK_MODE, sr.FILE_EXTENSIONS, sr.HIDDEN_FILES, sr.KEEP_AWAKE):
+            recipe = sr.RECIPES[recipe_id]
+            self.assertEqual(guard.setting_recipe_problem(recipe), "")
+            for name, extra in self.EXTRAS.items():
+                with self.subTest(recipe=recipe_id, extra=name):
+                    wider = replace(recipe, touches=recipe.touches + (extra,))
+                    self.assertNotEqual(guard.setting_recipe_problem(wider), "")
+
+    def test_a_widened_recipe_is_never_made_or_carried_out_by_the_control(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            fake = FakeSettings(tmp)
+            control = sr.SettingsControl(lambda: fake, Path(tmp) / "journal")
+            wider = {recipe_id: replace(sr.RECIPES[recipe_id], touches=sr.RECIPES[recipe_id].touches + (
+                self.EXTRAS["defender"],)) for recipe_id in (sr.DARK_MODE, sr.KEEP_AWAKE)}
+            with mock.patch.dict(sr.RECIPES, wider):
+                for recipe_id, value in ((sr.DARK_MODE, "dark"), (sr.KEEP_AWAKE, "2")):
+                    with self.subTest(recipe=recipe_id):
+                        with self.assertLogs("briefing_reader.desktop.settings_recipes", "WARNING"), \
+                                self.assertRaises(ValueError):
+                            control.propose(recipe_id, value)
+                        forged = sr.SettingsCard(f"set-{recipe_id}", recipe_id, value, (
+                            sr.SettingRow(1, sr.KEY_AWAKE, "Sleep", "normal", "until:2000000000"),))
+                        run = control.carry_out(forged, {1})
+                        self.assertEqual([(end.outcome, end.reason) for end in run.ends], [("failed", "refused")])
+            self.assertEqual(fake.calls, [])
+
+    def test_the_registry_places_follow_the_recipes_touch_lists(self) -> None:
+        listed = {where for recipe in sr.RECIPES.values() for where in (t.where for t in recipe.touches if t.kind == sr.HKCU)}
+        self.assertEqual({"HKCU\\" + key + "\\" + name for key, name in sr._registry_places()}, listed)
+        narrower = {sr.DARK_MODE: replace(sr.RECIPES[sr.DARK_MODE], touches=(sr.RECIPES[sr.DARK_MODE].touches[2],))}
+        with mock.patch.dict(sr.RECIPES, narrower):
+            self.assertNotIn((sr.THEME_KEY, sr.APPS_THEME_VALUE), sr._registry_places())   # a place that is not listed is not a place
 
 
 class RecipeGuardTests(unittest.TestCase):

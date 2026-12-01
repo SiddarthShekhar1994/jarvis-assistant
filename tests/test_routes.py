@@ -252,6 +252,39 @@ class SettingRouteTests(unittest.TestCase):
         self.assertEqual(ROUTE_SETTING, "setting")
         self.assertEqual(repr(route("turn animations back on", RouteFlags())), "Route(setting)")
 
+    PART4 = {"dark mode": ("theme", "dark"), "Jarvis, turn on light mode.": ("theme", "light"),
+             "turn off light mode": ("theme", "dark"), "show file extensions": ("file_extensions", "show"),
+             "hide the file name extensions": ("file_extensions", "hide"), "show hidden files": ("hidden_files", "show"),
+             "show hidden files and folders": ("hidden_files", "show"), "show hidden items": ("hidden_files", "show"),
+             "hide hidden files": ("hidden_files", "hide"), "keep the pc awake": ("keep_awake", "2"),
+             "keep my laptop awake for three hours": ("keep_awake", "3"), "don't let the computer sleep": ("keep_awake", "2"),
+             "stop the pc from sleeping": ("keep_awake", "2"), "keep the pc awake for an hour": ("keep_awake", "1"),
+             "let the pc sleep again": ("keep_awake", "off"), "stop keeping the pc awake": ("keep_awake", "off")}
+
+    def test_the_part_4_recipes_take_the_route_whatever_the_flags_say(self) -> None:
+        every = RouteFlags(memory=True, plan=True, prep=True, followups=True, desktop=True, standing=True, briefing=True)
+        for flags in (RouteFlags(), RouteFlags(desktop=True), every):
+            for text, (recipe, value) in self.PART4.items():
+                with self.subTest(text=text, desktop=flags.desktop):
+                    found = route(text, flags)
+                    self.assertEqual((found.kind, found.payload, found.part), (ROUTE_SETTING, recipe, value))
+
+    def test_the_part_4_near_misses_are_not_taken(self) -> None:
+        for text in ("dark", "what's dark mode", "keep the pc awake for 20 hours", "keep the pc awake for 0 hours",
+                     "dark mode is nice", "show file extensions and delete my files", "turn on the dark",
+                     "stop the pc", "keep awake"):
+            with self.subTest(text=text):
+                self.assertNotEqual(route(text, RouteFlags(desktop=True)).kind, ROUTE_SETTING)
+                self.assertNotEqual(route(text, RouteFlags()).kind, ROUTE_SETTING)
+        self.assertEqual(route("keep the pc awake for 20 hours", RouteFlags()).kind, ROUTE_NONE)     # an ordinary Ask
+
+    def test_the_part_4_words_do_not_steal_another_shortcut(self) -> None:
+        self.assertEqual(route("capture: dark mode", RouteFlags()).kind, "capture")
+        self.assertEqual(route("rule: show hidden files", RouteFlags(standing=True)).kind, "standing")
+        self.assertEqual(route("remember that I like dark mode", ON).kind, ROUTE_MEMORY_SAVE)
+        self.assertEqual(route("plan my day", PLAN_ON).kind, ROUTE_PLAN)
+        self.assertEqual(route("turn the volume up", RouteFlags(desktop=True)).kind, ROUTE_DESKTOP)
+
     def test_it_does_not_need_the_desktop_flag(self) -> None:
         self.assertFalse(RouteFlags().desktop)
         self.assertEqual(route("fix the animations", RouteFlags()).kind, ROUTE_SETTING)

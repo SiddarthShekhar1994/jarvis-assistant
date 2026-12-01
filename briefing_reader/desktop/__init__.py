@@ -22,7 +22,8 @@ Off unless [desktop] enabled (or JARVIS_DESKTOP_ENABLED) is true. Built so far (
 * Phase 2, part 4: ``pcctl`` - the PC's controls (volume and mute through Core Audio, music through the player's
   controls or the media keys, Jarvis's own timers, screenshots with the HUD left out), INSTANT local routes behind
   their own seam (``Win32Pc``: every method raises while the tests run), each change kept for Undo all.
-* Windows settings by recipe: ``settings_recipes`` (the recipe library - "Turn animations back on" first - its card, its
+* Windows settings by recipe: ``settings_recipes`` (the recipe library - "Turn animations back on" first, then dark / light
+  mode, file name extensions, hidden files and keep the PC awake - its card, its
   write-ahead changes, read-back and Undo, behind the ``Win32Settings`` seam; always a card the owner clicks),
   ``settings_journal`` (their own journal, in a ``settings`` subfolder desktop.journal never sees) and
   ``settings_watch`` (counts how often Windows switches animations off again). ``guard.OFF_LIMITS_SETTINGS`` lists what

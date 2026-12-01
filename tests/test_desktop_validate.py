@@ -933,6 +933,19 @@ class ChangeSettingTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(code(change_setting(value=value)), dv.SHAPE)
 
+    def test_the_part_4_recipes_take_their_own_values_only(self) -> None:
+        for recipe, value in (("theme", "dark"), ("theme", "light"), ("file_extensions", "show"), ("file_extensions", "hide"),
+                              ("hidden_files", "show"), ("hidden_files", "hide"), ("keep_awake", "1"), ("keep_awake", "12"),
+                              ("keep_awake", "off")):
+            with self.subTest(recipe=recipe, value=value):
+                self.assertNotEqual(code(change_setting(recipe=recipe, value=value)), dv.SHAPE)
+        for recipe, value in (("theme", "on"), ("theme", "Dark"), ("theme", "dark "), ("file_extensions", "dark"),
+                              ("hidden_files", "on"), ("keep_awake", "0"), ("keep_awake", "13"), ("keep_awake", "on"),
+                              ("keep_awake", "-1"), ("keep_awake", "2.5"), ("animations", "dark"), ("keep_awake", ""),
+                              ("dark_mode", "dark"), ("sleep", "off"), ("registry", "1")):
+            with self.subTest(recipe=recipe, value=value):
+                self.assertEqual(code(change_setting(recipe=recipe, value=value)), dv.SHAPE)
+
     def test_a_missing_field_or_an_extra_one_is_refused(self) -> None:
         cases = [
             {"skill": "change_setting", "why": "x"},                                     # neither field
@@ -970,7 +983,10 @@ class ChangeSettingTests(unittest.TestCase):
         self.assertIsNone(dm.plan_from({"say": "", "steps": [change_setting(recipe="x" * 41)]}))
         self.assertIsNone(dm.plan_from({"say": "", "steps": [change_setting(value=5)]}))     # type: ignore[arg-type]
         self.assertIsNone(dm.plan_from({"say": "", "steps": [change_setting(recipe=["animations"])]}))   # type: ignore[arg-type]
-        self.assertEqual(dv.RECIPE_VALUES, {"animations": ("on",)})
+        self.assertEqual(dv.RECIPE_VALUES, {
+            "animations": ("on",), "theme": ("dark", "light"), "file_extensions": ("show", "hide"),
+            "hidden_files": ("show", "hide"),
+            "keep_awake": ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "off")})
 
     def test_every_library_recipe_and_value_passes_the_shape(self) -> None:
         from briefing_reader.desktop import settings_recipes

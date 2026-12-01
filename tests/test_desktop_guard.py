@@ -37,7 +37,7 @@ _HELPER_CONSTANTS = {"VK_TAB", "VK_RETURN", "VK_ESCAPE", "VK_DELETE", "VK_V", "M
                      "URL_SCHEME", "URL_ADDRESS", "MOVEFILE_REPLACE_EXISTING", "MOVEFILE_COPY_ALLOWED",
                      "MOVEFILE_DELAY_UNTIL_REBOOT", "FOF_NOCONFIRMATION", "FOF_ALLOWUNDO", "FOF_WANTNUKEWARNING",
                      "FOFX_RECYCLEONDELETE", "COPY_FILE_FAIL_IF_EXISTS", "SECURITY_MANDATORY_MEDIUM_RID",
-                     "NEVER_CONSTANTS", "SECRET_MARK"}
+                     "NEVER_CONSTANTS", "SECRET_MARK", "POWER_REQUEST_WHERE"}
 
 
 class NeverListTests(unittest.TestCase):
@@ -456,10 +456,13 @@ _COMMAND_LINE = re.compile(r"\.exe\s+[/-]|\b(?:cmd|powershell|pwsh|explorer|wsl|
                            re.IGNORECASE)
 # P2.6: the two settings keys desktop.recycle READS (the Recycle Bin's own settings and Windows' policy) name the
 # Explorer key of the registry - exactly these two texts, nothing else, and never as a command line. Settings recipes
-# (desktop.settings_recipes) add exactly one: the per-user Visual effects key (HKCU only, one value, VisualFXSetting).
+# (desktop.settings_recipes) add exactly three: the per-user Visual effects key (HKCU only, one value, VisualFXSetting),
+# the Personalize key (the two dark / light values) and Explorer's Advanced key (HideFileExt and Hidden).
 _SETTINGS_KEYS = frozenset({"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume",
                             "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
-                            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects"})
+                            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects",
+                            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"})
 
 
 def shell_problems(source: str, *, data_module: bool = False) -> list[str]:
@@ -533,9 +536,12 @@ class NoShellTests(unittest.TestCase):
 
         from briefing_reader.desktop import settings_recipes
 
-        self.assertEqual(_SETTINGS_KEYS, {recycle.BITBUCKET_KEY, recycle.POLICY_KEY, settings_recipes.VFX_KEY})
-        self.assertEqual(shell_problems(f"KEY = {settings_recipes.VFX_KEY!r}"), [])
-        self.assertNotEqual(shell_problems(f"KEY = {settings_recipes.VFX_KEY + 'x'!r}"), [])
+        self.assertEqual(_SETTINGS_KEYS, {recycle.BITBUCKET_KEY, recycle.POLICY_KEY, settings_recipes.VFX_KEY,
+                                          settings_recipes.THEME_KEY, settings_recipes.ADVANCED_KEY})
+        for key in (settings_recipes.VFX_KEY, settings_recipes.ADVANCED_KEY):         # (these name Explorer's key)
+            self.assertEqual(shell_problems(f"KEY = {key!r}"), [])
+            self.assertNotEqual(shell_problems(f"KEY = {key + 'x'!r}"), [])
+        self.assertEqual(shell_problems(f"KEY = {settings_recipes.THEME_KEY!r}"), [])
         self.assertEqual(shell_problems(f"KEY = {recycle.BITBUCKET_KEY!r}"), [])
         self.assertNotEqual(shell_problems(f"KEY = {recycle.BITBUCKET_KEY + 'x'!r}"), [])
         self.assertNotEqual(shell_problems("KEY = 'Software\\\\Explorer'"), [])

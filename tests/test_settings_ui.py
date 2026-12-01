@@ -16,6 +16,7 @@ import logging
 import tempfile
 import unittest
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -695,6 +696,434 @@ class LogTests(CardCase):
 
 
 # --------------------------------------------------------------------------
+# Part 4: dark / light mode, file name extensions, hidden files, keep the PC awake
+# --------------------------------------------------------------------------
+
+def local_clock(epoch: float) -> str:
+    """A time as the owner reads it, worked out here on its own: "3:40 PM"."""
+    return datetime.fromtimestamp(epoch).strftime("%I:%M %p").lstrip("0")
+
+
+class Part4Case(CardCase):
+    """The same card over the new recipes (no Remote Desktop file here)."""
+
+    rdp = False
+
+    def request(self, recipe: str, value: str, text: str = "") -> dict[str, Any] | None:
+        self.ui.on_route(recipe, value, text or f"{recipe} {value}")
+        return self.ui.view()
+
+    def end(self, hours: int) -> int:
+        return int(START) + hours * 3600
+
+    def sets(self) -> list[str]:
+        return [method for method in self.fake.methods()
+                if method.startswith("set_") or method in ("write_file", "hold_awake", "release_awake")]
+
+
+class DarkModeUiTests(Part4Case):
+    def test_the_card_for_dark_mode(self) -> None:
+        card = self.request("theme", "dark", "dark mode")
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("waits", "Dark mode", "Waits for your OK"))
+        self.assertEqual(card["lead"], "Two changes, each with Undo.")
+        self.assertEqual([(row["n"], row["state"], row["what"], row["from"], row["to"]) for row in card["rows"]],
+                         [(1, "ticked", "App mode", "Light", "Dark"), (2, "ticked", "Windows mode", "Light", "Dark")])
+        self.assertEqual(card["note"], sr.RECIPES["theme"].risk_words)
+        self.assertEqual([(act["key"], act["words"]) for act in card["acts"]], [("go", "Make these changes"),
+                                                                              ("not_now", "Not now")])
+        self.assertEqual(self.host.you, ["dark mode"])
+        self.assertEqual(self.host.said, ["Dark mode is two changes, sir. On the card."])
+        self.assertEqual(self.changes, [True])
+        self.assertEqual(self.sets(), [])
+        self.valid()
+
+    def test_go_makes_it_and_the_card_is_done_with_undo(self) -> None:
+        self.request("theme", "dark")
+        self.assertTrue(self.ui.on_click("go"))
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("done", "Dark mode is on", "Done · 2 of 2 checked"))
+        self.assertEqual(card["note"], "")
+        self.assertEqual([(act["key"], act["words"]) for act in card["acts"]], [("undo", "Undo")])
+        self.assertEqual((self.fake.apps_light, self.fake.system_light), (0, 0))
+        self.assertEqual(self.fake.broadcast_areas, ["ImmersiveColorSet"])
+        self.assertEqual(self.host.said[-1], "Dark mode is on, sir. All two checked.")
+        self.assertEqual(self.host.activity, [("done", "Changed Windows settings", "2 OF 2 · UNDO 7 DAYS")])
+        self.valid()
+        self.assertTrue(self.ui.on_click("undo"))
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("undone", "Put back", "2 of 2"))
+        self.assertEqual([(row["state"], row["from"], row["to"]) for row in card["rows"]],
+                         [("back", "Dark", "Light"), ("back", "Dark", "Light")])
+        self.assertEqual((self.fake.apps_light, self.fake.system_light), (1, 1))
+        self.assertEqual(self.host.said[-1], "They're back as they were, sir.")
+        self.valid()
+
+    def test_light_mode(self) -> None:
+        self.fake.apps_light = self.fake.system_light = 0
+        card = self.request("theme", "light")
+        assert card is not None
+        self.assertEqual(card["title"], "Light mode")
+        self.assertEqual(self.host.said, ["Light mode is two changes, sir. On the card."])
+        self.ui.on_click("go")
+        self.assertEqual(self.ui.view()["title"], "Light mode is on")                # type: ignore[index]
+
+    def test_one_row_already_is_said_not_ticked(self) -> None:
+        self.fake.apps_light = 0
+        card = self.request("theme", "dark")
+        assert card is not None
+        self.assertEqual([(row["n"], row["state"]) for row in card["rows"]], [(0, "already"), (2, "ticked")])
+        self.assertEqual(card["rows"][0]["from"], "Dark · already fine")
+        self.assertEqual(card["lead"], "One change, each with Undo.")
+        self.assertEqual(self.host.said, ["Dark mode is one change, sir. On the card."])
+
+    def test_already_dark_or_light_is_a_line_and_no_card(self) -> None:
+        self.fake.apps_light = self.fake.system_light = 0
+        self.assertIsNone(self.request("theme", "dark"))
+        self.assertEqual(self.host.said, ["It's already dark, sir."])
+        self.fake.apps_light = self.fake.system_light = None                          # missing reads as light
+        self.assertIsNone(self.request("theme", "light"))
+        self.assertEqual(self.host.said[-1], "It's already light, sir.")
+        self.assertEqual((self.changes, self.sets()), ([], []))
+
+    def test_a_write_that_does_not_stick_is_said_and_can_be_tried_again(self) -> None:
+        self.fake.stuck = {"set_system_theme"}
+        self.request("theme", "dark")
+        self.ui.on_click("go")
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["meta"]), ("partial", "1 of 2 · 1 didn't stick"))
+        self.assertEqual([row["state"] for row in card["rows"]], ["done", "failed"])
+        self.assertEqual([(act["key"], act["words"]) for act in card["acts"]],
+                         [("undo", "Undo"), ("retry", "Try the last one again")])
+        self.assertTrue(self.host.said[-1].startswith("One of two changed, sir. One didn't stick"))
+        self.fake.stuck.clear()
+        self.assertTrue(self.ui.on_click("retry"))
+        self.assertEqual(self.ui.view()["state"], "done")                             # type: ignore[index]
+        self.assertEqual((self.fake.apps_light, self.fake.system_light), (0, 0))
+
+    def test_the_quiet_flip_card_is_not_taken_down_by_another_recipe_being_fine(self) -> None:
+        self.fake.client = True
+        self.ui.poll_now()
+        self.fake.client = False
+        self.ui.poll_now()
+        self.assertEqual(self.ui.card_state(), "flip")
+        self.fake.apps_light = self.fake.system_light = 0
+        self.request("theme", "dark")
+        self.assertEqual(self.ui.card_state(), "flip")
+        self.assertEqual(self.host.said[-1], "It's already dark, sir.")
+
+
+class FileExtensionsUiTests(Part4Case):
+    def test_show_file_extensions(self) -> None:
+        card = self.request("file_extensions", "show")
+        assert card is not None
+        self.assertEqual((card["state"], card["title"]), ("waits", "Show file extensions"))
+        self.assertEqual([(row["what"], row["from"], row["to"]) for row in card["rows"]],
+                         [("File name extensions", "Hidden", "Shown")])
+        self.assertEqual(self.host.said, ["Showing file extensions is one change, sir. On the card."])
+        self.assertEqual(card["lead"], "One change, each with Undo.")
+        self.ui.on_click("go")
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"], card["note"]),
+                         ("done", "File name extensions are showing", "Done · 1 of 1 checked",
+                          "Open folder windows may need F5."))
+        self.assertEqual(self.host.said[-1], "File name extensions are showing, sir. Checked. Open folder windows may need F5.")
+        self.assertEqual((self.fake.hide_ext, self.fake.notifies, self.fake.broadcast_areas), (0, 1, ["ShellState"]))
+        self.valid()
+        self.ui.on_click("undo")
+        self.assertEqual((self.ui.card_state(), self.fake.hide_ext), ("undone", 1))
+
+    def test_hide_and_already(self) -> None:
+        self.assertIsNone(self.request("file_extensions", "hide"))                     # already hidden (the default)
+        self.assertEqual(self.host.said, ["File name extensions are already hidden, sir."])
+        self.fake.hide_ext = 0
+        self.assertIsNone(self.request("file_extensions", "show"))
+        self.assertEqual(self.host.said[-1], "File name extensions are already showing, sir.")
+        card = self.request("file_extensions", "hide")
+        assert card is not None
+        self.assertEqual(card["title"], "Hide file extensions")
+        self.assertEqual(self.host.said[-1], "Hiding file extensions is one change, sir. On the card.")
+
+
+class HiddenFilesUiTests(Part4Case):
+    def test_show_hidden_files_and_undo(self) -> None:
+        card = self.request("hidden_files", "show", "show hidden files")
+        assert card is not None
+        self.assertEqual((card["title"], card["lead"]), ("Show hidden files", "One change, each with Undo."))
+        self.assertEqual([(row["what"], row["from"], row["to"]) for row in card["rows"]], [("Hidden items", "Hidden", "Shown")])
+        self.assertEqual(self.host.said, ["Showing hidden files is one change, sir. On the card."])
+        self.ui.on_click("go")
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["title"], card["note"]), ("Hidden files are showing", "Open folder windows may need F5."))
+        self.assertEqual(self.host.said[-1], "Hidden files are showing, sir. Checked. Open folder windows may need F5.")
+        self.assertEqual(self.fake.hidden, 1)
+        self.valid()
+        self.ui.on_click("undo")
+        self.assertEqual(self.fake.hidden, 2)
+        self.assertEqual(self.host.said[-1], "They're back as they were, sir.")
+
+    def test_already_hidden(self) -> None:
+        self.assertIsNone(self.request("hidden_files", "hide"))
+        self.assertEqual(self.host.said, ["Hidden files are already hidden, sir."])
+
+
+class KeepAwakeUiTests(Part4Case):
+    def go(self, hours: str = "2") -> dict[str, Any]:
+        self.request("keep_awake", hours)
+        self.assertTrue(self.ui.on_click("go"))
+        card = self.ui.view()
+        assert card is not None
+        return card
+
+    def test_the_card_shows_the_end_time_and_changes_nothing(self) -> None:
+        card = self.request("keep_awake", "2", "keep the pc awake")
+        assert card is not None
+        at = local_clock(self.end(2))
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("waits", "Keep the PC awake for 2 hours",
+                                                                       "Waits for your OK"))
+        self.assertEqual([(row["n"], row["what"], row["from"], row["state"]) for row in card["rows"]],
+                         [(1, "Sleep", "Normal", "ticked")])
+        self.assertTrue(card["rows"][0]["to"].startswith("Stays awake until " + at))
+        self.assertEqual(card["lead"], "Jarvis holds the PC awake itself. No Windows setting changes.")
+        self.assertIn("Ends early if Jarvis closes.", card["note"])
+        self.assertEqual(self.host.said, [f"I can keep it awake until {at}, sir. It's on the card."])
+        self.assertEqual((self.sets(), self.fake.awake), ([], None))
+        self.assertFalse(self.ui._awake_timer.isActive())                             # noqa: SLF001
+        self.valid()
+
+    def test_go_holds_it_and_the_done_card_says_until_when(self) -> None:
+        card = self.go("2")
+        at = local_clock(self.end(2))
+        self.assertEqual((card["state"], card["title"]), ("done", "The PC will stay awake"))
+        self.assertTrue(card["meta"].startswith("Done · Awake until " + at))
+        self.assertEqual(card["note"], "Ends early if Jarvis closes.")
+        self.assertEqual([(act["key"], act["words"], act["style"]) for act in card["acts"]],
+                         [("undo", "Let it sleep", "plain")])
+        self.assertEqual(self.fake.awake, self.end(2))
+        self.assertEqual(self.sets(), ["hold_awake"])                                 # nothing in Windows is written
+        self.assertEqual((self.fake.broadcasts, self.fake.notifies), (0, 0))
+        self.assertEqual(self.host.said[-1], f"The PC stays awake until {at}, sir.")
+        self.assertEqual(self.host.activity, [("done", "Kept the PC awake", f"UNTIL {at.upper()}")])
+        timer = self.ui._awake_timer                                                  # noqa: SLF001
+        self.assertTrue(timer.isActive() and timer.isSingleShot())
+        self.assertEqual((timer.interval(), self.ui._awake_end), (2 * 3600 * 1000, self.end(2)))   # noqa: SLF001
+        self.valid()
+
+    def test_the_end_lets_go_and_the_card_goes_quiet(self) -> None:
+        self.go("2")
+        self.now += 2 * 3600
+        self.ui.awake_due()
+        self.assertIsNone(self.fake.awake)
+        self.assertIn("release_awake", self.fake.methods())
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"], card["acts"]),
+                         ("undone", "The PC can sleep again", "Awake time is over", []))
+        self.assertEqual([(row["state"], row["what"], row["to"]) for row in card["rows"]], [("back", "Sleep", "Normal")])
+        self.assertEqual(self.host.activity[-1], ("done", "The PC can sleep again", "AWAKE TIME OVER"))
+        self.assertFalse(self.ui._awake_timer.isActive())                             # noqa: SLF001
+        self.assertEqual(self.ui.counts["awake_end"], 1)
+        self.assertEqual(self.changes[-1:], [False])
+        self.valid()
+        self.assertFalse(self.ui.on_click("undo"))                                     # nothing left to put back
+        self.now += 3601                                                              # the quiet card goes after an hour
+        self.assertIsNone(self.ui.view())
+
+    def test_a_timer_that_fires_early_waits_the_rest(self) -> None:
+        self.go("2")
+        self.now += 3600
+        self.ui.awake_due()
+        self.assertEqual(self.fake.awake, self.end(2))                                # not let go
+        self.assertEqual(self.ui.card_state(), "done")
+        self.assertTrue(self.ui._awake_timer.isActive())                              # noqa: SLF001
+        self.assertEqual(self.ui._awake_timer.interval(), 3600 * 1000)                # noqa: SLF001
+
+    def test_the_30_second_look_lets_go_of_a_hold_the_timer_slept_through(self) -> None:
+        self.go("1")
+        self.now += 3 * 3600
+        self.ui.poll_now()
+        self.assertIsNone(self.fake.awake)
+        self.assertEqual(self.ui.card_state(), "undone")
+
+    def test_a_longer_hold_that_took_over_keeps_the_card_and_the_timer(self) -> None:
+        self.go("1")
+        self.fake.awake = self.end(4)
+        self.now += 3600
+        self.ui.awake_due()
+        self.assertEqual(self.fake.awake, self.end(4))
+        self.assertEqual(self.ui.card_state(), "done")
+        self.assertEqual(self.ui._awake_end, self.end(4))                             # noqa: SLF001
+        self.assertTrue(self.ui._awake_timer.isActive())                              # noqa: SLF001
+
+    def test_undo_lets_it_sleep_early_and_stops_the_timer(self) -> None:
+        self.go("2")
+        self.assertTrue(self.ui.on_click("undo"))
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("undone", "Put back", "1 of 1"))
+        self.assertEqual([(row["state"], row["from"], row["to"]) for row in card["rows"]],
+                         [("back", card["rows"][0]["from"], "Normal")])
+        self.assertTrue(card["rows"][0]["from"].startswith("Stays awake until "))
+        self.assertIsNone(self.fake.awake)
+        self.assertFalse(self.ui._awake_timer.isActive())                             # noqa: SLF001
+        self.assertEqual(self.ui._awake_end, 0)                                       # noqa: SLF001
+        self.assertEqual(self.host.said[-1], "It can sleep again, sir.")
+        self.assertEqual(self.host.activity[-1], ("done", "Let the PC sleep again", "1 OF 1"))
+        self.valid()
+        before = self.fake.methods().count("release_awake")
+        self.now += 3 * 3600
+        self.ui.awake_due()                                                           # no timer: nothing to do
+        self.assertEqual(self.fake.methods().count("release_awake"), before)
+
+    def test_a_hold_that_is_gone_already_says_so_on_undo(self) -> None:
+        self.go("2")
+        self.fake.awake = None                                                        # (let go some other way)
+        self.ui.on_click("undo")
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual(card["rows"][0]["from"], "Already as it was · nothing to put back")
+        self.assertEqual(card["rows"][0]["state"], "already")
+
+    def test_a_longer_hold_in_between_asks_before_undo(self) -> None:
+        self.go("2")
+        self.fake.awake = self.end(6)
+        self.ui.on_click("undo")
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"]), ("undo_waits", "Undo: one changed since"))
+        self.assertEqual(card["rows"][0]["from"], f"Now Awake until {local_clock(self.end(6))}, put back to Normal?")
+        self.assertEqual(self.fake.awake, self.end(6))
+        self.ui.on_click("tick:1", True)
+        self.ui.on_click("undo_force")
+        self.assertIsNone(self.fake.awake)
+        self.assertFalse(self.ui._awake_timer.isActive())                             # noqa: SLF001
+
+    def test_a_hold_that_does_not_stick_is_a_failed_card_with_no_timer(self) -> None:
+        self.fake.stuck = {"hold_awake"}
+        self.request("keep_awake", "2")
+        self.ui.on_click("go")
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("partial", "Couldn't change them",
+                                                                       "0 of 1 · 1 didn't stick"))
+        self.assertEqual([act["key"] for act in card["acts"]], ["retry"])
+        self.assertFalse(self.ui._awake_timer.isActive())                             # noqa: SLF001
+        self.assertEqual(self.host.activity[-1][0], "stop")
+
+    def test_off_when_nothing_is_held_and_when_it_is_already_as_long(self) -> None:
+        self.assertIsNone(self.request("keep_awake", "off"))
+        self.assertEqual(self.host.said, ["Nothing is keeping the PC awake, sir."])
+        self.fake.awake = self.end(3)
+        self.assertIsNone(self.request("keep_awake", "2"))
+        self.assertEqual(self.host.said[-1], "It's already staying awake that long, sir.")
+        self.assertEqual((self.sets(), self.changes), ([], []))
+
+    def test_off_lets_go_with_its_own_words(self) -> None:
+        self.fake.awake = self.end(3)
+        card = self.request("keep_awake", "off")
+        assert card is not None
+        self.assertEqual((card["title"], card["rows"][0]["to"]), ("Let the PC sleep again", "Normal"))
+        self.assertEqual(self.host.said, ["I can let it sleep again, sir. It's on the card."])
+        self.ui.on_click("go")
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"], card["note"]),
+                         ("done", "The PC can sleep again", "Done · 1 of 1 checked", ""))
+        self.assertEqual([(act["key"], act["words"]) for act in card["acts"]], [("undo", "Undo")])
+        self.assertIsNone(self.fake.awake)
+        self.assertEqual(self.host.said[-1], "The PC can sleep again, sir.")
+        self.assertEqual(self.host.activity, [("done", "Let the PC sleep again", "1 OF 1")])
+        self.assertFalse(self.ui._awake_timer.isActive())                             # noqa: SLF001
+        self.valid()
+
+    def test_a_new_request_replaces_the_hold_end_and_the_timer(self) -> None:
+        self.go("1")
+        self.assertEqual(self.ui._awake_end, self.end(1))                             # noqa: SLF001
+        self.request("keep_awake", "3")
+        self.ui.on_click("go")
+        self.assertEqual((self.fake.awake, self.ui._awake_end), (self.end(3), self.end(3)))   # noqa: SLF001
+        self.assertEqual(self.ui._awake_timer.interval(), 3 * 3600 * 1000)            # noqa: SLF001
+
+    def test_after_a_restart_nothing_is_held_and_no_card_shows(self) -> None:
+        self.go("2")
+        self.fake.awake = None                                                        # the old process's hold is gone
+        again = settings_ui.SettingsUi(StubHost(), backend_factory=lambda: self.fake,
+                                       journal_folder=lambda: self.base / "journal", clock=lambda: self.now, inline=True)
+        self.addCleanup(again.shutdown)
+        self.assertIsNone(again.view())
+        self.assertFalse(again._awake_timer.isActive())                               # noqa: SLF001
+        again.awake_due()
+        self.assertEqual(self.fake.methods().count("release_awake"), 0)
+
+    def test_the_logs_carry_no_time_and_no_words(self) -> None:
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            self.go("2")
+            self.now += 2 * 3600
+            self.ui.awake_due()
+        text = "\n".join(record.getMessage() for record in logs.records)
+        for forbidden in (str(self.end(2)), local_clock(self.end(2)), "Sleep", "Normal", "Awake", "until"):
+            self.assertNotIn(forbidden, text)
+        self.assertIn("the hold ended", text)
+
+    def test_closing_stops_the_timer(self) -> None:
+        self.go("2")
+        self.ui.shutdown()
+        self.assertFalse(self.ui._awake_timer.isActive())                             # noqa: SLF001
+        self.ui.awake_due()                                                           # after closing: nothing happens
+        self.assertEqual(self.fake.methods().count("release_awake"), 0)
+
+
+class EveryRecipeVoiceTests(Part4Case):
+    """Voice never approves: a said yes gets "It's on the card" for every recipe, and nothing is changed."""
+
+    ASKS = (("animations", "on"), ("theme", "dark"), ("theme", "light"), ("file_extensions", "show"),
+            ("hidden_files", "show"), ("keep_awake", "2"), ("keep_awake", "12"))
+
+    def test_a_said_yes_never_carries_out_any_recipe(self) -> None:
+        self.fake.apps_light = self.fake.system_light = 1
+        for recipe, value in self.ASKS:
+            with self.subTest(recipe=recipe, value=value):
+                self.fake.apps_light = 0 if value == "light" else 1
+                self.fake.system_light = self.fake.apps_light
+                self.assertIsNotNone(self.request(recipe, value))
+                said = len(self.host.said)
+                for words in ("yes", "Yes, please", "do it", "Jarvis, make the changes.", "go ahead", "approve"):
+                    self.assertTrue(self.ui.take_spoken(words))
+                    self.assertEqual(self.host.said[-1], "It's on the card, sir. Click Make these changes.")
+                self.assertEqual(len(self.host.said), said + 6)
+                self.assertEqual(self.ui.card_state(), "waits")
+                self.assertEqual(self.sets(), [])
+                self.assertIsNone(self.fake.awake)
+        self.assertEqual((self.fake.broadcasts, self.fake.notifies), (0, 0))
+
+    def test_other_words_are_not_taken_and_a_done_card_asks_nothing(self) -> None:
+        self.request("keep_awake", "2")
+        for words in ("what's the weather", "keep the pc awake", "yes and email Ana", ""):
+            self.assertFalse(self.ui.take_spoken(words))
+        self.ui.on_click("go")
+        self.assertFalse(self.ui.take_spoken("yes"))
+        self.assertEqual(self.fake.awake, self.end(2))                                # (only the click made it)
+
+    def test_every_recipes_card_and_result_pass_the_frame_checker(self) -> None:
+        for recipe, value in self.ASKS:
+            with self.subTest(recipe=recipe, value=value):
+                self.fake.apps_light = self.fake.system_light = 0 if value == "light" else 1
+                self.fake.awake = None
+                self.assertIsNotNone(self.request(recipe, value))
+                self.valid()
+                self.ui.on_click("go")
+                self.valid()
+                self.ui.on_click("undo")
+                self.valid()
+                self.ui._drop("test")                                                 # noqa: SLF001
+
+
+# --------------------------------------------------------------------------
 # The worker thread
 # --------------------------------------------------------------------------
 
@@ -777,6 +1206,27 @@ class NowTests(CanvasApp):
         self.assertEqual(desk.counts["setting:taken"], 1)
         desk._on_setting(card["id"], "go", False)                        # noqa: SLF001 - a second press: stale
         self.assertEqual(desk.counts["setting:refused"], 1)
+
+    def test_a_typed_dark_mode_puts_its_card_first_in_now_and_a_click_makes_it(self) -> None:
+        harness, fake = self.make_app()
+        self.c.ask.submit("dark mode")
+        settle(4)
+        kinds, frames = self.group()
+        self.assertEqual(kinds[0], "settings")
+        card = frames["settings"]
+        self.assertEqual((card["title"], card["meta"], card["body"]["state"]), ("Dark mode", "Waits for your OK", "waits"))
+        protocol.check_message(dict(card), {card["id"]}, {card["group"]})
+        self.assertEqual(harness.voice.texts()[-1], "Dark mode is two changes, sir. On the card.")
+        self.assertEqual((fake.apps_light, fake.system_light), (1, 1))                  # asked, not done
+        self.c.ask.submit_spoken("yes")
+        settle(4)
+        self.assertEqual(harness.voice.texts()[-1], "It's on the card, sir. Click Make these changes.")
+        self.assertEqual((fake.apps_light, fake.system_light), (1, 1))
+        self.c.look.desk._on_setting(card["id"], "go", False)                           # noqa: SLF001 - the page's press
+        settle(4)
+        self.assertEqual((fake.apps_light, fake.system_light), (0, 0))
+        _kinds, frames = self.group()
+        self.assertEqual((frames["settings"]["body"]["state"], frames["settings"]["title"]), ("done", "Dark mode is on"))
 
     def test_a_press_on_any_other_frame_goes_nowhere(self) -> None:
         harness, fake = self.make_app()

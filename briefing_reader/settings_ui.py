@@ -3,7 +3,8 @@ settings", part 3). Qt, GUI thread; the work goes to one worker thread.
 
 ``SettingsUi(host, ...)`` is made by ui.AppController (``host.settings_ui``) and holds the ONE card the owner is shown:
 
-* a typed or said request ("turn animations back on", ask.routes ROUTE_SETTING) reaches ``on_route``: the recipe is
+* a typed or said request ("turn animations back on", "dark mode", "show file extensions", "keep the pc awake for 3
+  hours"; ask.routes ROUTE_SETTING) reaches ``on_route``: the recipe is
   proposed on the worker thread (desktop.settings_recipes.SettingsControl.propose reads what is set now) and the card
   waits in Now - every change a row, ticked, each with Undo - while Jarvis says one line. Nothing is changed until the
   owner CLICKS "Make these changes" on that card: a click is the only thing that changes or undoes anything (the page's
@@ -17,6 +18,13 @@ settings", part 3). Qt, GUI thread; the work goes to one worker thread.
   rows that did not stick again, "turn_on" (the quiet card) asks for the full card.
 * a done card stays in Now with Undo until the owner closes it or ``undo_days`` pass (an undone one for an hour); Activity
   gets one Done row (counts only).
+* every recipe uses this one card (one "settings" frame): its title, lead, note, words and the Undo button's words come
+  from the recipe and its value (``sr.recipe_words``); the Remote Desktop steps, the flip watch and the "Remote Desktop
+  keeps switching them off" line are the animations recipe's only.
+* keep awake (``sr.KEEP_AWAKE``): Jarvis holds the PC awake itself, so nothing in Windows changes. A single-shot QTimer
+  runs to the hold's end; then the worker lets go (``SettingsControl.end_awake``: logged as kinds and counts), the done
+  card turns into the quiet "The PC can sleep again" card (an hour, no buttons) and Activity gets one row. Undo ("Let it
+  sleep") lets go early and stops the timer. After a restart nothing is held and no card is shown.
 * the watch: every 30 s while Jarvis runs the worker reads Windows' "Animation effects" and feeds the
   settings_watch.AnimationWatch; when Windows switched them off again and no card waits, the quiet "flip" card shows
   in Now (no voice, no sound, nothing changes until the owner says so). Never while the tests run unless a backend is
@@ -61,6 +69,12 @@ FLIP_LEAD = ("Windows switched them off, likely after a Remote Desktop session. 
 NOTE = ("Connecting from another PC? On that one: Remote Desktop Connection › Show Options › Experience "
         "› **LAN**, tick **Menu and window animation**, then Save.")
 DONE_NOTE = "I'll tell you if Windows switches them off again."
+GENERIC_LEAD = "{count}, each with Undo."
+AWAKE_LEAD = "Jarvis holds the PC awake itself. No Windows setting changes."
+AWAKE_ENDED_TITLE = "The PC can sleep again"
+AWAKE_ENDED_META = "Awake time is over"
+LET_SLEEP = "Let it sleep"
+MAX_TIMER_MS = 13 * 3600 * 1000     # a hold is 12 hours at most: the timer never needs more
 STALE = "That was for an older card, so nothing was changed."
 NEED_TICK = "Tick at least one row first."
 ALREADY_WORDS = "They're already on, {sir}."
@@ -150,6 +164,11 @@ class SettingsUi(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_EVERY_MS)
         self._timer.timeout.connect(self.poll_now)
+        self._awake_timer = QTimer(self)                   # the end of Jarvis's hold on the PC (keep awake)
+        self._awake_timer.setSingleShot(True)
+        self._awake_timer.timeout.connect(self.awake_due)
+        self._awake_end = 0                                # when the hold Jarvis made ends (epoch seconds; 0: none)
+        self._ended = False                                # the done card of a hold that has ended
         # The card.
         self._state = ""                                   # "" none, else one of the module's states
         self._card: sr.SettingsCard | None = None
@@ -233,6 +252,7 @@ class SettingsUi(QObject):
     def shutdown(self) -> None:
         self._closed = True
         self._timer.stop()
+        self._awake_timer.stop()
         if self._pool is not None:
             self._pool.shutdown(wait=False, cancel_futures=True)
 
@@ -262,7 +282,7 @@ class SettingsUi(QObject):
         state, card = self._state, self._card
         if not state:
             return None
-        title = sr.RECIPES[card.recipe_id].title if card is not None and card.recipe_id in sr.RECIPES else ""
+        title = sr.recipe_title(card.recipe_id, card.value) if card is not None else ""
         if state == FLIP:
             return self._frame(FLIP, FLIP_TITLE, self._flip_meta(), [], lead=FLIP_LEAD,
                                acts=[self._act("turn_on", "Turn back on", "go"), self._act("not_now", "Not now", "quiet")])
@@ -275,6 +295,38 @@ class SettingsUi(QObject):
         if state in (DONE, PARTIAL):
             return self._result_view(card, state)
         return self._undo_view(card, state)
+
+    @staticmethod
+    def _lead(card: sr.SettingsCard, count: int) -> str:
+        if card.recipe_id == sr.ANIMATIONS:
+            return LEAD.format(count=_changes(count))
+        return AWAKE_LEAD if card.recipe_id == sr.KEEP_AWAKE else GENERIC_LEAD.format(count=_changes(count))
+
+    @staticmethod
+    def _note(card: sr.SettingsCard) -> str:
+        """The note under a card that waits: Remote Desktop's tip for animations, else the recipe's own risk words."""
+        if card.recipe_id == sr.ANIMATIONS:
+            return NOTE
+        recipe = sr.RECIPES.get(card.recipe_id)
+        return recipe.risk_words if recipe is not None else ""
+
+    @staticmethod
+    def _done_note(card: sr.SettingsCard) -> str:
+        if card.recipe_id == sr.ANIMATIONS:
+            return DONE_NOTE
+        return sr.recipe_note(card.recipe_id, card.value)
+
+    @staticmethod
+    def _undo_label(card: sr.SettingsCard) -> str:
+        """The Undo button's words: "Let it sleep" for a hold, else "Undo"."""
+        return LET_SLEEP if card.recipe_id == sr.KEEP_AWAKE and card.value != "off" else "Undo"
+
+    @staticmethod
+    def _hold_end(card: sr.SettingsCard) -> int:
+        """The end of the hold a keep-awake card asks for (0 for any other card, or "off")."""
+        if card.recipe_id != sr.KEEP_AWAKE:
+            return 0
+        return max((sr.awake_end(row.after) for row in card.rows), default=0)
 
     @staticmethod
     def _act(key: str, words: str, style: str, disabled: bool = False) -> dict[str, Any]:
@@ -303,7 +355,7 @@ class SettingsUi(QObject):
             else:
                 rows.append(self._fine_row(row))
         count = len(card.changing())
-        return self._frame(WAITS, title, "Waits for your OK", rows, lead=LEAD.format(count=_changes(count)), note=NOTE,
+        return self._frame(WAITS, title, "Waits for your OK", rows, lead=self._lead(card, count), note=self._note(card),
                            acts=[self._act("go", "Make these changes", "go", not self._ticks),
                                  self._act("not_now", "Not now", "quiet")])
 
@@ -342,12 +394,11 @@ class SettingsUi(QObject):
         finished = sum(1 for row in ticked if row.seq in self._ends)
         meta = f"Changing · {min(len(ticked), finished + 1)} of {len(ticked)}"
         return self._frame(RUNNING, title, meta, self._change_rows(card, True),
-                           lead=LEAD.format(count=_changes(len(card.changing()))),
+                           lead=self._lead(card, len(card.changing())),
                            acts=[self._act("go", "Working", "quiet", True)])
 
     def _result_view(self, card: sr.SettingsCard, state: str) -> dict[str, Any]:
-        recipe = sr.RECIPES.get(card.recipe_id)
-        done_words = (recipe.done_words if recipe is not None else "").rstrip(".")
+        done_words = sr.recipe_words(card.recipe_id, card.value).done.rstrip(".")
         ticked = [row for row in card.changing() if row.seq in self._ticks]
         done = sum(1 for end in self._ends.values() if end.outcome == sr.DONE)
         failed = [end for end in self._ends.values() if end.outcome == sr.FAILED]
@@ -355,11 +406,13 @@ class SettingsUi(QObject):
         rows = self._change_rows(card, False)
         acts: list[dict[str, Any]] = []
         if done:
-            acts.append(self._act("undo", "Undo", "plain"))
+            acts.append(self._act("undo", self._undo_label(card), "plain"))
         if state == DONE:
             title = done_words if done == changing else "Changes made"
             meta = f"Done · {done} of {changing} checked"
-            return self._frame(DONE, title, meta, rows, note=DONE_NOTE, acts=acts)
+            if self._hold_end(card) and done:                      # a hold: the card says until when
+                meta = f"Done · Awake until {sr.clock_words(self._hold_end(card), card.made_at)}"
+            return self._frame(DONE, title, meta, rows, note=self._done_note(card), acts=acts)
         retry = any(end.reason in _RETRY_REASONS for end in failed)
         if retry:
             acts.append(self._act("retry", "Try the last one again" if len(failed) == 1 else "Try the failed ones again",
@@ -379,7 +432,7 @@ class SettingsUi(QObject):
                     rows.append(self._row(0, row.label, row.after_words, row.before_words, "checking"))
                 continue
             if end.outcome == sr.UNDONE and end.reason == sr.ALREADY_BACK:
-                said = ("Already as it was · nothing to put back" if row.key == sr.KEY_RDP else
+                said = ("Already as it was · nothing to put back" if row.key in (sr.KEY_RDP, sr.KEY_AWAKE) else
                         f"Already {row.before_words.lower()} (Windows did it) · nothing to put back")
                 rows.append(self._row(0, row.label, said, "", "already"))
             elif end.outcome == sr.UNDONE:
@@ -402,6 +455,8 @@ class SettingsUi(QObject):
         ends = list(self._undo_ends.values())
         put = sum(1 for end in ends if end.outcome == sr.UNDONE)
         asked = sum(1 for end in ends if end.outcome in (sr.UNDONE, sr.CHANGED, sr.FAILED))
+        if self._ended:                                        # the hold ran out by itself: nothing left to put back
+            return self._frame(UNDONE, AWAKE_ENDED_TITLE, AWAKE_ENDED_META, rows)
         if state == UNDO_WAITS:
             forceable = len(self._forceable())
             title = ("Undo: one changed since" if forceable == 1 else TITLE_UNDO_WAITS.format(count=_word(forceable).lower()))
@@ -474,20 +529,34 @@ class SettingsUi(QObject):
             return
         changing = result.changing()
         if not changing:
-            if self._state == FLIP:
+            if self._state == FLIP and result.recipe_id == sr.ANIMATIONS:
                 self._drop("already_on")
             if speak:
-                self._tell(ALREADY_WORDS)
+                self._tell(ALREADY_WORDS if result.recipe_id == sr.ANIMATIONS
+                           else sr.recipe_words(result.recipe_id, result.value).already or ALREADY_WORDS)
             return
         self._state, self._card = WAITS, result
         self._ticks = {row.seq for row in changing}
         self._ends, self._undo_ends, self._undo_ticks = {}, {}, set()
-        self._notice, self._finished_at = "", 0.0
+        self._notice, self._finished_at, self._ended = "", 0.0, False
         self._count("card")
         logger.info("Settings: a card waits (%s, %d rows, %d changing)", result.run_id, len(result.rows), len(changing))
         self.changed.emit(True)
         if speak:
-            self._tell("Remote Desktop keeps switching them off, {sir}. " + _changes(len(changing)) + ", on the card.")
+            self._tell(self._proposal_line(result, len(changing)))
+
+    @staticmethod
+    def _proposal_line(card: sr.SettingsCard, changing: int) -> str:
+        """The one line Jarvis says when the card is made."""
+        if card.recipe_id == sr.ANIMATIONS:
+            return "Remote Desktop keeps switching them off, {sir}. " + _changes(changing) + ", on the card."
+        if card.recipe_id == sr.KEEP_AWAKE:
+            end = SettingsUi._hold_end(card)
+            if not end:
+                return "I can let it sleep again, {sir}. It's on the card."
+            return f"I can keep it awake until {sr.clock_words(end, card.made_at)}, {{sir}}. It's on the card."
+        subject = sr.recipe_words(card.recipe_id, card.value).subject or sr.recipe_title(card.recipe_id, card.value)
+        return f"{subject} is {_changes(changing).lower()}, {{sir}}. On the card."
 
     def take_spoken(self, text: str) -> bool:
         """Words SAID (never typed) while a card waits: one that only says yes is answered ("It's on the card") and
@@ -562,7 +631,7 @@ class SettingsUi(QObject):
         logger.info("Settings: the card was put away (%s)", why)
         self._state, self._card = "", None
         self._ticks, self._ends, self._undo_ends, self._undo_ticks = set(), {}, {}, set()
-        self._notice, self._running_kind = "", ""
+        self._notice, self._running_kind, self._ended = "", "", False
         self._op += 1                                       # an answer still on its way is not wanted
         self.changed.emit(False)
 
@@ -575,6 +644,7 @@ class SettingsUi(QObject):
             self.changed.emit(False)
             return True                                     # taken: the card says what is missing
         self._ends, self._undo_ends = {}, {}
+        self._ended = False
         return self._run_change(card, sorted(self._ticks), "change")
 
     def _retry(self) -> bool:
@@ -630,23 +700,34 @@ class SettingsUi(QObject):
         self._state = PARTIAL if failed else DONE
         self._finished_at = self._clock()
         logger.info("Settings: %s ended (%s, done=%d failed=%d)", card.run_id, self._state, done, failed)
-        self._activity_done(done, failed, len(card.changing()))
+        self._arm_after_change(card)
+        self._activity_done(card, done, failed, len(card.changing()))
         self.changed.emit(False)
         self._tell_result(card, done, failed)
 
-    def _activity_done(self, done: int, failed: int, total: int) -> None:
+    def _activity_done(self, card: sr.SettingsCard, done: int, failed: int, total: int) -> None:
+        tag = hud.TAG_DONE if not failed else hud.TAG_STOP
+        if card.recipe_id == sr.KEEP_AWAKE:
+            words = ("Kept the PC awake", f"UNTIL {sr.clock_words(self._hold_end(card), card.made_at).upper()}") \
+                if self._hold_end(card) else ("Let the PC sleep again", f"{done} OF {total}")
+        else:
+            words = ("Changed Windows settings", f"{done} OF {total} · UNDO {self._days()} DAYS")
         try:
-            self.host._activity(hud.TAG_DONE if not failed else hud.TAG_STOP, "Changed Windows settings",  # noqa: SLF001
-                                f"{done} OF {total} · UNDO {self._days()} DAYS")
+            self.host._activity(tag, *words)  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             logger.warning("Settings: Activity was not told (%s)", type(exc).__name__)
 
     def _tell_result(self, card: sr.SettingsCard, done: int, failed: int) -> None:
-        recipe = sr.RECIPES.get(card.recipe_id)
-        said = (recipe.done_words if recipe is not None else "Done.").rstrip(".")
+        said = sr.recipe_words(card.recipe_id, card.value).done.rstrip(".") or "Done"
         total = len(self._ends)
-        if not failed:
-            self._tell(f"{said}, {{sir}}. " + ("All " + _word(done).lower() + " checked." if done > 1 else "Checked."))
+        if not failed and card.recipe_id == sr.KEEP_AWAKE:
+            end = self._hold_end(card)
+            self._tell(f"The PC stays awake until {sr.clock_words(end, card.made_at)}, {{sir}}." if end
+                       else f"{said}, {{sir}}.")
+        elif not failed:
+            note = self._done_note(card) if card.recipe_id in (sr.FILE_EXTENSIONS, sr.HIDDEN_FILES) else ""
+            self._tell(f"{said}, {{sir}}. " + ("All " + _word(done).lower() + " checked." if done > 1 else "Checked.")
+                       + (f" {note}" if note else ""))
         elif done:
             self._tell(f"{_word(done)} of {_word(total).lower()} changed, {{sir}}. {_word(failed)} didn't stick; "
                        "it's on the card.", tone=hud.TONE_WARN)
@@ -669,6 +750,7 @@ class SettingsUi(QObject):
             seqs = None
             self._undo_ends = {}
         self._state, self._running_kind = RUNNING, "undo"
+        self._ended = False
         self._op += 1
         op = self._op
         self._count("undo_force" if force else "undo")
@@ -704,26 +786,110 @@ class SettingsUi(QObject):
         forceable = self._forceable()
         self._state = UNDO_WAITS if forceable else UNDONE
         put = sum(1 for end in self._undo_ends.values() if end.outcome == sr.UNDONE)
-        self._activity_undone(put, len(self._undo_ends))
+        self._arm_after_undo(card)
+        self._activity_undone(card, put, len(self._undo_ends))
         self.changed.emit(False)
         if forceable:
             self._tell(f"{_word(len(forceable))} changed since, {{sir}}. It's on the card.", tone=hud.TONE_WARN)
+        elif put == len(self._undo_ends) and put and card.recipe_id == sr.KEEP_AWAKE and card.value != "off":
+            self._tell("It can sleep again, {sir}.")
         elif put == len(self._undo_ends) and put:
             self._tell("They're back as they were, {sir}.")
         else:
             self._tell("I put back what I could, {sir}. The rest is on the card.", tone=hud.TONE_WARN)
 
-    def _activity_undone(self, put: int, asked: int) -> None:
+    def _activity_undone(self, card: sr.SettingsCard, put: int, asked: int) -> None:
+        what = "Let the PC sleep again" if card.recipe_id == sr.KEEP_AWAKE else "Put back Windows settings"
         try:
-            self.host._activity(hud.TAG_DONE, "Put back Windows settings", f"{put} OF {asked}")  # noqa: SLF001
+            self.host._activity(hud.TAG_DONE, what, f"{put} OF {asked}")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             logger.warning("Settings: Activity was not told (%s)", type(exc).__name__)
+
+    # ---- Jarvis's own hold on the PC (keep awake) -------------------------------------------------------------------
+
+    def _arm_awake(self, end: int) -> None:
+        """Run the timer to ``end`` (epoch seconds), a hold being on now."""
+        self._awake_end = int(end)
+        wait = int((self._awake_end - self._clock()) * 1000)
+        self._awake_timer.start(max(1, min(wait, MAX_TIMER_MS)))
+
+    def _disarm_awake(self) -> None:
+        self._awake_end = 0
+        self._awake_timer.stop()
+
+    def _arm_after_change(self, card: sr.SettingsCard) -> None:
+        """A keep-awake row that was made: the timer runs to its end ("off": no hold, no timer)."""
+        if card.recipe_id != sr.KEEP_AWAKE or self._closed:
+            return
+        made = [row for row in card.rows if (end := self._ends.get(row.seq)) is not None and end.outcome == sr.DONE]
+        if not made:
+            return
+        until = sr.awake_end(made[0].after)
+        if until:
+            self._arm_awake(until)
+        else:
+            self._disarm_awake()
+
+    def _arm_after_undo(self, card: sr.SettingsCard) -> None:
+        """A keep-awake row that was put back: the hold it had before (if still to come) or none."""
+        if card.recipe_id != sr.KEEP_AWAKE or self._closed:
+            return
+        for row in card.rows:
+            end = self._undo_ends.get(row.seq)
+            if end is not None and end.outcome == sr.UNDONE:
+                before = sr.awake_end(row.before)
+                if before > self._clock():
+                    self._arm_awake(before)
+                else:
+                    self._disarm_awake()
+
+    def awake_due(self) -> None:
+        """The hold's end has come (the timer, or the 30 s look): the worker lets go of it. Tests call this too."""
+        end = self._awake_end
+        if self._closed or not end:
+            return
+        if self._clock() < end:                                 # early (the timer's clock is not ours): wait the rest
+            self._arm_awake(end)
+            return
+        self._awake_end = 0
+        self._awake_timer.stop()                                # (the 30 s look may be first: the timer is not needed)
+
+        def work() -> Any:
+            control = self._control()
+            return control.end_awake(end) if control is not None else ("none", 0)
+
+        self._submit(work, lambda result: self._awake_ended(end, result))
+
+    def _awake_ended(self, end: int, result: Any) -> None:
+        if not isinstance(result, tuple) or len(result) != 2:
+            logger.info("Settings: the hold could not be let go (%s)", type(result).__name__)
+            return
+        outcome, until = result
+        if outcome == "still":                                  # a later hold took over: wait for its end
+            self._arm_awake(int(until))
+            return
+        self._count("awake_end")
+        logger.info("Settings: the hold ended (%s)", outcome)
+        card = self._card
+        if (card is not None and card.recipe_id == sr.KEEP_AWAKE and self._state in (DONE, PARTIAL)
+                and self._hold_end(card) == end):
+            row = card.rows[0]
+            self._undo_ends = {row.seq: sr.RowEnd(row.seq, row.key, sr.UNDONE, "", row.label)}
+            self._state, self._ended, self._finished_at = UNDONE, True, self._clock()
+        try:
+            self.host._activity(hud.TAG_DONE, "The PC can sleep again", "AWAKE TIME OVER")  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Settings: Activity was not told (%s)", type(exc).__name__)
+        self.changed.emit(False)
 
     # ---- the watch --------------------------------------------------------------------------------------------------
 
     def poll_now(self) -> None:
         """Read Windows' "Animation effects" on the worker and tell the watch; one at a time. Not on its own while the tests
-        run (``start`` runs it only when the real settings can be reached); a test calls this with its fake."""
+        run (``start`` runs it only when the real settings can be reached); a test calls this with its fake. A hold whose
+        end has passed (a sleep the timer slept through) is let go here too."""
+        if self._awake_end and self._clock() >= self._awake_end:
+            self.awake_due()
         if self._closed or self._polling or self._watch is None:
             return
         self._polling = True
@@ -752,7 +918,7 @@ class SettingsUi(QObject):
         self._flips = int(getattr(self._watch, "flips", 1) or 1)
         self._state, self._card = FLIP, None
         self._ticks, self._ends, self._undo_ends, self._undo_ticks = set(), {}, {}, set()
-        self._notice, self._finished_at = "", 0.0
+        self._notice, self._finished_at, self._ended = "", 0.0, False
         self._count("flip")
         logger.info("Settings: Windows switched animations off again (flips=%d)", self._flips)
         self.changed.emit(True)
