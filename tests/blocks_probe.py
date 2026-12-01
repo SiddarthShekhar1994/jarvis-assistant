@@ -382,6 +382,76 @@ def main(case: str, shots: str = "") -> dict[str, Any]:
         })())"""))
         finish(view)
         host.close()
+    elif case == "trace":
+        # Part D6: a block opens and its outline traces in like a board frame boots: the corner brackets land first, then the
+        # outline draws round it, ~450 ms in all (calm slower, off at once), moving nothing else; it is a one-shot, no loop
+        host = QWidget()
+        host.resize(1100, 640)
+        view = blocks_view.BlocksView(host, start_delay_ms=0)
+        view.setGeometry(0, 0, 1100, 640)
+        host.show()
+        wait_until(lambda: view.is_ready() or view.unavailable_reason(), 40)
+        pump(0.6)
+        recorder = r"""(function () {
+          var t = window.__tr = {ev: [], opened: {}, t0: 0};
+          function name(n) { return (n.className && n.className.baseVal !== undefined ? n.className.baseVal : n.className) || n.tagName; }
+          ['transitionrun', 'transitionend', 'transitioncancel'].forEach(function (type) {
+            document.addEventListener(type, function (e) {
+              if (e.propertyName !== 'stroke-dashoffset' && e.propertyName !== 'transform') { return; }
+              var blk = e.target.closest ? e.target.closest('.blk') : null;
+              t.ev.push([Math.round(performance.now() - t.t0), type.slice(10) || 'run', e.propertyName, String(name(e.target)).slice(0, 20),
+                         blk && blk.getAttribute('aria-label') ? blk.getAttribute('aria-label').slice(0, 12) : '']);
+            }, true);
+          });
+          new MutationObserver(function (list) {
+            list.forEach(function (r) {
+              if (r.target.classList && r.target.classList.contains('blk') && r.target.classList.contains('open')
+                  && !t.opened[r.target.getAttribute('aria-label')]) {
+                t.opened[r.target.getAttribute('aria-label')] = Math.round(performance.now() - t.t0);
+              }
+            });
+          }).observe(document.body, {attributes: true, subtree: true, attributeFilter: ['class']});
+          t.start = function () { t.ev = []; t.opened = {}; t.t0 = performance.now(); return 1; };
+          t.stop = function () {
+            var r = document.querySelector('.blk.open svg.edge rect'), cn = document.querySelector('.blk.open .cn.a');
+            var cs = r ? getComputedStyle(r) : null, cc = cn ? getComputedStyle(cn) : null;
+            return JSON.stringify({ev: t.ev, opened: t.opened, path_length: r ? r.getAttribute('pathLength') : null,
+                                   dasharray: cs ? cs.strokeDasharray : '', dashoffset: cs ? cs.strokeDashoffset : '',
+                                   cn_transform: cc ? cc.transform : '', cn_opacity: cc ? cc.opacity : '',
+                                   running: document.getAnimations().filter(function (a) { return a.playState === 'running'; }).length,
+                                   hidden: document.hidden, html: document.documentElement.className});
+          };
+          return 1;
+        })()"""
+        view.send(blocks.msg_load(sample_parts()))
+        pump(0.5)
+        world(view, recorder)
+        for level in ("lively", "calm", "off"):
+            view.send(blocks.msg_motion(level))
+            view.send(blocks.msg_load(sample_parts()))
+            pump(0.5)
+            world(view, "window.__tr.start()")
+            view.send(blocks.msg_open("week"))
+            pump(1.6 if level == "calm" else 1.0)
+            report[f"trace_{level}"] = json.loads(world(view, "window.__tr.stop()"))
+        view.send(blocks.msg_motion("lively"))
+        view.send(blocks.msg_load(sample_parts()))
+        pump(0.5)
+        view.send(blocks.msg_open("week"))
+        pump(1.0)
+        # hidden: the open block is still; nothing runs on the page (the trace is a one-shot, and the page draws nothing)
+        view.hide()
+        pump(0.5)
+        raf = r"""(function () {
+          window.__raf = 0; function tick() { window.__raf += 1; requestAnimationFrame(tick); } requestAnimationFrame(tick); return 1;
+        })()"""
+        world(view, raf)
+        clock = world(view, "document.timeline.currentTime")
+        pump(1.0)
+        report["hidden"] = {"hidden": world(view, "document.hidden"), "raf": world(view, "window.__raf"),
+                            "timeline_moved": world(view, "document.timeline.currentTime") - clock}   # no animation advanced
+        finish(view)
+        host.close()
     elif case == "canvas":
         # The app in its canvas mode ([look] board = true: Home is the full-black canvas; the BRIEFING screen opens over it),
         # 1920x1080: the page mid-reading and at rest (screenshots), and how the page fits at 1920x1080 and 1536x864.

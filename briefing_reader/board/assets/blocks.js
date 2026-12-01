@@ -138,7 +138,9 @@
     var edge = svgMake('svg');
     edge.setAttribute('class', 'edge');
     edge.setAttribute('aria-hidden', 'true');
-    edge.appendChild(svgMake('rect'));
+    var outline = svgMake('rect');
+    outline.setAttribute('pathLength', '100');   // the outline is 100 long whatever the block's size: blocks.css traces it in
+    edge.appendChild(outline);
     node.appendChild(edge);
     ['a', 'b', 'c', 'd'].forEach(function (c) { node.appendChild(make('i', 'cn ' + c)); });
     var inner = make('div', 'in');
