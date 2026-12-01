@@ -5877,9 +5877,18 @@ def todo_tick_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settl
 
     # 1. a real click ticks; the app's frame (changed light and all) arrives while it plays and waits
     main_world(board, TODO_RECORDER)
+    # the page itself notes, two frames after the click, which transitions run on the words' strike (not a sample
+    # timed from here, which a loaded PC can land before the line starts or after it is drawn)
+    main_world(board, "window.__strikeRuns = null; document.addEventListener('click', function (e) { "
+                      "var row = e.target.closest && e.target.closest('.td-row'); if (!row) { return; } "
+                      "var span = row.querySelector('.td-text span'); requestAnimationFrame(function () { "
+                      "requestAnimationFrame(function () { window.__strikeRuns = span.getAnimations().map("
+                      "function (a) { return a.transitionProperty || ''; }); }); }); }, {capture: true, once: true}); "
+                      "'ok'")
     click("Print the poster")
     pump(0.15)
     report["early"] = of("Print the poster")
+    report["strike_runs"] = json.loads(main_world(board, "JSON.stringify(window.__strikeRuns)"))
     still("2_early")
     report["asked_first"] = [list(item) for item in asked]
     pump(0.15)

@@ -2604,8 +2604,8 @@ class TodoTickTests(BoardProbeCase):
         early = report["early"]
         self.assertEqual((early["cls"], early["checked"], early["role"], early["meta"]),
                          ("td-row done", "true", "checkbox", "Done"))
-        strike = float(early["strike"].split("%")[0])
-        self.assertTrue(0 < strike < 100, "the line is being drawn across the words at 0.15 s")
+        self.assertIn("background-size", report["strike_runs"] or [],
+                      "the line is drawn across the words (a running transition), not snapped on")
         self.assertEqual(report["asked_first"], [["td1", report["keys"]["A"], True]])
         self.assertEqual(report["held_state"]["strike"], "100% 1.5px")
         self.assertEqual(report["held_state"]["top"], report["before"][0]["top"])      # not moved yet: the beat
