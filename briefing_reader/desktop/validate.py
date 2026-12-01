@@ -42,7 +42,10 @@ The checks, in this order; the first problem wins and its code goes to Live (``R
    shortcut never copied (``BLOCKED_TYPE``); a move stays on its drive (``CROSS_VOLUME``: refused in v1; the card's
    check compares the volumes themselves); flags say what the card must show (``FLAG_INSTALLER``: a program or an
    installer, unticked; ``FLAG_ONLINE_ONLY``, ``FLAG_HIDDEN_CHARS``, ``FLAG_BIG``, ``FLAG_MANY``,
-   ``FLAG_TYPE_CHANGED``).
+   ``FLAG_TYPE_CHANGED``). ``change_setting`` (a Windows setting, by recipe: desktop.settings_recipes) carries a
+   ``recipe`` and a ``value`` and nothing else - the shape refuses a recipe that is not in
+   ``settings_recipes.RECIPE_VALUES``, a value that is not that recipe's own, and any other field - and its tier is
+   always CARD, whatever the owner's words say; never INSTANT or ONE_CLICK.
 7. Intent licensing (``licensed_skills``: SPEC 4.5's table, deterministic, on the owner's typed words only - never a
    name, a title or Claude's text; "tidy my Downloads" can never license recycle_files) (``INTENT_NOT_LICENSED``)
    and scope licensing: what a step works on - its files, the place it looks in or opens - lies under the places
@@ -59,7 +62,9 @@ The checks, in this order; the first problem wins and its code goes to Live (``R
 8. The suspect rule: a step touching an item whose name reads like instructions (refs.Ref.suspect, guard's
    scanner) is refused unless the owner's own words name that item (``SUSPECT_ITEM``).
 9. The skills shipped so far (``SHIPPED_SKILLS``: Phase 1's and the file skills, recycle_files with them since
-   P2.6): any other is refused (``NOT_YET``: the PC's controls are local routes only, work inside apps is Phase 3).
+   P2.6): any other is refused (``NOT_YET``: the PC's controls are local routes only, work inside apps is Phase 3;
+   ``change_setting`` is not shipped either - the planner is not told of it until its hook-up part, so a plan that
+   names it is refused here).
 
 Then the rate caps over the steps that passed, in order: at most ``MAX_OPENS`` opens and ``MAX_URLS`` web pages a
 request (``CAP``); a refused step uses none.
@@ -68,8 +73,8 @@ Public API
 ==========
 Tiers ``INSTANT``, ``ONE_CLICK``, ``CARD``, ``NEVER`` (``TIERS``), ``promote(tier, to)``. Codes ``UNKNOWN_REF`` ...
 ``CAP``, ``CROSS_VOLUME`` (``REFUSAL_CODES``, ``NEVER_CODES``, ``REASON_WORDS``). Skills ``FIND_FILES`` ...
-``FILL_FIELDS`` (``SKILL_PHASES``, ``PHASE_1_SKILLS``, ``ORGANISE_SKILLS``, ``SHIPPED_SKILLS``, ``SKILL_FIELDS``,
-``STEP_KEYS``, ``OPEN_SKILLS``, ``MAX_OPENS``, ``MAX_URLS``, ``MANY_FILES``, ``BIG_BYTES``). Flags ``FLAG_*`` (why
+``FILL_FIELDS``, ``CHANGE_SETTING`` (``SKILL_PHASES``, ``PHASE_1_SKILLS``, ``ORGANISE_SKILLS``, ``SHIPPED_SKILLS``,
+``SKILL_FIELDS``, ``STEP_KEYS``, ``OPEN_SKILLS``, ``MAX_OPENS``, ``MAX_URLS``, ``MANY_FILES``, ``BIG_BYTES``). Flags ``FLAG_*`` (why
 a tier went up, or what a card row must show). ``PlannedStep``, ``DesktopAnswer`` (the planner's answer as read),
 ``CheckedStep``, ``DesktopPlan`` (``accepted()``, ``refused()``, ``counts()``, ``skills_text()``,
 ``codes_text()``), ``check_plan(answer, refs, owner_words, run_id=, path_check=, names=, withdrawn=)``,
@@ -97,6 +102,7 @@ from . import apps as desktop_apps
 from . import guard, paths
 from .context import AppItem, FileItem, Place, SiteItem
 from .refs import APP, CELL, FIELD, FILE, NEW, PLACE, SITE, WINDOW, Ref, RefIndex, parse_ref
+from .settings_recipes import RECIPE_VALUES
 
 # --------------------------------------------------------------------------
 # Tiers and refusal codes
@@ -182,9 +188,13 @@ MOVE_FILES, COPY_FILES, RENAME_FILE, MAKE_FOLDER, ZIP_FILES, RECYCLE_FILES = (
 VOLUME, MEDIA, TIMER, CANCEL_TIMER, SCREENSHOT, FOCUS_MODE = (
     "volume", "media", "timer", "cancel_timer", "screenshot", "focus_mode")
 FILL_FIELDS = "fill_fields"
+# A Windows setting changed by one of desktop.settings_recipes' recipes: the plan carries a recipe id and one of that
+# recipe's own values, nothing else. Always a CARD; not shipped yet (the planner is not told of it: NOT_YET).
+CHANGE_SETTING = "change_setting"
 SKILL_PHASES = {FIND_FILES: 1, OPEN_FILE: 1, SHOW_IN_FOLDER: 1, OPEN_FOLDER: 1, OPEN_APP: 1, OPEN_URL: 1,
                 MOVE_FILES: 2, COPY_FILES: 2, RENAME_FILE: 2, MAKE_FOLDER: 2, ZIP_FILES: 2, RECYCLE_FILES: 2,
-                VOLUME: 2, MEDIA: 2, TIMER: 2, CANCEL_TIMER: 2, SCREENSHOT: 2, FOCUS_MODE: 2, FILL_FIELDS: 3}
+                VOLUME: 2, MEDIA: 2, TIMER: 2, CANCEL_TIMER: 2, SCREENSHOT: 2, FOCUS_MODE: 2, CHANGE_SETTING: 2,
+                FILL_FIELDS: 3}
 PHASE_1_SKILLS = tuple(skill for skill, phase in SKILL_PHASES.items() if phase == 1)
 # Phase 2's skills (the file skills and the PC's controls): only once the owner turned on the card that lists them
 # (desktop_ui.CONSENT_VERSION; p2r-6).
@@ -196,7 +206,7 @@ ORGANISE_SKILLS = (MOVE_FILES, COPY_FILES, RENAME_FILE, MAKE_FOLDER, ZIP_FILES, 
 SHIPPED_SKILLS = PHASE_1_SKILLS + ORGANISE_SKILLS
 # Every step key of SPEC 4.3's outline (any phase): plan_from refuses the whole answer for any other key.
 STEP_KEYS = ("skill", "why", "files", "place", "to", "id", "name", "query", "kind", "within_days", "app", "site",
-             "url", "action", "level", "step", "minutes", "label", "window", "fields")
+             "url", "action", "level", "step", "minutes", "label", "window", "fields", "recipe", "value")
 FIELD_KEYS = ("field", "from", "typed")
 # Each skill's own fields (besides "skill" and "why").
 SKILL_FIELDS: dict[str, frozenset[str]] = {
@@ -208,7 +218,8 @@ SKILL_FIELDS: dict[str, frozenset[str]] = {
     ZIP_FILES: frozenset({"files", "to", "name"}), RECYCLE_FILES: frozenset({"files"}),
     VOLUME: frozenset({"action", "level", "step"}), MEDIA: frozenset({"action"}),
     TIMER: frozenset({"minutes", "label"}), CANCEL_TIMER: frozenset(), SCREENSHOT: frozenset(),
-    FOCUS_MODE: frozenset({"minutes"}), FILL_FIELDS: frozenset({"window", "fields"}),
+    FOCUS_MODE: frozenset({"minutes"}), CHANGE_SETTING: frozenset({"recipe", "value"}),
+    FILL_FIELDS: frozenset({"window", "fields"}),
 }
 FIND_KINDS = ("document", "picture", "music", "video", "folder", "any")
 VOLUME_ACTIONS = ("set", "up", "down", "mute", "unmute")
@@ -219,7 +230,8 @@ MAX_OPENS, MAX_URLS = 5, 3             # a request's rate caps (SPEC 2.1)
 OPEN_SKILLS = frozenset({OPEN_FILE, SHOW_IN_FOLDER, OPEN_FOLDER, OPEN_APP, OPEN_URL})
 _FILE_SKILLS = frozenset({OPEN_FILE, SHOW_IN_FOLDER, MOVE_FILES, COPY_FILES, RENAME_FILE, ZIP_FILES, RECYCLE_FILES})
 _ONE_FILE = frozenset({OPEN_FILE, SHOW_IN_FOLDER})
-_CARD_SKILLS = frozenset({MOVE_FILES, COPY_FILES, RENAME_FILE, MAKE_FOLDER, ZIP_FILES, RECYCLE_FILES, FILL_FIELDS})
+_CARD_SKILLS = frozenset({MOVE_FILES, COPY_FILES, RENAME_FILE, MAKE_FOLDER, ZIP_FILES, RECYCLE_FILES, FILL_FIELDS,
+                          CHANGE_SETTING})
 
 
 # --------------------------------------------------------------------------
@@ -251,6 +263,8 @@ class PlannedStep:
     label: str = field(default="", repr=False)
     window: str = ""
     fields: tuple[tuple[str, str, str], ...] = field(default=(), repr=False)    # (field, from, typed)
+    recipe: str = ""                                    # change_setting: a settings recipe's id (settings_recipes)
+    value: str = ""                                     # ... and one of that recipe's own values
 
     def __repr__(self) -> str:
         return f"PlannedStep({self.skill})"
@@ -1139,6 +1153,9 @@ def _shape(step: PlannedStep) -> str:
         return SHAPE
     elif skill in (TIMER, FOCUS_MODE) and (step.minutes is None or not _in_range(step.minutes, 1, 240)):
         return SHAPE
+    elif skill == CHANGE_SETTING:                         # a known recipe and one of its own values, never anything else
+        if step.value not in RECIPE_VALUES.get(step.recipe, ()):
+            return SHAPE
     elif skill == FILL_FIELDS:
         if not step.window or not 1 <= len(step.fields) <= MAX_FIELDS:
             return SHAPE

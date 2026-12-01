@@ -613,7 +613,9 @@ class AppHarness:
     the consent tests pass False). close() shuts the desktop controller down (its thread ends).
     ``agent_factory``: what makes the agent's controller while [agent] is on (a test's short waits; None: the app's).
     ``board_factory``: what makes the new look's board (tests.board_fakes: a stand-in page, or the real fallback; None:
-    no board on the test platform, Home as it was).
+    no board on the test platform, Home as it was). ``settings_backend()`` (a tests.desktop_fakes.FakeSettings) and
+    ``settings_folder()`` (a temporary journal folder) stand in for the Windows settings the card in Now changes (None:
+    the real ones, which refuse to be made while the tests run).
     ``launch`` (models.LAUNCH_*; None: derived as the app derives it) and ``desktop_launch`` (--hud)
     reach the controller for a test that calls its start()."""
 
@@ -625,7 +627,8 @@ class AppHarness:
                  prod_inline: bool = True, desktop_factory: Any = None, launch: str | None = None,
                  desktop_launch: bool = False, prepare: Any = None, desktop_backend: Any = None,
                  desktop_window_api: Any = None, desktop_consent: bool | int = True,
-                 agent_factory: Any = None, board_factory: Any = None) -> None:
+                 agent_factory: Any = None, board_factory: Any = None, settings_backend: Any = None,
+                 settings_folder: Any = None) -> None:
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         test.addCleanup(tmp.cleanup)
         self.root = root = Path(tmp.name)
@@ -670,7 +673,8 @@ class AppHarness:
                                       snapshot_factory=snapshot_factory or (lambda _controller: self.snapshots),
                                       desktop_factory=desktop_factory, launch=launch, desktop_launch=desktop_launch,
                                       desktop_backend=desktop_backend, desktop_window_api=desktop_window_api,
-                                      agent_factory=agent_factory, board_factory=board_factory)
+                                      agent_factory=agent_factory, board_factory=board_factory,
+                                      settings_backend=settings_backend, settings_folder=settings_folder)
         self.c._start_fetch = lambda *args, **kwargs: None   # never Notion: the page is handed over below
         test.addCleanup(self.close)
 
@@ -702,6 +706,8 @@ class AppHarness:
             c.productivity.join(5)
         if getattr(c, "meetings", None) is not None:
             c.meetings.shutdown()       # a recording stops and is saved; the pill goes
+        if getattr(c, "settings_ui", None) is not None:
+            c.settings_ui.shutdown()    # the settings thread is let go
         if getattr(c, "desktop", None) is not None:
             c.desktop.shutdown()        # the HUD's windows go
             c.desktop.join(5)           # ... and the desktop thread ends

@@ -12,6 +12,11 @@ topic "Now", built only from what the app already holds (no read, no run, no mod
   when the page and the calendar were last read (todo_rescan). With ``[todo] notion_database`` set and read (or cached),
   the owner's Notion to-do database is the list instead of the page's and the calendar's deadlines (todo_notion; the
   cards stay), and a note under it says when Notion could not be reached or the database is not shared;
+* the settings card (``settings``): a change of the owner's Windows settings by recipe (settings_ui.SettingsUi.view:
+  asking for the owner's OK, being made, done with its Undo, put back, or Windows switching animations off again),
+  first because it waits on the owner; only while the app holds one (board.frames.from_settings). A new card (the
+  controller's ``changed`` signal with a new card) brings the group up at once and, if the owner had closed the frame,
+  puts it up again;
 * "waits for your OK" (``approvals``): the Approvals screen's waiting cards (board.resting), only while some wait;
 * Agents (``agents``): the standing agents (standing_ui.StandingController.agent_lines), only while the owner has one;
 * mail (``mail-<account>``): one "Unread · <account>" frame per account whose unread mail the app holds - today the
@@ -61,7 +66,7 @@ SYNC_MS = 1500                    # the group is compared with what the app hold
 AGENTS_FRESH_S = 30.0             # the agents' lines are read again this often (and whenever the standing agents change)
 TOPIC = "Now"
 DAY_TITLE = "Today"
-SOURCES = ("approvals", "day", "todos", "agents")     # the group's order (what waits on the owner first)
+SOURCES = ("settings", "approvals", "day", "todos", "agents")     # the group's order (what waits on the owner first)
 
 
 NOTHING_BOOKED = "Nothing booked today"
@@ -117,6 +122,9 @@ class NowController(QObject):
         standing = getattr(self.host, "standing", None)
         if standing is not None and hasattr(standing, "changed"):
             standing.changed.connect(self._agents_changed)
+        settings = getattr(self.host, "settings_ui", None)
+        if settings is not None and hasattr(settings, "changed"):
+            settings.changed.connect(self.settings_changed)
         self._timer = QTimer(self)
         self._timer.setInterval(SYNC_MS)
         self._timer.timeout.connect(self.refresh)
@@ -132,7 +140,8 @@ class NowController(QObject):
     def entries(self) -> dict[str, Callable[[str], Any]]:
         """source -> build(frame_id) -> Built | None, for each source that has something to show now."""
         found: dict[str, Callable[[str], Any]] = {}
-        builders = {"approvals": self._approvals, "day": self._day, "todos": self._todos, "agents": self._agents}
+        builders = {"settings": self._settings, "approvals": self._approvals, "day": self._day, "todos": self._todos,
+                    "agents": self._agents}
         for source in SOURCES:
             try:
                 build = builders[source]()
@@ -158,6 +167,35 @@ class NowController(QObject):
             found[f"mail-{alias}"] = (lambda frame_id, alias=alias, messages=messages:
                                       board_frames.from_unread(alias, messages, frame_id=frame_id, now=now))
         return found
+
+    def _settings(self) -> Callable[[str], Any] | None:
+        """The settings card, while the app holds one (settings_ui.SettingsUi.view: plain data; None when nothing shows)."""
+        controller = getattr(self.host, "settings_ui", None)
+        view = controller.view() if controller is not None else None
+        if not view:
+            return None
+        return lambda frame_id: board_frames.from_settings(view, frame_id=frame_id)
+
+    def settings_changed(self, fresh: bool = False) -> None:
+        """The settings card changed (settings_ui's ``changed``): the group is brought up if it is not on the canvas and
+        the card is put up (or sent again) at once, not at the next sync. ``fresh``: a new card - a frame of the old one
+        the owner closed is taken away first, so the new one is a new frame, not a closed one revived."""
+        if not self._started or self.canvas.fallen() or self._feed().clearing():
+            return
+        feed = self._feed()
+        if fresh and self._answer:
+            frame_id = feed.frame_id(self._answer, "settings")
+            if "settings" in self._closed or (frame_id in feed.frame_ids() and feed.flags(frame_id).get("closed")):
+                self._closed.discard("settings")
+                self._ids.pop("settings", None)
+                if frame_id in feed.frame_ids():
+                    messages = feed.remove(frame_id)
+                    if messages:
+                        self.desk._send(messages)  # noqa: SLF001 - the desk's own send
+        if not self._answer or not self.on_canvas():
+            self.show()
+        else:
+            self.refresh()
 
     def _approvals(self) -> Callable[[str], Any] | None:
         from .approvals_view import WAITING

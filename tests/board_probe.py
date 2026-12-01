@@ -144,6 +144,13 @@ Cases:
                tick yet never flashes it open; motion "off": the same with no animation at all; hostile words stay
                text and no attribute holds a word of the data; bodies with a key on a WAITS row or a bad key are
                refused by the page and the protocol
+    settings   the Windows settings card (plan "Jarvis changes Windows settings" part 3) in the real canvas page, made
+               by settings_ui.SettingsUi over tests.desktop_fakes.FakeSettings: its rows, boxes (real checkboxes with a
+               hit area of 32 px or more) and buttons; a real click on a box posts "setting" (tick:<n>, on) and one on
+               a button posts its key; the card's states (waits, running, done, partial, Undo that asks, the quiet
+               flip) as the app builds them; hostile words stay text; bodies the page and the protocol refuse; the
+               keyboard stays on its box when the app's frame rebuilds the card; stills (built-<state>.png) when
+               JARVIS_PROBE_STILLS names a folder
     canvas_now  the resting group "Now" (its group message "rest") with 3, 4 and 5 frames at 1120x700, 1389x868 and
                1920x1080: the layout in numbers and the group's rows (each row's frames, their lines, widths, heights,
                bottoms and any cut); with JARVIS_PROBE_STILLS set, a still of each saved there
@@ -1079,6 +1086,8 @@ def main(case: str) -> dict[str, Any]:
         report.update(capture_case(make, wait_until, pump, main_world, settle_end))
     elif case == "todo_tick":
         report.update(todo_tick_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "settings":
+        report.update(settings_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_layout":
         report.update(canvas_layout_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_ways":
@@ -6130,6 +6139,309 @@ NOWLINE_RECORDER = r"""(function () {
   };
   return 'ok';
 })()"""
+
+
+SETTING_ROWS = """JSON.stringify(Array.from(document.querySelectorAll('#board .st-row')).map(function (r) {
+  var b = r.querySelector('.st-box');
+  var area = getComputedStyle(b, '::before');
+  var rect = b.getBoundingClientRect();
+  return {cls: r.className, what: r.querySelector('.st-what').textContent,
+          change: r.querySelector('.st-change') ? r.querySelector('.st-change').textContent : '',
+          why: r.querySelector('.st-why') ? r.querySelector('.st-why').textContent : '',
+          state: r.querySelector('.st-state') ? r.querySelector('.st-state').textContent : '',
+          tag: b.tagName, role: b.getAttribute('role'), checked: b.getAttribute('aria-checked'),
+          label: b.getAttribute('aria-labelledby') || b.getAttribute('aria-label'),
+          box: [Math.round(rect.width), Math.round(rect.height)], area: [area.width, area.height]};
+}))"""
+
+SETTING_FRAME = """JSON.stringify((function () {
+  var f = document.querySelector('#board .frame');
+  if (!f) { return {frame: false}; }
+  var body = f.querySelector('.f-body');
+  var rect = f.getBoundingClientRect();
+  var acts = Array.from(f.querySelectorAll('.st-act')).map(function (a) {
+    var r = a.getBoundingClientRect();
+    return {text: a.textContent, cls: a.className, disabled: a.disabled, top: Math.round(r.top), bottom: Math.round(r.bottom),
+            left: Math.round(r.left), right: Math.round(r.right)};
+  });
+  var main = f.querySelector('.st-main');
+  return {frame: true, cls: f.className, body: body.className, title: f.querySelector('.f-title').textContent,
+          meta: f.querySelector('.f-meta') ? f.querySelector('.f-meta').textContent : '',
+          lead: f.querySelector('.st-lead') ? f.querySelector('.st-lead').textContent : '',
+          note: f.querySelector('.st-note') ? f.querySelector('.st-note').textContent : '',
+          bold: Array.from(f.querySelectorAll('.st-note b')).map(function (b) { return b.textContent; }),
+          acts: acts, frame_box: [Math.round(rect.top), Math.round(rect.bottom), Math.round(rect.left), Math.round(rect.right)],
+          scroll: main ? [main.scrollHeight, main.clientHeight] : [0, 0],
+          cut: main && main.lastElementChild ? Math.round(main.lastElementChild.getBoundingClientRect().bottom - main.getBoundingClientRect().bottom) : 0,
+          amber: getComputedStyle(f).getPropertyValue('--wait') || ''};
+})())"""
+
+
+def settings_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """Part 3 of "Jarvis changes Windows settings": the settings card in the real canvas page (see the module doc's
+    "settings"). Every card is made by settings_ui.SettingsUi over a FakeSettings in a temporary folder."""
+    import tempfile
+
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from briefing_reader import settings_ui
+    from briefing_reader.board import frames, protocol
+    from briefing_reader.desktop import settings_watch
+    from tests.desktop_fakes import FakeSettings
+
+    report: dict[str, Any] = {}
+    tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    base = Path(tmp.name)
+
+    class Host:
+        def _address(self) -> str:
+            return "sir"
+
+        def _you(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def _jarvis(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def _say(self, *_a: Any, **_k: Any) -> bool:
+            return True
+
+        def _activity(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+    fake = FakeSettings(base, visual_fx=2)
+    fake.add_rdp("Home PC.rdp", b"")                       # the real PC's one file is empty: its row must read sensibly
+    watch = settings_watch.AnimationWatch(base / "flips.json")
+    ui = settings_ui.SettingsUi(Host(), backend_factory=lambda: fake, journal_folder=lambda: base / "journal",
+                                watch=watch, inline=True)
+
+    def model(changed: bool = False) -> dict[str, Any]:
+        built = frames.from_settings(ui.view(), frame_id="st1")
+        return dict(built.frame, group="g1", changed=changed)
+
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    report["ready"] = board.is_ready()
+    board.set_motion("lively")
+    asked: list[list[Any]] = []
+    board.settingRequested.connect(lambda frame_id, key, on: asked.append([frame_id, key, on]))
+    stills = os.environ.get("JARVIS_PROBE_STILLS", "")
+
+    def still(name: str) -> None:
+        if stills:
+            Path(stills).mkdir(parents=True, exist_ok=True)
+            host.grab().save(str(Path(stills) / f"built-{name}.png"))
+
+    def rows() -> list[dict[str, Any]]:
+        return json.loads(main_world(board, SETTING_ROWS))
+
+    def look() -> dict[str, Any]:
+        return json.loads(main_world(board, SETTING_FRAME))
+
+    def centre(selector: str, index: int = 0) -> QPoint:
+        at = json.loads(main_world(board, "JSON.stringify((function () { var r = document.querySelectorAll(%s)[%d]"
+                                          ".getBoundingClientRect(); return {x: r.left + r.width / 2, y: r.top + "
+                                          "r.height / 2}; })())" % (json.dumps(selector), index)))
+        return QPoint(int(at["x"]), int(at["y"]))
+
+    def click(selector: str, index: int = 0) -> None:
+        QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         centre(selector, index))
+
+    first = [True]
+
+    def show(name: str, seconds: float = 1.2) -> None:
+        if first[0]:
+            first[0] = False
+            _canvas2_put(board, [model()])             # the group, its frame and the desk, as the feed sends them
+        else:
+            board.apply(model())
+        pump(seconds)
+        if stills:                                     # the pointer and the keyboard away, so the frame's meta shows
+            QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(40, 500))
+            main_world(board, "document.activeElement && document.activeElement.blur && document.activeElement.blur(); 1")
+            pump(0.4)
+        still(name)
+
+    # 1. the card waits: the owner asked, nothing is changed
+    ui.on_route("animations", "on", "")
+    report["state"] = ui.card_state()
+    show("waits", 2.0)
+    report["waits_look"] = look()
+    report["waits_rows"] = rows()
+    report["waits_protocol"] = json.loads(protocol.check_message(frames.from_settings(ui.view(), frame_id="st1").frame).text)["body"]["state"]
+    report["waits_frame_class"] = main_world(board, "document.querySelector('#board .frame').className")
+
+    # 2. a real click on a box asks the app (it does not flip the box itself: the app's frame follows)
+    click("#board button.st-box", 0)
+    pump(0.3)
+    report["asked_tick"] = [list(item) for item in asked]
+    report["box_after_press"] = rows()[0]["checked"]
+    ui.on_click("tick:1", False)                           # what the app does with that press
+    board.apply(model())
+    pump(0.6)
+    report["unticked_rows"] = [(row["cls"], row["checked"]) for row in rows()]
+    ui.on_click("tick:1", True)
+    board.apply(model())
+    pump(0.6)
+
+    # 3. the keyboard: Space on the focused box, and it stays on its box when the app's frame rebuilds the card
+    main_world(board, "document.querySelectorAll('#board button.st-box')[1].focus(); 1")
+    pump(0.2)
+    before = len(asked)
+    QTest.keyClick(board.web_view().focusProxy(), Qt.Key.Key_Space)
+    pump(0.3)
+    report["asked_space"] = [list(item) for item in asked[before:]]
+    ui.on_click("tick:2", False)
+    board.apply(model())
+    pump(0.8)
+    report["kb_focus"] = json.loads(main_world(board, "JSON.stringify((function () { var a = document.activeElement; "
+                                                      "var boxes = Array.from(document.querySelectorAll('#board button."
+                                                      "st-box')); return {tag: a ? a.tagName : '', index: boxes."
+                                                      "indexOf(a)}; })())"))
+    ui.on_click("tick:2", True)
+    board.apply(model())
+    pump(0.6)
+
+    # 4. Make these changes asks with its key
+    before = len(asked)
+    click("#board .st-act.go")
+    pump(0.3)
+    report["asked_go"] = [list(item) for item in asked[before:]]
+    for number in (1, 2, 3, 4):
+        ui.on_click(f"tick:{number}", False)
+    board.apply(model())
+    pump(0.6)
+    report["go_off"] = look()["acts"][0]
+    before = len(asked)
+    click("#board .st-act.go")
+    pump(0.3)
+    report["asked_go_off"] = len(asked) - before          # a disabled button asks nothing
+    for number in (1, 2, 3, 4):
+        ui.on_click(f"tick:{number}", True)
+
+    # 5. the change: running (a row at a time), done with Undo
+    seen: list[Any] = []
+
+    def hook(method: str, _argument: Any) -> None:
+        if method.startswith("set_") or method == "write_file":
+            seen.append(ui.view())
+
+    fake.before_call = hook
+    ui.on_click("go")
+    fake.before_call = None
+    running = [view for view in seen if view and view["state"] == "running"]
+    report["running_seen"] = len(running)
+    board.apply(dict(frames.from_settings(running[1], frame_id="st1").frame, group="g1"))
+    pump(1.0)
+    report["running_look"] = look()
+    report["running_rows"] = rows()
+    still("running")
+    show("done", 1.5)
+    report["done_look"] = look()
+    report["done_rows"] = rows()
+    report["done_frame_class"] = main_world(board, "document.querySelector('#board .frame').className")
+    before = len(asked)
+    click("#board .st-act")
+    pump(0.3)
+    report["asked_undo"] = [list(item) for item in asked[before:]]
+
+    # 6. a row that did not stick, with Try again
+    fake.client = fake.minmax = False
+    fake.visual_fx = 2
+    fake.stuck = {"set_minmax_animation"}
+    ui.on_route("animations", "on", "")
+    ui.on_click("go")
+    show("partial", 1.5)
+    report["partial_look"] = look()
+    report["partial_rows"] = rows()
+    fake.stuck = set()
+
+    # 7. Undo that asks first (Windows moved a row since), then put back
+    ui.on_click("retry")
+    fake.visual_fx = 1                                     # Windows moved the preset since
+    ui.on_click("undo")
+    report["undo_state"] = ui.card_state()
+    show("undo_waits", 1.5)
+    report["undo_look"] = look()
+    report["undo_rows"] = rows()
+    ui.on_click("tick:3", True)
+    board.apply(model())
+    pump(0.5)
+    ui.on_click("undo_force")
+    show("undone", 1.2)
+    report["undone_rows"] = rows()
+
+    # 8. the quiet card when Windows switched animations off again (a fresh card holder: no run of Jarvis's own just before)
+    ui.shutdown()
+    ui = settings_ui.SettingsUi(Host(), backend_factory=lambda: fake, journal_folder=lambda: base / "journal2",
+                                watch=settings_watch.AnimationWatch(base / "flips2.json"), inline=True)
+    fake.client = True
+    ui.poll_now()
+    fake.client = False
+    ui.poll_now()
+    report["flip_state"] = ui.card_state()
+    show("flip", 1.5)
+    report["flip_look"] = look()
+    before = len(asked)
+    click("#board .st-act.go")
+    pump(0.3)
+    report["asked_turn_on"] = [list(item) for item in asked[before:]]
+
+    # 9. hostile words stay text; no attribute holds a word of the data
+    hostile = {"state": "waits", "title": "Turn <b>animations</b> back on", "meta": "Waits for your OK",
+               "lead": "<img src=x onerror=window.pwned=41> lead",
+               "rows": [{"n": 1, "what": "<script>window.pwned=42</script>", "from": "<i>Off</i>", "to": "On",
+                         "state": "ticked", "why": "<a href=https://example.org>why</a>"}],
+               "note": "**<img src=x onerror=window.pwned=43>** note", "acts": [
+                   {"key": "go", "words": "<b>Go</b>", "style": "go", "disabled": False}]}
+    board.apply(dict(frames.from_settings(hostile, frame_id="st1").frame, group="g1"))
+    pump(0.8)
+    report["no_markup"] = json.loads(main_world(board, """JSON.stringify({pwned: typeof window.pwned,
+        attrs: Array.from(document.querySelectorAll('#board .frame *')).some(function (el) {
+          return Array.from(el.attributes).some(function (a) { return /pwned|onerror|<|href/.test(a.value); }); }),
+        made: document.querySelectorAll('#board .frame img, #board .frame a, #board .frame script, '
+          + '#board .st-row i, #board .st-lead *').length,
+        what: document.querySelector('.st-what').textContent, lead: document.querySelector('.st-lead').textContent,
+        bold: Array.from(document.querySelectorAll('.st-note b')).map(function (b) { return b.textContent; })})"""))
+
+    # 10. bodies the page and the protocol refuse
+    good = {"state": "waits", "lead": "", "rows": [{"n": 1, "what": "A", "from": "", "to": "", "state": "ticked", "why": ""}],
+            "note": "", "acts": [{"key": "go", "words": "Go", "style": "go", "disabled": False}]}
+    base_frame = {"type": "frame", "id": "bad", "kind": "settings", "title": "Bad", "meta": "", "status": "ok",
+                  "status_text": "", "status_meta": "", "waits": "", "changed": False, "pinned": False, "closed": False}
+    row = good["rows"][0]
+    act = good["acts"][0]
+    bad = [
+        dict(base_frame, body=dict(good, state="approve")),
+        dict(base_frame, body={key: value for key, value in good.items() if key != "note"}),
+        dict(base_frame, body=dict(good, html="<b>x</b>")),
+        dict(base_frame, body=dict(good, rows=[dict(row, state="evil")])),
+        dict(base_frame, body=dict(good, rows=[dict(row, what="")])),
+        dict(base_frame, body=dict(good, rows=[dict(row, n=100)])),
+        dict(base_frame, body=dict(good, rows=[dict(row, n=2, state="done")])),
+        dict(base_frame, body=dict(good, rows=[row, dict(row, what="B")])),
+        dict(base_frame, body=dict(good, acts=[dict(act, key="approve")])),
+        dict(base_frame, body=dict(good, acts=[act, act])),
+        dict(base_frame, body=dict(good, acts=[dict(act, disabled="no")])),
+        dict(base_frame, body=dict(good, rows=[dict(row, onclick="x")])),
+    ]
+    report["page_refuses"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in bad]
+    refused = []
+    for item in bad:
+        try:
+            protocol.check_message(item, set())
+            refused.append(False)
+        except protocol.Refused:
+            refused.append(True)
+    report["protocol_refuses"] = refused
+    report["bad_frames"] = main_world(board, "document.querySelectorAll('#title-bad').length")
+    counts = board.counts()
+    report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
+    ui.shutdown()
+    settle_end(report, board)
+    tmp.cleanup()
+    return report
 
 
 def _day_frame(hour: int, minute: int, frame_id: str = "n2") -> dict[str, Any]:

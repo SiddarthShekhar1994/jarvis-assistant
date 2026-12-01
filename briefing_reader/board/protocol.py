@@ -146,6 +146,20 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                  (AGENT_STATES), when it last ran ("" never) and what came of it (its proposals; -1 not known),
                  when it runs next ("" not planned) and how many of its proposals wait; "waits" all of them that wait
                  (at least the rows' sum). Its one button (the page's own words) asks go "agents"
+      The settings card (plan "Jarvis changes Windows settings", part 3; settings_ui builds it from what the app holds):
+        frame    + the kind "settings" {"state", "lead", "rows": [{"n", "what", "from", "to", "state", "why"}], "note",
+                 "acts": [{"key", "words", "style", "disabled"}]}: a change of the owner's Windows settings by recipe -
+                 "state" SETTING_STATES (waits: asks for the owner's OK; running; done; partial: a row did not stick;
+                 undone; undo_waits: an Undo that needs the owner's OK for a row Windows moved since; flip: Windows
+                 switched animations off again), a "lead" line (TEXT_CAP, "" none), 0 to ROWS_CAP rows - "n" the row's
+                 number on the card (1 to SETTING_N_MAX: a row whose box the owner can press; 0: no box to press),
+                 "what" (SETTING_WORDS_CAP) and the change as words, "from" and "to" (SETTING_WORDS_CAP each; "to" ""
+                 for a row that is only said), the row's "state" SETTING_ROW_STATES (ticked / unticked: the box; already:
+                 nothing to do; checking / done / failed: while it is made and after; back: put back), "why" (WORDS_CAP:
+                 why it failed, "" none) - a "note" under them (TEXT_CAP; **bold** words as the page's own bold) and up
+                 to SETTING_ACTS_CAP buttons: its "key" one of SETTING_ACTS, its "words" (SETTING_ACT_CAP), its "style"
+                 SETTING_STYLES, "disabled". Every key present. The frame is amber (waits) in the states that ask or
+                 run, else plain. Only the app changes anything: the page's buttons ask the "setting" request
       The briefing rundown (PLAN-briefing part 3: the board's Briefing group; rundown_ui builds it):
         frame    + the kind "briefing" {"style", "rows": [{"chip", "due", "title", "text", "lines", "acts", "waits",
                  "token", "host"}], "foot"}: "style" BRIEFING_STYLES (items - the top items; questions - the quick
@@ -205,6 +219,12 @@ Out (page -> app): check_request(kind, payload, known, retryable=()) -> Request
                           ticked it (true) or un-ticked it (false). The app looks the key up in that frame's rows and
                           in its own to-dos and does nothing when it is not a row it sent that can be ticked; nothing
                           of the row's words comes back
+      The settings card:
+        setting {"id", "key", "on"?}  a press on a "settings" frame: the frame (one the app sent) and the key - a button's
+                          own word (SETTING_ACTS) or "tick:<n>" (a row's box, n 1 to SETTING_N_MAX; "on": whether the
+                          owner ticked it, required with a tick and refused with a button). The app looks the card up
+                          in its own state and does nothing when the press is not one that card can take now (a stale
+                          press); nothing of the card's words comes back. The page never changes a setting itself
       The window brief:
         chrome {"w", "bar", "holes", "max"}     where the page's top band is, for Windows' hit-test: the view's width
                           the page measured, the band's height, the boxes in it that are the page's own controls
@@ -339,9 +359,19 @@ BRIEFING_ROW_ACTS_CAP = 4
 BRIEFING_TOKEN_LEN = 8           # a row's token: this many lowercase hex characters
 BRIEFING_HOST_CAP = 120          # the host an Open opens (and the IDN warning)
 BRIEFING_TOKEN_RE = re.compile(r"[0-9a-f]{%d}" % BRIEFING_TOKEN_LEN)
+# The settings card (plan "Jarvis changes Windows settings", part 3): its states, its rows' states, its buttons.
+SETTING_STATES = ("waits", "running", "done", "partial", "undone", "undo_waits", "flip")
+SETTING_ROW_STATES = ("ticked", "unticked", "already", "checking", "done", "failed", "back")
+SETTING_STYLES = ("go", "quiet", "plain")
+SETTING_ACTS = ("go", "not_now", "undo", "undo_force", "leave", "retry", "turn_on")
+SETTING_N_MAX = 99               # a row's number on the card (0: no box to press)
+SETTING_WORDS_CAP = 60           # a row's words and its from / to
+SETTING_ACT_CAP = 40             # a button's words
+SETTING_ACTS_CAP = 3
+SETTING_TICK_RE = re.compile(r"tick:([1-9][0-9]?)")
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
-                 "retry", "briefing", "todo")
+                 "retry", "briefing", "todo", "setting")
 _ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
@@ -412,7 +442,8 @@ class Request:
     row: int = 0                                     # briefing: the row of the frame its button is on ...
     act: str = ""                                    # ... the button's word (BRIEFING_ACTS) ...
     token: str = ""                                  # ... and the row's token as the page had it
-    key: str = ""                                    # todo: the row's key as the page had it (``on``: ticked or not)
+    key: str = ""                                    # todo: the row's key as the page had it (``on``: ticked or not);
+                                                     # setting: a button's word or "tick:<n>" (``on``: ticked or not)
 
 
 def kind_word(kind: Any) -> str:
@@ -836,13 +867,51 @@ def _briefing_body(body: Any) -> dict[str, Any]:
             "foot": _briefing_acts(fields.get("foot", []), BRIEFING_FOOT_ACTS, 2)}
 
 
+def _setting_row(value: Any) -> dict[str, Any]:
+    keys = ("n", "what", "from", "to", "state", "why")
+    fields = _fields(value, keys, keys)
+    state = _choice(fields["state"], SETTING_ROW_STATES)
+    number = _number(fields["n"], 0, SETTING_N_MAX)
+    if number and state not in ("ticked", "unticked"):      # only a box can be pressed
+        raise Refused(R_SHAPE)
+    what = _text(fields["what"], SETTING_WORDS_CAP)
+    if not what:
+        raise Refused(R_SHAPE)
+    return {"n": number, "what": what, "from": _text(fields["from"], SETTING_WORDS_CAP),
+            "to": _text(fields["to"], SETTING_WORDS_CAP), "state": state, "why": _text(fields["why"], WORDS_CAP)}
+
+
+def _setting_act(value: Any) -> dict[str, Any]:
+    keys = ("key", "words", "style", "disabled")
+    fields = _fields(value, keys, keys)
+    words = _text(fields["words"], SETTING_ACT_CAP)
+    if not words:
+        raise Refused(R_SHAPE)
+    return {"key": _choice(fields["key"], SETTING_ACTS), "words": words,
+            "style": _choice(fields["style"], SETTING_STYLES), "disabled": _flag(fields["disabled"])}
+
+
+def _settings_body(body: Any) -> dict[str, Any]:
+    """The settings card (see the module doc): its state, its lead, up to ROWS_CAP rows (the numbers of the ones with a
+    box each once), its note and up to SETTING_ACTS_CAP buttons (each key once). Every key present."""
+    keys = ("state", "lead", "rows", "note", "acts")
+    fields = _fields(body, keys, keys)
+    rows = [_setting_row(item) for item in _list(fields["rows"], ROWS_CAP)]
+    numbers = [row["n"] for row in rows if row["n"]]
+    acts = [_setting_act(item) for item in _list(fields["acts"], SETTING_ACTS_CAP)]
+    if len(set(numbers)) != len(numbers) or len({act["key"] for act in acts}) != len(acts):
+        raise Refused(R_SHAPE)
+    return {"state": _choice(fields["state"], SETTING_STATES), "lead": _text(fields["lead"], TEXT_CAP), "rows": rows,
+            "note": _text(fields["note"], TEXT_CAP), "acts": acts}
+
+
 KINDS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "text": _text_body, "calendar": _calendar_body, "mail_thread": _mail_thread_body, "mail_list": _mail_list_body,
     "todos": _todos_body, "picture": _picture_body, "capture": _capture_body,
     "table": _table_body, "chart": _chart_body, "timeline": _timeline_body, "maths": _maths_body,
     "number": _number_body,
     "approvals": _approvals_body, "agents": _agents_body,
-    "briefing": _briefing_body,
+    "briefing": _briefing_body, "settings": _settings_body,
 }
 
 
@@ -1227,6 +1296,20 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
     if kind == "todo":
         fields = _fields(value, ("id", "key", "done"), ("id", "key", "done"))
         return Request("todo", _known_id(fields["id"], known), key=_todo_key(fields["key"]), on=_flag(fields["done"]))
+    if kind == "setting":
+        fields = _fields(value, ("id", "key", "on"), ("id", "key"))
+        key = fields["key"]
+        if type(key) is not str:
+            raise Refused(R_SHAPE)
+        if SETTING_TICK_RE.fullmatch(key):
+            if "on" not in fields:
+                raise Refused(R_FIELD)
+            on = _flag(fields["on"])
+        elif key in SETTING_ACTS and "on" not in fields:
+            on = False
+        else:
+            raise Refused(R_FIELD)
+        return Request("setting", _known_id(fields["id"], known), key=key, on=on)
     if kind not in _ID_KINDS:
         raise Refused(R_KIND)
     fields = _fields(value, ("id",), ("id",))

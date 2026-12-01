@@ -329,6 +329,20 @@ class NeverListTests(unittest.TestCase):
                      "Google token notes.docx", "client_secret.txt", "", None):
             self.assertFalse(guard.secret_file(name), name)
 
+    # ---- Windows settings --------------------------------------------------------------------------
+
+    def test_never_off_limits_settings(self) -> None:
+        """Every area has words and its touch is refused (tests/test_desktop_settings_guard.py: one case per area)."""
+        self.assertEqual({area.partition(".")[0] for area in guard.OFF_LIMITS_SETTINGS},
+                         {"security", "accounts", "privacy", "network", "financial", "admin"})
+        for area, markers in guard.OFF_LIMITS_SETTINGS.items():
+            self.assertTrue(markers and all(isinstance(marker, str) and marker.strip() for marker in markers), area)
+            marker = markers[0]
+            touch = type("T", (), {"kind": "hkcu", "where": f"HKCU\\Software\\Made Up\\{marker}\\Thing"})()
+            self.assertEqual(guard.setting_touch_problem(touch), f"off_limits:{area}", area)
+        # "registry" stays a capability no skill or backend method may be named for (the recipe id is all a plan carries)
+        self.assertIn("registry", guard.NEVER_CAPABILITIES)
+
     # ---- other ---------------------------------------------------------------------------------------
 
     def test_never_never_capabilities(self) -> None:
@@ -441,9 +455,11 @@ _SHELL_WORDS = re.compile(r"\b(?:cmd|powershell|pwsh|wscript|cscript|wsl|bash|ms
 _COMMAND_LINE = re.compile(r"\.exe\s+[/-]|\b(?:cmd|powershell|pwsh|explorer|wsl|wscript|cscript)\s+[/-]\w",
                            re.IGNORECASE)
 # P2.6: the two settings keys desktop.recycle READS (the Recycle Bin's own settings and Windows' policy) name the
-# Explorer key of the registry - exactly these two texts, nothing else, and never as a command line.
+# Explorer key of the registry - exactly these two texts, nothing else, and never as a command line. Settings recipes
+# (desktop.settings_recipes) add exactly one: the per-user Visual effects key (HKCU only, one value, VisualFXSetting).
 _SETTINGS_KEYS = frozenset({"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume",
-                            "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer"})
+                            "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
+                            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects"})
 
 
 def shell_problems(source: str, *, data_module: bool = False) -> list[str]:
@@ -515,7 +531,11 @@ class NoShellTests(unittest.TestCase):
         # P2.6: only desktop.recycle's two settings keys, exactly, may name the registry's Explorer key.
         from briefing_reader.desktop import recycle
 
-        self.assertEqual(_SETTINGS_KEYS, {recycle.BITBUCKET_KEY, recycle.POLICY_KEY})
+        from briefing_reader.desktop import settings_recipes
+
+        self.assertEqual(_SETTINGS_KEYS, {recycle.BITBUCKET_KEY, recycle.POLICY_KEY, settings_recipes.VFX_KEY})
+        self.assertEqual(shell_problems(f"KEY = {settings_recipes.VFX_KEY!r}"), [])
+        self.assertNotEqual(shell_problems(f"KEY = {settings_recipes.VFX_KEY + 'x'!r}"), [])
         self.assertEqual(shell_problems(f"KEY = {recycle.BITBUCKET_KEY!r}"), [])
         self.assertNotEqual(shell_problems(f"KEY = {recycle.BITBUCKET_KEY + 'x'!r}"), [])
         self.assertNotEqual(shell_problems("KEY = 'Software\\\\Explorer'"), [])

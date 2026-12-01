@@ -1,0 +1,144 @@
+"""The Windows settings card in the real canvas page (plan "Jarvis changes Windows settings", part 3): board.js and
+board.css drawing the "settings" frame, a real click or key posting "setting", and the page refusing what the protocol
+refuses. One probe, run in a process of its own (tests/board_probe.py's "settings" case, started by
+tests.test_board_lockdown._run) so QtWebEngine never starts inside the shared unittest process; the cards in it are made
+by settings_ui.SettingsUi over a FakeSettings, so nothing real is reached. Every name is invented.
+
+The rest of the card (the protocol, the builder, the controller, Now) is in tests/test_settings_ui.py.
+"""
+
+from __future__ import annotations
+
+import unittest
+
+from briefing_reader import snapshot_engine
+from tests.test_board_lockdown import _run
+
+REPORT: dict = {}
+FAILURE: list[str] = []
+
+
+def setUpModule() -> None:
+    if not snapshot_engine.webengine_available():
+        return
+    case, report, failure = _run("settings")
+    if report is None:                          # a machine that is busy: once more
+        case, report, failure = _run("settings")
+    if report is None:
+        FAILURE.append(failure)
+    else:
+        REPORT.update(report)
+
+
+@unittest.skipUnless(snapshot_engine.webengine_available(), "this PySide6 has no QtWebEngine 6.8+")
+class SettingsCardPageTests(unittest.TestCase):
+    def report(self) -> dict:
+        if FAILURE:
+            self.fail(f"probe settings failed: {FAILURE[0]}")
+        self.assertTrue(REPORT)
+        return REPORT
+
+    def test_the_card_waits_with_its_rows_and_buttons_and_nothing_cut(self) -> None:
+        report = self.report()
+        self.assertTrue(report["ready"])
+        self.assertEqual(report["state"], "waits")
+        look = report["waits_look"]
+        self.assertEqual((look["title"], look["meta"]), ("Turn animations back on", "Waits for your OK"))
+        self.assertIn("st-waits", look["body"])
+        self.assertEqual(report["waits_frame_class"], "frame waits needs")       # amber, like what waits on the owner
+        self.assertEqual(look["bold"], ["LAN", "Menu and window animation"])
+        self.assertEqual([(act["text"], act["disabled"]) for act in look["acts"]],
+                         [("Make these changes", False), ("Not now", False)])
+        self.assertEqual(look["cut"], 0)
+        self.assertEqual(look["scroll"][0], look["scroll"][1])
+        self.assertEqual([(row["what"], row["change"]) for row in report["waits_rows"]],
+                         [("Animation effects", "Off→On"),
+                          ("Animate windows when minimizing and maximizing", "Off→On"),
+                          ("Visual effects preset", "Best performance→Custom"),
+                          ("Remote Desktop (Home PC.rdp)", "Not set→LAN, menu animation on")])
+        self.assertEqual(report["waits_protocol"], "waits")
+
+    def test_a_box_is_a_real_checkbox_with_a_hit_area_of_32_px_or_more(self) -> None:
+        for row in self.report()["waits_rows"]:
+            self.assertEqual((row["tag"], row["role"], row["checked"], row["cls"]),
+                             ("BUTTON", "checkbox", "true", "st-row ticked"))
+            self.assertTrue(row["label"].startswith("st-t-"))                 # named by reference to its words
+            self.assertGreaterEqual(float(row["area"][0][:-2]), 32)
+            self.assertGreaterEqual(float(row["area"][1][:-2]), 32)
+
+    def test_a_real_click_posts_the_press_and_the_page_waits_for_the_app(self) -> None:
+        report = self.report()
+        self.assertEqual(report["asked_tick"], [["st1", "tick:1", False]])       # ticked now: asks to untick
+        self.assertEqual(report["box_after_press"], "true")                       # the page flips nothing itself
+        self.assertEqual(report["unticked_rows"][0], ["st-row unticked", "false"])
+        self.assertEqual(report["asked_go"], [["st1", "go", False]])
+        self.assertEqual(report["asked_turn_on"], [["st1", "turn_on", False]])
+        self.assertEqual(report["asked_undo"], [["st1", "undo", False]])
+
+    def test_the_keyboard_presses_and_stays_on_its_box(self) -> None:
+        report = self.report()
+        self.assertEqual(report["asked_space"], [["st1", "tick:2", False]])
+        self.assertEqual(report["kb_focus"], {"tag": "BUTTON", "index": 1})
+
+    def test_make_these_changes_waits_while_nothing_is_ticked(self) -> None:
+        report = self.report()
+        self.assertTrue(report["go_off"]["disabled"])
+        self.assertEqual(report["asked_go_off"], 0)
+
+    def test_the_states_after_the_click(self) -> None:
+        report = self.report()
+        self.assertEqual(report["running_seen"], 4)
+        running = report["running_look"]
+        self.assertEqual((running["meta"], [act["disabled"] for act in running["acts"]]), ("Changing · 2 of 4", [True]))
+        self.assertEqual([(row["cls"], row["state"]) for row in report["running_rows"]],
+                         [("st-row done", "Checked"), ("st-row checking", "Checking"), ("st-row unticked", ""),
+                          ("st-row unticked", "")])
+        self.assertEqual([row["tag"] for row in report["running_rows"]], ["SPAN"] * 4)    # nothing to press while it runs
+        done = report["done_look"]
+        self.assertEqual((done["title"], done["meta"], [act["text"] for act in done["acts"]]),
+                         ("Animations are back on", "Done · 4 of 4 checked", ["Undo"]))
+        self.assertEqual(report["done_frame_class"], "frame")                     # no longer amber
+        self.assertEqual({row["cls"] for row in report["done_rows"]}, {"st-row done"})
+        partial = report["partial_look"]
+        self.assertEqual((partial["meta"], [act["text"] for act in partial["acts"]]),
+                         ("2 of 3 · 1 didn't stick", ["Undo", "Try the last one again"]))
+        failed = report["partial_rows"][1]
+        self.assertEqual((failed["cls"], failed["state"], failed["why"]),
+                         ("st-row failed", "Didn't stick", "Windows didn't keep the change. Try again."))
+        for look in (report["done_look"], report["partial_look"], report["undo_look"], report["flip_look"]):
+            self.assertLessEqual(look["cut"], 0)
+
+    def test_undo_that_asks_first_and_the_quiet_card(self) -> None:
+        report = self.report()
+        self.assertEqual(report["undo_state"], "undo_waits")
+        undo = report["undo_look"]
+        self.assertEqual((undo["title"], undo["meta"]), ("Undo: one changed since", "Waits for your OK"))
+        self.assertEqual([(act["text"], act["disabled"]) for act in undo["acts"]],
+                         [("Put back", True), ("Leave it", False)])
+        self.assertEqual([(row["cls"], row["tag"]) for row in report["undo_rows"]],
+                         [("st-row back", "SPAN"), ("st-row back", "SPAN"), ("st-row unticked", "BUTTON")])
+        self.assertEqual({row["cls"] for row in report["undone_rows"]}, {"st-row back"})
+        self.assertEqual(report["flip_state"], "flip")
+        flip = report["flip_look"]
+        self.assertEqual((flip["title"], flip["meta"], flip["body"]), ("Animations are off again", "1st time",
+                                                                       "f-body st-body st-flip"))
+        self.assertEqual([act["text"] for act in flip["acts"]], ["Turn back on", "Not now"])
+
+    def test_hostile_words_stay_text(self) -> None:
+        markup = self.report()["no_markup"]
+        self.assertEqual(markup["pwned"], "undefined")
+        self.assertFalse(markup["attrs"])
+        self.assertEqual(markup["made"], 0)
+        self.assertEqual(markup["what"], "<script>window.pwned=42</script>")
+        self.assertEqual(markup["lead"], "<img src=x onerror=window.pwned=41> lead")
+        self.assertEqual(markup["bold"], ["<img src=x onerror=window.pwned=43>"])
+
+    def test_the_page_refuses_what_the_protocol_refuses(self) -> None:
+        report = self.report()
+        self.assertEqual(report["page_refuses"], [False] * 12)
+        self.assertEqual(report["protocol_refuses"], [True] * 12)
+        self.assertEqual(report["bad_frames"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

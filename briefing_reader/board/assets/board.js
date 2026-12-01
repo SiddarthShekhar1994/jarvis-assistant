@@ -97,6 +97,18 @@
   var BRIEFING_WORDS = {send: 'Send', edit: 'Edit', review: 'Review', open: 'Open', plan_tomorrow: 'Plan tomorrow',
                         done: 'Done', not_important: 'Not important', yes: 'Yes', already_done: 'Already done',
                         open_all: 'Open all'};
+  // The settings card (plan "Jarvis changes Windows settings", part 3; board.protocol's SETTING_*): a row per setting with a
+  // box, what it is now and would become, buttons. The page's own words say the state of a row; a press asks the app
+  // ("setting"): it never changes a setting itself.
+  var SETTING = {words: 60, act: 40, acts: 3, n: 99};
+  var SETTING_STATES = ['waits', 'running', 'done', 'partial', 'undone', 'undo_waits', 'flip'];
+  var SETTING_ROW_STATES = ['ticked', 'unticked', 'already', 'checking', 'done', 'failed', 'back'];
+  var SETTING_STYLES = ['go', 'quiet', 'plain'];
+  var SETTING_ACTS = ['go', 'not_now', 'undo', 'undo_force', 'leave', 'retry', 'turn_on'];
+  var SETTING_ASKS = {waits: true, running: true, undo_waits: true, flip: true};   // amber: it asks, or it is being made
+  var SETTING_ROW_WORDS = {ticked: 'Will change', unticked: 'Left as it is', already: 'Already fine',
+                           checking: 'Checking', done: 'Done', failed: "Didn't stick", back: 'Put back'};
+  var SETTING_STATE_LINE = {checking: 'Checking', failed: "Didn't stick"};
   var MATHS_OPS = Object.create(null);         // an op and how many arguments it takes (never a prototype's key)
   [['+', 2, 8], ['-', 1, 2], ['*', 2, 8], ['/', 2, 2], ['=', 2, 4], ['frac', 2, 2], ['pow', 2, 2], ['root', 1, 2],
    ['()', 1, 1], ['or', 2, 4]].forEach(function (op) { MATHS_OPS[op[0]] = [op[1], op[2]]; });
@@ -131,11 +143,12 @@
   // Each kind's glyph (holo's icons, drawn by tokens.css) and its name (the index strip's accessible names).
   var GLYPHS = {text: 'read-all', calendar: 'calendar', mail_thread: 'mail', mail_list: 'inbox', todos: 'todos',
                 picture: 'image', table: 'table', chart: 'chart', timeline: 'timeline', maths: 'maths',
-                number: 'chart', approvals: 'diamond', agents: 'board', capture: 'calendar', briefing: 'todos'};
+                number: 'chart', approvals: 'diamond', agents: 'board', capture: 'calendar', briefing: 'todos',
+                settings: 'settings'};
   var KIND_WORDS = {text: 'Answer', calendar: 'Calendar', mail_thread: 'Mail', mail_list: 'Mail list',
                     todos: 'To-dos', picture: 'Picture', table: 'Table', chart: 'Chart', timeline: 'Timeline',
                     maths: 'Maths', number: 'Number', approvals: 'Waits for your OK', agents: 'Agents',
-                    capture: 'Capture', briefing: 'Briefing'};
+                    capture: 'Capture', briefing: 'Briefing', settings: 'Windows settings'};
   // A capture's row states in words (build plan item 3): the non-colour cue of each.
   var CAPTURE_WORDS = {waits: 'Waits', on_calendar: 'On your calendar', decided: 'Decided', past: 'Past',
                        cant_add: "Can't add"};
@@ -921,6 +934,131 @@
     body.append(rows, restingFoot(data.waits > 0 ? proposals(data.waits) : '', 'agents', WORDS.openAgents, false));
   };
 
+  function settingAsks(message) {             // the card asks for the owner's OK, or is being made: amber, like what waits
+    return !!message && message.kind === 'settings' && !!message.body && SETTING_ASKS[message.body.state] === true;
+  }
+
+  function boldWords(text) {                   // **bold** pieces of the app's own note as b elements; every word as text
+    var note = make('p', 'st-note');
+    text.split('**').forEach(function (piece, index) {
+      if (piece) {
+        note.appendChild(index % 2 ? make('b', '', piece) : document.createTextNode(piece));
+      }
+    });
+    return note;
+  }
+
+  KINDS.settings = function (body, frame) {
+    var data = frame.body;
+    if (!exactKeys(data, ['state', 'lead', 'rows', 'note', 'acts']) || SETTING_STATES.indexOf(data.state) < 0
+        || !words(data.lead, CAPS.text) || !words(data.note, CAPS.text) || !list(data.rows, CAPS.rows)
+        || !list(data.acts, SETTING.acts)
+        || !data.rows.every(function (row) {
+          return exactKeys(row, ['n', 'what', 'from', 'to', 'state', 'why']) && whole(row.n, 0, SETTING.n)
+            && words(row.what, SETTING.words) && row.what !== '' && words(row.from, SETTING.words)
+            && words(row.to, SETTING.words) && SETTING_ROW_STATES.indexOf(row.state) >= 0
+            && words(row.why, CAPS.status_text) && (row.n === 0 || row.state === 'ticked' || row.state === 'unticked');
+        })
+        || !data.acts.every(function (act) {
+          return exactKeys(act, ['key', 'words', 'style', 'disabled']) && SETTING_ACTS.indexOf(act.key) >= 0
+            && words(act.words, SETTING.act) && act.words !== '' && SETTING_STYLES.indexOf(act.style) >= 0
+            && typeof act.disabled === 'boolean';
+        })
+        || new Set(data.acts.map(function (act) { return act.key; })).size !== data.acts.length
+        || new Set(data.rows.filter(function (row) { return row.n > 0; }).map(function (row) { return row.n; })).size
+          !== data.rows.filter(function (row) { return row.n > 0; }).length) {
+      throw new TypeError('settings');
+    }
+    var id = frame.id;
+    var running = data.state === 'running';
+    body.classList.add('st-body', 'st-' + data.state);
+    var main = make('div', 'st-main');
+    if (data.lead) {
+      main.appendChild(make('p', 'st-lead', data.lead));
+    }
+    data.rows.forEach(function (row) {
+      settingSeq += 1;
+      var line = make('div', 'st-row ' + row.state);
+      var what = make('span', 'st-what', row.what);
+      what.id = 'st-t-' + settingSeq;
+      var press = row.n > 0;
+      var box = make(press ? 'button' : 'span', 'st-box');
+      box.appendChild(glyph('check', 'st-tick'));
+      if (row.state === 'failed') {
+        box.appendChild(glyph('close', 'st-cross'));
+      }
+      if (press) {
+        // A real checkbox named by reference (its row's words): no attribute holds a word of the data. The press asks the
+        // app, whose frame follows; the page shows nothing the app did not say.
+        box.type = 'button';
+        box.setAttribute('role', 'checkbox');
+        box.setAttribute('aria-checked', String(row.state === 'ticked'));
+        box.setAttribute('aria-labelledby', what.id);
+        settingKeys.set(box, 'tick:' + row.n);
+        box.addEventListener('click', function (event) {
+          event.stopPropagation();
+          post('setting', {id: id, key: 'tick:' + row.n, on: row.state !== 'ticked'});
+        });
+      } else {
+        box.setAttribute('role', 'img');
+        box.setAttribute('aria-label', SETTING_ROW_WORDS[row.state]);
+      }
+      line.append(box, what);
+      if (row.from || row.to) {
+        var change = make('span', 'st-change');
+        if (row.from) {
+          change.appendChild(make('span', 'st-from', row.from));
+        }
+        if (row.to) {
+          change.append(make('span', 'st-arrow', '→'), make('span', 'st-to', row.to));
+        }
+        line.appendChild(change);
+      }
+      if (row.why) {
+        line.appendChild(make('span', 'st-why', row.why));
+      }
+      var said = SETTING_STATE_LINE[row.state] || (row.state === 'done' && running ? 'Checked' : '');
+      if (said) {
+        line.appendChild(make('span', 'st-state', said));
+      }
+      main.appendChild(line);
+    });
+    if (data.note) {
+      main.appendChild(boldWords(data.note));
+    }
+    body.appendChild(main);
+    if (data.acts.length) {
+      var acts = make('div', 'st-acts');
+      data.acts.forEach(function (act) {
+        var node = button('f-act st-act ' + act.style, '', function () { post('setting', {id: id, key: act.key}); });
+        if (act.key === 'undo') {
+          node.appendChild(glyph('followups'));
+        }
+        node.appendChild(make('span', '', act.words));
+        node.disabled = act.disabled;
+        settingKeys.set(node, act.key);
+        acts.appendChild(node);
+      });
+      body.appendChild(acts);
+    }
+  };
+
+  function settingFocus(within) {              // the key of the settings box or button that has the keyboard inside this
+    var active = document.activeElement;
+    return active && within.contains(active) && settingKeys.get(active) || '';
+  }
+
+  function refocusSetting(within, key) {       // a rebuilt body: the box or button with the same key takes it back
+    var found = Array.prototype.find.call(within.querySelectorAll('.st-box, .st-act'), function (node) {
+      return settingKeys.get(node) === key && !node.disabled;
+    });
+    if (!found) {
+      return false;
+    }
+    found.focus({preventScroll: true});
+    return document.activeElement === found;
+  }
+
   // The briefing rundown's frames: the top items (a kind chip and a due chip, the title, one line - the why or a
   // drafted reply's opening words -, a packed day's lines, its buttons), the quick questions (amber all through: the
   // frame's own class) and the opportunities (Open each, Open all at the foot).
@@ -1063,6 +1201,8 @@
   var tickRows = new WeakMap();                // a to-do row's element -> {frame, key, order, meta, done, box, metaEl, word, timer}
   var ticks = new Map();                       // 'frame|key' -> {done, at, home}: the owner's tick, until the app's frame says the same
   var todoSeq = 0;                             // ids of a to-do row's words (its box is named by reference, never by an attribute)
+  var settingSeq = 0;                          // ... and of a settings row's words
+  var settingKeys = new WeakMap();             // a settings box or button -> its request key (never an attribute)
 
   // ---- small helpers ------------------------------------------------------------------------------------------------
 
@@ -1840,10 +1980,14 @@
       body = rec.body;                         // the day went on in place (the now-line slides): nothing replaced
     } else {
       var held = boxFocus(rec.body);
+      var heldSetting = settingFocus(rec.body);
       rec.body.replaceWith(body);
       rec.body = body;
       if (held) {
         refocusBox(body, held);                // the owner's keyboard stays on the box it pressed (Space again un-ticks)
+      }
+      if (heldSetting) {
+        refocusSetting(body, heldSetting);     // ... and on a settings box or button
       }
       if (drawn !== null) {
         joinBoot(body, drawn);                 // the new body takes the old one's place in the draw-in: never blank
@@ -1854,7 +1998,8 @@
     }
     placePicture(rec);                         // an update in place keeps the frame's picture
     rec.waitWords.textContent = message.waits;
-    var asks = message.kind === 'briefing' && message.body.style === 'questions';   // the quick questions: amber
+    var asks = (message.kind === 'briefing' && message.body.style === 'questions')   // the quick questions: amber
+      || settingAsks(message);                 // a settings card that asks or is being made: amber too
     rec.el.classList.toggle('waits', message.waits !== '' || message.kind === 'approvals' || asks);   // what waits: amber
     rec.el.classList.toggle('needs', message.kind === 'approvals' || asks);      // (its chip is its own button: no chip)
     rec.el.classList.toggle('failed', message.status === 'failed');
@@ -3697,14 +3842,15 @@
       parts.push(chip);
     }
     parts.push(make('div', 'f-back t-badge', WORDS.backToBoard));
-    card.className = 'frame big-card' + (data.waits || data.kind === 'approvals' ? ' waits' : '') + (data.status === 'failed' ? ' failed' : '')
+    card.className = 'frame big-card' + (data.waits || data.kind === 'approvals' || settingAsks(data) ? ' waits' : '') + (data.status === 'failed' ? ' failed' : '')
       + (data.status === 'empty' ? ' empty' : '');
     var inside = card.contains(document.activeElement) && document.activeElement !== card;
     var held = boxFocus(card);
+    var heldSetting = settingFocus(card);
     card.replaceChildren.apply(card, parts);
     body.addEventListener('scroll', function () { cutCue(body); }, {passive: true});
-    if (held && refocusBox(body, held)) {
-      inside = false;                          // a to-do box had it: the same box has it again
+    if ((held && refocusBox(body, held)) || (heldSetting && refocusSetting(body, heldSetting))) {
+      inside = false;                          // a to-do or settings box had it: the same box has it again
     }
     if (inside) {
       card.focus({preventScroll: true});       // a control of it had the focus: it stays in the big frame
@@ -5515,7 +5661,7 @@
     });
   }
 
-  var SHORT_KINDS = {approvals: true, agents: true, todos: true, capture: true, briefing: true};   // as tall as their rows
+  var SHORT_KINDS = {approvals: true, agents: true, todos: true, capture: true, briefing: true, settings: true};   // as tall as their rows
 
   function frameLines(rec, m, headed, wide) { // the lines a frame takes: a row at least, more for what it holds
     var most = Math.min(m.rows, m.rows >= 4 ? 3 : 2) * m.sub;      // (its group's head over it counted; ``wide``:

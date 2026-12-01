@@ -87,6 +87,12 @@ follow-up draft (live.TASK_NUDGE) is only ever click-started (a FOLLOW-UPS row, 
 nudge", "Tell Jarvis what to say"): submit_mode with ModeRequest(MODE_NUDGE, ...), so it never clears
 the bar.
 
+A setting route (ask.routes ROUTE_SETTING: "turn animations back on", typed or said) is taken like the memory ones, before
+the busy and blocked checks: the app shows the recipe's card (``settingRequested`` with the recipe id, its value and the
+owner's words; settings_ui). Words SAID while a settings card waits and that only say yes ("yes", "do it", "make the
+changes") never go on: ``set_settings_gate(gate)`` asks ``gate(words)`` first for spoken words only and the card answers
+that it needs a click - voice never approves.
+
 A desktop request (ask.routes ROUTE_DESKTOP, only while [desktop] is on: clear desktop verbs) goes to the
 app first (``desktop_request(text)``): from the window's bar Jarvis goes onto the HUD, where the request
 continues on the desktop thread (desktop_ui; meanwhile the app's ``blocked`` refuses any other request); a local
@@ -150,7 +156,7 @@ from .ask.modes import (MODE_CAPTURE, MODE_DESKTOP, MODE_DOC, MODE_MEETING, MODE
 from .ask.research import forced_question
 from .ask.research_validate import NO_ANSWER, cards_words, source_card_ids
 from .ask.routes import (MEMORY_ROUTES, NO_ROUTE, ROUTE_BRIEFING, ROUTE_CAPTURE, ROUTE_DESKTOP, ROUTE_FOLLOWUPS,
-                         ROUTE_PLAN, ROUTE_PREP, ROUTE_STANDING, RouteFlags, route)
+                         ROUTE_PLAN, ROUTE_PREP, ROUTE_SETTING, ROUTE_STANDING, RouteFlags, route)
 from .ask.stream import CANCELLED, LIMIT, RESEARCH_CAP
 from .config import Config
 from .desktop import executor as desktop_executor
@@ -458,6 +464,7 @@ class AskController(QObject):
     briefingRequested = Signal(str)         # briefing blocks part B: "pull up my briefing" (the owner's words)
     standingRequested = Signal(str, str)   # [standing]: ("agent" | "rule" | "run", the owner's words or a job's name)
     captureRequested = Signal(str)          # build plan item 3: "capture: <text>" (the text after the colon)
+    settingRequested = Signal(str, str, str)   # a Windows setting by recipe: (recipe id, its value, the owner's words)
     sayWritten = Signal(int, int, str, str, bool, bool)
     askStopping = Signal(int)
 
@@ -488,6 +495,7 @@ class AskController(QObject):
         self._agent_gate: Callable[[str], bool] | None = None   # a task running takes what is typed (None: agent off)
         self._instant: Callable[[str, bool], bool] | None = None  # Jarvis's own answers first ([instant] on)
         self._instant_skip = False                                # submit_claude: these words are Claude's
+        self._settings_gate: Callable[[str], bool] | None = None  # words said while a settings card waits (voice never approves)
         self._typed_lines = ("", "")          # the last words submitted and their line breaks (agent on: _lines_of)
         self.last_task_id = 0                  # the LIVE view task of the last finished Ask (0: none)
         # While outcomeReady is handled: the LIVE task of that answer (still open; NO_TASK otherwise).
@@ -532,6 +540,11 @@ class AskController(QObject):
         """While the agent is on: ``gate(words)`` is asked first for what is typed; True: it was taken (see the module
         docs). It has them with a paste's line breaks (_lines_of)."""
         self._agent_gate = gate
+
+    def set_settings_gate(self, gate: Callable[[str], bool] | None) -> None:
+        """``gate(words)`` is asked first for SPOKEN words (see the module docs); True: the card answered them and nothing
+        else happens - never a change, never an Undo."""
+        self._settings_gate = gate
 
     def set_instant(self, take: Callable[[str, bool], bool] | None) -> None:
         """While [instant] is on: ``take(words, spoken)`` is asked before the planner (see the module docs); True: Jarvis
@@ -749,6 +762,11 @@ class AskController(QObject):
             logger.info("Ask: typed words went to the running task")
             self.bar.take_request(text)        # taken: the words leave the bar (Up brings them back)
             return
+        if (text and getattr(self, "_spoken_now", False) and self._settings_gate is not None
+                and self._settings_gate(text)):
+            logger.info("Ask: spoken words answered by the settings card (nothing was done)")
+            self.bar.take_request(text)
+            return
         found = NO_ROUTE
         forced_local = local_llm.forced_question(text) is not None    # "local:" too: the model on this PC only
         if text and forced_question(text) is None and not forced_local:   # "web:" always wins over a shortcut
@@ -772,6 +790,12 @@ class AskController(QObject):
                 logger.info("Ask: a typed %s shortcut", found.kind)
                 self.bar.take_request(text)
                 self.captureRequested.emit(found.payload)
+                return
+            if found.kind == ROUTE_SETTING:
+                # "turn animations back on": the app shows the recipe's card; only a click on it changes anything.
+                logger.info("Ask: a typed %s shortcut (no planner run)", found.kind)
+                self.bar.take_request(text)
+                self.settingRequested.emit(found.payload, found.part, text)
                 return
             if found.kind == ROUTE_STANDING:
                 # "agent: ..." / "rule: ..." (set up from the owner's own sentence) or "run <name>": the app's.

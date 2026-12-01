@@ -6829,7 +6829,9 @@ class AppController(QObject):
                  desktop_backend: Callable[[], Any] | None = None,
                  desktop_window_api: Any = None,
                  agent_factory: Callable[..., Any] | None = None,
-                 board_factory: Callable[[Any], Any] | None = None) -> None:
+                 board_factory: Callable[[Any], Any] | None = None,
+                 settings_backend: Callable[[], Any] | None = None,
+                 settings_folder: Callable[[], Any] | None = None) -> None:
         super().__init__()
         self.config = _with_picked_voice(config)   # Settings > Voice's pick (voice.json) wins over [voice] local_voice
         # The new look's board (desk_ui; [look] board): ``board_factory(parent)`` makes its one view (None: the real
@@ -6841,6 +6843,11 @@ class AppController(QObject):
         # The desktop's backend (made on the desktop thread at the first desktop request; None: the real one, which
         # refuses to be made while the tests run - they pass a fake).
         self._desktop_backend = desktop_backend
+        # The Windows settings' seam (settings_ui: the card in Now) and the folder of its runs' journals: made on the
+        # settings thread at the first use (None: the real ones, which refuse to be made while the tests run - they pass
+        # a tests.desktop_fakes.FakeSettings and a temporary folder).
+        self._settings_backend = settings_backend
+        self._settings_folder = settings_folder
         # The window seam the result cards' winwatch uses (None: desktop.winwatch's default - nothing while the tests
         # run; tests and the harness pass a fake over pretend windows).
         self._desktop_window_api = desktop_window_api
@@ -6944,6 +6951,7 @@ class AppController(QObject):
         self.standing: Any = self._create_standing()    # [standing]: the Agents screen and its cards, or None
         self.capture: Any = self._create_capture()      # build plan item 3: drops, pastes and the CAPTURE cards
         self.docs: Any = self._create_docs()            # build plan item 5: [docs] documents and datasheets, or None
+        self.settings_ui: Any = self._create_settings()   # Windows settings by recipe: the card in Now (settings_ui)
         self.window.reading.set_find_actions(self.productivity is not None)   # offers' links in the Find list
         # Jarvis's own voice: silent unless injected; start() builds the real one ([assistant] speak).
         self._voice_injected = voice_factory is not None
@@ -7633,6 +7641,8 @@ class AppController(QObject):
             self.ask.start()   # checks Claude Code on the ask thread (no model request)
         if self.standing is not None:
             self.standing.start()   # the run files' cards, the folder check (nothing is said before reading)
+        if getattr(self, "settings_ui", None) is not None:
+            self.settings_ui.start()   # the watch for "Windows switched animations off again" runs from now
         if self.launch == LAUNCH_STANDING:
             self._standing_show()
             return
@@ -17696,6 +17706,35 @@ class AppController(QObject):
             planner.standing_allowed = controller.handoff_allowed
         return controller
 
+    # ---- Windows settings by recipe (settings_ui) ------------------------------------------------------------------------
+
+    def _create_settings(self) -> Any:
+        """settings_ui.SettingsUi: "turn animations back on" (typed or said; always on, never gated on [desktop]) shows a
+        card in Now that only a click on it carries out; Undo; the quiet card when Windows switched animations off again.
+        The real settings are used only outside the tests (a backend passed in stands in for them); the watch reads
+        every 30 s only when they can be reached."""
+        from . import settings_ui
+        from .desktop import backend as desktop_backend
+        from .desktop import settings_watch
+
+        poll = self._settings_backend is not None or not desktop_backend.real_backend_blocked()
+        controller = settings_ui.SettingsUi(
+            self, backend_factory=self._settings_backend, journal_folder=self._settings_folder,
+            watch=settings_watch.AnimationWatch(settings_watch.counts_path(self.config.data_dir)),
+            inline=PROD_INLINE, poll=poll and not PROD_INLINE, parent=self)
+        if self.ask is not None:
+            self.ask.settingRequested.connect(controller.on_route)
+            self.ask.set_settings_gate(controller.take_spoken)   # said "yes": it is on the card; voice never approves
+        return controller
+
+    def on_setting(self, key: str, on: bool) -> bool:
+        """A press on the board's settings card (desk_ui, after the page's "setting" request and its checks): the card
+        takes it only when it can now (settings_ui.SettingsUi.on_click); True when it did."""
+        controller = getattr(self, "settings_ui", None)
+        if self.state == STATE_QUITTING or controller is None:
+            return False
+        return bool(controller.on_setting(key, bool(on)))
+
     def _on_tab_for_standing(self, index: int) -> None:
         if index == SCREEN_AGENTS and self.standing is not None and self._window_active():
             self.standing.on_screen_shown()
@@ -18276,6 +18315,8 @@ class AppController(QObject):
             self.standing.shutdown()   # the folder check stops
         if getattr(self, "docs", None) is not None:
             self.docs.shutdown()       # what the owner typed and is not saved yet is saved now
+        if getattr(self, "settings_ui", None) is not None:
+            self.settings_ui.shutdown()   # the watch stops; what is on the settings thread is not waited for
         if getattr(self, "task_feed", None) is not None:
             self.task_feed.shutdown()  # the task's panel and cards: before the HUD's windows go
         if getattr(self, "desktop", None) is not None:

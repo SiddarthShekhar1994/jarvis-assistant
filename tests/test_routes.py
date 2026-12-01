@@ -22,6 +22,8 @@ from briefing_reader.ask.routes import (
     ROUTE_NONE,
     ROUTE_PLAN,
     ROUTE_PREP,
+    ROUTE_DESKTOP,
+    ROUTE_SETTING,
     Route,
     RouteFlags,
     route,
@@ -229,6 +231,47 @@ class CaptureRouteTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertNotEqual(route(text, RouteFlags()).kind, ROUTE_CAPTURE)
         self.assertNotIn("Lab", repr(found))
+
+
+class SettingRouteTests(unittest.TestCase):
+    """A Windows setting by recipe ("turn animations back on"): ROUTE_SETTING, always on (never gated on [desktop]) and
+    checked before the desktop route; Route.payload is the recipe id and Route.part its value."""
+
+    ASKS = ("turn animations back on", "Turn on the animation effects", "enable animations", "put the animations back on",
+            "fix the animation effects", "Windows keeps disabling animation effects", "windows keeps turning off animations",
+            "my animations are off", "my animations keep turning off", "Jarvis, please turn the animations back on.",
+            "  turn   animations back on!  ")
+
+    def test_the_owners_words_take_the_route_whatever_the_flags_say(self) -> None:
+        every = RouteFlags(memory=True, plan=True, prep=True, followups=True, desktop=True, standing=True, briefing=True)
+        for flags in (RouteFlags(), RouteFlags(desktop=True), every):
+            for text in self.ASKS:
+                with self.subTest(text=text, desktop=flags.desktop):
+                    found = route(text, flags)
+                    self.assertEqual((found.kind, found.payload, found.part), (ROUTE_SETTING, "animations", "on"))
+        self.assertEqual(ROUTE_SETTING, "setting")
+        self.assertEqual(repr(route("turn animations back on", RouteFlags())), "Route(setting)")
+
+    def test_it_does_not_need_the_desktop_flag(self) -> None:
+        self.assertFalse(RouteFlags().desktop)
+        self.assertEqual(route("fix the animations", RouteFlags()).kind, ROUTE_SETTING)
+        self.assertEqual(route("fix the animations", RouteFlags(desktop=True)).kind, ROUTE_SETTING)   # before the desktop's
+
+    def test_other_sentences_are_not_taken(self) -> None:
+        for text in ("turn the volume up", "open my animations folder", "turn animations off", "animations", "turn animations "
+                     "back on and email Ana", "what are animation effects?", "remember that I turn animations back on"):
+            with self.subTest(text=text):
+                self.assertNotEqual(route(text, RouteFlags(desktop=True)).kind, ROUTE_SETTING)
+                self.assertNotEqual(route(text, RouteFlags()).kind, ROUTE_SETTING)
+        self.assertEqual(route("turn the volume up", RouteFlags(desktop=True)).kind, ROUTE_DESKTOP)   # still the desktop's
+        self.assertEqual(route("open my animations folder", RouteFlags(desktop=True)).kind, ROUTE_DESKTOP)
+        self.assertEqual(route("open my animations folder", RouteFlags()).kind, ROUTE_NONE)
+        self.assertEqual(route("remember that I turn animations back on", ON).kind, ROUTE_MEMORY_SAVE)
+
+    def test_the_other_shortcuts_still_win_their_own_words(self) -> None:
+        self.assertEqual(route("capture: turn animations back on", RouteFlags()).kind, "capture")
+        self.assertEqual(route("rule: turn animations back on", RouteFlags(standing=True)).kind, "standing")
+        self.assertEqual(route("plan my day", PLAN_ON).kind, ROUTE_PLAN)
 
 
 if __name__ == "__main__":

@@ -340,6 +340,9 @@ class DeskController(QObject):
         tick = getattr(view, "todoRequested", None)
         if tick is not None:
             tick.connect(self._on_todo_tick)
+        setting = getattr(view, "settingRequested", None)
+        if setting is not None:
+            setting.connect(self._on_setting)
         retry = getattr(view, "retryRequested", None)
         if retry is not None:
             retry.connect(self._on_retry)
@@ -778,6 +781,15 @@ class DeskController(QObject):
             self._todo_refused(frame_id, key)
             return
         self.counts["todo:ticked" if done else "todo:unticked"] += 1
+
+    def _on_setting(self, frame_id: str, key: str, on: bool) -> None:
+        """A press on the settings card (board.protocol's "setting" request, checked): only a frame this board holds as a
+        "settings" frame goes to the app (host.on_setting: settings_ui), which looks the key up in its own card and takes
+        it only when that card can take it now. Counted by word only; nothing of the card's words is kept."""
+        message = self.feed.frame_message(frame_id) or {}
+        handler = getattr(self.host, "on_setting", None)
+        taken = message.get("kind") == "settings" and callable(handler) and bool(handler(key, bool(on)))
+        self.counts["setting:taken" if taken else "setting:refused"] += 1
 
     def _todo_refused(self, frame_id: str, key: str) -> None:
         """A box's press the app did not take (the frame has no such row, or the host said no): the page lets go of the
