@@ -26,17 +26,24 @@ Public API
     ``set_agents(info)`` (an AgentsInfo; None: nothing shows) fills it; ``job_row(id)``, ``activity_row(key)``,
     ``report_rows()``, ``notice_card(id)`` find what it shows.
 
+A row whose job has a Claude run going now (``JobRow.running``, from the runner's running marks) has a heartbeat: a
+separate outline layer (``_Heart``) over the tile beats lub-dub every 2.4 s (opacity, and a scale of at most 1.2 %;
+calm 1.5 x slower, off a still outline at half strength). It runs only while the row is shown and the window is not
+minimized, and stops when the run ends; idle rows are still. It sits over the tile and never changes its size.
+
 Nothing here runs, pauses, deletes or undoes anything: the buttons only say which job or row, and standing_ui does
 the rest. Every text (a job's name, a sentence, a report, a sender, a subject) is shown as plain text, never as HTML.
 """
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+import shiboken6
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
@@ -100,6 +107,7 @@ class JobRow:
     can_edit: bool = False       # a draft's Edit: its words back in the bar
     tooltip: str = ""
     sign_ins: tuple[tuple[str, bool], ...] = ()   # (alias, enabled): Sign in <alias> for an account not signed in
+    running: bool = False        # a Claude run of this job is going on now (its row has a heartbeat)
 
 
 @dataclass(frozen=True)
@@ -248,6 +256,145 @@ def _buttons_row(buttons: Sequence[QWidget], *, left: int = 12) -> QHBoxLayout:
     return row
 
 
+HEART_MS = 2400                  # one lub-dub (the mock's tile 5; holo.motion_ms scales it: calm 1.5 x, off none)
+HEART_GROW = 0.012               # the outline's scale at the lub's peak (at most 1.2 %)
+HEART_STILL = 0.5                # a running row's outline when it does not beat (motion off): half strength
+HEART_STEPS = 80                 # repaints a beat: ~30 a second lively, fewer calm (a row repaints with its layer)
+# (phase of the beat, opacity, scale), linear between: the lub, then the dub, then rest (the mock's lubdub keyframes)
+HEART_KEYS = ((0.0, 0.25, 1.0), (0.09, 1.0, 1.012), (0.19, 0.3, 1.0), (0.29, 0.85, 1.008), (0.44, 0.25, 1.0),
+              (1.0, 0.25, 1.0))
+
+
+def heartbeat_at(phase: float) -> tuple[float, float]:
+    """(opacity, scale) of the heartbeat's outline ``phase`` (0..1) through one beat."""
+    phase = max(0.0, min(1.0, float(phase)))
+    for (p0, o0, s0), (p1, o1, s1) in zip(HEART_KEYS, HEART_KEYS[1:]):
+        if phase <= p1:
+            t = 0.0 if p1 <= p0 else (phase - p0) / (p1 - p0)
+            return o0 + (o1 - o0) * t, s0 + (s1 - s0) * t
+    return HEART_KEYS[-1][1], HEART_KEYS[-1][2]
+
+
+class _Heart(QWidget):
+    """The heartbeat of a running row: its own outline layer over the tile (no mouse, no layout, same size as the tile),
+    a thin bright edge with an inner glow whose opacity and scale follow ``heartbeat_at``. One QVariantAnimation of the
+    beat's length, looping; it runs only while the layer is shown (its row and the Agents screen shown, the window not
+    minimized), motion is on and the row is running; every other time it is stopped and nothing ticks."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._running = False
+        self._phase: float | None = None        # None: still (no beat)
+        self._step = -1
+        self._anim = QVariantAnimation(self)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setLoopCount(-1)
+        self._anim.valueChanged.connect(self._on_phase)
+        self._watched: weakref.ref[QWidget] | None = None
+        holo.motion_settings().changed.connect(self._on_motion_changed)
+        self.hide()
+
+    def set_running(self, running: bool) -> None:
+        running = bool(running)
+        if running != self._running:
+            self._running = running
+            self.setVisible(running)             # shown: showEvent starts the beat; hidden: hideEvent stops it
+            if running:
+                self.raise_()
+        self._sync()
+
+    def running(self) -> bool:
+        return self._running
+
+    def beating(self) -> bool:
+        """The beat is on its way (its animation runs)."""
+        return self._anim.state() == QVariantAnimation.State.Running
+
+    def beat_ms(self) -> int:
+        return holo.motion_ms(HEART_MS)
+
+    def _wanted(self) -> bool:
+        window = self.window()
+        return (self._running and self.isVisible() and not (window is not None and window.isMinimized())
+                and self.beat_ms() > 0)
+
+    def _sync(self) -> None:
+        if self._wanted():
+            duration = self.beat_ms()
+            if self._anim.duration() != duration:
+                self._anim.setDuration(duration)
+            if not self.beating():
+                self._anim.start()
+        else:
+            if self.beating():
+                self._anim.stop()
+            self._phase, self._step = None, -1
+        self.update()
+
+    def _on_phase(self, value: Any) -> None:
+        step = int(float(value) * HEART_STEPS)
+        if step != self._step:
+            self._step = step
+            self._phase = float(value)
+            self.update()
+
+    def _on_motion_changed(self, _reduced: bool) -> None:
+        if shiboken6.isValid(self):
+            self._sync()
+
+    def _sync_if_valid(self) -> None:
+        if shiboken6.isValid(self):
+            self._sync()
+
+    def _watch_window(self) -> None:
+        # Minimizing does not hide child widgets: listen to the window's state changes.
+        window = self.window()
+        if window is not self and (self._watched is None or self._watched() is not window):
+            window.installEventFilter(self)
+            self._watched = weakref.ref(window)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802 - Qt override
+        if event.type() == QEvent.Type.WindowStateChange and watched is self.window():
+            QTimer.singleShot(0, self._sync_if_valid)
+        return False
+
+    def showEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        self._watch_window()
+        self._sync()
+
+    def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
+        super().hideEvent(event)
+        self._sync()                              # nothing runs while it is not seen
+
+    def paintEvent(self, _event: Any) -> None:  # noqa: N802 - Qt override
+        if not self._running:
+            return
+        opacity, scale = (HEART_STILL, 1.0) if self._phase is None else heartbeat_at(self._phase)
+        full = QRectF(self.rect())
+        # The layer rests inside the tile's edge and reaches it at the peak (a child cannot paint outside its parent).
+        factor = scale / (1.0 + HEART_GROW)
+        rect = QRectF(0, 0, full.width() * factor, full.height() * factor)
+        rect.moveCenter(full.center())
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setOpacity(max(0.0, min(1.0, opacity)))
+            holo.paint_canvas_glow(painter, rect.adjusted(1, 1, -1, -1), holo.CANVAS_GLOW, 1.3, depth=16.0)
+            painter.setPen(QPen(QColor(holo.HOLO_HI), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            edge = rect.adjusted(0.5, 0.5, -0.5, -0.5)
+            if holo.canvas_look():
+                painter.drawRect(edge)
+            else:
+                painter.drawRoundedRect(edge, 8, 8)
+        finally:
+            painter.end()
+
+
 class JobTile(_Tile):
     """One agent's or rule's row: its name and status badge, what it does, a readout, and its buttons (a draft's
     Sign in <alias> buttons after Run now's place, one per account not signed in)."""
@@ -300,10 +447,18 @@ class JobTile(_Tile):
         self._buttons_box = _buttons_row((self.run_button, self.dry_run_button, self.turn_on_button,
                                           self.pause_button, self.edit_button, self.delete_button), left=16)
         layout.addLayout(self._buttons_box)
+        self._heart = _Heart(self)                     # over everything, outside the layout: the row never moves
         self.set_info(info)
 
     def info(self) -> JobRow:
         return self._info
+
+    def heart(self) -> _Heart:
+        return self._heart
+
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        self._heart.setGeometry(self.rect())
 
     def _all_buttons(self) -> list[holo.HoloButton]:
         return [self.run_button, *self.sign_in_buttons, self.dry_run_button, self.turn_on_button, self.pause_button,
@@ -356,6 +511,8 @@ class JobTile(_Tile):
         for button in self._all_buttons():
             button.setAccessibleName(f"{button.text()}: {info.name}")
             button.updateGeometry()
+        self._heart.setGeometry(self.rect())
+        self._heart.set_running(info.running)
         self.updateGeometry()
         self.update()
 
