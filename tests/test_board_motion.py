@@ -22,6 +22,8 @@ D0  Home comes back to the page (Settings -> Home): the window lays itself out a
     the group's head used to glide to a layout for the wrong size and back (the Now frame ~674 px, frames overlapping). They stay.
     A visible page that is resized still glides its frames to their places.
 D1  A frame that waits for the owner's OK breathes: its glow layer fades 1 <-> .55, 3.5 s each way, after its boot.
+D2  The Now group's day frame keeps its body a minute later: the now-line (a zero-height positioned line) slides to its new place.
+D4  (Live, Qt: tests/test_live_view.py)   D6 (the blocks page: tests/test_blocks_page.py)
 
 The pages' cases run in the real engine (tests/board_probe.py "motion", in a process of its own like the lockdown cases).
 """
@@ -526,7 +528,7 @@ class PageMotionTests(unittest.TestCase):
         self.assertFalse(self.report["profile_warning"])
 
 
-# ---- D1: the new animations on the board, in the real page ----------------------------------------------------------------
+# ---- D1, D2: the new animations on the board, in the real page ----------------------------------------------------------------
 
 class WaitsSourceTests(unittest.TestCase):
     """D1: the sources - only opacity moves, it is tied to --k and has no motion-off or hidden run."""
@@ -611,6 +613,66 @@ class PageMotionDTests(unittest.TestCase):
     def test_the_breath_moves_nothing(self) -> None:
         self.assertEqual(self.report["d1_lively"]["box"], self.report["d1_calm"]["box"])
         self.assertEqual(self.report["d1_lively"]["box"], self.report["d1_shown"]["box"])
+
+    # D2
+    def test_the_now_line_slides_to_its_new_place_in_700_ms_on_transform_and_nothing_else_moves(self) -> None:
+        slide = self.report["d2_slide"]
+        self.assertTrue(slide["kept"])                                       # the body, the table, the rows and the line: the same nodes
+        self.assertEqual(slide["max_row_delta"], 0)                          # no row moved a pixel
+        self.assertEqual(slide["height"], 0)                                 # the line takes no room
+        self.assertEqual(slide["transition"], "0.7s")
+        runs = [row for row in slide["ev"] if row[1] == "run"]
+        ends = [row for row in slide["ev"] if row[1] == "end"]
+        self.assertEqual((len(runs), len(ends)), (1, 1))                     # one slide, finished
+        self.assertTrue(600 <= ends[0][0] - runs[0][0] <= 900, (runs, ends))
+        self.assertGreater(slide["last"] - slide["first"], 10)               # it went down a row (and not by a jump:)
+        self.assertGreaterEqual(slide["distinct"], 8)                        # many places between, at the page's paints
+        self.assertEqual(slide["before"], "Free")                            # now between the stand-up and the gap that follows it
+
+    def test_a_minute_with_no_event_passing_moves_only_the_clock(self) -> None:
+        rest = self.report["d2_rest"]
+        self.assertTrue(rest["kept"])
+        self.assertEqual(rest["ev"], [])                                     # the line did not move: no slide
+        self.assertEqual(rest["pill"], "9:42")
+        self.assertEqual(rest["before"], "Team stand-up")
+
+    def test_calm_slides_slower_and_off_puts_the_line_at_once(self) -> None:
+        def slide_ms(run: dict) -> int:
+            runs = [row[0] for row in run["ev"] if row[1] == "run"]
+            ends = [row[0] for row in run["ev"] if row[1] == "end"]
+            return ends[0] - runs[0]
+
+        self.assertGreater(slide_ms(self.report["d2_calm"]), slide_ms(self.report["d2_slide"]) * 1.4)   # 1.12 s against 0.7 s
+        self.assertEqual(self.report["d2_calm"]["transition"], "1.12s")
+        off = self.report["d2_off"]
+        self.assertEqual(off["ev"], [])                                      # no transition at all
+        self.assertTrue(off["kept"])
+        self.assertEqual(off["before"], "Free")                              # and the line is at its place
+        self.assertEqual(off["max_row_delta"], 0)
+
+    def test_filled_while_the_page_is_hidden_the_line_is_simply_there_when_it_is_shown(self) -> None:
+        self.assertEqual(self.report["d2_hidden"]["ev"], [])                 # nobody saw it slide
+        shown = self.report["d2_shown"]
+        self.assertTrue(shown["kept"])
+        self.assertEqual(shown["before"], "(end)")                           # after the last event
+        self.assertEqual(shown["pill"], "7:30")
+
+    def test_a_changed_day_is_replaced_as_before(self) -> None:
+        changed = self.report["d2_changed"]
+        self.assertFalse(changed["kept"])                                    # an event went: a new body
+        self.assertEqual(changed["rows"], 3)
+
+    def test_the_slide_moves_transform_alone(self) -> None:
+        sheet = _asset("board.css")
+        rule = re.search(r"\n\.cal-now \{([^}]*)\}", sheet)
+        self.assertIsNotNone(rule)
+        self.assertIn("transition: transform calc(700ms * var(--k)) ease-in-out;", rule.group(1))
+        self.assertIn("height: 0;", rule.group(1))
+        script = _asset("board.js")
+        body = script[script.index("  function patchDay(old, fresh)"):script.index("  function fill(rec, message, body)")]
+        self.assertIn("getBoundingClientRect", body)
+        self.assertNotIn("replaceWith(rec", body)                           # the day body is not replaced there
+        self.assertIn("K > 0", body)                                         # motion off: no slide
 
     def test_the_page_closed_cleanly(self) -> None:
         self.assertEqual(self.report["children_end"], 0)

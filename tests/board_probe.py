@@ -6081,6 +6081,77 @@ BREATH_RECORDER = r"""(function () {
 })()"""
 
 
+# D2: the Now group's day frame: the now-line is one zero-height positioned element; a minute later it slides on transform. The
+# rows and the body are the same nodes after (marked), no row moves, the line is sampled at each paint.
+NOWLINE_RECORDER = r"""(function () {
+  var r = window.__nl = {on: false, t0: 0, ev: [], v: [], max_row_delta: 0, rows0: null};
+  ['transitionrun', 'transitionend', 'transitioncancel'].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      if (r.on && e.propertyName === 'transform' && e.target.classList && e.target.classList.contains('cal-now')) {
+        r.ev.push([Math.round(performance.now() - r.t0), type.slice(10) || 'run']);
+      }
+    }, true);
+  });
+  function sample(now) {
+    if (!r.on) { return; }
+    var line = document.querySelector('.cal-now'), table = document.querySelector('.cal-rows');
+    if (line && table) {
+      var top = table.getBoundingClientRect().top;
+      var rows = Array.prototype.map.call(table.querySelectorAll('.cal-row'), function (n) { return n.getBoundingClientRect().top - top; });
+      if (!r.rows0) { r.rows0 = rows; }
+      rows.forEach(function (y, i) { r.max_row_delta = Math.max(r.max_row_delta, Math.abs(y - (r.rows0[i] || 0))); });
+      r.v.push([Math.round(now - r.t0), Math.round((line.getBoundingClientRect().top - top) * 10) / 10]);
+    }
+    requestAnimationFrame(sample);
+  }
+  r.mark = function () {
+    var table = document.querySelector('.cal-rows');
+    table.__keep = 1; table.parentNode.__keep = 1;
+    Array.prototype.forEach.call(table.querySelectorAll('.cal-row'), function (n) { n.__keep = 1; });
+    document.querySelector('.cal-now').__keep = 1;
+    return 1;
+  };
+  r.start = function () { r.on = true; r.t0 = performance.now(); r.ev = []; r.v = []; r.max_row_delta = 0; r.rows0 = null; requestAnimationFrame(sample); return 1; };
+  r.stop = function () {
+    r.on = false;
+    var table = document.querySelector('.cal-rows'), line = document.querySelector('.cal-now');
+    var ys = r.v.map(function (x) { return x[1]; });
+    return JSON.stringify({ev: r.ev, v: r.v.filter(function (x, i) { return i % 4 === 0; }), n: r.v.length,
+      first: ys[0], last: ys[ys.length - 1], distinct: Object.keys(ys.reduce(function (o, y) { o[y] = 1; return o; }, {})).length,
+      max_row_delta: r.max_row_delta,
+      kept: !!table && !!table.__keep && !!table.parentNode.__keep && !!line && !!line.__keep
+            && Array.prototype.every.call(table.querySelectorAll('.cal-row'), function (n) { return n.__keep === 1; }),
+      pill: line ? line.querySelector('.cal-pill').textContent : '', rows: table ? table.querySelectorAll('.cal-row').length : 0,
+      states: Array.prototype.map.call(table ? table.querySelectorAll('.cal-row') : [], function (n) { return n.className.replace('cal-row', '').trim(); }),
+      before: line && line.nextElementSibling ? line.nextElementSibling.querySelector('.cal-title').textContent : '(end)',
+      height: line ? line.offsetHeight : -1, transition: line ? getComputedStyle(line).transitionDuration : ''});
+  };
+  return 'ok';
+})()"""
+
+
+def _day_frame(hour: int, minute: int, frame_id: str = "n2") -> dict[str, Any]:
+    """The Now group's day frame as the page gets it at ``hour:minute`` (made-up events: the same four all day)."""
+    from datetime import datetime
+
+    from briefing_reader import pictures
+    from briefing_reader.board import frames as board_frames
+    from briefing_reader.gcal import CalendarEvent
+
+    base = datetime.now().astimezone().replace(hour=9, minute=41, second=0, microsecond=0)
+
+    def at(hour_: int, minute_: int = 0) -> datetime:
+        return base.replace(hour=hour_, minute=minute_)
+
+    events = [CalendarEvent("Team stand-up", start=at(11, 45), end=at(12, 0)),
+              CalendarEvent("Lunch with Maya", start=at(13), end=at(14)),
+              CalendarEvent("Study group", start=at(15), end=at(16)),
+              CalendarEvent("Gym", start=at(18), end=at(19))]
+    now = at(hour, minute)
+    picture = pictures.plan_picture({"personal": events}, (), day=now.date(), now=now)
+    return dict(board_frames.from_picture(picture, frame_id=frame_id, now=now, title="Today").messages[0])
+
+
 def _waits_frame(frame_id: str = "w1") -> dict[str, Any]:
     from briefing_reader.board import resting
 
@@ -6129,9 +6200,60 @@ def motion_d_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle
     view.show()
     pump(0.6)
     report["d1_shown"] = json.loads(main_world(board, BREATH_LOOK))
-    settle_end(report, board)
     board.shutdown()
     pump(0.3)
+
+    # D2: the Now group's day frame: a minute later the now-line slides to its new place (the body and the rows are the same
+    # nodes, nothing else moves); calm slower; off at once; a frame filled while the page is hidden: no slide
+    def day(board_: Any, hour: int, minute: int) -> None:
+        board_.apply(dict(_day_frame(hour, minute), group="gd"))
+
+    def day_run(level: str, hour: int, minute: int, seconds: float, before: tuple[int, int] | None = None) -> dict[str, Any]:
+        """The clock goes to ``hour:minute``. ``before``: it is first put there (and left to settle), so that only the
+        minute that ends an event is the one watched (a free gap that is over leaves the day when the next event starts)."""
+        board_.set_motion("lively" if before else level)
+        if before:
+            day(board_, *before)
+            pump(1.2)
+            board_.set_motion(level)
+        pump(0.2)
+        main_world(board_, "window.__nl.mark()")
+        main_world(board_, "window.__nl.start()")
+        day(board_, hour, minute)
+        pump(seconds)
+        return json.loads(main_world(board_, "window.__nl.stop()"))
+
+    host, board_ = _canvas2_start(make, wait_until, pump, (1389, 868))
+    board_.set_motion("lively")
+    main_world(board_, NOWLINE_RECORDER)
+    _canvas2_put(board_, [_day_frame(9, 41)] + _text_frames("t", 2), group="gd")
+    pump(3.5)
+    report["d2_rest"] = day_run("lively", 9, 42, 0.8)             # a minute, no event passed: the line stays, only its pill changes
+    report["d2_slide"] = day_run("lively", 12, 1, 1.6, before=(11, 59))     # the stand-up is over: the line goes down a row
+    report["d2_calm"] = day_run("calm", 14, 1, 2.6, before=(13, 59))        # the lunch is over: one more, slower
+    report["d2_off"] = day_run("off", 16, 1, 0.6, before=(15, 59))          # the study group is over: at once, no slide
+    board_.set_motion("lively")
+    day(board_, 18, 30)
+    pump(1.2)
+    view = board_.web_view()
+    view.hide()
+    pump(0.5)
+    main_world(board_, "window.__nl.mark()")
+    main_world(board_, "window.__nl.start()")
+    day(board_, 19, 30)                                           # (the gym is over: the line goes to the end)
+    pump(0.6)
+    report["d2_hidden"] = json.loads(main_world(board_, "window.__nl.stop()"))
+    view.show()
+    pump(0.6)
+    report["d2_shown"] = json.loads(main_world(board_, "window.__nl.stop()"))
+    # an event that changed (a new title): the day is not the same, the body is replaced as before
+    main_world(board_, "window.__nl.mark()")
+    main_world(board_, "window.__nl.start()")
+    board_.apply(dict(_day_frame(19, 30), group="gd", title="Today again", meta="6 events",
+                      body=dict(_day_frame(19, 30)["body"], rows=_day_frame(19, 30)["body"]["rows"][:-1])))
+    pump(0.5)
+    report["d2_changed"] = json.loads(main_world(board_, "window.__nl.stop()"))
+    settle_end(report, board_)
     return report
 
 

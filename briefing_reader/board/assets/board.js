@@ -1735,9 +1735,79 @@
     });
   }
 
+  // The day frame a minute later (the Now group): the same events, the clock and the horizon moved. Its body is NOT replaced: the
+  // rows take their new states in place and the now-line, a zero-height positioned line between two rows, slides to its new place
+  // on transform (it is put in its place at once, drawn where it was, then let go to slide: FLIP; board.css has the transition,
+  // --k scales it, motion off has none). False: not the same day (an event, a title or the count changed) - the caller replaces it.
+  function dayRows(table) {
+    return Array.prototype.filter.call(table.children, function (node) { return !node.classList.contains('cal-now'); });
+  }
+
+  function sameDay(old, fresh) {
+    var table = old.querySelector('.cal-rows'), next = fresh.querySelector('.cal-rows');
+    if (!table || !next || old.childElementCount !== fresh.childElementCount) {
+      return false;
+    }
+    var rows = dayRows(table), later = dayRows(next);
+    if (rows.length !== later.length || !table.querySelector('.cal-now') !== !next.querySelector('.cal-now')) {
+      return false;
+    }
+    return rows.every(function (row, index) {
+      var other = later[index];
+      if (row.tagName !== other.tagName || row.classList.contains('cal-row') !== other.classList.contains('cal-row')) {
+        return false;
+      }
+      return !row.classList.contains('cal-row')
+        || (row.firstChild.textContent === other.firstChild.textContent
+            && row.children[1].textContent === other.children[1].textContent);       // the same time and title: the same event
+    });
+  }
+
+  function patchDay(old, fresh) {
+    if (!sameDay(old, fresh)) {
+      return false;
+    }
+    var table = old.querySelector('.cal-rows'), next = fresh.querySelector('.cal-rows');
+    ['.cal-bar', '.cal-hours'].forEach(function (selector) {      // the day bar and its hours (the next event, the now tick)
+      var was = old.querySelector(selector), now = fresh.querySelector(selector);
+      if (was && now && was.outerHTML !== now.outerHTML) {
+        was.replaceWith(now);
+      }
+    });
+    var rows = dayRows(table), later = dayRows(next);
+    rows.forEach(function (row, index) {
+      var other = later[index];
+      row.className = other.className;                           // its state (past, now, next ...)
+      if (row.classList.contains('cal-row')) {
+        row.children[2].textContent = other.children[2].textContent;   // "in 12 min" counts down in place
+      } else {
+        row.textContent = other.textContent;
+      }
+    });
+    var line = table.querySelector('.cal-now'), mark = next.querySelector('.cal-now');
+    if (line && mark) {
+      line.firstChild.textContent = mark.firstChild.textContent;   // the pill: the clock
+      var slot = rows[later.indexOf(mark.nextElementSibling)] || null;   // the row it goes before (none: after the last)
+      if (line.nextElementSibling !== slot) {
+        var from = line.getBoundingClientRect().top;
+        table.insertBefore(line, slot);
+        var by = from - line.getBoundingClientRect().top;
+        if (K > 0 && by !== 0 && !document.hidden) {             // where it was, then released: the transition slides it
+          line.style.transition = 'none';
+          line.style.transform = 'translateY(' + by.toFixed(2) + 'px)';
+          void line.offsetWidth;
+          line.style.transition = '';
+          line.style.transform = '';
+        }
+      }
+    }
+    return true;
+  }
+
   function fill(rec, message, body) {
     var tops = rec.kind === 'todos' && message.kind === 'todos' && !rec.booting ? todoTops(rec.body) : null;
-    if (rec.kind !== message.kind) {
+    var sameKind = rec.kind === message.kind;
+    if (!sameKind) {
       var name = GLYPHS[message.kind] || 'read-all';
       var mark = glyph(name, 'f-glyph');
       rec.glyph.replaceWith(mark);
@@ -1754,14 +1824,19 @@
     rec.heading.textContent = message.title;
     rec.meta.textContent = message.meta;
     var drawn = rec.booting ? bootClock(rec.body) : null;   // filled again while it draws in: how far its rise has run
-    var held = boxFocus(rec.body);
-    rec.body.replaceWith(body);
-    rec.body = body;
-    if (held) {
-      refocusBox(body, held);                  // the owner's keyboard stays on the box it pressed (Space again un-ticks)
-    }
-    if (drawn !== null) {
-      joinBoot(body, drawn);                   // the new body takes the old one's place in the draw-in: never blank
+    if (sameKind && message.kind === 'calendar' && message.status === 'ok' && !rec.booting && rec.data
+        && rec.data.status === 'ok' && patchDay(rec.body, body)) {
+      body = rec.body;                         // the day went on in place (the now-line slides): nothing replaced
+    } else {
+      var held = boxFocus(rec.body);
+      rec.body.replaceWith(body);
+      rec.body = body;
+      if (held) {
+        refocusBox(body, held);                // the owner's keyboard stays on the box it pressed (Space again un-ticks)
+      }
+      if (drawn !== null) {
+        joinBoot(body, drawn);                 // the new body takes the old one's place in the draw-in: never blank
+      }
     }
     if (tops) {
       slideTodos(body, tops);                  // a to-do row the app moved glides there (none while motion is off)
