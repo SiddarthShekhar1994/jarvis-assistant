@@ -2809,6 +2809,29 @@ only - never the transcript, the summary, a title (typed or the calendar's), a
 name or an address. LIVE may show the run's steps; the transcript stays in
 memory there.
 
+### Windows settings by recipe
+
+Jarvis changes a few of your Windows settings, each by a **recipe**: reviewed code with a fixed list of
+what it may touch, never something a model makes up. Ask in your own words, typed or said; it works with
+`[desktop]` off. Nothing changes until you click **Make these changes** on the card in Now: every row says
+what it is now and what it would become (a row already right is shown and left alone), and the done card
+has **Undo** for 7 days (it also works after a restart). A said "yes" only gets "It's on the card." The
+journal keeps each row's old value before it is changed, on this PC only; logs hold recipe ids, kinds and
+counts, never a value, a path or a time.
+
+| Say | What it does | Undo |
+| --- | --- | --- |
+| "turn animations back on", "Windows keeps disabling animation effects" | Animation effects, window animation, the visual-effects preset and Remote Desktop's experience lines | puts each back |
+| "dark mode", "switch to light mode", "turn off light mode" | The per-user App mode and Windows mode (two rows), then tells the running programs | puts each back |
+| "show file extensions", "hide file extensions" | File name extensions in File Explorer (one row); open folder windows may need F5 | puts it back |
+| "show hidden files", "show hidden files and folders", "hide hidden files" | Hidden items in File Explorer (one row); open folder windows may need F5 | puts it back (the exact old setting) |
+| "keep the PC awake" (2 hours), "... for 3 hours" (1 to 12), "let the PC sleep again" | Jarvis holds the PC awake **himself**: no Windows setting is written. The card says the end time; at the end he lets go and the card turns quiet ("The PC can sleep again"; Activity gets one row) | **Let it sleep** lets go early |
+
+A hold lasts only while Jarvis runs: closing Jarvis (or restarting the PC) ends it, and after a restart nothing
+is held. Asking again replaces the end time. Only the recipes in this list exist; security, accounts, privacy
+permissions, network, payments and anything that needs admin rights are never changed. Registry changes are
+under your own user only (`HKCU`).
+
 ### Jarvis on your desktop (the HUD)
 
 Jarvis can work on your desktop. He **opens** the files, apps, folders and web

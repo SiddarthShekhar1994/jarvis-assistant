@@ -19,6 +19,7 @@ import re
 import tempfile
 import threading
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -79,9 +80,13 @@ class SettingsCase(unittest.TestCase):
 
 class RecipeTests(unittest.TestCase):
     def test_the_library(self) -> None:
-        self.assertEqual(set(sr.RECIPES), {sr.ANIMATIONS})
-        self.assertEqual(sr.ANIMATIONS, "animations")
-        self.assertEqual(sr.RECIPE_VALUES, {"animations": ("on",)})
+        self.assertEqual(set(sr.RECIPES), {sr.ANIMATIONS, sr.DARK_MODE, sr.FILE_EXTENSIONS, sr.HIDDEN_FILES, sr.KEEP_AWAKE})
+        self.assertEqual((sr.ANIMATIONS, sr.DARK_MODE, sr.FILE_EXTENSIONS, sr.HIDDEN_FILES, sr.KEEP_AWAKE),
+                         ("animations", "theme", "file_extensions", "hidden_files", "keep_awake"))
+        self.assertEqual(sr.RECIPE_VALUES, {
+            "animations": ("on",), "theme": ("dark", "light"), "file_extensions": ("show", "hide"),
+            "hidden_files": ("show", "hide"),
+            "keep_awake": ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "off")})
         recipe = sr.RECIPES[sr.ANIMATIONS]
         self.assertEqual((recipe.title, recipe.needs_admin), ("Turn animations back on", False))
         self.assertTrue(recipe.risk_words and recipe.phrases)
@@ -927,6 +932,525 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(sr.run_words(run), "Animations are back on. 3 of 3 changed and checked.")
         self.assertIn("RuntimeError", " ".join(logs.output))
         self.assertNotIn("boom", " ".join(logs.output))
+
+
+# --------------------------------------------------------------------------
+# Part 4: dark / light mode, file name extensions, hidden files, keep the PC awake
+# --------------------------------------------------------------------------
+
+def local_clock(epoch: float) -> str:
+    """A time as the owner reads it, worked out here on its own: "3:40 PM"."""
+    return datetime.fromtimestamp(epoch).strftime("%I:%M %p").lstrip("0")
+
+
+class Part4Case(SettingsCase):
+    def go(self, recipe_id: str, value: str, ticked: set[int] | None = None) -> tuple[sr.SettingsCard, sr.SettingsRun]:
+        card = self.control.propose(recipe_id, value)
+        return card, self.control.carry_out(card, {row.seq for row in card.changing()} if ticked is None else ticked)
+
+    def sets(self) -> list[str]:
+        return [call for call in self.fake.methods() if call.startswith("set_") or call in ("hold_awake", "release_awake")]
+
+
+class Part4LibraryTests(unittest.TestCase):
+    def test_the_titles_and_words_follow_the_value(self) -> None:
+        self.assertEqual([sr.recipe_title(sr.DARK_MODE, value) for value in ("dark", "light")], ["Dark mode", "Light mode"])
+        self.assertEqual([sr.recipe_title(sr.FILE_EXTENSIONS, value) for value in ("show", "hide")],
+                         ["Show file extensions", "Hide file extensions"])
+        self.assertEqual([sr.recipe_title(sr.HIDDEN_FILES, value) for value in ("show", "hide")],
+                         ["Show hidden files", "Hide hidden files"])
+        self.assertEqual(sr.recipe_title(sr.KEEP_AWAKE, "1"), "Keep the PC awake for 1 hour")
+        self.assertEqual(sr.recipe_title(sr.KEEP_AWAKE, "12"), "Keep the PC awake for 12 hours")
+        self.assertEqual(sr.recipe_title(sr.KEEP_AWAKE, "off"), "Let the PC sleep again")
+        self.assertEqual(sr.recipe_title(sr.ANIMATIONS, "on"), "Turn animations back on")          # one value: the recipe's own
+        self.assertEqual(sr.recipe_title("registry", "on"), "")
+        for recipe in sr.RECIPES.values():
+            for value in recipe.values:
+                with self.subTest(recipe=recipe.recipe_id, value=value):
+                    words = sr.recipe_words(recipe.recipe_id, value)
+                    self.assertTrue(words.title and words.done)
+                    self.assertLessEqual(len(words.title), 60)
+
+    def test_each_recipe_touches_only_its_own_places(self) -> None:
+        wheres = {recipe_id: [(touch.kind, touch.where) for touch in recipe.touches]
+                  for recipe_id, recipe in sr.RECIPES.items()}
+        theme = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\\"
+        advanced = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\"
+        self.assertEqual(wheres[sr.DARK_MODE], [("hkcu", theme + "AppsUseLightTheme"), ("hkcu", theme + "SystemUsesLightTheme"),
+                                                ("broadcast", "WM_SETTINGCHANGE")])
+        self.assertEqual(wheres[sr.FILE_EXTENSIONS], [("hkcu", advanced + "HideFileExt"),
+                                                      ("broadcast", "SHChangeNotify SHCNE_ASSOCCHANGED"),
+                                                      ("broadcast", "WM_SETTINGCHANGE")])
+        self.assertEqual(wheres[sr.HIDDEN_FILES], [("hkcu", advanced + "Hidden"),
+                                                   ("broadcast", "SHChangeNotify SHCNE_ASSOCCHANGED"),
+                                                   ("broadcast", "WM_SETTINGCHANGE")])
+        self.assertEqual(wheres[sr.KEEP_AWAKE], [("power_request", "PowerSetRequest SystemRequired")])
+        self.assertEqual(sr.TOUCH_KINDS, ("spi", "hkcu", "rdp_file", "broadcast", "power_request"))
+        for recipe in sr.RECIPES.values():
+            self.assertEqual(guard.setting_recipe_problem(recipe), "")
+            self.assertFalse(recipe.needs_admin)
+
+    def test_a_value_that_is_not_the_recipes_own_is_refused(self) -> None:
+        for recipe_id, value in ((sr.DARK_MODE, "on"), (sr.DARK_MODE, "Dark"), (sr.FILE_EXTENSIONS, "dark"),
+                                 (sr.HIDDEN_FILES, "1"), (sr.KEEP_AWAKE, "0"), (sr.KEEP_AWAKE, "13"), (sr.KEEP_AWAKE, "2 "),
+                                 (sr.KEEP_AWAKE, "on"), (sr.KEEP_AWAKE, ""), (sr.ANIMATIONS, "dark")):
+            with self.subTest(recipe=recipe_id, value=value):
+                self.assertNotEqual(sr.recipe_problem(recipe_id, value), "")
+        for recipe_id, values in sr.RECIPE_VALUES.items():
+            for value in values:
+                self.assertEqual(sr.recipe_problem(recipe_id, value), "")
+
+    def test_the_clock_words(self) -> None:
+        morning = datetime(2026, 1, 14, 9, 5).timestamp()
+        evening = datetime(2026, 1, 14, 22, 0).timestamp()
+        self.assertEqual(sr.clock_words(morning), "9:05 AM")
+        self.assertEqual(sr.clock_words(datetime(2026, 1, 14, 12, 0).timestamp()), "12:00 PM")
+        self.assertEqual(sr.clock_words(datetime(2026, 1, 14, 0, 30).timestamp()), "12:30 AM")
+        self.assertEqual(sr.clock_words(datetime(2026, 1, 14, 15, 40).timestamp(), morning), "3:40 PM")
+        self.assertEqual(sr.clock_words(evening + 5 * 3600, evening), "3:00 AM tomorrow")
+        self.assertEqual(sr.clock_words(datetime(2026, 1, 16, 8, 0).timestamp(), evening), "8:00 AM on Friday")
+        self.assertEqual(sr.awake_end("until:1700007200"), 1700007200)
+        for text in ("normal", "", "until:", "until:x", "until:-5", None, 5):
+            self.assertEqual(sr.awake_end(text), 0)                                    # type: ignore[arg-type]
+
+
+class Part4RouteTests(unittest.TestCase):
+    YES = {
+        ("theme", "dark"): ("dark mode", "Dark Mode", "turn on dark mode", "switch to dark mode", "use dark mode",
+                            "make it dark mode", "turn off light mode", "dark theme", "switch to the dark theme",
+                            "Jarvis, please turn on dark mode.", "  dark   mode ", "DARK MODE!", "turn off the light theme",
+                            "enable dark mode"),
+        ("theme", "light"): ("light mode", "turn on light mode", "switch to light mode", "use light mode",
+                             "make it light mode", "turn off dark mode", "light theme", "Please switch to light mode"),
+        ("file_extensions", "show"): ("show file extensions", "show the file extensions", "show file name extensions",
+                                      "Show the file name extensions", "turn on file extensions"),
+        ("file_extensions", "hide"): ("hide file extensions", "hide the file name extensions", "turn off file extensions"),
+        ("hidden_files", "show"): ("show hidden files", "show hidden files and folders", "show hidden items",
+                                   "show my hidden files", "Show the hidden files and folders."),
+        ("hidden_files", "hide"): ("hide hidden files", "hide hidden items"),
+        ("keep_awake", "2"): ("keep the pc awake", "keep my computer awake", "keep the laptop awake",
+                              "don't let the pc sleep", "don't let my computer sleep", "dont let the laptop sleep",
+                              "don\u2019t let the pc sleep", "stop the pc from sleeping", "stop my laptop from sleeping",
+                              "Jarvis, keep the PC awake.", "do not let the pc sleep"),
+        ("keep_awake", "1"): ("keep the pc awake for an hour", "keep the pc awake for one hour",
+                              "keep the pc awake for 1 hour", "don't let the pc sleep for an hour"),
+        ("keep_awake", "3"): ("keep the pc awake for 3 hours", "keep the pc awake for three hours"),
+        ("keep_awake", "12"): ("keep the pc awake for twelve hours", "keep my laptop awake for 12 hours"),
+        ("keep_awake", "off"): ("let the pc sleep again", "let my computer sleep again", "you can let the pc sleep",
+                                "stop keeping the pc awake", "let the laptop sleep"),
+    }
+    NO = ("dark", "light", "mode", "what's dark mode", "what is dark mode?", "dark mode is great", "turn on the dark",
+          "make it dark", "dark mode on my phone", "turn on dark mode and email Ana", "show file extensions please now",
+          "file extensions", "show extensions", "show hidden", "hide the hidden", "show hidden files in my folder",
+          "keep the pc awake for 20 hours", "keep the pc awake for 13 hours", "keep the pc awake for 0 hours",
+          "keep the pc awake for a day", "keep the pc awake until noon", "keep awake", "keep the pc", "keep the tv awake",
+          "don't let the pc sleep for 100 hours", "let him sleep", "let the dog sleep again",
+          "stop the pc", "the pc is awake", "turn the volume up", "open my hidden files folder", "")
+
+    def test_the_owners_words_are_taken(self) -> None:
+        for asked, texts in self.YES.items():
+            for text in texts:
+                with self.subTest(text=text):
+                    self.assertEqual(sr.settings_request(text), asked)
+
+    def test_near_misses_are_not(self) -> None:
+        for text in self.NO:
+            with self.subTest(text=text):
+                self.assertIsNone(sr.settings_request(text))
+        for text in (None, 7, ["dark mode"], b"dark mode"):
+            self.assertIsNone(sr.settings_request(text))
+
+    def test_what_is_asked_is_always_a_recipe_with_that_value(self) -> None:
+        for asked, texts in self.YES.items():
+            self.assertEqual(sr.recipe_problem(*asked), "")
+        self.assertEqual(sr.settings_request("turn animations back on"), ("animations", "on"))       # part 2's, as before
+
+
+class ThemeTests(Part4Case):
+    def test_the_card_has_two_rows_from_what_is_set_now(self) -> None:
+        card = self.control.propose(sr.DARK_MODE, "dark")
+        self.assertEqual([(row.seq, row.key, row.before, row.after, row.changes) for row in card.rows],
+                         [(1, "apps_theme", "light", "dark", True), (2, "system_theme", "light", "dark", True)])
+        self.assertEqual([(row.label, row.before_words, row.after_words) for row in card.rows],
+                         [("App mode", "Light", "Dark"), ("Windows mode", "Light", "Dark")])
+        self.assertEqual(card.rows[0].undo_words, "Undo sets it back to Light")
+        self.assertEqual(card.steps, ())
+        self.assertFalse(card.rdp_found)
+        self.assertEqual(sr.card_words(card), "2 changes to make.")
+        self.assertEqual(self.sets(), [])
+        self.assertEqual((self.fake.broadcasts, self.fake.notifies), (0, 0))
+
+    def test_dark_mode_is_made_checked_and_announced_once(self) -> None:
+        card, run = self.go(sr.DARK_MODE, "dark")
+        self.assertEqual(self.outcomes(run), {"apps_theme": "done", "system_theme": "done"})
+        self.assertEqual((self.fake.apps_light, self.fake.system_light), (0, 0))
+        self.assertEqual(self.fake.broadcast_areas, ["ImmersiveColorSet"])
+        self.assertEqual(self.fake.notifies, 0)
+        self.assertEqual(sr.run_words(run), "Dark mode is on. 2 of 2 changed and checked.")
+        self.assertEqual(sr.live_note(run), "settings theme change: done=2")
+        self.assertEqual((run.recipe_id, run.value), ("theme", "dark"))
+        states = [(r.seq, r.key, r.state, r.before, r.after) for r in self.records(card.run_id)]
+        self.assertEqual(states, [(1, "apps_theme", "doing", "light", "dark"), (1, "apps_theme", "done", "light", "dark"),
+                                  (2, "system_theme", "doing", "light", "dark"),
+                                  (2, "system_theme", "done", "light", "dark")])
+
+    def test_the_before_value_is_saved_before_each_set(self) -> None:
+        card = self.control.propose(sr.DARK_MODE, "dark")
+        seen: list[tuple[str, list[tuple[int, str, str]]]] = []
+
+        def hook(method: str, argument: object) -> None:
+            if method.startswith("set_"):
+                seen.append((method, [(r.seq, r.state, r.before) for r in self.records(card.run_id)]))
+
+        self.fake.before_call = hook
+        self.control.carry_out(card, {1, 2})
+        self.assertEqual([method for method, _lines in seen], ["set_app_theme", "set_system_theme"])
+        self.assertEqual(seen[0][1], [(1, "doing", "light")])
+        self.assertEqual(seen[1][1][-1], (2, "doing", "light"))
+
+    def test_light_mode_and_the_read_back_each_way(self) -> None:
+        self.fake.apps_light = self.fake.system_light = 0
+        card, run = self.go(sr.DARK_MODE, "light")
+        self.assertEqual((self.fake.apps_light, self.fake.system_light), (1, 1))
+        self.assertEqual(sr.run_words(run), "Light mode is on. 2 of 2 changed and checked.")
+        self.assertEqual([call for call in self.fake.calls if call[0].startswith("set_")],
+                         [("set_app_theme", 1), ("set_system_theme", 1)])
+
+    def test_a_missing_value_reads_as_light(self) -> None:
+        self.fake.apps_light = self.fake.system_light = None
+        light = self.control.propose(sr.DARK_MODE, "light")
+        self.assertEqual([row.changes for row in light.rows], [False, False])
+        self.assertEqual(sr.card_words(light), "Nothing to change: everything is already fine.")
+        dark = self.control.propose(sr.DARK_MODE, "dark")
+        self.assertEqual([(row.before, row.before_words) for row in dark.rows], [("light", "Light")] * 2)
+
+    def test_already_at_the_target_changes_nothing_and_journals_nothing(self) -> None:
+        self.fake.apps_light = self.fake.system_light = 0
+        card, run = self.go(sr.DARK_MODE, "dark", {1, 2})
+        self.assertEqual(sr.run_words(run), "Nothing needed changing: everything was already fine.")
+        self.assertEqual(self.sets(), [])
+        self.assertEqual(self.fake.broadcasts, 0)
+        self.assertEqual(self.records(card.run_id), [])
+
+    def test_one_row_already_is_kept_and_not_touched(self) -> None:
+        self.fake.apps_light = 0
+        card, run = self.go(sr.DARK_MODE, "dark")
+        self.assertEqual([row.changes for row in card.rows], [False, True])
+        self.assertEqual(self.outcomes(run), {"apps_theme": "already", "system_theme": "done"})
+        self.assertEqual(self.sets(), ["set_system_theme"])
+        self.assertEqual(sr.run_words(run), "Dark mode is on. 1 of 1 changed and checked.")
+
+    def test_a_write_that_does_not_stick_fails_that_row_only(self) -> None:
+        self.fake.stuck.add("set_system_theme")
+        card, run = self.go(sr.DARK_MODE, "dark")
+        self.assertEqual(self.outcomes(run), {"apps_theme": "done", "system_theme": "failed"})
+        self.assertEqual(run.ends[1].reason, sr.DIDNT_STICK)
+        self.assertEqual(sr.run_words(run), "1 didn't stick: Windows mode. 1 of 2 changed and checked.")
+        failed = [(r.state, r.reason_code) for r in self.records(card.run_id) if r.seq == 2]
+        self.assertEqual(failed, [("doing", ""), ("failed", "didnt_stick")])
+        self.assertEqual(self.fake.broadcasts, 1)                                    # the other row did change
+
+    def test_undo_puts_both_back_and_announces_again(self) -> None:
+        card, _run = self.go(sr.DARK_MODE, "dark")
+        undone = self.control.undo(card.run_id)
+        self.assertEqual(self.outcomes(undone), {"apps_theme": "undone", "system_theme": "undone"})
+        self.assertEqual((self.fake.apps_light, self.fake.system_light), (1, 1))
+        self.assertEqual(self.fake.broadcast_areas, ["ImmersiveColorSet", "ImmersiveColorSet"])
+        self.assertEqual(sr.run_words(undone), "Put back 2 of 2, checked.")
+        self.assertEqual(self.control.undo(card.run_id).ends, ())
+
+    def test_undo_asks_when_windows_moved_it_since(self) -> None:
+        card, _run = self.go(sr.DARK_MODE, "dark")
+        self.fake.system_light = 1                                                    # Windows put this one back itself
+        undone = self.control.undo(card.run_id)
+        self.assertEqual([(end.outcome, end.reason) for end in undone.ends], [("undone", ""), ("undone", "already_back")])
+        self.assertEqual([call for call in self.fake.calls if call[0].startswith("set_")],
+                         [("set_app_theme", 0), ("set_system_theme", 0), ("set_app_theme", 1)])
+
+    def test_an_os_error_fails_the_row(self) -> None:
+        self.fake.errors["set_app_theme"] = OSError(0, "denied", None, 5)
+        with self.assertLogs("briefing_reader.desktop.settings_recipes", "WARNING"):
+            _card, run = self.go(sr.DARK_MODE, "dark")
+        self.assertEqual([(end.outcome, end.reason) for end in run.ends], [("failed", "os_error"), ("done", "")])
+
+    def test_after_a_restart_undo_still_works(self) -> None:
+        card, _run = self.go(sr.DARK_MODE, "dark")
+        undone = self.make().undo(card.run_id)
+        self.assertEqual(sr.run_words(undone), "Put back 2 of 2, checked.")
+        self.assertEqual((self.fake.apps_light, self.fake.system_light), (1, 1))
+
+
+class ExplorerTests(Part4Case):
+    def test_file_extensions_card_and_change(self) -> None:
+        card = self.control.propose(sr.FILE_EXTENSIONS, "show")
+        self.assertEqual([(row.seq, row.key, row.label, row.before, row.after, row.before_words, row.after_words)
+                          for row in card.rows],
+                         [(1, "file_name_extensions", "File name extensions", "hide", "show", "Hidden", "Shown")])
+        self.assertEqual(self.sets(), [])
+        run = self.control.carry_out(card, {1})
+        self.assertEqual(self.fake.hide_ext, 0)
+        self.assertEqual(sr.run_words(run), "File name extensions are showing. Open folder windows may need F5. "
+                                            "1 of 1 changed and checked.")
+        calls = self.fake.methods()
+        self.assertLess(calls.index("set_file_ext_hidden"), calls.index("notify_shell_change"))
+        self.assertLess(calls.index("notify_shell_change"), calls.index("broadcast_change"))
+        self.assertEqual((self.fake.notifies, self.fake.broadcast_areas), (1, ["ShellState"]))
+        self.assertEqual([(r.state, r.before, r.after) for r in self.records(card.run_id)],
+                         [("doing", "hide", "show"), ("done", "hide", "show")])
+
+    def test_file_extensions_hide_and_undo_and_already(self) -> None:
+        self.fake.hide_ext = 0
+        card, run = self.go(sr.FILE_EXTENSIONS, "hide")
+        self.assertEqual(self.fake.hide_ext, 1)
+        self.assertEqual(sr.run_words(run), "File name extensions are hidden. Open folder windows may need F5. "
+                                            "1 of 1 changed and checked.")
+        undone = self.control.undo(card.run_id)
+        self.assertEqual(self.fake.hide_ext, 0)
+        self.assertEqual(sr.run_words(undone), "Put back 1 of 1, checked.")
+        self.assertEqual((self.fake.notifies, self.fake.broadcast_areas), (2, ["ShellState", "ShellState"]))
+        again = self.control.propose(sr.FILE_EXTENSIONS, "show")
+        self.assertFalse(again.changing())
+        self.assertEqual(sr.card_words(again), "Nothing to change: everything is already fine.")
+
+    def test_a_missing_value_reads_as_hidden(self) -> None:
+        self.fake.hide_ext = None
+        self.assertFalse(self.control.propose(sr.FILE_EXTENSIONS, "hide").changing())
+        self.assertEqual(self.control.propose(sr.FILE_EXTENSIONS, "show").rows[0].before, "hide")
+
+    def test_hidden_files_card_change_and_exact_undo(self) -> None:
+        card = self.control.propose(sr.HIDDEN_FILES, "show")
+        self.assertEqual([(row.key, row.label, row.before, row.after, row.before_words, row.after_words)
+                          for row in card.rows], [("hidden_items", "Hidden items", "2", "1", "Hidden", "Shown")])
+        run = self.control.carry_out(card, {1})
+        self.assertEqual(self.fake.hidden, 1)
+        self.assertEqual(sr.run_words(run), "Hidden files are showing. Open folder windows may need F5. "
+                                            "1 of 1 changed and checked.")
+        self.assertEqual((self.fake.notifies, self.fake.broadcast_areas), (1, ["ShellState"]))
+        undone = self.control.undo(card.run_id)
+        self.assertEqual(self.fake.hidden, 2)                                        # the exact old number
+        self.assertEqual([call for call in self.fake.calls if call[0] == "set_hidden_items"],
+                         [("set_hidden_items", 1), ("set_hidden_items", 2)])
+        self.assertEqual(sr.run_words(undone), "Put back 1 of 1, checked.")
+
+    def test_a_missing_hidden_value_reads_as_not_shown_and_is_put_back_as_two(self) -> None:
+        self.fake.hidden = None
+        self.assertFalse(self.control.propose(sr.HIDDEN_FILES, "hide").changing())
+        card, _run = self.go(sr.HIDDEN_FILES, "show")
+        self.assertEqual(self.fake.hidden, 1)
+        self.control.undo(card.run_id)
+        self.assertEqual(self.fake.hidden, 2)
+
+    def test_hide_hidden_files(self) -> None:
+        self.fake.hidden = 1
+        card, run = self.go(sr.HIDDEN_FILES, "hide")
+        self.assertEqual(self.fake.hidden, 2)
+        self.assertEqual(sr.run_words(run), "Hidden files are hidden. Open folder windows may need F5. "
+                                            "1 of 1 changed and checked.")
+        self.assertEqual(self.control.undo(card.run_id).ends[0].outcome, "undone")
+        self.assertEqual(self.fake.hidden, 1)
+
+    def test_a_write_that_does_not_stick(self) -> None:
+        for recipe_id, value, setter in ((sr.FILE_EXTENSIONS, "show", "set_file_ext_hidden"),
+                                         (sr.HIDDEN_FILES, "show", "set_hidden_items")):
+            with self.subTest(recipe=recipe_id):
+                self.fake.stuck = {setter}
+                card, run = self.go(recipe_id, value)
+                self.assertEqual([(end.outcome, end.reason) for end in run.ends], [("failed", "didnt_stick")])
+                self.assertEqual([(r.state, r.reason_code) for r in self.records(card.run_id)],
+                                 [("doing", ""), ("failed", "didnt_stick")])
+                self.assertEqual(self.fake.broadcasts, 0)                            # nothing changed: nothing announced
+                self.assertEqual(self.fake.notifies, 0)
+
+    def test_the_shell_notification_failing_does_not_fail_the_row(self) -> None:
+        self.fake.errors["notify_shell_change"] = OSError(0, "gone", None, 6)
+        with self.assertLogs("briefing_reader.desktop.settings_recipes", "INFO") as logs:
+            _card, run = self.go(sr.HIDDEN_FILES, "show")
+        self.assertEqual(self.outcomes(run), {"hidden_items": "done"})
+        self.assertEqual(self.fake.broadcast_areas, ["ShellState"])                  # the broadcast still went
+        self.assertNotIn("gone", " ".join(logs.output))
+
+
+class KeepAwakeTests(Part4Case):
+    HOUR = 3600
+
+    def end(self, hours: int) -> int:
+        return int(START) + hours * self.HOUR
+
+    def test_the_card_has_one_sleep_row_with_the_end_time(self) -> None:
+        card = self.control.propose(sr.KEEP_AWAKE, "2")
+        row = card.rows[0]
+        self.assertEqual((len(card.rows), row.seq, row.key, row.label), (1, 1, "keep_awake", "Sleep"))
+        self.assertEqual((row.before, row.after), ("normal", f"until:{self.end(2)}"))
+        self.assertEqual(row.before_words, "Normal")
+        self.assertEqual(row.after_words, "Stays awake until " + local_clock(self.end(2)))
+        self.assertEqual(row.undo_words, "Undo sets it back to Normal")
+        self.assertEqual(card.steps, ())
+        self.assertEqual(sr.card_words(card), "1 change to make.")
+        self.assertEqual(self.fake.calls, [("awake_until", None)])                   # only looked
+        self.assertEqual(self.fake.awake, None)
+
+    def test_the_hold_is_made_checked_and_nothing_in_windows_changes(self) -> None:
+        card, run = self.go(sr.KEEP_AWAKE, "3")
+        self.assertEqual(self.outcomes(run), {"keep_awake": "done"})
+        self.assertEqual(self.fake.awake, self.end(3))
+        self.assertEqual(self.sets(), ["hold_awake"])
+        self.assertEqual((self.fake.broadcasts, self.fake.notifies), (0, 0))
+        self.assertFalse([call for call in self.fake.methods() if call.startswith("set_")])
+        self.assertEqual(sr.run_words(run), "The PC will stay awake. Ends early if Jarvis closes. 1 of 1 changed and checked.")
+        self.assertEqual(sr.live_note(run), "settings keep_awake change: done=1")
+        self.assertEqual([(r.state, r.before, r.after) for r in self.records(card.run_id)],
+                         [("doing", "normal", f"until:{self.end(3)}"), ("done", "normal", f"until:{self.end(3)}")])
+
+    def test_the_before_value_is_saved_before_the_hold(self) -> None:
+        card = self.control.propose(sr.KEEP_AWAKE, "1")
+        seen: list[list[tuple[str, str]]] = []
+        self.fake.before_call = lambda method, argument: seen.append(
+            [(r.state, r.before) for r in self.records(card.run_id)]) if method == "hold_awake" else None
+        self.control.carry_out(card, {1})
+        self.assertEqual(seen, [[("doing", "normal")]])
+
+    def test_a_hold_that_does_not_stick_is_a_failed_row(self) -> None:
+        self.fake.stuck.add("hold_awake")
+        card, run = self.go(sr.KEEP_AWAKE, "2")
+        self.assertEqual([(end.outcome, end.reason) for end in run.ends], [("failed", "didnt_stick")])
+        self.assertIsNone(self.fake.awake)
+        self.assertEqual(sr.run_words(run), "1 didn't stick: Sleep. 0 of 1 changed and checked.")
+
+    def test_a_hold_that_windows_refuses_is_an_os_error(self) -> None:
+        self.fake.errors["hold_awake"] = OSError(0, "denied", None, 5)
+        with self.assertLogs("briefing_reader.desktop.settings_recipes", "WARNING") as logs:
+            _card, run = self.go(sr.KEEP_AWAKE, "2")
+        self.assertEqual([(end.outcome, end.reason) for end in run.ends], [("failed", "os_error")])
+        self.assertNotIn(str(self.end(2)), " ".join(logs.output))
+
+    def test_already_when_the_hold_lasts_at_least_as_long(self) -> None:
+        self.fake.awake = self.end(2)
+        same = self.control.propose(sr.KEEP_AWAKE, "2")
+        self.assertFalse(same.changing())
+        self.assertEqual(same.rows[0].after_words, "Stays awake until " + local_clock(self.end(2)))
+        self.fake.awake = self.end(4)
+        self.assertFalse(self.control.propose(sr.KEEP_AWAKE, "3").changing())
+        longer = self.control.propose(sr.KEEP_AWAKE, "5")
+        self.assertTrue(longer.changing())
+        self.assertEqual((longer.rows[0].before, longer.rows[0].after), (f"until:{self.end(4)}", f"until:{self.end(5)}"))
+        run = self.control.carry_out(longer, {1})
+        self.assertEqual(self.fake.awake, self.end(5))                               # a new hold replaces the end time
+        self.assertEqual(self.outcomes(run), {"keep_awake": "done"})
+
+    def test_off_with_nothing_held_is_already(self) -> None:
+        card, run = self.go(sr.KEEP_AWAKE, "off", {1})
+        self.assertFalse(card.changing())
+        self.assertEqual(sr.run_words(run), "Nothing needed changing: everything was already fine.")
+        self.assertEqual(self.sets(), [])
+        self.assertEqual(self.records(card.run_id), [])
+
+    def test_off_lets_go_and_undo_holds_again(self) -> None:
+        self.fake.awake = self.end(2)
+        card, run = self.go(sr.KEEP_AWAKE, "off")
+        self.assertEqual((card.rows[0].before_words, card.rows[0].after_words),
+                         ("Awake until " + local_clock(self.end(2)), "Normal"))
+        self.assertIsNone(self.fake.awake)
+        self.assertEqual(sr.run_words(run), "The PC can sleep again. 1 of 1 changed and checked.")
+        undone = self.control.undo(card.run_id)
+        self.assertEqual(self.fake.awake, self.end(2))                               # the hold it had is back
+        self.assertEqual(self.outcomes(undone), {"keep_awake": "undone"})
+
+    def test_undo_lets_go_early(self) -> None:
+        card, _run = self.go(sr.KEEP_AWAKE, "2")
+        self.fake.calls.clear()
+        undone = self.control.undo(card.run_id)
+        self.assertIsNone(self.fake.awake)
+        self.assertEqual(self.outcomes(undone), {"keep_awake": "undone"})
+        self.assertEqual(self.sets(), ["release_awake"])
+        self.assertEqual(sr.run_words(undone), "Put back 1 of 1, checked.")
+        self.assertEqual((self.fake.broadcasts, self.fake.notifies), (0, 0))
+        states = [(r.state, r.undo) for r in self.records(card.run_id)]
+        self.assertEqual(states[2:], [("doing", True), ("undone", True)])
+
+    def test_undo_when_nothing_is_held_any_more_is_already_back(self) -> None:
+        card, _run = self.go(sr.KEEP_AWAKE, "2")
+        self.assertEqual(self.control.end_awake(self.end(2)), ("let_go", 0))
+        self.fake.calls.clear()
+        undone = self.control.undo(card.run_id)
+        self.assertEqual([(end.outcome, end.reason) for end in undone.ends], [("undone", "already_back")])
+        self.assertEqual(self.sets(), [])
+
+    def test_undo_after_the_end_time_has_passed_is_already_back(self) -> None:
+        card, _run = self.go(sr.KEEP_AWAKE, "1")
+        self.now += 2 * self.HOUR                                                    # (the fake never lets go by itself)
+        self.fake.calls.clear()
+        undone = self.control.undo(card.run_id)
+        self.assertEqual([(end.outcome, end.reason) for end in undone.ends], [("undone", "already_back")])
+        self.assertEqual(self.sets(), [])
+        self.assertEqual(self.control.propose(sr.KEEP_AWAKE, "off").rows[0].before, "normal")
+
+    def test_undo_asks_when_a_longer_hold_took_over_then_forces(self) -> None:
+        card, _run = self.go(sr.KEEP_AWAKE, "2")
+        self.fake.awake = self.end(6)
+        asked = self.control.undo(card.run_id)
+        self.assertEqual(asked.ends[0].outcome, "changed")
+        self.assertEqual(asked.ends[0].now_words, "Now Awake until " + local_clock(self.end(6)) + ", put back to Normal?")
+        self.assertEqual(self.fake.awake, self.end(6))
+        self.control.undo(card.run_id, {1}, force=True)
+        self.assertIsNone(self.fake.awake)
+
+    def test_after_a_restart_nothing_is_held_whatever_the_journal_says(self) -> None:
+        card, _run = self.go(sr.KEEP_AWAKE, "2")
+        self.fake.awake = None                                                        # the process is gone: so is the hold
+        fresh = self.make()
+        self.assertEqual(fresh.last_run().run_id, card.run_id)                       # type: ignore[union-attr]  (a done row)
+        self.assertEqual(fresh.propose(sr.KEEP_AWAKE, "off").rows[0].before, "normal")
+        self.assertFalse(fresh.propose(sr.KEEP_AWAKE, "off").changing())
+        self.assertEqual(fresh.end_awake(0), ("none", 0))
+        self.assertEqual([(end.outcome, end.reason) for end in fresh.undo(card.run_id).ends], [("undone", "already_back")])
+
+    def test_end_awake_lets_go_only_of_its_own_end(self) -> None:
+        self.assertEqual(self.control.end_awake(self.end(1)), ("none", 0))
+        self.fake.awake = self.end(1)
+        self.assertEqual(self.control.end_awake(self.end(1)), ("let_go", 0))
+        self.assertIsNone(self.fake.awake)
+        self.fake.awake = self.end(3)
+        self.assertEqual(self.control.end_awake(self.end(1)), ("still", self.end(3)))
+        self.assertEqual(self.fake.awake, self.end(3))                               # a later hold is not touched
+        self.assertEqual(self.control.end_awake(0), ("let_go", 0))
+        self.assertIsNone(self.fake.awake)
+
+    def test_end_awake_logs_kinds_only_and_survives_an_error(self) -> None:
+        self.fake.awake = self.end(1)
+        with self.assertLogs("briefing_reader.desktop.settings_recipes", "INFO") as logs:
+            self.control.end_awake(self.end(1))
+        self.assertEqual(logs.output, ["INFO:briefing_reader.desktop.settings_recipes:settings: recipe=keep_awake "
+                                       "the hold was let go"])
+        self.fake.awake = self.end(1)
+        self.fake.errors["release_awake"] = OSError(0, "denied", None, 5)
+        with self.assertLogs("briefing_reader.desktop.settings_recipes", "WARNING") as logs:
+            self.assertEqual(self.control.end_awake(self.end(1)), ("none", 0))
+        self.assertNotIn(str(self.end(1)), " ".join(logs.output))
+        self.assertNotIn("denied", " ".join(logs.output))
+        control = sr.SettingsControl(sr.Win32Settings, self.journal_folder)
+        with self.assertLogs("briefing_reader.desktop.settings_recipes", "WARNING"):
+            self.assertEqual(control.end_awake(0), ("none", 0))                      # the real one is never made here
+
+    def test_the_logs_carry_no_time(self) -> None:
+        with self.assertLogs("briefing_reader.desktop", "DEBUG") as logs:
+            card, run = self.go(sr.KEEP_AWAKE, "2")
+            self.control.undo(card.run_id)
+        text = "\n".join(record.getMessage() for record in logs.records)
+        self.assertNotIn(str(self.end(2)), text)
+        self.assertNotIn(local_clock(self.end(2)), text)
+        self.assertIn("recipe=keep_awake", text)
+
+    def test_twelve_hours_is_the_most(self) -> None:
+        card = self.control.propose(sr.KEEP_AWAKE, "12")
+        self.assertEqual(card.rows[0].after, f"until:{self.end(12)}")
+        with self.assertRaises(ValueError):
+            self.control.propose(sr.KEEP_AWAKE, "13")
+        self.assertEqual(self.fake.broadcasts, 0)
+
+    def test_the_end_on_another_day_says_so(self) -> None:
+        self.now = datetime(2026, 1, 14, 22, 0).timestamp()
+        card = self.control.propose(sr.KEEP_AWAKE, "5")
+        self.assertEqual(card.rows[0].after_words, "Stays awake until 3:00 AM tomorrow")
 
 
 if __name__ == "__main__":

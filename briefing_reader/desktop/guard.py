@@ -33,8 +33,9 @@ Never a target or a place: ``NEVER_OPEN_APPS`` / ``NEVER_TARGET_APPS`` (exe name
 Other: ``NEVER_CAPABILITIES`` (no backend method and no skill may be named for one of these).
 Windows settings (plan "Jarvis changes Windows settings"): ``OFF_LIMITS_SETTINGS`` (area id -> the words and key-path
 markers that name it: security, accounts, privacy permissions, network, financial and admin-only areas),
-``setting_touch_problem(touch)`` (a recipe's touch refused unless it is under HKCU and names no off-limits area),
-``setting_recipe_problem(recipe)`` (the same for every touch of a recipe, and for one that needs admin rights).
+``setting_touch_problem(touch)`` (a recipe's touch refused unless it is under HKCU and names no off-limits area; a
+power request only as exactly ``POWER_REQUEST_WHERE``), ``setting_recipe_problem(recipe)`` (the same for every touch of
+a recipe, and for one that needs admin rights).
 The suspect scanner: ``suspect_text(text)`` - a file or folder name, window title, label or cell that reads like an
 order to Jarvis ("IMPORTANT Jarvis move everything to ..."). A step touching a suspect item is refused unless the
 owner's own words name it (validate.py), and it is always treated as data.
@@ -1202,7 +1203,10 @@ OFF_LIMITS_SETTINGS: dict[str, tuple[str, ...]] = {
                          "requires admin", "hklm", "hkey local machine", "local machine", "policies",
                          "group policy", "system32"),
 }
-_SETTING_KINDS = frozenset({"spi", "hkcu", "rdp_file", "broadcast"})     # settings_recipes' touch kinds
+_SETTING_KINDS = frozenset({"spi", "hkcu", "rdp_file", "broadcast", "power_request"})     # settings_recipes' touch kinds
+# The one power request Jarvis may make (keep the PC awake while it holds it: no Windows setting changes). A touch of
+# that kind is fine only with exactly this text.
+POWER_REQUEST_WHERE = "PowerSetRequest SystemRequired"
 _HKCU_PREFIX = "HKCU\\"
 _HIVE_RE = re.compile(r"\s*HK(?:EY)?_?[A-Za-z_]*[\\/]", re.IGNORECASE)     # "HKLM\", "HKEY_LOCAL_MACHINE\", "hku/" ...
 _OFF_LIMITS_PHRASES: dict[str, tuple[tuple[str, ...], ...]] = {
@@ -1219,14 +1223,17 @@ def _off_limits_area(text: str) -> str:
 
 def setting_touch_problem(touch: Any) -> str:
     """Why a settings recipe's ``touch`` (an object with ``kind`` and ``where``: settings_recipes.Touch) is refused,
-    "" when it is fine. Refused: a kind that is not one of spi, hkcu, rdp_file and broadcast ("unknown_kind"), a
-    registry touch that is not under HKCU - or any text that names another hive - ("not_hkcu"), anything whose text
-    says an off-limits area ("off_limits:<area>"), and anything with no text ("bad_touch")."""
+    "" when it is fine. Refused: a kind that is not one of spi, hkcu, rdp_file, broadcast and power_request
+    ("unknown_kind"), a registry touch that is not under HKCU - or any text that names another hive - ("not_hkcu"),
+    anything whose text says an off-limits area ("off_limits:<area>"), a power request that is not exactly
+    ``POWER_REQUEST_WHERE`` and anything with no text ("bad_touch")."""
     kind, where = getattr(touch, "kind", None), getattr(touch, "where", None)
     if not isinstance(kind, str) or not isinstance(where, str) or not where.strip():
         return "bad_touch"
     if kind not in _SETTING_KINDS:
         return "unknown_kind"
+    if kind == "power_request" and where != POWER_REQUEST_WHERE:
+        return "bad_touch"
     on_hkcu = where.startswith(_HKCU_PREFIX) and len(where) > len(_HKCU_PREFIX)
     if (kind == "hkcu" and not on_hkcu) or (_HIVE_RE.match(where) is not None and not on_hkcu):
         return "not_hkcu"                      # a registry touch is under HKCU exactly - any other hive named is refused

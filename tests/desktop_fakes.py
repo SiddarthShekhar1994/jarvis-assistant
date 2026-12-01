@@ -467,7 +467,10 @@ class FakePc:
 
 class FakeSettings:
     """desktop.settings_recipes' seam for the tests: the pretend values in memory (``client``: Animation effects,
-    ``minmax``: minimize and maximize animation, ``visual_fx``: the preset 0-3 or None) and pretend Remote Desktop files
+    ``minmax``: minimize and maximize animation, ``visual_fx``: the preset 0-3 or None; part 4: ``apps_light`` and
+    ``system_light`` - 0 dark, 1 light, None missing -, ``hide_ext`` - HideFileExt: 0 show, 1 hide -, ``hidden`` -
+    Hidden: 1 show, 2 hide -, ``awake`` - when Jarvis's own hold on the PC ends, None for none; ``notifies`` counts the
+    shell notifications, ``broadcast_areas`` lists each broadcast's area) and pretend Remote Desktop files
     in ``folder``\\Documents (``add_rdp``; ``rdp_files`` lists them as the real one does - top level, at most three,
     hidden ones too - and ``read_file`` / ``write_file`` refuse any path it does not list). Every call is kept in
     ``calls`` (the broadcast too: it counts in ``broadcasts`` and sends nothing); ``errors[method]`` raises instead
@@ -476,8 +479,13 @@ class FakeSettings:
     before the change). Nothing reaches the real PC."""
 
     def __init__(self, folder: str | Path | None = None, *, client: bool = False, minmax: bool = False,
-                 visual_fx: int | None = 2) -> None:
+                 visual_fx: int | None = 2, apps_light: int | None = 1, system_light: int | None = 1,
+                 hide_ext: int | None = 1, hidden: int | None = 2, awake: int | None = None) -> None:
         self.client, self.minmax, self.visual_fx = client, minmax, visual_fx
+        self.apps_light, self.system_light, self.hide_ext, self.hidden, self.awake = (
+            apps_light, system_light, hide_ext, hidden, awake)
+        self.notifies = 0
+        self.broadcast_areas: list[str] = []
         self.documents = None if folder is None else Path(folder) / "Documents"
         if self.documents is not None:
             self.documents.mkdir(parents=True, exist_ok=True)
@@ -525,9 +533,64 @@ class FakeSettings:
         if "set_visual_fx_setting" not in self.stuck:
             self.visual_fx = value
 
-    def broadcast_change(self) -> None:
-        self._call("broadcast_change")
+    def app_theme(self) -> int | None:
+        self._call("app_theme")
+        return self.apps_light
+
+    def set_app_theme(self, value: int) -> None:
+        self._call("set_app_theme", value)
+        if "set_app_theme" not in self.stuck:
+            self.apps_light = value
+
+    def system_theme(self) -> int | None:
+        self._call("system_theme")
+        return self.system_light
+
+    def set_system_theme(self, value: int) -> None:
+        self._call("set_system_theme", value)
+        if "set_system_theme" not in self.stuck:
+            self.system_light = value
+
+    def file_ext_hidden(self) -> int | None:
+        self._call("file_ext_hidden")
+        return self.hide_ext
+
+    def set_file_ext_hidden(self, value: int) -> None:
+        self._call("set_file_ext_hidden", value)
+        if "set_file_ext_hidden" not in self.stuck:
+            self.hide_ext = value
+
+    def hidden_items(self) -> int | None:
+        self._call("hidden_items")
+        return self.hidden
+
+    def set_hidden_items(self, value: int) -> None:
+        self._call("set_hidden_items", value)
+        if "set_hidden_items" not in self.stuck:
+            self.hidden = value
+
+    def awake_until(self) -> int | None:
+        self._call("awake_until")
+        return self.awake
+
+    def hold_awake(self, until: int) -> None:
+        self._call("hold_awake", until)
+        if "hold_awake" not in self.stuck:
+            self.awake = until
+
+    def release_awake(self) -> None:
+        self._call("release_awake")
+        if "release_awake" not in self.stuck:
+            self.awake = None
+
+    def broadcast_change(self, area: str = "VisualEffects") -> None:
+        self._call("broadcast_change", area)
         self.broadcasts += 1
+        self.broadcast_areas.append(area)
+
+    def notify_shell_change(self) -> None:
+        self._call("notify_shell_change")
+        self.notifies += 1
 
     def add_rdp(self, name: str, data: bytes) -> str:
         """A pretend Remote Desktop file in Documents (the path ``rdp_files`` will list)."""

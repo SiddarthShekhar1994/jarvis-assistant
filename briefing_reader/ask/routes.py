@@ -44,7 +44,9 @@ SETTING (a Windows setting by recipe; always on, not gated on [desktop]; checked
 on", "turn on the animation effects", "enable animations", "put the animations back on", "fix the animations", and the
 owner's own "Windows keeps disabling animation effects" / "my animations keep turning off"
 (desktop.settings_recipes.settings_request: whole-text matches only, so "turn the volume up" and "open my animations
-folder" are not taken). Route.payload is the recipe id, Route.part its value; the app shows the recipe's card.
+folder" are not taken). The same route takes "dark mode" / "light mode" ("turn on dark mode", "turn off light mode"),
+"show / hide file extensions", "show / hide hidden files" and "keep the pc awake" ("... for 3 hours", at most 12;
+"let the pc sleep again"). Route.payload is the recipe id, Route.part its value; the app shows the recipe's card.
 
 STANDING (standing agents and rules, only while [standing] is on: RouteFlags.standing): "agent: <sentence>" and
 "rule: <sentence>" set a standing job up from the owner's own sentence (Route.part "agent" / "rule", Route.payload
