@@ -135,6 +135,15 @@ Cases:
                frames keep their places); the corner's "Now" shown only while the app says so, a press posting "now";
                a day with nothing booked ("empty") only as tall as its words;
                hostile bodies put into board.apply directly refused by the page
+    todo_tick  the to-do tick (PLAN-todo part 1) in the real canvas page: the boxes of open and done rows are real
+               buttons (role checkbox, a 32 px hit area, none on a WAITS row); a real click ticks (the classes, the
+               strike across the words, DONE, the app told once with the frame, the key and the state), the row slides
+               to the bottom after the beat and a second click un-ticks it back to its place; Space and Enter on the
+               focused box; the app's frame arriving while the tick plays waits (the row is never replaced under its
+               animation, never shows open again, its changed light does not play) and a frame that does not have the
+               tick yet never flashes it open; motion "off": the same with no animation at all; hostile words stay
+               text and no attribute holds a word of the data; bodies with a key on a WAITS row or a bad key are
+               refused by the page and the protocol
     canvas_now  the resting group "Now" (its group message "rest") with 3, 4 and 5 frames at 1120x700, 1389x868 and
                1920x1080: the layout in numbers and the group's rows (each row's frames, their lines, widths, heights,
                bottoms and any cut); with JARVIS_PROBE_STILLS set, a still of each saved there
@@ -464,6 +473,9 @@ def shown_words(frame: dict[str, Any]) -> list[str]:
         if isinstance(value, str):
             found.append(value)
     for row in body.get("rows", []):
+        if frame["kind"] == "todos":              # a to-do's key is never shown, nor its due words once it waits or is done
+            row = {name: value for name, value in row.items()
+                   if name != "key" and not (name == "meta" and row["state"] != "open")}
         found += [value for value in row.values() if isinstance(value, str) and value not in ("", "open", "waits",
                                                                                               "done", *_STATES)]
     for tick in body.get("ticks", []):
@@ -1065,6 +1077,8 @@ def main(case: str) -> dict[str, Any]:
         report.update(canvas_case(make, wait_until, pump, main_world, settle_end))
     elif case == "capture":
         report.update(capture_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "todo_tick":
+        report.update(todo_tick_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_layout":
         report.update(canvas_layout_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_ways":
@@ -5757,6 +5771,267 @@ def motion_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_e
     report["second_early"] = state(board)
     pump(3.0)
     report["second_end"] = state(board)
+    settle_end(report, board)
+    return report
+
+
+TODO_ROWS = """JSON.stringify(Array.from(document.querySelectorAll('#board .td-row')).map(function (r) {
+  var b = r.querySelector('button.td-box');
+  var strike = getComputedStyle(r.querySelector('.td-text span')).backgroundSize;
+  return {text: r.querySelector('.td-text').textContent, cls: r.className, btn: !!b, tag: r.querySelector('.td-box').tagName,
+          checked: b ? b.getAttribute('aria-checked') : null, role: b ? b.getAttribute('role') : null,
+          meta: r.querySelector('.td-meta').textContent, top: Math.round(r.getBoundingClientRect().top),
+          strike: strike, label: b ? b.getAttribute('aria-labelledby') : null};
+}))"""
+
+TODO_RECORDER = """(function () {
+  window.__seq = [];
+  window.__anim = 0;
+  var real = Element.prototype.animate;
+  Element.prototype.animate = function () { window.__anim += 1; return real.apply(this, arguments); };
+  window.__row = Array.from(document.querySelectorAll('#board .td-row')).find(function (r) {
+    return r.textContent.indexOf('Print the poster') >= 0; });
+  window.__timer = setInterval(function () {
+    var r = Array.from(document.querySelectorAll('#board .td-row')).find(function (x) {
+      return x.textContent.indexOf('Print the poster') >= 0; });
+    window.__seq.push(r ? (r.classList.contains('done') ? 'd' : 'o') : '-');
+  }, 16);
+  return 'recording';
+})()"""
+
+
+def todo_tick_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """PLAN-todo part 1: the To-dos frame's boxes in the real canvas page (see the module doc's "todo_tick")."""
+    from datetime import date, datetime
+
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from briefing_reader.actions import STATUS_CREATED, parse_action_line
+    from briefing_reader.agenda import Deadline
+    from briefing_reader.board import frames, protocol
+
+    report: dict[str, Any] = {}
+    now = datetime(2026, 11, 17, 10, 0)
+    hostile = "Print the poster <img src=x onerror=window.pwned=41>"
+    cards = {
+        "A": parse_action_line(f"Todo: title={hostile} | due=2026-11-18 | block=2026-11-17 19:00-21:00 | acct= | link="),
+        "B": parse_action_line("Todo: title=Send the budget notes | due=2026-11-19 | block= | acct= | link="),
+        "C": parse_action_line("Todo: title=Lab write-up for the chemistry seminar, section two | due=2026-11-20 | "
+                               "block=2026-11-18 19:00-21:00 | acct= | link="),
+        "E": parse_action_line("Todo: title=Read chapter 7 | due=2026-11-21 | block=2026-11-18 20:00-21:00 | acct= | "
+                               "link="),
+    }
+    deadline = Deadline("Final exam", date(2026, 11, 19))
+
+    def model(*finished: str, changed: bool = False) -> dict[str, Any]:
+        statuses = {cards[name].id: ("done" if name in finished else STATUS_CREATED) for name in "ACE"}
+        built = frames.from_todos(list(cards.values()), [deadline], frame_id="td1", now=now, statuses=statuses)
+        return dict(built.frame, group="g1", changed=changed)
+
+    host, board = _canvas2_start(make, wait_until, pump, (1280, 800))
+    report["ready"] = board.is_ready()
+    board.set_motion("lively")
+    asked: list[list[Any]] = []
+    board.todoRequested.connect(lambda frame_id, key, done: asked.append([frame_id, key, done]))
+    first = model()
+    report["keys"] = {name: card.id for name, card in cards.items()}
+    report["deadline_key"] = [row["key"] for row in first["body"]["rows"] if row["text"] == "Final exam"][0]
+    _canvas2_put(board, [first])
+    pump(2.0)                                      # drawn in; the page's layout done
+
+    def rows() -> list[dict[str, Any]]:
+        return json.loads(main_world(board, TODO_ROWS))
+
+    def box(text: str) -> dict[str, float]:
+        script = ("JSON.stringify((function () { var r = Array.from(document.querySelectorAll('#board .td-row'))"
+                  ".find(function (x) { return x.textContent.indexOf(%s) >= 0; }).querySelector('.td-box')"
+                  ".getBoundingClientRect(); return {left: r.left, top: r.top, width: r.width, height: r.height}; })())")
+        return json.loads(main_world(board, script % json.dumps(text)))
+
+    def click(text: str) -> None:
+        at = box(text)
+        QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         QPoint(int(at["left"] + at["width"] / 2), int(at["top"] + at["height"] / 2)))
+
+    def of(text: str) -> dict[str, Any]:
+        return next(row for row in rows() if text in row["text"])
+
+    report["before"] = rows()
+    stills = os.environ.get("JARVIS_PROBE_STILLS", "")        # a still of each step, when asked (made-up words)
+
+    def still(name: str) -> None:
+        if stills:
+            Path(stills).mkdir(parents=True, exist_ok=True)
+            host.grab().save(str(Path(stills) / f"todo_{name}.png"))
+
+    still("1_before")
+    report["hit"] = json.loads(main_world(board, "JSON.stringify((function () { var b = document.querySelector("
+                                                 "'#board button.td-box'); var s = getComputedStyle(b, '::before'); "
+                                                 "var r = b.getBoundingClientRect(); return {box: [r.width, r.height], "
+                                                 "area: [s.width, s.height]}; })())"))
+    report["no_markup"] = json.loads(main_world(board, """JSON.stringify({pwned: typeof window.pwned,
+        attrs: Array.from(document.querySelectorAll('#board .frame *')).some(function (el) {
+          return Array.from(el.attributes).some(function (a) { return /pwned|onerror/.test(a.value); }); }),
+        made: document.querySelectorAll('#board .frame img, #board .frame a, #board .frame script').length})"""))
+
+    # 1. a real click ticks; the app's frame (changed light and all) arrives while it plays and waits
+    main_world(board, TODO_RECORDER)
+    click("Print the poster")
+    pump(0.15)
+    report["early"] = of("Print the poster")
+    still("2_early")
+    report["asked_first"] = [list(item) for item in asked]
+    pump(0.15)
+    board.apply(model("A", changed=True))          # the app saved it and sends the frame at once: it must wait
+    pump(0.5)                                      # (0.8 s in: before the beat is over)
+    report["held_alive"] = main_world(board, "String(document.contains(window.__row))")
+    report["held_state"] = of("Print the poster")
+    pump(1.0)                                      # (1.8 s in: the beat, the slide and the held frame are over)
+    report["settled"] = rows()
+    still("3_settled")
+    report["rebuilt"] = main_world(board, "String(!document.contains(window.__row))")
+    report["lap"] = json.loads(main_world(board, "JSON.stringify({lap: document.querySelectorAll('#board .frame.lap')."
+                                                 "length, changed: document.querySelectorAll('#board .frame.changed')."
+                                                 "length})"))
+    report["anim_lively"] = main_world(board, "String(window.__anim)")
+    pump(0.5)
+    main_world(board, "clearInterval(window.__timer); 1")
+    report["seq"] = "".join(json.loads(main_world(board, "JSON.stringify(window.__seq)")))
+
+    # 2. a second click un-ticks it: the line draws back and it returns to its place
+    click("Print the poster")
+    pump(0.15)
+    report["unticked_early"] = of("Print the poster")
+    pump(1.0)
+    board.apply(model())                           # the app saved the un-tick
+    pump(0.8)
+    report["unticked"] = rows()
+    report["asked_second"] = [list(item) for item in asked]
+
+    # 3. the keyboard: Space and Enter on the focused box
+    main_world(board, "Array.from(document.querySelectorAll('#board .td-row')).find(function (x) { return x.textContent"
+                      ".indexOf('Read chapter 7') >= 0; }).querySelector('button.td-box').focus(); 1")
+    pump(0.2)
+    focus = board.web_view().focusProxy()
+    QTest.keyClick(focus, Qt.Key.Key_Space)
+    pump(0.3)
+    report["space"] = of("Read chapter 7")["checked"]
+    QTest.keyClick(focus, Qt.Key.Key_Return)
+    pump(0.3)
+    report["enter"] = of("Read chapter 7")["checked"]
+    report["asked_keys"] = [list(item) for item in asked[len(report["asked_second"]):]]
+    pump(1.5)
+
+    # 3b. the keyboard stays on its box when the app's frame rebuilds the frame: Space again un-ticks
+    board.apply(model())
+    pump(0.4)
+    chapter = ("Array.from(document.querySelectorAll('#board .td-row')).find(function (x) { return x.textContent"
+               ".indexOf('Read chapter 7') >= 0; })")
+    focused = ("JSON.stringify((function () { var a = document.activeElement; var r = %s; return {on: !!a && a === "
+               "r.querySelector('button.td-box'), tag: a ? a.tagName : ''}; })())" % chapter)
+    main_world(board, chapter + ".querySelector('button.td-box').focus(); 1")
+    pump(0.2)
+    kept = len(asked)
+    QTest.keyClick(focus, Qt.Key.Key_Space)
+    pump(0.3)
+    report["kb_ticked"] = of("Read chapter 7")["checked"]
+    board.apply(model("E"))                        # the app saved it: held until the beat is over, then it rebuilds
+    pump(2.0)
+    report["kb_focus"] = json.loads(main_world(board, focused))
+    QTest.keyClick(focus, Qt.Key.Key_Space)
+    pump(0.4)
+    report["kb_unticked"] = of("Read chapter 7")["checked"]
+    report["kb_asked"] = [list(item) for item in asked[kept:]]
+    board.apply(model())
+    pump(1.6)
+    report["kb_end"] = of("Read chapter 7")["cls"]
+
+    # 3c. a press the app turns down ("todo_refused") goes back at once; one it never answers goes back at the hold's end
+    click("Read chapter 7")
+    pump(0.2)
+    report["refused_early"] = of("Read chapter 7")["checked"]
+    board.apply({"type": "todo_refused", "id": "td1", "key": cards["E"].id})
+    pump(0.4)
+    report["refused_back"] = of("Read chapter 7")
+    pump(1.2)
+    report["refused_still"] = of("Read chapter 7")["cls"]
+    click("Read chapter 7")
+    pump(1.6)
+    report["silent_early"] = of("Read chapter 7")["checked"]    # (no frame comes: the owner's tick stands for now)
+    pump(7.0)                                      # past the hold (8 s) with no frame that says the same
+    report["silent_end"] = of("Read chapter 7")
+    report["bad_refusal"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in (
+        {"type": "todo_refused", "id": "td1"}, {"type": "todo_refused", "id": "td1", "key": "a b"},
+        {"type": "todo_refused", "id": "td1", "key": "a1b2c3d4e5f60718", "x": 1},
+        {"type": "todo_refused", "id": "zz", "key": "a1b2c3d4e5f60718"})]
+
+    # 4. a frame that does not have the tick yet (the app is slow to save) never flashes it open
+    board.apply(model())
+    pump(0.3)
+    click("Lab write-up")
+    pump(1.6)
+    board.apply(model())                           # still not saved: the page keeps what the owner did
+    pump(0.6)
+    report["not_saved_yet"] = of("Lab write-up")
+    board.apply(model("C"))                        # now saved
+    pump(0.6)
+    report["saved"] = of("Lab write-up")
+
+    # 5. a WAITS row has no box to press
+    report["waits_row"] = of("Send the budget notes")
+    before = len(asked)
+    at = json.loads(main_world(board, "JSON.stringify((function () { var r = Array.from(document.querySelectorAll("
+                                      "'#board .td-row')).find(function (x) { return x.textContent.indexOf('Send the "
+                                      "budget') >= 0; }).querySelector('.td-box').getBoundingClientRect(); return {left: "
+                                      "r.left, top: r.top, width: r.width, height: r.height}; })())"))
+    QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(int(at["left"] + at["width"] / 2), int(at["top"] + at["height"] / 2)))
+    pump(0.4)
+    report["waits_asked"] = len(asked) - before
+
+    # 6. motion off: the state changes with no movement at all
+    board.apply(model())
+    pump(0.5)
+    board.set_motion("off")
+    pump(0.3)
+    main_world(board, "window.__anim = 0; 1")
+    click("Read chapter 7")
+    pump(0.1)
+    report["off_early"] = of("Read chapter 7")
+    pump(1.3)
+    report["off_end"] = rows()
+    report["off_anim"] = main_world(board, "String(window.__anim)")
+    report["off_running"] = main_world(board, "String(document.getAnimations().filter(function (a) { return a.effect "
+                                              "&& a.effect.target && a.effect.target.classList.contains('td-row'); })"
+                                              ".length)")
+    board.set_motion("lively")
+
+    # 7. bodies the page and the protocol refuse
+    base = {"type": "frame", "id": "bad", "kind": "todos", "title": "Bad", "meta": "", "status": "ok",
+            "status_text": "", "status_meta": "", "waits": "", "changed": False, "pinned": False, "closed": False}
+    row = {"text": "x", "meta": "", "state": "open", "key": "a1b2c3d4e5f60718"}
+    bad = [
+        dict(base, body={"rows": [dict(row, state="waits")]}),
+        dict(base, body={"rows": [dict(row, key="a b")]}),
+        dict(base, body={"rows": [dict(row, key="x" * 41)]}),
+        dict(base, body={"rows": [dict(row, key=7)]}),
+        dict(base, body={"rows": [dict(row, text="", meta="+1 MORE")]}),
+        dict(base, body={"rows": [dict(row, link="https://example.org")]}),
+    ]
+    report["page_refuses"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in bad]
+    refused = []
+    for item in bad:
+        try:
+            protocol.check_message(item, set())
+            refused.append(False)
+        except protocol.Refused:
+            refused.append(True)
+    report["protocol_refuses"] = refused
+    report["bad_frames"] = main_world(board, "document.querySelectorAll('#title-bad').length")
+    counts = board.counts()
+    report["blocked"] = counts.get("blocked", {})
+    report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
     settle_end(report, board)
     return report
 

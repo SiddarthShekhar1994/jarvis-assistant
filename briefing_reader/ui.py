@@ -126,7 +126,7 @@ from PySide6.QtWidgets import (
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_fx)
-from . import canvas_view, desk_view, overrides
+from . import canvas_view, desk_view, overrides, todo_done
 from . import dock as dock_mod
 from . import holo, home, hud, window_chrome
 from .board import view as board_view
@@ -191,8 +191,10 @@ from .actions import (
     with_error,
 )
 from .agenda import (
+    DEADLINE_KEY_PREFIX,
     Deadline,
     agenda_window,
+    deadline_key,
     deadlines_from_events,
     due_label,
     event_rows,
@@ -6886,6 +6888,7 @@ class AppController(QObject):
         if action_store is None:
             action_store = ActionStore(config.data_dir / ACTIONS_FILE)
         self._store = action_store
+        self._todo_done = todo_done.TodoDoneStore(Path(config.data_dir) / todo_done.TODO_DONE_FILE)   # ticked deadlines
         self._calendars: dict[str, Any]
         self._senders: dict[str, Any]
         self._google_accounts: dict[str, Any] = {}   # build_accounts' (no factories): shared by Ask's readers
@@ -9927,6 +9930,40 @@ class AppController(QObject):
         self._show_card_state(action.id)
         self._activity(hud.TAG_DONE, f"Done: {_activity_title(action)}", kind_label(action).upper())
         self._refresh_actions_ui()
+
+    def on_todo_tick(self, key: str, done: bool) -> bool:
+        """The box of a row of the board's to-do frame (desk_ui, after the page's "todo" request and its own check that
+        the frame has the row). A Todo card whose block was added: Done as the Approvals Done makes it, or - an un-tick -
+        back to the status it had before (actions.ActionStore.tick_done / reopen_done); a card that waits on the owner's
+        OK, is dismissed, runs or is held, or whose Undo is on offer, is never ticked here. A deadline (a key of
+        agenda.deadline_key that the deadlines now shown still have): kept in the done list (todo_done), so it stays done
+        through every rescan of the page and the calendar. True when the press was taken; False when it was not (the
+        caller tells the page, which puts the row back as the app last showed it)."""
+        if self.state == STATE_QUITTING or not isinstance(key, str):
+            return False
+        if key.startswith(DEADLINE_KEY_PREFIX):
+            now = self._now()
+            if key not in {deadline_key(item.title, item.due, now) for item in self._merged_deadlines}:
+                return False
+            logger.info("A deadline was %s on the board", "ticked" if done else "un-ticked")
+            self._todo_done.set(key, bool(done))
+            return True
+        action = self._current(key)
+        if action is None or action.kind != TODO or key in self._jobs or key in self._undos:
+            return False
+        if done:
+            changed = self._store.tick_done(key, kind=action.kind, account=action.account)
+        else:
+            changed = self._store.reopen_done(key)
+        if not changed:
+            return False
+        logger.info("Action %s %s on the board", key, "ticked" if done else "un-ticked")
+        self._hints.pop(key, None)
+        self._show_card_state(key)
+        if done:
+            self._activity(hud.TAG_DONE, f"Done: {_activity_title(action)}", kind_label(action).upper())
+        self._refresh_actions_ui()
+        return True
 
     def deny_action(self, action_id: str) -> None:
         if self._decision_click_too_soon() or self._locked_out(action_id):

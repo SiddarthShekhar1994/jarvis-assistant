@@ -146,6 +146,9 @@ INTERRUPTED_MESSAGE = "Jarvis stopped while this was running; check before retry
 UNDO_INTERRUPTED = "interrupted"
 UNDO_INTERRUPTED_NOTE = "Jarvis stopped during the Undo - check the calendar: it may or may not be undone."
 _UNDO_FORWARD = frozenset({STATUS_CREATED, STATUS_EXISTS, STATUS_SENT})
+# The board's to-do tick (ActionStore.tick_done): a card with one of these statuses can be ticked, and an un-tick brings
+# its status back (the entry's "was").
+_TICK_WAS = frozenset({STATUS_CREATED, STATUS_EXISTS, STATUS_SENT})
 # A hold Jarvis could not finish before it closed (the next start shows the card as not sent).
 CLOSED_FIRST_MESSAGE = "Not sent - Jarvis closed first"
 CLOSED_FIRST_CANCEL_MESSAGE = "Not cancelled - Jarvis closed first"
@@ -2689,7 +2692,8 @@ def _logged_alias(account: str) -> str:
 class ActionStore:
     """Persisted decisions: %LOCALAPPDATA%\\briefing-reader\\actions.json
     {id: {status, at, link, message, kind, account, undo}} (``kind`` and ``account`` only when known;
-    ``undo`` only while an Undo runs or after one was interrupted).
+    ``undo`` only while an Undo runs or after one was interrupted; ``was`` only on a "done" the board's to-do tick
+    made over a card whose block was added: the status an un-tick brings back).
 
     "failed" is remembered (for the card's message) but is not a decision: the
     proposal stays pending and can be approved again; so is "unknown". An
@@ -2743,6 +2747,51 @@ class ActionStore:
     def is_decided(self, action_id: str) -> bool:
         entry = self.get(action_id)
         return entry is not None and entry["status"] in DECIDED_STATUSES
+
+    def tick_done(self, action_id: str, *, kind: str = "", account: str = "") -> bool:
+        """The board's to-do tick: the card is STATUS_DONE as the Approvals Done makes it, but the block it had (its
+        status "created", "exists" or "sent", with its link and message) is kept in the entry's ``was``, so that
+        reopen_done can bring it back. Only a card whose block was added ticks: False (nothing changes) for any other
+        status - waiting, running, held, dismissed, failed, or done already. True once it is DONE (also when the file
+        could not be written: it is then kept for this run only, as ``set`` says)."""
+        with self._lock:
+            old = self._entries.get(action_id)
+            if old is None or old.get("status") not in _TICK_WAS:
+                return False
+            entry = dict(old)       # (its other fields - an Undo's "undo" - stay as they were)
+            entry.update(status=STATUS_DONE, at=self._clock().isoformat(timespec="seconds"),
+                         link=old.get("link", ""), message=old.get("message", ""), was=old["status"])
+            for name, value in (("kind", kind or old.get("kind", "")), ("account", account or old.get("account", ""))):
+                if value:
+                    entry[name] = value
+            self._entries[action_id] = entry
+            if _write_entries(self.path, self._entries):
+                self._dirty = False
+        logger.info("Action %s (%s, %s): %s (ticked on the board)", action_id, entry.get("kind", "-"),
+                    _logged_alias(entry.get("account", "")), STATUS_DONE)
+        return True
+
+    def reopen_done(self, action_id: str) -> bool:
+        """The board's un-tick: a DONE card goes back to the status it had before its tick (``was``, with its link
+        and message), or - done by the Approvals Done, with no status before - to waiting for a decision again (its
+        entry is forgotten). True when it was DONE; any other status is left as it is (False)."""
+        with self._lock:
+            old = self._entries.get(action_id)
+            if old is None or old.get("status") != STATUS_DONE:
+                return False
+            was = old.get("was", "")
+            if was in _TICK_WAS:
+                entry = dict(old)   # (its other fields - an Undo's "undo" - stay as they were)
+                entry.pop("was", None)
+                entry.update(status=was, at=self._clock().isoformat(timespec="seconds"),
+                             link=old.get("link", ""), message=old.get("message", ""))
+                self._entries[action_id] = entry
+            else:
+                del self._entries[action_id]
+            if _write_entries(self.path, self._entries):
+                self._dirty = False
+        logger.info("Action %s: done is undone (%s)", action_id, was or "waits again")
+        return True
 
     def forget(self, action_id: str, statuses: Collection[str]) -> bool:
         """Forget a stored decision only when its status is one of ``statuses`` (an Undo during the
@@ -2831,6 +2880,8 @@ def _clean_entry(value: object) -> dict[str, str] | None:
             entry[name] = value[name]
     if value.get("undo") in _UNDO_FORWARD or value.get("undo") == UNDO_INTERRUPTED:
         entry["undo"] = value["undo"]
+    if entry["status"] == STATUS_DONE and value.get("was") in _TICK_WAS:   # a board tick's un-tick goes back to this
+        entry["was"] = value["was"]
     return entry
 
 

@@ -10,7 +10,8 @@ its place when it can't be.
                           openRequested(id), closeRequested(id), pinRequested(id, on), bringBackRequested(id),
                           approvalsRequested(id), holdRequested(id, on) (a closed frame's row has the pointer or the
                           keyboard focus: its Bring back stays offered), retryRequested(id) (a failed frame's Try
-                          again: only one the app sent with "retry", once per sending). When the web engine is missing (no
+                          again: only one the app sent with "retry", once per sending), todoRequested(id, key, done) (the
+                          box of a to-do frame's row: ticked or not). When the web engine is missing (no
                           QtWebEngine 6.8+, no scheme), refuses to start (a sandbox turned off, unsafe flags), the page
                           does not say it is ready within READY_TIMEOUT_MS, or its renderer stops more than
                           MAX_RESTARTS times, it shows
@@ -519,6 +520,7 @@ class BoardView(QWidget):
     retryRequested = Signal(str)           # a failed frame's Try again (only a frame the app sent with "retry", once)
     briefingRequested = Signal(str, int, str, str)   # a briefing frame's button: the frame, its row, the word
     #                                                  (BRIEFING_ACTS) and the row's token
+    todoRequested = Signal(str, str, bool)           # a to-do frame's box: the frame, the row's key, ticked (True) or not
     # Part 5b: the bar's Clear, the cleared row's Bring back, the pill's Show, the owner at the board (the pointer over
     # it, the focus in it), and the keyboard focus out of it (Esc, F6: "ask" / "conversation").
     clearRequested = Signal()
@@ -1129,6 +1131,8 @@ class BoardView(QWidget):
             self.chromeReported.emit(request)
         elif kind == "briefing":
             self.briefingRequested.emit(request.frame_id, request.row, request.act, request.token)
+        elif kind == "todo":
+            self.todoRequested.emit(request.frame_id, request.key, request.on)
 
     def _on_ready(self) -> None:
         if self._phase != _LOADING or self._load_pending:

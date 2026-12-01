@@ -23,11 +23,12 @@ raises for odd data; only a frame id that is not one raises ValueError (the call
     from_local(answer, *, frame_id)
         an answer made on this PC by the simpler model (local_llm): its words as text, titled "On this PC" with
         "simpler model" as the meta (its label on the board)
-    from_todos(actions, deadlines, *, frame_id, now, statuses=None)
+    from_todos(actions, deadlines, *, frame_id, now, statuses=None, done_keys=())
         to-dos: each Todo card (actions.ProposedAction, kind "todo") - it waits while it still waits on the owner's OK,
         is done when ``statuses`` (action id -> actions.STATUS_*, as actions.ActionStore keeps them) says so, else open;
-        a dismissed one is left out - and each deadline (agenda.Deadline) not already one of them, open; due words from
-        agenda.due_label; done ones last
+        a dismissed one is left out - and each deadline (agenda.Deadline) not already one of them, open (done when its
+        agenda.deadline_key is in ``done_keys``, todo_done's list); due words from agenda.due_label; done ones last.
+        Each open or done row carries a ``key`` (the card's id, the deadline's key) for its tick
     from_capture(summary, *, frame_id)
         what a capture found (capture.Summary, build plan item 3): "Capture · term.ics", a row per item - WAITS
         (amber: it waits on Approvals), ON YOUR CALENDAR, DECIDED, PAST or CAN'T ADD (with its reason) - the new
@@ -52,7 +53,7 @@ from __future__ import annotations
 
 import base64
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as clock_time
@@ -233,7 +234,7 @@ def _calendar_more(count: int) -> dict[str, Any]:
 
 
 def _todo_more(count: int) -> dict[str, Any]:
-    return {"text": "", "meta": _more_words(count), "state": "open"}
+    return {"text": "", "meta": _more_words(count), "state": "open", "key": ""}
 
 
 def _mail_more(count: int) -> dict[str, Any]:
@@ -650,14 +651,25 @@ def _due_words(due: Any, now: datetime) -> str:
         return ""
 
 
+def todo_key(value: Any) -> str:
+    """A to-do row's key for its tick (the card's action id, a deadline's agenda.deadline_key); "" when it is not one the
+    page may be sent."""
+    return value if isinstance(value, str) and protocol.is_todo_key(value) else ""
+
+
 def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str, now: datetime,
-               statuses: Mapping[str, str] | None = None) -> Built:
+               statuses: Mapping[str, str] | None = None, done_keys: Collection[str] = ()) -> Built:
     """To-dos (see the module doc): a waiting one an amber diamond and WAITS, a done one a check and DONE, an open one
-    its due words; dated ones by their due, undated after them, done ones last."""
+    its due words; dated ones by their due, undated after them, done ones last. Every open or done row has a ``key`` -
+    a card's action id, a deadline's agenda.deadline_key - for its tick, and keeps its due words as its meta in either
+    state (an un-tick shows them again); a WAITS row has none. A deadline whose key is in ``done_keys`` (the owner
+    ticked it: todo_done.TodoDoneStore.keys) is a done row."""
     frame_id = _check_id(frame_id)
     decided = statuses if isinstance(statuses, Mapping) else {}
+    ticked = done_keys if isinstance(done_keys, (set, frozenset, tuple, list)) else ()
     items: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     keys: list[tuple[Any, str]] = []
+    ids: set[str] = set()
     for action in todos or ():
         if getattr(action, "kind", "") != actions.TODO:
             continue
@@ -678,9 +690,14 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
             due = None
         point = _due_point(due, now)
         title = getattr(action, "title", "")
+        key = "" if state == "waits" else todo_key(getattr(action, "id", ""))
+        if key in ids:
+            key = ""                            # one box per key: a repeat is not a button
+        if key:
+            ids.add(key)
         items.append(((state == "done", point is None, point or datetime.max),
                       {"text": clean(agenda.strip_lead(title) or pictures.NO_TITLE, protocol.TITLE_CAP),
-                       "meta": _due_words(due, now) if state == "open" else "", "state": state}))
+                       "meta": _due_words(due, now) if state != "waits" else "", "state": state, "key": key}))
         keys.append((point.date() if point else None, str(title or "")))
     for deadline in deadlines or ():
         due = getattr(deadline, "due", None)
@@ -691,9 +708,14 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
         if any(day == point.date() and other and title and agenda.same_title(title, other) for day, other in keys):
             continue                            # the same to-do as a card's (or an earlier row's): shown once
         keys.append((point.date(), title))
-        items.append(((False, False, point),
+        key = todo_key(agenda.deadline_key(title, due, now))
+        if key in ids:
+            continue                            # the same day and words: shown once
+        ids.add(key)
+        finished = key in ticked
+        items.append(((finished, False, point),
                       {"text": clean(agenda.strip_lead(title) or pictures.NO_TITLE, protocol.TITLE_CAP),
-                       "meta": _due_words(due, now), "state": "open"}))
+                       "meta": _due_words(due, now), "state": "done" if finished else "open", "key": key}))
     items.sort(key=lambda pair: pair[0])
     rows = [row for _key, row in items]
     if not rows:

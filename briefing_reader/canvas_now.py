@@ -7,7 +7,8 @@ topic "Now", built only from what the app already holds (no read, no run, no mod
   while the calendar is not signed in or not read: then no day frame, never one about an account that is not
   signed in), drawn as a day plan with no proposed blocks (pictures.plan_picture, board.frames.from_picture);
 * the to-dos (``todos``): the to-do cards and deadlines as an answer's to-do frame shows them (board.frames.from_todos),
-  only while there are some;
+  only while there are some; the box of each open or done row ticks (the board's "todo" request: desk_ui, ui's
+  on_todo_tick), and a deadline the owner ticked (todo_done) stays a done row;
 * "waits for your OK" (``approvals``): the Approvals screen's waiting cards (board.resting), only while some wait;
 * Agents (``agents``): the standing agents (standing_ui.StandingController.agent_lines), only while the owner has one;
 * mail (``mail-<account>``): one "Unread · <account>" frame per account whose unread mail the app holds - today the
@@ -47,7 +48,7 @@ from typing import Any
 import shiboken6
 from PySide6.QtCore import QObject, QTimer
 
-from . import pictures
+from . import pictures, todo_done
 from .board import frames as board_frames
 from .board import resting
 
@@ -220,11 +221,13 @@ class NowController(QObject):
             if record:
                 statuses[action.id] = str(record.get("status", ""))
         now = self._now()
-        built = board_frames.from_todos(todos, deadlines, frame_id="now-todos", now=now, statuses=statuses)
+        ticked = todo_done.done_keys(host)              # the deadlines the owner ticked on the board
+        built = board_frames.from_todos(todos, deadlines, frame_id="now-todos", now=now, statuses=statuses,
+                                        done_keys=ticked)
         if (built.frame or {}).get("status") != "ok":
             return None                                 # nothing to do: no frame at rest
         return lambda frame_id: board_frames.from_todos(todos, deadlines, frame_id=frame_id, now=now,
-                                                        statuses=statuses)
+                                                        statuses=statuses, done_keys=ticked)
 
     def _agents_changed(self) -> None:
         self._agents_at = None

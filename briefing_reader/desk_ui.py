@@ -93,7 +93,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from . import holo, hud
 from . import live as live_events
-from . import pictures, snapshots
+from . import pictures, snapshots, todo_done
 from .board import ask_frames
 from .board import feed as feed_mod
 from .board import frames as board_frames
@@ -337,6 +337,9 @@ class DeskController(QObject):
         briefing = getattr(view, "briefingRequested", None)
         if briefing is not None:
             briefing.connect(self._on_briefing_button)
+        tick = getattr(view, "todoRequested", None)
+        if tick is not None:
+            tick.connect(self._on_todo_tick)
         retry = getattr(view, "retryRequested", None)
         if retry is not None:
             retry.connect(self._on_retry)
@@ -758,6 +761,32 @@ class DeskController(QObject):
         action_id = self.feed.approvals_for(frame_id)
         self.counts["go_approvals"] += 1
         self.reading.open_card(action_id)
+
+    def _on_todo_tick(self, frame_id: str, key: str, done: bool) -> None:
+        """The box of a to-do row (board.protocol's "todo" request, checked): only a row this frame has - the frame is a
+        to-do frame and the key one of its open or done rows (never a WAITS row) - goes to the app (host.on_todo_tick),
+        which looks the key up in its own to-do cards and deadlines. Counted by word only."""
+        message = self.feed.frame_message(frame_id) or {}
+        rows = (message.get("body") or {}).get("rows") if message.get("kind") == "todos" else None
+        row = next((item for item in rows or () if isinstance(item, dict) and item.get("key") == key), None)
+        if not key or row is None or row.get("state") not in ("open", "done"):
+            self._todo_refused(frame_id, key)
+            return
+        handler = getattr(self.host, "on_todo_tick", None)
+        taken = handler(key, done) if callable(handler) else None
+        if taken is False:                       # (a host that says nothing took it, as before)
+            self._todo_refused(frame_id, key)
+            return
+        self.counts["todo:ticked" if done else "todo:unticked"] += 1
+
+    def _todo_refused(self, frame_id: str, key: str) -> None:
+        """A box's press the app did not take (the frame has no such row, or the host said no): the page lets go of the
+        owner's tick and shows the frame as the app last sent it ("todo_refused"), so the row is as it was. One log
+        line, never a word of the data."""
+        self.counts["todo:refused"] += 1
+        logger.info("Board: a to-do tick was not taken")
+        if self.feed.frame_message(frame_id) and board_protocol.is_todo_key(key):
+            self._send([{"type": "todo_refused", "id": frame_id, "key": key}])
 
     def _on_retry(self, frame_id: str) -> None:
         """A failed frame's Try again (the owner's click; the view passes one per offer): the app takes that same page
@@ -1257,9 +1286,11 @@ class DeskController(QObject):
         deadlines = list(getattr(host, "_merged_deadlines", ()) or ())
         if not todos and not deadlines and not self.feed.holds("todos"):
             return []
+        ticked = todo_done.done_keys(host)
 
         def build(frame_id: str) -> Any:
-            built = board_frames.from_todos(todos, deadlines, frame_id=frame_id, now=self._now(), statuses=statuses)
+            built = board_frames.from_todos(todos, deadlines, frame_id=frame_id, now=self._now(), statuses=statuses,
+                                            done_keys=ticked)
             if (built.frame or {}).get("status") == "empty" and not self.feed.holds("todos"):
                 return board_frames.Built()      # empty, and its frame is not on the board (or left for this answer's
             return built                         # room): no new empty one
