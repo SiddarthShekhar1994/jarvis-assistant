@@ -345,25 +345,34 @@ class ParseTests(unittest.TestCase):
         self.assertEqual([row.title for row in parsed.rows], ["Kept"])
         self.assertEqual(parsed.skipped, 7)
 
-    def test_the_window_is_thirty_days_back_to_fourteen_ahead(self) -> None:
-        rows = self.shown(page("01" * 16, "back30", due=day(-30)), page("02" * 16, "back31", due=day(-31)),
+    def test_the_window_is_seven_days_back_to_fourteen_ahead(self) -> None:
+        rows = self.shown(page("01" * 16, "back7", due=day(-7)), page("02" * 16, "back8", due=day(-8)),
                           page("03" * 16, "ahead14", due=day(14)), page("04" * 16, "ahead15", due=day(15)),
                           page("05" * 16, "today", due=day(0)))
-        self.assertEqual({row.title for row in rows}, {"back30", "ahead14", "today"})
+        self.assertEqual({row.title for row in rows}, {"back7", "ahead14", "today"})
 
     def test_an_undated_row_stays_only_when_in_progress(self) -> None:
         rows = self.shown(page(P1, "Reading", status="In progress"), page(P2, "Someday", status="Not started"),
                           page(P3, "Odd status", status="Waiting"))
         self.assertEqual([row.title for row in rows], ["Reading"])
 
-    def test_overdue_first_then_by_date_then_the_undated(self) -> None:
+    def test_today_first_then_the_newest_overdue_then_by_date_then_the_undated(self) -> None:
         rows = self.shown(page(P1, "undated", status="In progress"), page(P2, "later", due=day(9)),
-                          page(P3, "overdue", due=day(-4)), page(P4, "soon", due=day(1)))
-        self.assertEqual([row.title for row in rows], ["overdue", "soon", "later", "undated"])
+                          page(P3, "overdue4", due=day(-4)), page(P4, "soon", due=day(1)),
+                          page("05" * 16, "today", due=day(0)), page("06" * 16, "overdue1", due=day(-1)))
+        self.assertEqual([row.title for row in rows], ["today", "overdue1", "overdue4", "soon", "later", "undated"])
+
+    def test_the_today_first_key(self) -> None:
+        key = todo_notion.today_first
+        self.assertLess(key(TODAY, TODAY), key(TODAY - timedelta(1), TODAY))
+        self.assertLess(key(TODAY - timedelta(1), TODAY), key(TODAY - timedelta(5), TODAY))
+        self.assertLess(key(TODAY - timedelta(7), TODAY), key(TODAY + timedelta(1), TODAY))
+        self.assertLess(key(TODAY + timedelta(1), TODAY), key(TODAY + timedelta(9), TODAY))
+        self.assertLess(key(TODAY + timedelta(14), TODAY), key(None, TODAY))
 
     def test_the_cache_keeps_no_more_than_a_day_could_show(self) -> None:
         results = [page("01" * 16, "ancient", due=day(-200)), page("02" * 16, "far", due=day(90)),
-                   page("03" * 16, "slack", due=day(-35)), page("04" * 16, "dull", status="Not started"),
+                   page("03" * 16, "slack", due=day(-12)), page("04" * 16, "dull", status="Not started"),
                    page("05" * 16, "busy", status="In progress"), page("06" * 16, "edge", due=day(14))]
         parsed = todo_notion.parse_results(results, TODAY)
         self.assertEqual({row.title for row in parsed.rows}, {"slack", "busy", "edge"})
@@ -788,6 +797,24 @@ class FrameTests(unittest.TestCase):
         self.assertEqual(frame["body"]["rows"], [{"text": "Essay draft", "meta": "3D · BIO 101", "state": "open",
                                                   "key": "nt-" + P1}])
         self.assertEqual(frame["status"], "ok")
+
+    def test_the_frame_shows_today_first_then_the_newest_overdue_then_upcoming_and_caps_the_rest(self) -> None:
+        today = [row_of("1%s" % n + "0" * 30, f"today {n}", due=date(2026, 11, 17)) for n in range(3)]
+        overdue = [row_of("2%s" % n + "0" * 30, f"late {n}", due=date(2026, 11, 17 - 1 - n)) for n in range(4)]
+        coming = [row_of("3%s" % n + "0" * 30, f"soon {n}", due=date(2026, 11, 18 + n)) for n in range(4)]
+        undated = row_of("4" + "0" * 31, "reading", status="In progress")
+        rows = self.build(undated, *reversed(coming), *reversed(overdue), *today)["body"]["rows"]
+        texts = [row["text"] for row in rows if row["text"]]
+        self.assertEqual(texts[:3], ["today 0", "today 1", "today 2"])
+        self.assertEqual(texts[3:7], ["late 0", "late 1", "late 2", "late 3"])   # the newest overdue first
+        self.assertTrue(all(text.startswith(("today", "late", "soon")) for text in texts))
+        self.assertTrue(rows[-1]["meta"] and not rows[-1]["text"])                  # the rest: "+N more"
+
+    def test_a_done_row_still_goes_last_in_the_today_first_order(self) -> None:
+        rows = self.build(row_of(P1, "done today", due=date(2026, 11, 17), status="Done"),
+                          row_of(P2, "next week", due=date(2026, 11, 24)))["body"]["rows"]
+        self.assertEqual([(row["text"], row["state"]) for row in rows],
+                         [("next week", "open"), ("done today", "done")])
 
     def test_overdue_says_so_and_an_undated_in_progress_row_says_that(self) -> None:
         rows = self.build(row_of(P1, "Late", due=date(2026, 11, 10)),

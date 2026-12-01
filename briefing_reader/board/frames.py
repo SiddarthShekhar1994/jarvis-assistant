@@ -62,7 +62,7 @@ from datetime import date, datetime, timedelta, timezone
 from datetime import time as clock_time
 from typing import Any
 
-from .. import actions, agenda, live, persona, pictures
+from .. import actions, agenda, live, persona, pictures, todo_notion
 from ..followups import OWED, WAITING, age_words
 from ..text_prep import clock_parts, format_time
 from . import protocol
@@ -758,7 +758,14 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
         items.append(((finished, False, point),
                       {"text": clean(agenda.strip_lead(title) or pictures.NO_TITLE, protocol.TITLE_CAP),
                        "meta": _due_words(due, now), "state": "done" if finished else "open", "key": key}))
-    items.sort(key=lambda pair: pair[0])
+    if notion_keys:
+        # the Notion list is the source: today's first, then the last week's overdue (newest first), then the coming
+        # ones, then the undated (todo_notion.today_first, the owner's order); done rows still last
+        today = _wall(now).date() if isinstance(now, datetime) else None
+        items.sort(key=lambda pair: (pair[0][0], todo_notion.today_first(
+            None if pair[0][1] else pair[0][2].date(), today) if today else (0, 0), pair[0][2]))
+    else:
+        items.sort(key=lambda pair: pair[0])
     rows = [row for _key, row in items]
     if not rows and not note:
         return Built((_frame(frame_id, "todos", TODOS_TITLE, status="empty", status_text=TODOS_EMPTY),))
