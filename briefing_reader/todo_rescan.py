@@ -23,8 +23,9 @@ them, so the frame's "as of 2:10 PM" is never newer than its least current sourc
 any source in ``expected`` - the ones the rescan reads - has not been read right this session. ``as_of(host)`` asks the
 host's stamps with the host's ``_todo_sources()``.
 
-Part 2 (the Notion to-do database) adds its read, and the sending of ticks not yet saved, in
-ui.AppController._rescan_extra_sources: the rescan's one hook.
+Part 2 (the Notion to-do database, todo_notion.py) sends the ticks not saved yet and reads the database in
+ui.AppController._rescan_extra_sources: the rescan's one hook (the source SOURCE_NOTION, while ``[todo] notion_database``
+is set).
 
 Logs: counts and reasons only; never a title or a page id.
 """
@@ -46,7 +47,7 @@ WAKE_MIN_AGE_S = 30 * 60.0        # a wake rescans only when the last rescan beg
 RESCAN_FLOOR_S = 10 * 60.0        # rescans begin at least this far apart (the owner's words aside)
 RETRY_S = 30 * 60.0               # a rescan that read nothing (offline) is tried again after this long
 STUCK_S = 5 * 60.0                # a rescan that never ended counts as over after this long
-SOURCE_PAGE, SOURCE_CALENDAR = "page", "calendar"
+SOURCE_PAGE, SOURCE_CALENDAR, SOURCE_NOTION = "page", "calendar", "notion"
 
 
 class RescanSchedule:
@@ -137,4 +138,4 @@ def as_of(host: object) -> datetime | None:
 
 
 __all__ = ["REASON_SPOKEN", "REASON_TIMER", "REASON_WAKE", "RESCAN_FLOOR_S", "RETRY_S", "ReadStamps", "RescanSchedule",
-           "SOURCE_CALENDAR", "SOURCE_PAGE", "STUCK_S", "WAKE_GAP_S", "WAKE_MIN_AGE_S", "WATCH_MS", "as_of"]
+           "SOURCE_CALENDAR", "SOURCE_NOTION", "SOURCE_PAGE", "STUCK_S", "WAKE_GAP_S", "WAKE_MIN_AGE_S", "WATCH_MS", "as_of"]

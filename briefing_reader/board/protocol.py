@@ -24,10 +24,16 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                                   "state" CALENDAR_STATES}]}
                     mail_thread  {"sender", "time", "text"}       (the text clamped to 3 lines by the page's style only)
                     mail_list    {"rows": [{"sender", "time", "subject", "meta", "unread"}]}
-                    todos        {"rows": [{"text", "meta", "state" open / waits / done, "key"?}]}   ("key": the row's
-                                  id for its tick - a Todo card's action id or a deadline's agenda.deadline_key, 1 to
+                    todos        {"rows": [{"text", "meta", "state" open / waits / done, "key"?, "unsaved"?}], "note"?}
+                                  ("key": the row's id for its tick - a Todo card's action id, a deadline's
+                                  agenda.deadline_key or a Notion row's "nt-" and its page's 32 hex characters, 1 to
                                   TODO_KEY_CAP letters, digits, "-" or "_"; "" or absent: no box to press - a WAITS row
-                                  and the "+N MORE" row never have one; "meta" is the row's due words in every state)
+                                  and the "+N MORE" row never have one; "meta" is the row's due words in every state;
+                                  "unsaved": true only on a done row with a key - its change is kept on this PC, not in
+                                  Notion yet, so its badge says NOT SAVED in amber; "note": a code of TODO_NOTES - the
+                                  page's own words under the list: "unsaved" (Notion did not answer, the changes are
+                                  kept and sent at the next rescan) or "share" (the to-do database is not shared with
+                                  Jarvis); "" or absent: none. No word of the data is ever a note)
                     capture     {"rows": [{"text", "meta", "state" CAPTURE_STATES, "detail"}], "note"}   (build plan
                                   item 3: what a capture found - each item WAITS, ON YOUR CALENDAR, DECIDED, PAST or
                                   CAN'T ADD; "meta" its day and time, "detail" a second line (WORDS_CAP: a series' repeat
@@ -314,7 +320,9 @@ FOCUS_OUT = ("ask", "conversation")                  # focus_out's "to"
 CALENDAR_STATES = ("", "past", "now", "next", "free", "new", "struck", "today")
 SPAN_KINDS = ("busy", "next", "free")
 TODO_STATES = ("open", "waits", "done")
-TODO_KEY_CAP = 40                # a to-do row's key: an action id (16 hex) or agenda.deadline_key ("dl-" and 12 hex)
+TODO_KEY_CAP = 40                # a to-do row's key: an action id (16 hex), agenda.deadline_key ("dl-" and 12 hex) or a
+                                 # Notion row's ("nt-" and 32 hex = 35)
+TODO_NOTES = ("", "unsaved", "share")    # the line under a to-do list, by code ("" none): the page holds the words
 CAPTURE_STATES = ("waits", "on_calendar", "decided", "past", "cant_add")
 MOTION_LEVELS = ("lively", "calm", "off")
 # The briefing rundown (PLAN-briefing part 3): its frames' styles, caps and button words.
@@ -338,6 +346,7 @@ _ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
 _TODO_KEY = re.compile(r"[A-Za-z0-9_-]{1,%d}" % TODO_KEY_CAP)
+_NOTION_KEY = re.compile(r"nt-[0-9a-f]{32}")      # a Notion row's key (todo_notion.KEY_PREFIX): exactly this, or not a key
 _BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 _JPEG = b"\xff\xd8\xff"
 # A number's words as board.ask_frames writes them ("3,400", "0.25", "−4"; a chart's value also "3.4k") and a maths name.
@@ -418,8 +427,10 @@ def units(text: str) -> int:
 
 
 def is_todo_key(value: Any) -> bool:
-    """A to-do row's key: 1 to TODO_KEY_CAP letters, digits, "-" or "_" (the builder's caller gives it)."""
-    return type(value) is str and _TODO_KEY.fullmatch(value) is not None
+    """A to-do row's key: 1 to TODO_KEY_CAP letters, digits, "-" or "_" (the builder's caller gives it); one that begins
+    "nt-" is a Notion row's: "nt-" and exactly 32 lowercase hex characters."""
+    return type(value) is str and _TODO_KEY.fullmatch(value) is not None and (
+        not value.startswith("nt-") or _NOTION_KEY.fullmatch(value) is not None)
 
 
 def is_frame_id(value: Any) -> bool:
@@ -573,13 +584,13 @@ def _todo_key(value: Any) -> str:
     """A to-do row's key: 1 to TODO_KEY_CAP letters, digits, "-" or "_" (what a frame id is, with its own cap)."""
     if type(value) is not str:
         raise Refused(R_SHAPE)
-    if not _TODO_KEY.fullmatch(value):
+    if not is_todo_key(value):
         raise Refused(R_ID)
     return value
 
 
 def _todo_row(value: Any) -> dict[str, Any]:
-    fields = _fields(value, ("text", "meta", "state", "key"))
+    fields = _fields(value, ("text", "meta", "state", "key", "unsaved"))
     state = _choice(fields.get("state", "open"), TODO_STATES)
     text = _text(fields.get("text", ""), TITLE_CAP)
     key = fields.get("key", "")
@@ -587,14 +598,23 @@ def _todo_row(value: Any) -> dict[str, Any]:
         _todo_key(key)
         if state == "waits" or not text:     # a WAITS row and the "+N MORE" row have no box to press
             raise Refused(R_SHAPE)
-    return {"text": text, "meta": _text(fields.get("meta", ""), META_CAP), "state": state, "key": key}
+    clean = {"text": text, "meta": _text(fields.get("meta", ""), META_CAP), "state": state, "key": key}
+    if "unsaved" in fields:
+        if not _flag(fields["unsaved"]) or state != "done" or key == "":   # only a done row with a box is "not saved"
+            raise Refused(R_SHAPE)
+        clean["unsaved"] = True
+    return clean
 
 
 def _todos_body(body: Any) -> dict[str, Any]:
     """To-dos: a box each; one that waits on the owner's OK an amber diamond and WAITS; a done one a check and DONE;
     an open or done one with a key is a box the owner can press (the "todo" request)."""
-    fields = _fields(body, ("rows",))
-    return {"rows": _rows(fields.get("rows", []), _todo_row)}
+    fields = _fields(body, ("rows", "note"))
+    clean: dict[str, Any] = {"rows": _rows(fields.get("rows", []), _todo_row)}
+    note = _choice(fields.get("note", ""), TODO_NOTES)
+    if note:
+        clean["note"] = note
+    return clean
 
 
 def _capture_row(value: Any) -> dict[str, Any]:

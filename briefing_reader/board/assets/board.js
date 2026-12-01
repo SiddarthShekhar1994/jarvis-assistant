@@ -35,6 +35,8 @@
   var SPAN_KINDS = ['busy', 'next', 'free'];
   var TODO_STATES = ['open', 'waits', 'done'];
   var TODO_KEY = /^[A-Za-z0-9_-]{1,40}$/;      // a to-do row's key (board.protocol.TODO_KEY_CAP)
+  var NOTION_KEY = /^nt-[0-9a-f]{32}$/;         // a Notion row's key (board.protocol._NOTION_KEY): exactly this, or no key
+  var TODO_NOTES = ['unsaved', 'share'];       // the words under a to-do list, by code (board.protocol.TODO_NOTES)
   // The to-do tick (the mock's timings, each x --k except the beat): the row slides to its place SLIDE_MS after the
   // beat BEAT_MS (an un-tick: UNDO_MS), and the owner's tick stands in for the app's frame for HOLD_MS at most.
   var TICK = {beat: 900, undo: 250, slide: 340, hold: 8000, grace: 80};
@@ -111,6 +113,7 @@
     keysFirst: 'Enter open big · P pin', keysSecond: 'Del close · Esc ask bar', dot: '·',
     approvalsKey: 'Ctrl 3', pin: 'Pin', unpin: 'Unpin', openBig: 'Open big', close: 'Close', frameWord: ' frame',
     waits: 'Waits', done: 'Done', tick: 'Mark done', untick: 'Mark not done', pictureOnly: 'Picture only', unread: 'Unread',
+    notSaved: 'Not saved',
     board: 'Board', frame: ' frame', frames: ' frames', waitsCount: ' waits', all: 'All', pinned: 'Pinned',
     clear: 'Clear', show: 'Show', newAbove: 'New answer above', moreBelow: ' more below', boardCleared: 'Board cleared',
     pinsFull: '6 pins at most · unpin one first', strip: 'Frames on the board', waitsOnYou: ', waits on you',
@@ -121,6 +124,9 @@
     ran: 'Ran ', nextRun: 'Next ', notRun: 'Not run yet', nothingNew: 'Nothing new', proposed: ' proposed',
     proposalWaits: '1 proposal waits', proposalsWait: ' proposals wait', dotSep: ' · '
   };
+  // The line under a to-do list, by the code the app sent (board.protocol.TODO_NOTES): the words are the page's own.
+  var TODO_NOTE_WORDS = {unsaved: "Notion didn't answer, so these are kept here. Jarvis saves them at the next rescan.",
+                         share: "Share the To-do's database with Jarvis in Notion."};
   var STATE_WORDS = {done: 'Done', next: 'Next', due: 'Due'};   // a timeline node's state, its non-colour cue
   // Each kind's glyph (holo's icons, drawn by tokens.css) and its name (the index strip's accessible names).
   var GLYPHS = {text: 'read-all', calendar: 'calendar', mail_thread: 'mail', mail_list: 'inbox', todos: 'todos',
@@ -309,14 +315,17 @@
 
   KINDS.todos = function (body, frame) {
     var data = frame.body;
-    if (!onlyKeys(data, ['rows'])) {
+    if (!onlyKeys(data, ['rows', 'note'])
+        || (data.note !== undefined && data.note !== '' && TODO_NOTES.indexOf(data.note) < 0)) {
       throw new TypeError('todos');
     }
-    var rows = rowsOf(data, ['text', 'meta', 'state', 'key'], function (row) {
+    var rows = rowsOf(data, ['text', 'meta', 'state', 'key', 'unsaved'], function (row) {
       return words(row.text, CAPS.title) && words(row.meta, CAPS.meta) && TODO_STATES.indexOf(row.state) >= 0
         && (row.key === undefined || row.key === ''       // a key: a row with words that is not WAITS (a box to press)
-            || (typeof row.key === 'string' && TODO_KEY.test(row.key) && row.text !== '' && row.state !== 'waits'));
-    }, ['key']);
+            || (todoKey(row.key) && row.text !== '' && row.state !== 'waits'))
+        && (row.unsaved === undefined      // true only on a done row with a box: its change is kept here, not in Notion yet
+            || (row.unsaved === true && row.state === 'done' && typeof row.key === 'string' && row.key !== ''));
+    }, ['key', 'unsaved']);
     var standing = false;                      // a row shows the owner's tick, not the app's state
     rows.forEach(function (row, index) {
       if (!row.text) {
@@ -332,13 +341,15 @@
         order = !mine.done && mine.home !== undefined ? mine.home : index;     // (an un-tick: back where it was)
         standing = true;
       }
-      var line = make('div', 'td-row ' + state);
+      var unsaved = row.unsaved === true && state === 'done';
+      var line = make('div', 'td-row ' + state + (unsaved ? ' unsaved' : ''));
       var box = make(key ? 'button' : 'i', 'td-box');
       var text = make('span', 'td-text');
       text.appendChild(make('span', '', row.text));   // inside, so the line through the words runs across wrapped lines
-      var side = make('span', 'td-meta t-badge', state === 'waits' ? WORDS.waits : state === 'done' ? WORDS.done : row.meta);
+      var side = make('span', 'td-meta t-badge', state === 'waits' ? WORDS.waits
+                      : state === 'done' ? (unsaved ? WORDS.notSaved : WORDS.done) : row.meta);
       var info = {frame: frame.id, key: key, order: order, meta: row.meta, done: state === 'done', box: box,
-                  metaEl: side, word: null, timer: 0};
+                  metaEl: side, word: null, timer: 0, unsaved: unsaved};
       if (state === 'waits') {
         box.appendChild(glyph('diamond', 'td-mark', true));
       } else if (key || state === 'done') {
@@ -368,6 +379,9 @@
     });
     if (standing) {
       placeIn(body, todoOrder(body));         // a tick the app's frame does not have yet is where the owner's tick put it
+    }
+    if (data.note) {
+      body.appendChild(make('p', 'td-note', TODO_NOTE_WORDS[data.note]));
     }
   };
 
@@ -477,7 +491,11 @@
     el.classList.toggle('open', !done);
     info.box.setAttribute('aria-checked', String(done));
     info.word.textContent = done ? WORDS.untick : WORDS.tick;
-    info.metaEl.textContent = done ? WORDS.done : info.meta;
+    if (!done) {
+      info.unsaved = false;                    // (a row put back is not "not saved": the app says again when it is)
+    }
+    el.classList.toggle('unsaved', done && info.unsaved);
+    info.metaEl.textContent = done ? (info.unsaved ? WORDS.notSaved : WORDS.done) : info.meta;
     clearTimeout(info.timer);
     info.timer = setTimeout(function () {
       info.timer = 0;
@@ -1116,6 +1134,10 @@
   function knownIds(value, cap) {              // a list of frame ids the app sent, each once
     return list(value, cap) && value.every(function (id) { return typeof id === 'string' && frames.has(id); })
       && new Set(value).size === value.length;
+  }
+
+  function todoKey(value) {                    // a to-do row's key: TODO_KEY, and a "nt-" one exactly NOTION_KEY
+    return typeof value === 'string' && TODO_KEY.test(value) && (value.indexOf('nt-') !== 0 || NOTION_KEY.test(value));
   }
 
   function rowsOf(data, keys, check, optional) {   // a body's rows, each with exactly its keys (``optional`` ones may be
@@ -3343,7 +3365,7 @@
 
   HANDLERS.todo_refused = function (message) {   // the app did not take a box's press: the row is as the app last had it
     if (!onlyKeys(message, ['type', 'id', 'key']) || typeof message.id !== 'string' || !ID.test(message.id)
-        || typeof message.key !== 'string' || !TODO_KEY.test(message.key)) {
+        || !todoKey(message.key)) {
       return drop('shape');
     }
     var rec = frames.get(message.id);

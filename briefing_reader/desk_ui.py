@@ -93,7 +93,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from . import holo, hud
 from . import live as live_events
-from . import pictures, snapshots, todo_done, todo_rescan
+from . import pictures, snapshots, todo_done, todo_notion, todo_rescan
 from .board import ask_frames
 from .board import feed as feed_mod
 from .board import frames as board_frames
@@ -1284,13 +1284,18 @@ class DeskController(QObject):
             if record:
                 statuses[action.id] = str(record.get("status", ""))
         deadlines = list(getattr(host, "_merged_deadlines", ()) or ())
-        if not todos and not deadlines and not self.feed.holds("todos"):
+        mine = todo_notion.view_of(host)         # the owner's Notion to-do database, when it is on and read (part 2)
+        if mine is not None and mine.replaces:
+            deadlines = []                       # (the board's list is the database's; Ask's own inputs are untouched)
+        notion, note = (mine.rows, mine.note) if mine is not None else ((), "")
+        if not todos and not deadlines and not notion and not note and not self.feed.holds("todos"):
             return []
         ticked = todo_done.done_keys(host)
 
         def build(frame_id: str) -> Any:
             built = board_frames.from_todos(todos, deadlines, frame_id=frame_id, now=self._now(), statuses=statuses,
-                                            done_keys=ticked, as_of=todo_rescan.as_of(host), hour24=self._hour24())
+                                            done_keys=ticked, as_of=todo_rescan.as_of(host), hour24=self._hour24(),
+                                            notion=notion, note=note)
             if (built.frame or {}).get("status") == "empty" and not self.feed.holds("todos"):
                 return board_frames.Built()      # empty, and its frame is not on the board (or left for this answer's
             return built                         # room): no new empty one

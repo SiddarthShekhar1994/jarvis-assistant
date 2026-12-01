@@ -58,6 +58,12 @@ MAX_TREE_REQUESTS = 500
 RETRY_AFTER_DEFAULT_S = 2.0
 RETRY_AFTER_CAP_S = 30.0
 RETRY_STATUSES = frozenset({500, 502, 503, 504})
+MAX_QUERY_PAGES = 20             # a database query's pages of PAGE_SIZE rows (2000 rows); more is refused
+BRIEFING_SUBJECT = "The briefing page"
+DATABASE_SUBJECT = "The to-do database"
+PAGE_SUBJECT = "The to-do page"
+_ID_TEXT = re.compile(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_ID_ANYWHERE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32}")
 
 # Block types whose children are separate pages; never fetched or flattened.
 _NO_RECURSE_TYPES = frozenset({"child_page", "child_database"})
@@ -200,21 +206,65 @@ class NotionClient:
                 raise NotionError("Notion pagination did not advance; giving up.")
             seen_cursors.add(cursor)
 
+    def query_database(self, database_id: str, body: dict[str, Any]) -> list[dict]:
+        """Every row of a database that ``body`` (a query's filter, sorts and page_size) selects: POST
+        databases/{id}/query (a read in Notion's API), one request per page of rows, following the cursor. At most
+        MAX_QUERY_PAGES pages; a cursor that does not advance ends it with a NotionError. A 403 or 404 names the
+        database, not the briefing page (``NotionAuthError``: 401, 403 or 404)."""
+        url = f"{NOTION_API}/databases/{_checked_id(database_id)}/query"
+        results: list[dict] = []
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
+        for _ in range(MAX_QUERY_PAGES):
+            sent = dict(body)
+            if cursor:
+                sent["start_cursor"] = cursor
+            data = self._request_json("POST", url, None, sent, None, DATABASE_SUBJECT)
+            page = data.get("results")
+            if not isinstance(page, list):
+                raise NotionError("Notion returned an unexpected response (no results list).")
+            results.extend(item for item in page if isinstance(item, dict))
+            cursor = data.get("next_cursor")
+            if not data.get("has_more") or not cursor or not isinstance(cursor, str):
+                return results
+            if cursor in seen_cursors:
+                raise NotionError("Notion pagination did not advance; giving up.")
+            seen_cursors.add(cursor)
+        raise NotionError(f"The Notion database is too large to read (more than {MAX_QUERY_PAGES} pages).")
+
+    def update_page(self, page_id: str, properties: dict[str, Any]) -> dict:
+        """PATCH pages/{id} with exactly ``{"properties": properties}`` (a write: the caller decides what). One retry
+        at most, for 429, 5xx and network errors, so a write that cannot be made is given back to the caller soon."""
+        url = f"{NOTION_API}/pages/{_checked_id(page_id)}"
+        return self._request_json("PATCH", url, None, {"properties": properties}, None, PAGE_SUBJECT,
+                                  max_retries=min(self._max_retries, 1))
+
     def _get_json(self, url: str, params: dict[str, Any],
                   budget: _RequestBudget | None) -> dict:
         """GET with retries for 429, 5xx and network errors; raises NotionError subclasses."""
+        return self._request_json("GET", url, params, None, budget, BRIEFING_SUBJECT)
+
+    def _request_json(self, method: str, url: str, params: dict[str, Any] | None, body: dict[str, Any] | None,
+                      budget: _RequestBudget | None, subject: str, *, max_retries: int | None = None) -> dict:
+        """One request (GET with ``params``; POST or PATCH with the JSON ``body``) with retries for 429, 5xx and
+        network errors; raises NotionError subclasses. ``subject`` names what a 403 or 404 is about."""
         self._ensure_token()
+        limit = self._max_retries if max_retries is None else max(0, int(max_retries))
         retries = 0
         while True:
             if budget is not None:
                 budget.spend()
-            logger.debug("GET %s params=%s", url, params)
+            logger.debug("%s %s", method, _endpoint(url))        # (the shape only: never an id)
             try:
-                response = self._session.get(
-                    url, params=params, headers=self._headers(), timeout=self._timeout
-                )
+                if method == "GET":
+                    response = self._session.get(
+                        url, params=params, headers=self._headers(), timeout=self._timeout
+                    )
+                else:
+                    send = self._session.post if method == "POST" else self._session.patch
+                    response = send(url, json=body, headers=self._headers(), timeout=self._timeout)
             except (requests.ConnectionError, requests.Timeout) as exc:
-                logger.warning("Notion request failed: %s", self._redact(str(exc)))
+                logger.warning("Notion request failed: %s", _without_ids(self._redact(str(exc))))
                 failure = NotionError(
                     f"Could not reach Notion ({type(exc).__name__}). Check the internet connection."
                 )
@@ -239,11 +289,11 @@ class NotionClient:
                     )
                     delay = _backoff_delay(retries)
                 else:
-                    raise self._error_for(status, response)
-            if retries >= self._max_retries:
+                    raise self._error_for(status, response, subject)
+            if retries >= limit:
                 raise failure
             retries += 1
-            logger.warning("%s Retry %d of %d in %.1f s.", failure, retries, self._max_retries, delay)
+            logger.warning("%s Retry %d of %d in %.1f s.", failure, retries, limit, delay)
             self._sleep(delay)
 
     def _ensure_token(self) -> None:
@@ -269,7 +319,7 @@ class NotionClient:
             raise NotionError("Notion returned an unexpected response.")
         return data
 
-    def _error_for(self, status: int, response: Any) -> NotionError:
+    def _error_for(self, status: int, response: Any, subject: str = "") -> NotionError:
         if status == 401:
             return NotionAuthError(
                 "Notion rejected the token (401). Check NOTION_TOKEN in .env.", status=status
@@ -278,8 +328,9 @@ class NotionClient:
         detail = f" Notion said: {message}" if message else ""
         if status in (403, 404):
             return NotionAuthError(
-                f"The briefing page was not found or is not shared with the integration ({status}). "
-                "Open the page in Notion, then use the ... menu > Connections > add your integration."
+                f"{subject or BRIEFING_SUBJECT} was not found or is not shared with the integration ({status}). "
+                f"Open the {'page' if subject in ('', BRIEFING_SUBJECT) else 'item'} in Notion, then use the ... menu > "
+                "Connections > add your integration."
                 f"{detail}",
                 status=status,
             )
@@ -299,6 +350,27 @@ class NotionClient:
         if self._token:
             text = text.replace(self._token, "[REDACTED]")
         return _SECRET_PATTERN.sub("[REDACTED]", text)
+
+
+def _without_ids(text: str) -> str:
+    """``text`` with every Notion id in it (32 hex characters, dashed or not) left out, for the log."""
+    return _ID_ANYWHERE.sub("\u2026", text)
+
+
+def _endpoint(url: str) -> str:
+    """A request's URL as its shape for the log: "databases/\u2026/query", "pages/\u2026", "blocks/\u2026/children"."""
+    path = url.split("?", 1)[0]
+    if path.startswith(NOTION_API):
+        path = path[len(NOTION_API):]
+    return _without_ids(path).strip("/")
+
+
+def _checked_id(value: str) -> str:
+    """A database or page id as it goes into a URL: 32 hex characters, dashed or not; else a NotionError."""
+    text = value.strip() if isinstance(value, str) else ""
+    if not _ID_TEXT.fullmatch(text):
+        raise NotionError("That is not a Notion id.")
+    return text
 
 
 def _should_recurse(block: dict) -> bool:

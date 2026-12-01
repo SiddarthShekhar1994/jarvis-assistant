@@ -97,7 +97,7 @@ class ConfigTests(unittest.TestCase):
     def test_the_repo_s_config_toml_has_the_table_and_says_three(self) -> None:
         text = (Path(__file__).resolve().parent.parent / "config.toml").read_text(encoding="utf-8")
         doc = tomllib.loads(text)
-        self.assertEqual(doc["todo"], {"rescan_hours": 3})
+        self.assertEqual(doc["todo"], {"rescan_hours": 3, "notion_database": ""})     # (part 2: off, no id in a public file)
         with self.assertNoLogs("briefing_reader.config", level="WARNING"):
             self.assertEqual(config._parse_todo(doc).rescan_hours, 3.0)        # noqa: SLF001
 

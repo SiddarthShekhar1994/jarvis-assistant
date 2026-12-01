@@ -126,7 +126,7 @@ from PySide6.QtWidgets import (
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_fx)
-from . import canvas_view, desk_view, overrides, todo_done, todo_rescan
+from . import canvas_view, desk_view, overrides, todo_done, todo_notion, todo_rescan
 from . import dock as dock_mod
 from . import holo, home, hud, window_chrome
 from .board import view as board_view
@@ -5726,6 +5726,7 @@ class _Bridge(QObject):
     eventPeek = Signal(int, object)                   # request id, {action id: (EventDetails | None, error | None)}
     agendaResult = Signal(int, object, str, str)      # request id, events | None, _PROBLEM_* or "", message
     todoRescan = Signal(int, object, object)          # rescan id, Briefing | None, NotionError | None (the quiet rescan)
+    todoNotion = Signal(int, int, object)             # job id, rescan id (0: none), todo_notion.SyncResult (part 2)
     instantCalendar = Signal(int, object, object)     # request id, {alias: events}, {alias: _PROBLEM_*} (round 2)
     outlookMail = Signal(object)                      # {alias: unread messages | [] | None}: Outlook's unread headers
     accountConnect = Signal(str, str, str, str)       # alias, _CONNECT_* stage, failure message, PROBLEM_*
@@ -6890,6 +6891,14 @@ class AppController(QObject):
             action_store = ActionStore(config.data_dir / ACTIONS_FILE)
         self._store = action_store
         self._todo_done = todo_done.TodoDoneStore(Path(config.data_dir) / todo_done.TODO_DONE_FILE)   # ticked deadlines
+        # The Notion to-do database ([todo] notion_database; todo_notion): its last good read, the ticks not sent yet. None
+        # while the setting is empty: nothing of it exists then and the list is the page's and the calendar's.
+        self._tn_db = str(getattr(getattr(config, "todo", None), "notion_database", "") or "")
+        self._tn: todo_notion.TodoNotionStore | None = (
+            todo_notion.TodoNotionStore(Path(config.data_dir), self._tn_db, clock=lambda: self._now()) if self._tn_db else None)
+        self._tn_busy = False                      # a worker is sending ticks or reading the database
+        self._tn_job = 0
+        self._tn_want: int | None = None           # a rescan waits for the running worker to read after it (its id)
         self._calendars: dict[str, Any]
         self._senders: dict[str, Any]
         self._google_accounts: dict[str, Any] = {}   # build_accounts' (no factories): shared by Ask's readers
@@ -7198,6 +7207,8 @@ class AppController(QObject):
         # The quiet rescan of the to-do sources (todo_rescan; rescan_todos): when each source was last read right (the
         # To-dos frame's "as of"), when a rescan may begin, and the one that runs (its id, the sources not yet back).
         self._todo_stamps = todo_rescan.ReadStamps()
+        if self._tn is not None and self._tn.read_at is not None:    # the cache's time: "as of" the last good read
+            self._todo_stamps.stamp(todo_rescan.SOURCE_NOTION, self._tn.read_at)
         self._rescan = todo_rescan.RescanSchedule(getattr(getattr(self.config, "todo", None), "rescan_hours", 0.0))
         self._rescan_id = 0
         self._rescan_open: set[str] = set()
@@ -7291,6 +7302,7 @@ class AppController(QObject):
         bridge.eventPeek.connect(self._on_event_peek, queued)
         bridge.agendaResult.connect(self._on_agenda_result, queued)
         bridge.todoRescan.connect(self._on_todo_rescan_page, queued)
+        bridge.todoNotion.connect(self._on_todo_notion, queued)
         bridge.outlookMail.connect(self._on_outlook_mail, queued)
         bridge.instantCalendar.connect(self._on_instant_calendar, queued)
         bridge.accountConnect.connect(self._on_account_connect, queued)
@@ -7615,6 +7627,7 @@ class AppController(QObject):
             self._sweep_meetings()  # [meetings] off: meetings kept from before still go at 7 / 30 days
         self._start_calendar()
         self._start_rescan_watch()   # [todo] rescan_hours: the To-dos frame's quiet rescan runs from now
+        self._tn_request(query=True)   # [todo] notion_database: ticks not sent yet go, then the database is read
         self._update_service_chips()
         if self.ask is not None:
             self.ask.start()   # checks Claude Code on the ask thread (no model request)
@@ -9960,9 +9973,20 @@ class AppController(QObject):
         OK, is dismissed, runs or is held, or whose Undo is on offer, is never ticked here. A deadline (a key of
         agenda.deadline_key that the deadlines now shown still have): kept in the done list (todo_done), so it stays done
         through every rescan of the page and the calendar. True when the press was taken; False when it was not (the
-        caller tells the page, which puts the row back as the app last showed it)."""
+        caller tells the page, which puts the row back as the app last showed it). A Notion row (key "nt-" and its page's 32
+        hex characters, todo_notion): only a page the last read of the database (or the cache) holds; the row shows the
+        change at once and Notion's Status is set from a thread of its own (todo_notion.sync), the answer coming back to
+        _on_todo_notion."""
         if self.state == STATE_QUITTING or not isinstance(key, str):
             return False
+        page_id = todo_notion.page_id_of(key)
+        if page_id:                                    # a row of the Notion to-do database (todo_notion)
+            target = self._tn.tick(page_id, bool(done)) if self._tn is not None else None
+            if target is None:                         # not a page of its last read (or the cache), or as it is asked
+                return False
+            logger.info("A Notion to-do was %s on the board", "ticked" if done else "un-ticked")
+            self._tn_request(query=False)
+            return True
         if key.startswith(DEADLINE_KEY_PREFIX):
             now = self._now()
             if key not in {deadline_key(item.title, item.due, now) for item in self._merged_deadlines}:
@@ -11141,11 +11165,105 @@ class AppController(QObject):
         return True
 
     def _rescan_extra_sources(self, reason: str) -> None:
-        """PART 2 HOOK (PLAN-todo "Part 2: the Notion to-do database"): where the rescan reads more to-do sources. Part 2
-        adds here: send the ticks not saved yet (Status = Done on the row; the owner's click was the click), then
-        re-read the Notion to-do database (POST databases/{id}/query, a read) and take its rows as the list. A source
-        that answers later puts its name in ``_rescan_open`` and calls ``_rescan_answered(name, ok=...)`` when it is
-        back; the rescan ends once every source answered (``_rescan_finish``)."""
+        """The rescan's one hook for more to-do sources (PLAN-todo part 2): while ``[todo] notion_database`` is set, the
+        ticks not saved yet go first (Status on the row; the owner's click was the click), then the Notion to-do database
+        is read (POST databases/{id}/query, a read) and its rows are the list (todo_notion). Both on one thread of its
+        own; the rescan waits for its answer as for any source (``_rescan_open``, ``_rescan_answered``)."""
+        if self._tn is None:
+            return
+        self._rescan_open.add(todo_rescan.SOURCE_NOTION)
+        if not self._tn_request(query=True, rescan_id=self._rescan_id):
+            self._rescan_open.discard(todo_rescan.SOURCE_NOTION)      # (the app is closing: nothing to wait for)
+
+    # ---- the Notion to-do database ([todo] notion_database; todo_notion) -----------------------------------------------
+
+    def todo_notion_view(self) -> todo_notion.NotionView | None:
+        """What the To-dos frame takes from the database now (todo_notion.view_of): None while the setting is empty or
+        nothing was read yet and there is no cache."""
+        return self._tn.view(self._now().date()) if self._tn is not None else None
+
+    def _tn_request(self, *, query: bool, rescan_id: int = 0) -> bool:
+        """Send the ticks not saved yet and, with ``query``, read the database, on a thread of its own (todo_notion.sync;
+        the answer: todoNotion). One at a time: a worker already on its way takes a read after it (``_tn_want``). True
+        when it began or will; False when there is nothing to do or the app is closing."""
+        store = self._tn
+        if store is None or self.state == STATE_QUITTING or self._closing.is_set():
+            return False
+        if self._tn_busy:
+            if query:
+                self._tn_want = rescan_id
+            return query
+        pending = dict(store.pending)
+        known = frozenset(row.page_id for row in store.rows)      # (only pages of this database's list are ever written)
+        if not query and not pending:
+            return False
+        self._tn_busy = True
+        self._tn_job += 1
+        client, database, today = self.client, self._tn_db, self._now().date()
+        bridge, closing, job = self._bridge, self._closing, self._tn_job
+
+        def work() -> None:
+            try:
+                result = todo_notion.sync(client, database, pending, query=query, known=known, today=today)
+            except Exception:  # noqa: BLE001 - sync does not raise; if it does, nothing was read or sent
+                result = todo_notion.SyncResult((), None, todo_notion.ERROR_OFFLINE, query)
+            _emit_from_worker(bridge, "todoNotion", closing, job, rescan_id, result)
+
+        threading.Thread(target=work, name=f"todo-notion-{job}", daemon=True).start()
+        return True
+
+    def _on_todo_notion(self, job: int, rescan_id: int, result: todo_notion.SyncResult) -> None:
+        """A worker's answer (GUI thread): each tick it sent is taken, refused (the row goes back) or kept in the outbox
+        (flagged NOT SAVED); a read replaces the list, or says it is not shared, or leaves the cache. One log line per
+        thing, counts and kinds only."""
+        self._tn_busy = False
+        store = self._tn
+        if store is None or self.state == STATE_QUITTING:
+            return
+        taken = refused = kept = 0
+        for page_id, status, outcome in result.sent:
+            if outcome == todo_notion.OK:
+                store.sent(page_id, status)
+                taken += 1
+            elif outcome == todo_notion.REFUSED:
+                store.refused(page_id, status)
+                refused += 1
+            else:
+                store.failed_write(page_id, status)
+                kept += 1
+        if kept:                                       # (the sending stopped at the first: the rest wait the same)
+            store.failed.update(store.pending)
+        if result.sent:
+            logger.info("To-do changes sent to Notion: %d saved, %d refused (rows put back), %d kept for the next rescan",
+                        taken, refused, kept)
+        answered = False
+        if result.queried:
+            parsed = result.parsed
+            if parsed is not None:
+                now = self._now()
+                store.replace_rows(parsed.rows, now)
+                self._todo_stamps.stamp(todo_rescan.SOURCE_NOTION, now)
+                answered = True
+                logger.info("To-do database read: %d row(s) kept, %d skipped, %d out of range", len(parsed.rows),
+                            parsed.skipped, parsed.outside)
+                if parsed.missing:
+                    logger.warning("To-do database: no row has the property for %s (renamed? see todo_notion.PROPS)",
+                                   ", ".join(parsed.missing))
+            elif result.error == todo_notion.ERROR_UNSHARED:
+                store.unshared = True
+                logger.info("To-do database: Notion says it is not shared with Jarvis (HTTP %s); the old sources show "
+                            "with a note", result.status)
+            else:
+                logger.info("To-do database could not be read (%s); the last good copy shows",
+                            f"HTTP {result.status}" if result.status else "no answer")
+            if rescan_id and rescan_id == self._rescan_id:
+                self._rescan_answered(todo_rescan.SOURCE_NOTION, ok=answered)
+        want, self._tn_want = self._tn_want, None
+        if want is not None:                           # a rescan waited for this worker: its read comes now
+            if not self._tn_request(query=True, rescan_id=want) and want and want == self._rescan_id:
+                self._rescan_answered(todo_rescan.SOURCE_NOTION, ok=False)
+        elif any(page_id not in store.failed for page_id in store.pending):
+            self._tn_request(query=False)              # the owner ticked again while the worker ran
 
     def _rescan_start_page(self) -> None:
         """The briefing page, read on a thread of its own (the answer: todoRescan). Not while a fetch of the page is
@@ -11226,6 +11344,8 @@ class AppController(QObject):
             found.add(todo_rescan.SOURCE_PAGE)
         if self.config.calendar.enabled and self._calendar_signed_in:
             found.add(todo_rescan.SOURCE_CALENDAR)
+        if self._tn is not None and self._tn.has_data and not self._tn.unshared:
+            found.add(todo_rescan.SOURCE_NOTION)     # (the database is read, or its cache is the list)
         return frozenset(found)
 
     def _instant_rescan(self) -> bool | None:
