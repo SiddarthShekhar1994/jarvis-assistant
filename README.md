@@ -5861,6 +5861,7 @@ file to go back to `config.toml` for all of them.
 | `[briefing] rundown` | `true` | [The short rundown](#using-it): Jarvis says only the few things that matter and puts the rest on the board. `false`: the whole page is read, as before. |
 | `[briefing] max_items` | `5` | Top items in the rundown (1-5). |
 | `[briefing] max_questions` | `3` | Quick "is this important?" questions at most (0-3). |
+| `[todo] rescan_hours` | `3` | While Jarvis runs he reads the briefing page and the calendar again this often, and once more when the PC wakes, so the To-dos frame stays current (0.5-24 hours; `0` turns it off). Free reads only: nothing is said or shown and no Claude run starts. Saying "rescan my to-dos" does it on request. |
 | `[briefing] timeout_s` | `90` | How long one rundown run may take before Jarvis ranks the page himself (30-300 s). |
 | `[sections] ignore` | `["Ignore"]` | Sections skipped unless you click Read everything. Matching ignores case, emoji and a trailing count, and catches headings that start with the name ("Ignore (14)", "Ignored"). A toggle or callout with such a title (its contents are skipped) and a short paragraph used as a title ("Ignore (2)", "Ignore:") count too. `[]` reads everything. |
 | `[sections.announce]` | the four headings | `"Heading on the page" = "What to say"`. Headings not listed are announced as written. |

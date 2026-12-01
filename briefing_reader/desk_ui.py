@@ -93,7 +93,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from . import holo, hud
 from . import live as live_events
-from . import pictures, snapshots, todo_done
+from . import pictures, snapshots, todo_done, todo_rescan
 from .board import ask_frames
 from .board import feed as feed_mod
 from .board import frames as board_frames
@@ -1290,7 +1290,7 @@ class DeskController(QObject):
 
         def build(frame_id: str) -> Any:
             built = board_frames.from_todos(todos, deadlines, frame_id=frame_id, now=self._now(), statuses=statuses,
-                                            done_keys=ticked)
+                                            done_keys=ticked, as_of=todo_rescan.as_of(host), hour24=self._hour24())
             if (built.frame or {}).get("status") == "empty" and not self.feed.holds("todos"):
                 return board_frames.Built()      # empty, and its frame is not on the board (or left for this answer's
             return built                         # room): no new empty one

@@ -8,7 +8,8 @@ topic "Now", built only from what the app already holds (no read, no run, no mod
   signed in), drawn as a day plan with no proposed blocks (pictures.plan_picture, board.frames.from_picture);
 * the to-dos (``todos``): the to-do cards and deadlines as an answer's to-do frame shows them (board.frames.from_todos),
   only while there are some; the box of each open or done row ticks (the board's "todo" request: desk_ui, ui's
-  on_todo_tick), and a deadline the owner ticked (todo_done) stays a done row;
+  on_todo_tick), and a deadline the owner ticked (todo_done) stays a done row; its meta ends with "as of <time>",
+  when the page and the calendar were last read (todo_rescan);
 * "waits for your OK" (``approvals``): the Approvals screen's waiting cards (board.resting), only while some wait;
 * Agents (``agents``): the standing agents (standing_ui.StandingController.agent_lines), only while the owner has one;
 * mail (``mail-<account>``): one "Unread · <account>" frame per account whose unread mail the app holds - today the
@@ -48,7 +49,7 @@ from typing import Any
 import shiboken6
 from PySide6.QtCore import QObject, QTimer
 
-from . import pictures, todo_done
+from . import pictures, todo_done, todo_rescan
 from .board import frames as board_frames
 from .board import resting
 
@@ -222,12 +223,15 @@ class NowController(QObject):
                 statuses[action.id] = str(record.get("status", ""))
         now = self._now()
         ticked = todo_done.done_keys(host)              # the deadlines the owner ticked on the board
+        read_at = todo_rescan.as_of(host)               # when the sources were last read: "as of 2:10 PM" (part 3)
+        hour24 = self._hour24()
         built = board_frames.from_todos(todos, deadlines, frame_id="now-todos", now=now, statuses=statuses,
-                                        done_keys=ticked)
+                                        done_keys=ticked, as_of=read_at, hour24=hour24)
         if (built.frame or {}).get("status") != "ok":
             return None                                 # nothing to do: no frame at rest
         return lambda frame_id: board_frames.from_todos(todos, deadlines, frame_id=frame_id, now=now,
-                                                        statuses=statuses, done_keys=ticked)
+                                                        statuses=statuses, done_keys=ticked, as_of=read_at,
+                                                        hour24=hour24)
 
     def _agents_changed(self) -> None:
         self._agents_at = None

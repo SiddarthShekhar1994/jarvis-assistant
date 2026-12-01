@@ -486,3 +486,11 @@ timeout_seconds = 120         # one standing run may take this many seconds (30.
 sounds = "soft"
 board = true
 second_screen = false
+
+[todo]
+# While Jarvis runs he reads your to-do sources again every this many hours, so the To-dos
+# frame does not go stale between the morning and evening briefings: the Notion briefing
+# page and the calendar. Free reads only: nothing is said or shown, and no Claude run starts.
+# Also after the PC wakes from sleep. 0 turns it off (0.5 to 24 hours).
+# Saying "rescan my to-dos" works either way.
+rescan_hours = 3

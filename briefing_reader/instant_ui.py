@@ -56,7 +56,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 from . import instant, instant_calendar, instant_net
 from .desktop import pcctl
-from .instant import (CalendarAsk, InstantFlags, InstantReply, NetAsk, ReminderAsk, TimerAsk, TownAsk,
+from .instant import (CalendarAsk, InstantFlags, InstantReply, NetAsk, ReminderAsk, RescanAsk, TimerAsk, TownAsk,
                       spoken_clock)
 from .local_voice import is_local
 from .persona import spoken_title, with_address
@@ -66,6 +66,8 @@ logger = logging.getLogger(__name__)
 
 WAITING_TEXT = {instant.KIND_WEATHER: "Checking the weather...", instant.KIND_CURRENCY: "Checking the exchange rate...",
                 instant.KIND_CALENDAR: "Checking your calendar...", instant.KIND_TOWN: "Looking the place up..."}
+RESCAN_TEXTS = {True: ("Reading your to-do sources again.", "Reading your to-dos again, {sir}."),
+                False: ("A to-do rescan is already running.", "Already reading them, {sir}.")}
 ON_THIS_PC = "on this PC"
 CALENDAR_KEEP_S = 120.0          # a read of the calendars answers follow-ups this long (owner decision 2026-11-11)
 CALENDAR_WAIT_S = 12.0           # a read that takes longer: the question goes to Claude
@@ -182,6 +184,7 @@ class InstantController(QObject):
                  now: Callable[[], datetime] | None = None,
                  get: Callable[[str, Any, float], Any] | None = None, fahrenheit: bool | None = None,
                  threaded: bool = True, calendar_read: Callable[[], bool] | None = None,
+                 todo_rescan: Callable[[], bool | None] | None = None,
                  monotonic: Callable[[], float] = time.monotonic, store: TownStore | None = None,
                  parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -200,6 +203,7 @@ class InstantController(QObject):
         # Round 2: the calendars (the app's read; the last one kept CALENDAR_KEEP_S) and the questions waiting for one.
         self._calendar_read = calendar_read if getattr(config.instant, "calendar", True) else None
         self._monotonic = monotonic
+        self._todo_rescan = todo_rescan                  # "rescan my to-dos": True began, False one runs, None not now
         self._calendar_copy: tuple[float, instant_calendar.CalendarRead] | None = None
         self._calendar_waiting: list[tuple[CalendarAsk, str, bool, float]] = []
         self._calendar_timer = QTimer(self)
@@ -217,7 +221,7 @@ class InstantController(QObject):
         place = self.store.place()
         return InstantFlags(weather=bool(cfg.weather), currency=bool(cfg.currency), timers=self.timers is not None,
                             town=place.query if place is not None else str(cfg.town or ""),
-                            calendar=self._calendar_read is not None)
+                            calendar=self._calendar_read is not None, todos=self._todo_rescan is not None)
 
     def _address(self) -> str:
         return str(getattr(getattr(self._config, "assistant", None), "address", "sir"))
@@ -242,6 +246,8 @@ class InstantController(QObject):
             return self._ask_calendar(found, words, spoken, started)
         if isinstance(found, TownAsk):
             return self._ask_town(found, words, spoken, started)
+        if isinstance(found, RescanAsk):
+            return self._ask_rescan(words, spoken, started)
         if isinstance(found, (TimerAsk, ReminderAsk)):
             if self.timers is None:
                 return False
@@ -258,6 +264,22 @@ class InstantController(QObject):
             self._ask_network(found, words, spoken, started)
             return True
         return False
+
+    def _ask_rescan(self, words: str, spoken: bool, started: float) -> bool:
+        """The to-do sources are read again by the app (a quiet read, no Claude run); the answer says so at once."""
+        if self._todo_rescan is None:
+            return False
+        try:
+            began = self._todo_rescan()
+        except Exception as exc:  # noqa: BLE001 - a rescan that can't start is Claude's, as before
+            logger.warning("Instant: a to-do rescan could not start (%s)", type(exc).__name__)
+            return False
+        if began is None:
+            return True                                  # Jarvis is closing: nothing is said, nothing goes to Claude
+        text, line = RESCAN_TEXTS[bool(began)]
+        reply = InstantReply(instant.KIND_TODOS, text, with_address(line, self._address()))
+        self._answer(reply, words, spoken, started)
+        return True
 
     def _answer(self, reply: InstantReply, words: str, spoken: bool, started: float) -> None:
         ms = max(0, int((time.perf_counter() - started) * 1000))

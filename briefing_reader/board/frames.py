@@ -23,7 +23,7 @@ raises for odd data; only a frame id that is not one raises ValueError (the call
     from_local(answer, *, frame_id)
         an answer made on this PC by the simpler model (local_llm): its words as text, titled "On this PC" with
         "simpler model" as the meta (its label on the board)
-    from_todos(actions, deadlines, *, frame_id, now, statuses=None, done_keys=())
+    from_todos(actions, deadlines, *, frame_id, now, statuses=None, done_keys=(), as_of=None, hour24=False)
         to-dos: each Todo card (actions.ProposedAction, kind "todo") - it waits while it still waits on the owner's OK,
         is done when ``statuses`` (action id -> actions.STATUS_*, as actions.ActionStore keeps them) says so, else open;
         a dismissed one is left out - and each deadline (agenda.Deadline) not already one of them, open (done when its
@@ -658,12 +658,14 @@ def todo_key(value: Any) -> str:
 
 
 def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str, now: datetime,
-               statuses: Mapping[str, str] | None = None, done_keys: Collection[str] = ()) -> Built:
+               statuses: Mapping[str, str] | None = None, done_keys: Collection[str] = (),
+               as_of: datetime | None = None, hour24: bool = False) -> Built:
     """To-dos (see the module doc): a waiting one an amber diamond and WAITS, a done one a check and DONE, an open one
     its due words; dated ones by their due, undated after them, done ones last. Every open or done row has a ``key`` -
     a card's action id, a deadline's agenda.deadline_key - for its tick, and keeps its due words as its meta in either
     state (an un-tick shows them again); a WAITS row has none. A deadline whose key is in ``done_keys`` (the owner
-    ticked it: todo_done.TodoDoneStore.keys) is a done row."""
+    ticked it: todo_done.TodoDoneStore.keys) is a done row. ``as_of`` (the time the sources were last read,
+    todo_rescan.ReadStamps.as_of) ends the frame's meta with "as of 2:10 PM" (``hour24``: "14:10")."""
     frame_id = _check_id(frame_id)
     decided = statuses if isinstance(statuses, Mapping) else {}
     ticked = done_keys if isinstance(done_keys, (set, frozenset, tuple, list)) else ()
@@ -722,6 +724,8 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
         return Built((_frame(frame_id, "todos", TODOS_TITLE, status="empty", status_text=TODOS_EMPTY),))
     waits = sum(1 for row in rows if row["state"] == "waits")
     meta = f"{len(rows)}{DOT}{waits} waits" if waits else str(len(rows))
+    if isinstance(as_of, datetime):
+        meta += f"{DOT}as of {format_time(_wall(as_of), hour24=bool(hour24))}"
     return Built((_frame(frame_id, "todos", TODOS_TITLE, meta=meta, body={"rows": _capped(rows, _todo_more)}),))
 
 

@@ -3,7 +3,7 @@ the owner's Claude plan (owner decisions 2026-11-10 and, round 2, 2026-11-11). P
 logged.
 
     understand(text, now=, flags=, address=, hour24=)
-        -> InstantReply | NetAsk | TimerAsk | ReminderAsk | CalendarAsk | TownAsk | None
+        -> InstantReply | NetAsk | TimerAsk | ReminderAsk | CalendarAsk | TownAsk | RescanAsk | None
 
 ``None`` means "not one of these, read for sure": the request goes to Claude exactly as before. Every pattern is a
 FULL match of the request after the usual lead-in ("jarvis,", "hey jarvis", "please", "can you tell me") and a final
@@ -40,6 +40,10 @@ Asked of the app (the app answers them):
 * ``TownAsk`` (with the weather): the weather's town by voice or typing ("my town is San Jose, California", "I live
   in Oslo", "use Paris for the weather"), "what's my town", "forget my town".
 
+* ``RescanAsk`` (only while ``InstantFlags.todos`` is on: the app can read its to-do sources again): "rescan my
+  to-dos", "refresh my to-do list" and the like - the app reads the briefing page and the calendar again (PLAN-todo
+  part 3; no Claude run) and says so.
+
 Clock times (reminders, "am I free at"): "5 pm", "5:30 p.m.", "17:30", "noon", "half past 3", "quarter to 6". A bare
 hour ("at 3") is the next one within 12 hours, and the answer says which; with "tomorrow" a bare hour is read only
 when one of its two readings falls between 7 AM and 10:59 PM ("4 tomorrow" is 4 PM; "7 tomorrow" goes to Claude).
@@ -50,7 +54,7 @@ of address (persona.with_address). Neither is ever logged: a reply's repr names 
 
 Public API
 ==========
-``understand``; ``InstantReply``, ``NetAsk``, ``TimerAsk``, ``ReminderAsk``, ``CalendarAsk``, ``TownAsk``,
+``understand``; ``InstantReply``, ``NetAsk``, ``TimerAsk``, ``ReminderAsk``, ``CalendarAsk``, ``TownAsk``, ``RescanAsk``,
 ``InstantFlags``; ``clean(text)``; ``duration_words(seconds)``; ``spoken_clock(moment)``; ``local_at(day, hour,
 minute, now)``; ``KIND_*``, ``CAL_*``, ``REMINDER_*``, ``TOWN_*``; ``PLACES``; ``HOLIDAYS``; ``CURRENCIES``;
 ``TIMER_MIN_S``, ``TIMER_MAX_S``, ``REMINDER_MAX_S``.
@@ -71,7 +75,7 @@ from .text_prep import format_time
 
 KIND_TIME, KIND_DATE, KIND_PLACE_TIME, KIND_DATE_MATHS = "time", "date", "place_time", "date_maths"
 KIND_MATHS, KIND_UNITS, KIND_TIMER, KIND_WEATHER, KIND_CURRENCY = "maths", "units", "timer", "weather", "currency"
-KIND_CALENDAR, KIND_REMINDER, KIND_TOWN = "calendar", "reminder", "town"
+KIND_CALENDAR, KIND_REMINDER, KIND_TOWN, KIND_TODOS = "calendar", "reminder", "town", "todos"
 TIMER_MIN_S = 10
 TIMER_MAX_S = 4 * 3600
 REMINDER_MAX_S = 48 * 3600
@@ -181,15 +185,24 @@ class TownAsk:
 
 
 @dataclass(frozen=True)
+class RescanAsk:
+    """"Rescan my to-dos": read the to-do sources again (the app does it: ui.AppController.rescan_todos)."""
+
+    def __repr__(self) -> str:
+        return "RescanAsk()"
+
+
+@dataclass(frozen=True)
 class InstantFlags:
     weather: bool = False
     currency: bool = False
     timers: bool = True              # timers and reminders (the app's timer book)
     town: str = field(default="", repr=False)
     calendar: bool = False           # the app can read the calendars (CalendarAsk)
+    todos: bool = False              # the app can read its to-do sources again (RescanAsk)
 
 
-Answer = Union[InstantReply, NetAsk, TimerAsk, ReminderAsk, CalendarAsk, TownAsk, None]
+Answer = Union[InstantReply, NetAsk, TimerAsk, ReminderAsk, CalendarAsk, TownAsk, RescanAsk, None]
 
 # --------------------------------------------------------------------------
 # Reading the request
@@ -233,7 +246,7 @@ def understand(text: str, *, now: datetime, flags: InstantFlags = InstantFlags()
         return None
     if now.utcoffset() is None:
         now = now.astimezone()
-    for reader in (_timer, _reminder, _clock, _place_time, _dates, _calendar):
+    for reader in (_timer, _reminder, _clock, _place_time, _dates, _calendar, _rescan):
         found = reader(words, now, flags, address, hour24)
         if found is not None:
             if isinstance(found, (TimerAsk, ReminderAsk)) and found.label:
@@ -1178,6 +1191,16 @@ _TOWN_SAY_RE = re.compile(
     r"(?:\s+for\s+(?:me|the\s+weather))?|is\s+(?:the|my)\s+weather\s+for|am\s+i\s+in\s+for\s+the\s+weather)")
 _TOWN_FORGET_RE = re.compile(r"(?:forget|clear|remove|delete|reset|unset|drop)\s+my\s+" + _TOWN_WORD)
 _NOT_A_TOWN = re.compile(r"(?:a|an|my|your|his|her|our|their|this|that|here|there|it)\b")
+
+
+_RESCAN_RE = re.compile(r"(?:rescan|refresh|reload|re-?read)\s+(?:my\s+|the\s+)?to-?\s?do(?:'?s)?(?:\s+list)?")
+
+
+def _rescan(words: str, _now: datetime, flags: InstantFlags, _address: str, _hour24: bool) -> RescanAsk | None:
+    """"rescan my to-dos", "refresh my to-do list", "reread the todos"; only while the app can (``flags.todos``)."""
+    if flags.todos and _RESCAN_RE.fullmatch(words):
+        return RescanAsk()
+    return None
 
 
 def _town(words: str) -> TownAsk | None:
