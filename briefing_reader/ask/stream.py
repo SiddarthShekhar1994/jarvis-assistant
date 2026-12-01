@@ -9,7 +9,8 @@
                              "overage", or the plan "rejected" with overage allowed) or the plan's
                              own limit ("rejected")
     read_result(event, init) the result event -> Plan, or AskFailure(kind)
-    run_cli(..., read, init_check, event_check)   one CLI run end to end: no init within 20 s, any
+    run_cli(..., read, init_check, event_check)   one CLI run end to end: system events of another
+                             subtype before the init are skipped (PRE_INIT_SYSTEM_MAX); no init within 20 s, any
                              guard trip (GuardTrip) or stop (RunStop) from the two checks, a
                              rate-limit signal, the overall timeout and Cancel all kill the process;
                              a run is never retried. ``read(result_event, init)`` turns the result
@@ -112,6 +113,11 @@ REJECTED = "rejected"         # AskFailure.detail: Claude Code said the plan's l
 PRESTART_DIED = "prestart_died"   # AskFailure.detail: a process started ahead ended before any output (run cold)
 PICTURES_NEED_STREAM = "pictures_need_stream"   # AskFailure.detail: pictures without a stream-json command line (not sent)
 NO_INIT = "no_init"           # AskFailure.detail: no init event in time
+# Claude Code's own housekeeping before its init (a system event of another subtype: 2.1.325 sends
+# "ui_invalidate" first when DISABLE_TELEMETRY is set) carries no turn and no tool: run_cli skips up to this
+# many of them; one more, or any other event before the init, still trips the guard.
+PRE_INIT_SYSTEM_MAX = 20
+PRE_INIT = "pre_init"         # AskFailure.detail: too many system events before the init
 # How a run's process came (RunResult.start; the per-Ask log line says it).
 START_AHEAD = "prestarted"
 START_COLD = "cold"
@@ -1130,6 +1136,7 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
     stop: AskFailure | None = None
     limit: LimitSignal | None = None
     garbage = 0
+    pre_init = 0         # system events before the init (skipped, up to PRE_INIT_SYSTEM_MAX)
     turns = 0
     output = False       # an event other than Claude Code's own start came
     try:
@@ -1170,6 +1177,11 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
                         result_event = event   # e.g. a sign-in error before any init: never a plan
                         _report(progress, "result")
                         break
+                    if event.get("type") == "system" and event.get("subtype") != "init":
+                        pre_init += 1          # Claude Code's own housekeeping: no turn, no tool
+                        if pre_init > PRE_INIT_SYSTEM_MAX:
+                            raise GuardTrip(PRE_INIT)
+                        continue
                     init = init_check(event)
                     _report(progress, "init", init)
                     continue

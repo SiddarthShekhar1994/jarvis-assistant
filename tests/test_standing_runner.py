@@ -172,7 +172,7 @@ class CheckTests(unittest.TestCase):
         self.engine.next = [StandingResult(failure=stream.failure(stream.TIMEOUT, "timeout"))]
         failed = self.check()
         self.assertEqual(RunFiles.read(RunFiles(self.files).paths()[-1])["status"], "failed")
-        self.later()
+        self.later(runner.BACKOFF_MINUTES[0] + 1)                    # after the first failure's wait
         again = self.check()
         self.assertEqual(len(self.engine.prompts), 2)                   # the same mail, checked again
         self.assertEqual(len(again.runs), 1)
@@ -185,6 +185,70 @@ class CheckTests(unittest.TestCase):
         cards = [len(RunFiles.read(path).get("cards") or []) for path in RunFiles(self.files).paths()]
         self.assertEqual(sum(cards), 1)                                 # proposed once
         del failed
+
+    def guard_trip(self) -> StandingResult:
+        """What every radar run was from 2026-11-29: Claude Code killed at its start (no turn, no token, exit 1)."""
+        return StandingResult(failure=stream.failure(stream.GUARD, "not_init"),
+                              stats=stream.RunStats(duration_ms=400, exit_code=1))
+
+    def test_a_run_that_failed_before_any_work_never_uses_up_the_day(self) -> None:
+        self.config.standing = StandingConfig(enabled=True, max_runs_per_day=2)
+        self.check()
+        self.later()
+        self.mail(1)
+        self.engine.next = [self.guard_trip() for _ in range(4)]
+        for wait in runner.BACKOFF_MINUTES[:4]:
+            self.check()
+            usage = Usage(self.files, clock=lambda: self.now).today()
+            self.assertEqual((usage.runs, usage.job(RULE["id"])), (0, 0))   # given back each time
+            self.later(wait + 1)
+        self.assertEqual(len(self.engine.prompts), 4)
+        records = [RunFiles.read(path) for path in RunFiles(self.files).paths()]
+        self.assertEqual([record["status"] for record in records], ["failed"] * 4)   # never "capped"
+        last = records[-1]
+        self.assertEqual((last["problem"], last["detail"], last["counted"], last["fails"]),
+                         ("guard", "not_init", False, 4))
+        self.check()                                                     # the fifth goes through
+        self.assertEqual(RunFiles.read(RunFiles(self.files).paths()[-1])["status"], "ok")
+        self.assertEqual(Usage(self.files, clock=lambda: self.now).today().runs, 1)
+        self.assertNotIn("fails", RunnerState(self.files).job(RULE["id"]))   # a run that went through clears it
+
+    def test_failures_back_off_instead_of_retrying_every_check(self) -> None:
+        self.check()
+        self.later()
+        self.mail(1)
+        self.engine.next = [self.guard_trip(), self.guard_trip()]
+        self.check()
+        self.assertEqual(len(self.engine.prompts), 1)
+        retry_at = RunFiles.read(RunFiles(self.files).paths()[-1])["retry_at"]
+        self.assertEqual(retry_at, (self.now + timedelta(minutes=runner.BACKOFF_MINUTES[0])).isoformat(
+            timespec="seconds"))
+        self.later(5)
+        self.check()
+        self.assertEqual(len(self.engine.prompts), 1)                    # still waiting
+        self.later(6)
+        self.check()
+        self.assertEqual(len(self.engine.prompts), 2)                    # the wait is over: tried again
+        self.later(runner.BACKOFF_MINUTES[0] + 1)
+        self.check()
+        self.assertEqual(len(self.engine.prompts), 2)                    # the second wait is longer
+        self.later(runner.BACKOFF_MINUTES[1])
+        self.check()
+        self.assertEqual(len(self.engine.prompts), 3)
+
+    def test_a_run_that_did_work_before_failing_still_counts(self) -> None:
+        self.check()
+        self.later()
+        self.mail(1)
+        self.engine.next = [StandingResult(failure=stream.failure(stream.TIMEOUT, "timeout")),
+                            StandingResult(failure=stream.failure(stream.GARBLED, "no_structured_output"),
+                                           stats=stream.RunStats(turns=1, input_tokens=5, output_tokens=40))]
+        self.check()
+        self.later(runner.BACKOFF_MINUTES[0] + 1)
+        self.check()
+        records = [RunFiles.read(path) for path in RunFiles(self.files).paths()]
+        self.assertEqual([record["counted"] for record in records], [True, True])
+        self.assertEqual(Usage(self.files, clock=lambda: self.now).today().runs, 2)
 
     def test_a_plan_limit_or_a_warning_holds_every_run(self) -> None:
         self.check()

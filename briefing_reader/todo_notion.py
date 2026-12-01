@@ -6,7 +6,8 @@ Jarvis's integration. While it is set:
 READ     ``query_body()`` is the one POST databases/{id}/query (a read in Notion's API): rows whose Status is not Done,
          by Due date ascending, page after page. ``parse_results`` turns the rows into ``NotionTodo`` (a row with no
          ARCHIVE in its Year); ``visible`` keeps those due from PAST_DAYS ago to AHEAD_DAYS ahead (the due date, else
-         the To Do Date) and the undated ones In progress, overdue first, then by date, then the undated. A property
+         the To Do Date) and the undated ones In progress, in ``today_first`` order (the owner's choice, 2026-11-30): today's,
+         then the last week's overdue (newest first), then the coming ones by date, then the undated. A property
          that is missing or renamed only leaves its field out and is counted in one log line; a row never raises.
 CACHE    the last good read is kept in ``todo_notion.json`` (``TodoNotionStore``); with Notion out of reach the frame
          shows it, and its "as of" is that read's time. Both files carry the database's id (normalized): a file of
@@ -68,7 +69,7 @@ STATUS_DONE = "Done"
 STATUS_NOT_STARTED = "Not started"
 STATUS_IN_PROGRESS = "In progress"
 ARCHIVE = "ARCHIVE"
-PAST_DAYS, AHEAD_DAYS = 30, 14       # the window: due from this many days ago to this many days ahead
+PAST_DAYS, AHEAD_DAYS = 7, 14        # the window: due from this many days ago to this many days ahead
 PAGE_SIZE = 100
 KEEP_SLACK_DAYS = 7                  # the cache keeps rows this much beyond the window (a day or two offline)
 MAX_ROWS = 600                       # rows kept (the cache and the frame's source); a longer database is cut
@@ -225,13 +226,25 @@ def parse_results(results: Iterable[Any], today: date | None = None) -> Parsed:
     return Parsed(tuple(rows), missing, skipped, outside)
 
 
+def today_first(day: date | None, today: date) -> tuple[int, int]:
+    """A sort key for a to-do's day: today's first, then the overdue (the newest first), then the coming ones by date,
+    then the undated (the owner's order, 2026-11-30)."""
+    if day is None:
+        return (3, 0)
+    if day == today:
+        return (0, 0)
+    if day < today:
+        return (1, -day.toordinal())
+    return (2, day.toordinal())
+
+
 def visible(rows: Iterable[NotionTodo], today: date) -> list[NotionTodo]:
-    """The rows the frame shows: due from PAST_DAYS ago to AHEAD_DAYS ahead, or undated and In progress; overdue first,
-    then by date, then the undated."""
+    """The rows the frame shows: due from PAST_DAYS ago to AHEAD_DAYS ahead, or undated and In progress; in
+    ``today_first`` order."""
     low, high = today - timedelta(days=PAST_DAYS), today + timedelta(days=AHEAD_DAYS)
     kept = [row for row in rows
             if (row.due is not None and low <= row.due <= high) or (row.due is None and row.origin == STATUS_IN_PROGRESS)]
-    kept.sort(key=lambda row: (row.due is None, row.due or date.max, row.title.casefold(), row.page_id))
+    kept.sort(key=lambda row: (today_first(row.due, today), row.title.casefold(), row.page_id))
     return kept
 
 

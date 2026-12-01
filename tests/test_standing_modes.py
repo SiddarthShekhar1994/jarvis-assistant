@@ -94,6 +94,19 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(result.warning)
         self.assertIsNotNone(result.warning_resets)
 
+    def test_a_run_survives_claude_codes_pre_init_event(self) -> None:
+        """The bug of 2026-11-29..12-01: with the private run's DISABLE_TELEMETRY, Claude Code 2.1.325 sends a
+        system "ui_invalidate" event before its init; the first-event-is-the-init check tripped the guard and every
+        standing run was killed (exit 1, no turn)."""
+        lines = plan_stream({"results": []})
+        lines.insert(0, json.dumps({"type": "system", "subtype": "ui_invalidate", "session_id": "s", "uuid": "u"}))
+        runner = FakeRunner(lines)
+        result = self.engine(runner).run("x", kind=engine.KIND_RULE, model="haiku", timeout_s=60,
+                                         read=rules.read_rule)
+        self.assertIsNone(result.failure, result.failure)
+        self.assertIsInstance(result.answer, RuleAnswer)
+        self.assertEqual(runner.started[0].env.get("DISABLE_TELEMETRY"), "1")
+
     def test_another_tool_trips_the_guard(self) -> None:
         lines = plan_stream({"results": []})
         call = json.loads(lines[1])

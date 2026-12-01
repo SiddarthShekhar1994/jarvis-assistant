@@ -401,7 +401,8 @@ class AppState:
 class RunnerState:
     """standing_state.json, written only by the runner (under its mutex):
 
-        "jobs":     {job id: {"last_run": at, "due_key": "YYYY-MM-DD HH:MM", "missed": [keys]}}
+        "jobs":     {job id: {"last_run": at, "due_key": "YYYY-MM-DD HH:MM", "missed": [keys],
+                              "fails": n, "retry_at": at}}   failures in a row and the wait after them
         "mail":     {"<job id>|<alias>": {"mark_ms": int, "seen": [gmail ids], "checked": at}}
         "proposed": {job id: {key: "YYYY-MM-DD"}}     what it proposed (a card's stable key) and when
         "holds":    {"until": at, "why": code}        no Claude run before ``until`` (a plan limit, a warning)
@@ -677,6 +678,23 @@ class Usage:
             entry["jobs"][job_id] = int(entry["jobs"].get(job_id, 0)) + 1
             self._write(data, today)
             return True
+
+    def give_back(self, job_id: str) -> None:
+        """Take back one run of ``job_id`` counted today (try_run) that did no work: a run that failed before Claude
+        did anything never uses up the day's runs. Never below zero."""
+        with self._mutex, FileLock(self.files.usage_lock):
+            data = self._read()
+            today = self._clock().date()
+            entry = self._day(data, today)
+            had = int(entry["jobs"].get(job_id, 0))
+            if had <= 0 or entry["runs"] <= 0:
+                return
+            entry["runs"] -= 1
+            if had == 1:
+                entry["jobs"].pop(job_id, None)
+            else:
+                entry["jobs"][job_id] = had - 1
+            self._write(data, today)
 
     def add(self, key: str, rule_id: str, count: int) -> None:
         """Add ``count`` rule checks ("checks") or tidy-ups ("tidy") of ``rule_id`` today."""

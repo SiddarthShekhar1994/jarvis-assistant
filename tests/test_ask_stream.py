@@ -251,6 +251,26 @@ class KillTests(Engine):
             with self.subTest(name=name):
                 self.assert_killed(self.run_with(stream(name)), GUARD, detail)
 
+    def test_claude_codes_own_system_events_before_the_init_are_skipped(self) -> None:
+        """Claude Code 2.1.325 sends {"type": "system", "subtype": "ui_invalidate"} before its init when
+        DISABLE_TELEMETRY is set (every standing run): the run goes on, the init is still checked."""
+        housekeeping = json.dumps({"type": "system", "subtype": "ui_invalidate", "session_id": "s", "uuid": "u"})
+        result = self.run_with([housekeeping, housekeeping] + stream("success"))
+        self.assertIsNone(result.failure, result.failure)
+        self.assertIsNotNone(result.init)
+        self.assertEqual(len(result.plan.lines), 2)
+
+    def test_too_many_system_events_before_the_init_trip_the_guard(self) -> None:
+        housekeeping = json.dumps({"type": "system", "subtype": "ui_invalidate"})
+        result = self.run_with([housekeeping] * (st.PRE_INIT_SYSTEM_MAX + 1) + stream("success"))
+        self.assert_killed(result, GUARD, st.PRE_INIT)
+
+    def test_anything_else_before_the_init_still_trips_the_guard(self) -> None:
+        housekeeping = json.dumps({"type": "system", "subtype": "ui_invalidate"})
+        lines = stream("success")
+        result = self.run_with([housekeeping, lines[1]] + lines)
+        self.assert_killed(result, GUARD, "not_init")
+
     def test_no_init_within_20_seconds(self) -> None:
         result = self.run_with(FakeProcess([], clock=self.clock, hang=True))
         self.assert_killed(result, GUARD, "no_init")

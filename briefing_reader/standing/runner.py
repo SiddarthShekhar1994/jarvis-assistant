@@ -25,6 +25,12 @@
            While a job's Claude run lasts a small mark says so (standing_running/<id>.json, standing.running: the pid,
            the start, the run's time limit); it goes when the run ends however it ends, and a check removes the
            marks of runs that died (the app never believes a stale one).
+           A failed run (``failed``): one that failed before Claude did any work (it never started, or no turn and
+           no token, and not a timeout) is given back to the day's counts (Usage.give_back), so failures can't use
+           up a job's runs. After each failure in a row the job waits longer before its next mail or interval run
+           (BACKOFF_MINUTES: 10, 30, 60, 120, then 240 minutes; Run now and set times don't wait); a run that goes
+           through clears it. The run file says why (problem: the failure kind; detail: its fixed code), how many
+           failures in a row, whether it counted, and when the next try is.
         6. Old run files pruned, the state saved, the heartbeat written.
         7. Telling the owner, for runs that need them: a running Jarvis gets the activation {"cmd": "standing"};
            a closed one is started with --standing-show (shown without focus, announced once) unless it is quiet
@@ -38,6 +44,7 @@ Logs: one line per check and per run with ids, kinds, counts, durations and stat
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -67,6 +74,8 @@ DEADLINE_S = 15 * 60
 PLAIN_LIMIT_HOLD = timedelta(hours=6)
 WARNING_HOLD = timedelta(hours=2)
 RULE_RUNS_PER_DAY = 48            # a rule's runs are capped by its checks a day; this is a backstop
+BACKOFF_MINUTES = (10, 30, 60, 120, 240)    # the wait after the 1st, 2nd, ... failure in a row (then 240 each)
+_DETAIL_RE = re.compile(r"[a-z0-9_ ]{1,40}")     # a failure's fixed code (never text from Claude Code)
 # A check's and a run's statuses (logged, kept in the run file, shown on the Agents screen).
 OFF, NO_CONSENT, PAUSED, BUSY, DONE = "off", "no_consent", "paused", "busy", "done"
 RUN_OK, RUN_NOTHING, RUN_CAPPED, RUN_HELD, RUN_FAILED, RUN_SIGNED_OUT, RUN_MISSED, RUN_LATE = (
@@ -289,6 +298,8 @@ class _Check:
         if self.held():
             self.state.checked(self.origin, RUN_HELD, self.now)
             return
+        if not forced and self.backing_off(rule):
+            return                                          # the mark stays: the mail is checked after the wait
         if not self.usage.try_run(rule.id, total_cap=self.cfg.max_runs_per_day, job_cap=RULE_RUNS_PER_DAY):
             self.capped(rule, "runs")
             return
@@ -302,9 +313,9 @@ class _Check:
                                   timeout_s=self.cfg.timeout_seconds, read=rules.read_rule, cancel=self.cancel)
         self.note_limit(outcome)
         if outcome.failure is not None:
-            self.write(rule, trigger=TRIGGER_MAIL, status=RUN_FAILED, started=started,
-                       problem=outcome.failure.kind, counts={"mails": len(items)})
+            self.failed(rule, outcome, trigger=TRIGGER_MAIL, started=started, counts={"mails": len(items)})
             return                                          # the mark stays: the mail is checked again next time
+        self.succeeded(rule)
         self.usage.add("checks", rule.id, len(items))
         checked = rules.outcomes(rule, items, outcome.answer, now=self.now, own=self.own())
         cards: list[dict[str, Any]] = []
@@ -513,6 +524,8 @@ class _Check:
         if self.held():
             self.state.checked(self.origin, RUN_HELD, self.now)
             return
+        if due_kind in (TRIGGER_MAIL, TRIGGER_EVERY) and self.backing_off(agent):
+            return                                          # its mail marks stay: read after the wait
         if not self.usage.try_run(agent.id, total_cap=self.cfg.max_runs_per_day, job_cap=agent.runs_per_day):
             self.capped(agent, "runs")
             return
@@ -530,9 +543,9 @@ class _Check:
                                   cancel=self.cancel, **rows_extra)
         self.note_limit(outcome)
         if outcome.failure is not None:
-            self.write(agent, trigger=due_kind, status=RUN_FAILED, started=started, problem=outcome.failure.kind,
-                       counts={"mails": len(items)})
+            self.failed(agent, outcome, trigger=due_kind, started=started, counts={"mails": len(items)})
             return
+        self.succeeded(agent)
         made = agents.agent_cards(agent, outcome.answer, index, items, now=self.now, notes=notes, own=self.own())
         from .cards import record
 
@@ -589,6 +602,43 @@ class _Check:
                                             bool(getattr(event, "all_day", False)),
                                             str(getattr(event, "location", "") or "")))
         return rows
+
+    def backing_off(self, job: Agent | Rule) -> bool:
+        """The job failed lately and its wait (BACKOFF_MINUTES) is not over: no mail or interval run yet."""
+        until = parse_stamp(self.state.job(job.id).get("retry_at"))
+        return until is not None and self.now < until
+
+    def failed(self, job: Agent | Rule, outcome: Any, *, trigger: str, started: datetime,
+               counts: Mapping[str, int]) -> None:
+        """A run that failed: given back to today's counts when Claude did no work, the job's wait set, its file."""
+        failure = outcome.failure
+        stats = outcome.stats
+        free = not getattr(outcome, "started", True) or (
+            failure.kind != stream.TIMEOUT and stats.turns == 0 and stats.input_tokens == 0
+            and stats.output_tokens == 0)
+        if free:
+            self.usage.give_back(job.id)
+        entry = self.state.job(job.id)
+        fails = entry.get("fails") if isinstance(entry.get("fails"), int) and entry["fails"] > 0 else 0
+        retry_at = None
+        if failure.kind != stream.CANCELLED:            # a check that ran out of time is not the job's failure
+            fails += 1
+            wait = BACKOFF_MINUTES[min(fails, len(BACKOFF_MINUTES)) - 1]
+            retry_at = self.deps.clock() + timedelta(minutes=wait)
+            entry.update(fails=fails, retry_at=stamp(retry_at))
+        detail = failure.detail if isinstance(failure.detail, str) and _DETAIL_RE.fullmatch(failure.detail) else ""
+        self.write(job, trigger=trigger, status=RUN_FAILED, started=started, problem=failure.kind, detail=detail,
+                   counted=not free, fails=fails, retry_at=stamp(retry_at) if retry_at is not None else None,
+                   counts=dict(counts))
+        logger.info("Standing: %s %s failed (%s%s), %s; %s", job.kind, job.id, failure.kind,
+                    f", {detail}" if detail else "", "counted" if not free else "not counted (no work done)",
+                    f"failure {fails} in a row, next try after {stamp(retry_at)}" if retry_at is not None
+                    else "no wait")
+
+    def succeeded(self, job: Agent | Rule) -> None:
+        entry = self.state.job(job.id)
+        entry.pop("fails", None)
+        entry.pop("retry_at", None)
 
     def capped(self, job: Agent | Rule, what: str) -> None:
         entry = self.state.job(job.id)

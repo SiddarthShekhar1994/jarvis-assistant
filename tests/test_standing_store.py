@@ -194,6 +194,17 @@ class UsageTests(Base):
         self.assertEqual(usage.today().runs, 0)
         self.assertTrue(usage.try_run("a-1", total_cap=5, job_cap=2))
 
+    def test_a_run_given_back_frees_its_place_never_below_zero(self) -> None:
+        usage = Usage(self.files, clock=lambda: datetime(2026, 11, 12, 9, 0).astimezone())
+        self.assertEqual([usage.try_run("a-1", total_cap=5, job_cap=2) for _ in range(3)], [True, True, False])
+        usage.give_back("a-1")
+        self.assertEqual((usage.today().runs, usage.today().job("a-1")), (1, 1))
+        self.assertTrue(usage.try_run("a-1", total_cap=5, job_cap=2))
+        for _ in range(4):
+            usage.give_back("a-1")
+        usage.give_back("a-2")                                     # never counted: nothing changes
+        self.assertEqual((usage.today().runs, usage.today().job("a-1")), (0, 0))
+
     def test_two_processes_share_one_cap(self) -> None:
         script = textwrap.dedent("""
             import sys

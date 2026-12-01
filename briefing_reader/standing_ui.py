@@ -242,6 +242,28 @@ RUN_LINES = {   # a run that made nothing to show as a receipt: its activity lin
 FIRST_LOOK_LINE = ("Run now: its first look at your mail. It reads only mail that comes from now on, so there was "
                    "nothing to report yet.")
 _RUN_BADGES = {"nothing": "Nothing new", "signed_out": "Not read"}
+# Why a run failed, in the owner's words, from its failure kind (and a few fixed detail codes). Never text from Claude
+# Code or the mail: only these lines are shown.
+FAIL_WHY = {
+    "guard": "Claude Code started in a way Jarvis doesn't allow, so Jarvis stopped it before it read anything",
+    "not_signed_in": "Claude Code is signed out. Sign in to Claude Code, then press Run now",
+    "limit": "your Claude plan's limit was reached",
+    "timeout": "it ran past its time limit",
+    "max_turns": "Claude needed more tries than a run allows",
+    "schema_retries": "Claude's answer didn't fit the form Jarvis asks for",
+    "garbled": "Claude's answer couldn't be read",
+    "cli_unsupported": "this Claude Code version doesn't take Jarvis's settings. Update Claude Code",
+    "cancelled": "the background check ran out of time before this run finished",
+    "server_busy": "Claude's servers were busy",
+    "error": "Claude Code stopped with an error",
+}
+FAIL_WHY_DETAIL = {
+    "start": "Claude Code couldn't be started",
+    "not_found": "Claude Code wasn't found on this PC",
+    "workdir": "Jarvis couldn't prepare the empty folder a run starts in",
+    "auth": "Claude Code is signed out. Sign in to Claude Code, then press Run now",
+}
+FAIL_WHY_UNKNOWN = "Jarvis didn't record why"
 _HOLD_WHY = {"limit": "your Claude plan's limit", "overage": "extra usage would pay for it",
              "warning": "Claude Code said you are near your limit"}
 _CARD_WORDS = {TODO: "To-do", CALENDAR: "Event", REPLY: "Reply draft"}
@@ -283,6 +305,9 @@ class RunView:
     counts: Mapping[str, Any] = field(default_factory=dict)
     lands: tuple[str, str] = ()                                  # build plan item 5: where an agent's run landed
     rows: tuple[tuple[str, ...], ...] = ()                       # ... and a sheet's rows, as the run gave them
+    detail: str = ""                                             # a failed run: its failure's fixed code
+    counted: bool = True                                         # ... False: given back to the day's runs
+    retry_at: datetime | None = None                             # ... the job's next try after its wait
 
 
 def _lands_of(record: Mapping[str, Any]) -> tuple[tuple[str, str], tuple[tuple[str, ...], ...]]:
@@ -320,8 +345,62 @@ def run_view(record: Mapping[str, Any], name: str) -> RunView | None:
                    trigger=text("trigger", 20), origin=text("origin", 20), report=text("report", 4000),
                    summary=text("summary", 200), needs_owner=record.get("needs_owner") is True,
                    cards=items("cards"), receipts=items("receipts"), problem=text("problem", 40),
-                   counts=dict(counts) if isinstance(counts, Mapping) else {}, **dict(zip(("lands", "rows"),
-                                                                                       _lands_of(record))))
+                   counts=dict(counts) if isinstance(counts, Mapping) else {}, detail=text("detail", 40),
+                   counted=record.get("counted") is not False, retry_at=parse_stamp(record.get("retry_at")),
+                   **dict(zip(("lands", "rows"), _lands_of(record))))
+
+
+def fail_why(run: RunView) -> str:
+    """Why ``run`` failed, in plain words (FAIL_WHY; a run file from before Jarvis recorded it: FAIL_WHY_UNKNOWN)."""
+    return FAIL_WHY_DETAIL.get(run.detail) or FAIL_WHY.get(run.problem) or FAIL_WHY_UNKNOWN
+
+
+def _failed_alone(run: RunView) -> bool:
+    return run.status == "failed" and not run.receipts
+
+
+def failure_streaks(runs: Iterable[RunView]) -> dict[str, tuple[RunView, ...]]:
+    """Failed runs of one job in a row, for the same reason, with no other run of that job between them: each
+    streak (oldest first) keyed by its NEWEST run's id. ``runs`` oldest first. The Activity column shows a streak as
+    one row ("Failed 6 times since 12:05 AM: ...") at its newest run."""
+    open_: dict[str, list[RunView]] = {}
+    streaks: dict[str, tuple[RunView, ...]] = {}
+    for run in runs:
+        current = open_.get(run.job_id)
+        if current and _failed_alone(run) and fail_why(current[-1]) == fail_why(run):
+            current.append(run)
+            continue
+        if current:                                         # the streak ends: kept as it was
+            streaks[current[-1].id] = tuple(current)
+            del open_[run.job_id]
+        if _failed_alone(run):
+            open_[run.job_id] = [run]
+    for current in open_.values():
+        streaks[current[-1].id] = tuple(current)
+    return streaks
+
+
+def _since_text(moment: datetime | None, now: datetime, hour24: bool) -> str:
+    text = when_text(moment, now, hour24)
+    return text[0].lower() + text[1:] if text.startswith(("Yesterday", "Tomorrow")) else text
+
+
+def failure_row(streak: Sequence[RunView], *, now: datetime, hour24: bool, latest: bool) -> tuple[str, str]:
+    """A streak's row: (its line, its detail). ``latest``: the streak is its job's newest run (a next try shows)."""
+    first, last = streak[0], streak[-1]
+    why = fail_why(last)
+    if len(streak) == 1:
+        line = f"Couldn't finish a run: {why}."
+    else:
+        line = f"Failed {len(streak)} times since {_since_text(first.started, now, hour24)}: {why}."
+    parts = []
+    if len(streak) > 1:
+        parts.append(f"Last try {_since_text(last.started, now, hour24)}")
+    if not any(run.counted for run in streak):
+        parts.append("Not counted in today's runs" if len(streak) == 1 else "None counted in today's runs")
+    if latest and last.retry_at is not None and last.retry_at > now:
+        parts.append(f"Next try after {_since_text(last.retry_at, now, hour24)}")
+    return line, f" {DOT} ".join(parts)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -393,9 +472,9 @@ def live_run(stream: Any, run: RunView, name: str, made: Sequence[ActivityRow], 
     task.step(live_events.STANDING_READ, "What Jarvis read", fields=read).done(live_events.STATUS_OK,
                                                                                 summary=read_line)
     if run.status == "failed":
-        why = run.problem or "unknown"
+        why = fail_why(run)
         task.step(live_events.STANDING_RUN, "The run", fields=[("Why", why)]).done(
-            status, summary=f"{RUN_LINES['failed']} ({why})", took_s=took)
+            status, summary=f"Couldn't finish a run: {why}.", took_s=took)
         task.finish(status, summary=RUN_LINES["failed"], at=run.started, took_s=took)
         return task
     task.step(live_events.STANDING_RUN, "The run").done(live_events.STATUS_OK, summary="Done", took_s=took)
@@ -1180,12 +1259,23 @@ class StandingController(QObject):
         jobs = self._jobs()
         waiting = self._waiting_ids()
         store = self.host._store
-        for run in reversed(self._visible_runs()):
+        visible = self._visible_runs()
+        streaks = failure_streaks(visible)
+        newest_of: dict[str, str] = {run.job_id: run.id for run in visible}
+        for run in reversed(visible):
             job = jobs.get(run.job_id)
             name = job.name if job is not None else (run.job_name or "A deleted job")
             when = when_text(run.ended or run.started, now, hour24)
             if run.report and not self._cleared(run):
                 reports.append(ReportRow(run.id, when, name, run.report, run.summary))
+            if _failed_alone(run):
+                streak = streaks.get(run.id)
+                if streak is None:
+                    continue                            # shown in its streak's row, at the streak's newest run
+                line, detail = failure_row(streak, now=now, hour24=hour24, latest=newest_of.get(run.job_id) == run.id)
+                rows.append(ActivityRow(f"{streak[0].id}:run", when, name, line, detail, state_text="FAILED",
+                                        tone=holo.TONE_ALERT))
+                continue
             if not run.receipts and run.status in RUN_LINES:
                 first = run.status == "nothing" and run.problem == "first"
                 line = FIRST_LOOK_LINE if first else RUN_LINES[run.status]

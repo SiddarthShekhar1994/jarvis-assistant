@@ -323,6 +323,46 @@ class ScreenTests(_Base):
         row, = self.c.window.reading.agents_stage.activity_rows()
         self.assertEqual(row.info().state_text, "Denied")                # not "Decided", as an approved one says
 
+    def failed(self, minutes_ago: int, problem: str = "guard", **parts: object) -> str:
+        return write_run(self.app.config, started=NOW - timedelta(minutes=minutes_ago), status="failed",
+                         needs_owner=False, problem=problem, **parts)
+
+    def test_repeated_identical_failures_are_one_row_that_says_why(self) -> None:
+        retry_at = (NOW + timedelta(minutes=20)).isoformat(timespec="seconds")
+        first = self.failed(50, detail="not_init", counted=False, fails=1)
+        self.failed(45, detail="not_init", counted=False, fails=2)
+        self.failed(40, detail="not_init", counted=False, fails=3, retry_at=retry_at)
+        write_run(self.app.config, job_kind="agent", job_id=AGENT_ID, job_name=AGENT_NAME, status="failed",
+                  started=NOW - timedelta(minutes=48), needs_owner=False, problem="timeout")
+        self.s.reload()
+        rule_row, agent_row = (row.info() for row in self.c.window.reading.agents_stage.activity_rows())
+        self.assertEqual(rule_row.key, f"{first}:run")               # the streak keeps its first run's key
+        self.assertEqual(rule_row.state_text, "FAILED")
+        self.assertTrue(rule_row.text.startswith("Failed 3 times since "), rule_row.text)
+        self.assertTrue(rule_row.text.endswith(f": {standing_ui.FAIL_WHY['guard']}."), rule_row.text)
+        self.assertIn("None counted in today's runs", rule_row.detail)
+        self.assertIn("Next try after", rule_row.detail)
+        self.assertEqual(agent_row.text, "Couldn't finish a run: it ran past its time limit.")
+
+    def test_a_run_that_went_through_or_a_new_reason_starts_a_new_row(self) -> None:
+        self.failed(50)
+        self.failed(45)
+        write_run(self.app.config, started=NOW - timedelta(minutes=40), receipts=[tell_receipt()])
+        self.failed(35)
+        self.failed(30, problem="not_signed_in")
+        self.s.reload()
+        texts = [row.info().text for row in self.c.window.reading.agents_stage.activity_rows()]
+        self.assertEqual(len(texts), 4, texts)
+        self.assertTrue(texts[0].startswith("Couldn't finish a run: Claude Code is signed out"), texts[0])
+        self.assertTrue(texts[1].startswith("Couldn't finish a run: Claude Code started"), texts[1])
+        self.assertTrue(texts[3].startswith("Failed 2 times since "), texts[3])
+
+    def test_an_old_run_file_without_a_reason_still_reads(self) -> None:
+        self.failed(10, problem="")
+        self.s.reload()
+        row, = self.c.window.reading.agents_stage.activity_rows()
+        self.assertEqual(row.info().text, f"Couldn't finish a run: {standing_ui.FAIL_WHY_UNKNOWN}.")
+
     def test_a_run_that_could_not_run_says_so(self) -> None:
         write_run(self.app.config, status="capped", needs_owner=False, problem="runs")
         self.s.reload()
