@@ -40,6 +40,12 @@ for 45 minutes"). Route.payload is the text as typed. The app takes it onto the 
 and there to a local route or the desktop planner (ask.modes.MODE_DESKTOP). Everything else stays a
 normal Ask; the other shortcuts keep their words ("show me my follow-ups" is FOLLOWUPS).
 
+SETTING (a Windows setting by recipe; always on, not gated on [desktop]; checked before DESKTOP): "turn animations back
+on", "turn on the animation effects", "enable animations", "put the animations back on", "fix the animations", and the
+owner's own "Windows keeps disabling animation effects" / "my animations keep turning off"
+(desktop.settings_recipes.settings_request: whole-text matches only, so "turn the volume up" and "open my animations
+folder" are not taken). Route.payload is the recipe id, Route.part its value; the app shows the recipe's card.
+
 STANDING (standing agents and rules, only while [standing] is on: RouteFlags.standing): "agent: <sentence>" and
 "rule: <sentence>" set a standing job up from the owner's own sentence (Route.part "agent" / "rule", Route.payload
 the sentence as typed after the colon); "run <name>" with the exact name of one of ``RouteFlags.standing_names``
@@ -57,6 +63,9 @@ from dataclasses import dataclass
 ROUTE_NONE, ROUTE_MEMORY_SAVE, ROUTE_MEMORY_FORGET, ROUTE_MEMORY_SHOW, ROUTE_PLAN, ROUTE_PREP, ROUTE_FOLLOWUPS = (
     "none", "memory_save", "memory_forget", "memory_show", "plan", "prep", "followups")
 ROUTE_DESKTOP = "desktop"
+# A Windows setting by recipe ("turn animations back on"): Route.payload is the recipe id, Route.part its value
+# (desktop.settings_recipes.settings_request). Always on - not gated on [desktop] - and checked before the desktop route.
+ROUTE_SETTING = "setting"
 ROUTE_BRIEFING = "briefing"
 ROUTE_STANDING = "standing"
 # Build plan item 3: "capture: <text>" - the text as a capture (the app reads it as soon as it is typed: the Enter
@@ -165,6 +174,11 @@ def route(text: str, flags: RouteFlags) -> Route:
         return Route(ROUTE_FOLLOWUPS)
     if flags.briefing and _BRIEFING_RE.fullmatch(text):
         return Route(ROUTE_BRIEFING)
+    from ..desktop.settings_recipes import settings_request
+
+    asked = settings_request(text)
+    if asked is not None:                     # not gated on flags.desktop: settings work with [desktop] off
+        return Route(ROUTE_SETTING, asked[0], asked[1])
     if flags.desktop:
         from ..desktop.routes import desktop_request
 

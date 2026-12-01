@@ -31,6 +31,8 @@ Recycle Bin's Windows side (desktop.recycle.BinSeam) over a pretend bin inside `
 its Recycler, it goes through desktop.recycle.RecycleBin, the app's own logic.
 P2.4: ``save_png`` writes a screenshot's new file with fileops' own raw call (CREATE_NEW) on the pretend disk, and
 ``FakePc`` is desktop.pcctl's seam: a pretend speaker, player (or none: winrt missing) and screen, and a chime counter.
+``FakeSettings`` is desktop.settings_recipes' seam: pretend Windows settings in memory and pretend Remote Desktop files
+in a temporary folder, every call recorded (the broadcast too: it sends nothing).
 """
 
 from __future__ import annotations
@@ -461,6 +463,107 @@ class FakePc:
     def open_notifications(self) -> None:
         self._call("open_notifications")
         self.settings_opened += 1
+
+
+class FakeSettings:
+    """desktop.settings_recipes' seam for the tests: the pretend values in memory (``client``: Animation effects,
+    ``minmax``: minimize and maximize animation, ``visual_fx``: the preset 0-3 or None) and pretend Remote Desktop files
+    in ``folder``\\Documents (``add_rdp``; ``rdp_files`` lists them as the real one does - top level, at most three,
+    hidden ones too - and ``read_file`` / ``write_file`` refuse any path it does not list). Every call is kept in
+    ``calls`` (the broadcast too: it counts in ``broadcasts`` and sends nothing); ``errors[method]`` raises instead
+    (nothing done); ``stuck`` names the setters whose change "doesn't stick" (called, recorded, value unchanged);
+    ``before_call(method, argument)`` runs first in every call (a test reads the journal there to see it was saved
+    before the change). Nothing reaches the real PC."""
+
+    def __init__(self, folder: str | Path | None = None, *, client: bool = False, minmax: bool = False,
+                 visual_fx: int | None = 2) -> None:
+        self.client, self.minmax, self.visual_fx = client, minmax, visual_fx
+        self.documents = None if folder is None else Path(folder) / "Documents"
+        if self.documents is not None:
+            self.documents.mkdir(parents=True, exist_ok=True)
+        self.calls: list[tuple[str, Any]] = []
+        self.errors: dict[str, BaseException] = {}
+        self.stuck: set[str] = set()
+        self.before_call: Callable[[str, Any], None] | None = None
+        self.broadcasts = 0
+
+    def _call(self, method: str, argument: Any = None) -> None:
+        self.calls.append((method, argument))
+        if self.before_call is not None:
+            self.before_call(method, argument)
+        error = self.errors.get(method)
+        if error is not None:
+            raise error
+
+    def methods(self) -> list[str]:
+        return [method for method, _argument in self.calls]
+
+    def client_area_animation(self) -> bool:
+        self._call("client_area_animation")
+        return self.client
+
+    def set_client_area_animation(self, on: bool) -> None:
+        self._call("set_client_area_animation", on)
+        if "set_client_area_animation" not in self.stuck:
+            self.client = on
+
+    def minmax_animation(self) -> bool:
+        self._call("minmax_animation")
+        return self.minmax
+
+    def set_minmax_animation(self, on: bool) -> None:
+        self._call("set_minmax_animation", on)
+        if "set_minmax_animation" not in self.stuck:
+            self.minmax = on
+
+    def visual_fx_setting(self) -> int | None:
+        self._call("visual_fx_setting")
+        return self.visual_fx
+
+    def set_visual_fx_setting(self, value: int) -> None:
+        self._call("set_visual_fx_setting", value)
+        if "set_visual_fx_setting" not in self.stuck:
+            self.visual_fx = value
+
+    def broadcast_change(self) -> None:
+        self._call("broadcast_change")
+        self.broadcasts += 1
+
+    def add_rdp(self, name: str, data: bytes) -> str:
+        """A pretend Remote Desktop file in Documents (the path ``rdp_files`` will list)."""
+        assert self.documents is not None, "FakeSettings needs a folder for rdp files"
+        path = self.documents / name
+        path.write_bytes(data)
+        return str(path)
+
+    def _files(self) -> tuple[str, ...]:
+        if self.documents is None:
+            return ()
+        found = [entry for entry in self.documents.iterdir()
+                 if entry.suffix.casefold() == ".rdp" and entry.is_file() and not entry.is_symlink()]
+        return tuple(str(path) for path in sorted(found, key=lambda path: path.name.casefold())[:3])
+
+    def rdp_files(self) -> tuple[str, ...]:
+        self._call("rdp_files")
+        return self._files()
+
+    def _listed(self, path: str) -> None:
+        if not isinstance(path, str) or path not in self._files():
+            raise ValueError("refused by the last guard")
+
+    def read_file(self, path: str) -> bytes:
+        self._call("read_file", path)
+        self._listed(path)
+        return Path(path).read_bytes()
+
+    def write_file(self, path: str, data: bytes) -> None:
+        self._call("write_file", path)
+        self._listed(path)
+        if "write_file" in self.stuck:
+            return
+        temporary = Path(path).with_name(Path(path).name + ".tmp")
+        temporary.write_bytes(data)
+        os.replace(temporary, path)
 
 
 @dataclass

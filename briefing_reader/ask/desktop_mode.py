@@ -89,7 +89,7 @@ REF_CAP = 16                        # a ref is at most 5 characters (f9999); any
 TYPED_CAP = 200
 STRING_CAPS = {"skill": 40, "why": 120, "place": REF_CAP, "to": REF_CAP, "id": REF_CAP, "name": 120, "query": 120,
                "kind": 16, "app": REF_CAP, "site": REF_CAP, "url": 2000, "action": 16, "label": 40,
-               "window": REF_CAP}
+               "window": REF_CAP, "recipe": 40, "value": 40}
 INT_KEYS = ("within_days", "level", "step", "minutes")
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 _T = TypeVar("_T")

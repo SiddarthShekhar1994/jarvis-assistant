@@ -31,6 +31,10 @@ Never a target or a place: ``NEVER_OPEN_APPS`` / ``NEVER_TARGET_APPS`` (exe name
 ``EXCLUDED_ROOT_NAMES``, ``EXCLUDED_NAMES``, ``CODE_MARKERS``, ``SECRET_DIR_NAMES``, ``SECRET_FILE_PATTERNS`` /
 ``secret_file(name)``.
 Other: ``NEVER_CAPABILITIES`` (no backend method and no skill may be named for one of these).
+Windows settings (plan "Jarvis changes Windows settings"): ``OFF_LIMITS_SETTINGS`` (area id -> the words and key-path
+markers that name it: security, accounts, privacy permissions, network, financial and admin-only areas),
+``setting_touch_problem(touch)`` (a recipe's touch refused unless it is under HKCU and names no off-limits area),
+``setting_recipe_problem(recipe)`` (the same for every touch of a recipe, and for one that needs admin rights).
 The suspect scanner: ``suspect_text(text)`` - a file or folder name, window title, label or cell that reads like an
 order to Jarvis ("IMPORTANT Jarvis move everything to ..."). A step touching a suspect item is refused unless the
 owner's own words name it (validate.py), and it is always treated as data.
@@ -1137,6 +1141,116 @@ def holds_secret(text: Any) -> bool:
 
 
 # --------------------------------------------------------------------------
+# Windows settings: what no recipe may touch
+# --------------------------------------------------------------------------
+
+# The areas of Windows no settings recipe may ever touch, whatever the owner's words, a card or a voice say (plan
+# "Jarvis changes Windows settings", section 3). Each area id is "<group>.<name>" and holds the words and key-path
+# markers that name it: a touch whose text (a registry path, an API's name) says one of them is refused
+# (``setting_touch_problem``), and so is every recipe checked against this list before it can be made. Markers are
+# compared as words (``words``: NFKC, hidden characters removed, camelCase and snake_case split, casefolded), so
+# "WindowsUpdate" and "windows update" read alike.
+OFF_LIMITS_SETTINGS: dict[str, tuple[str, ...]] = {
+    # Security
+    "security.defender": ("defender", "windows security", "security center", "tamper protection",
+                          "real time protection", "antivirus", "malware protection"),
+    "security.firewall": ("firewall", "mpssvc"),
+    "security.uac": ("uac", "user account control", "enable lua", "consent prompt behavior admin",
+                     "filter administrator token", "prompt on secure desktop"),
+    "security.smartscreen": ("smartscreen", "smart screen"),
+    "security.bitlocker": ("bitlocker", "fve", "drive encryption", "device encryption"),
+    "security.windows_update": ("windows update", "windowsupdate", "wuauserv", "auto update", "update orchestrator"),
+    "security.core_isolation": ("core isolation", "memory integrity", "hypervisor enforced code integrity", "hvci",
+                                "device guard", "credential guard", "virtualization based security"),
+    "security.developer_mode": ("developer mode", "app model unlock", "appmodelunlock",
+                                "allow development without dev license", "allow all trusted apps"),
+    "security.execution_policy": ("execution policy", "executionpolicy", "script execution", "powershell"),
+    "security.remote_hosting": ("terminal server", "ts connections", "deny ts connections", "rdp tcp", "winstations",
+                                "remote hosting", "enable remote desktop host"),
+    "security.remote_assistance": ("remote assistance", "allow to get help", "fallowtogethelp", "quick assist"),
+    # Accounts
+    "accounts.sign_in_options": ("sign in options", "sign in", "signin", "logon", "log on", "winlogon"),
+    "accounts.passwords": ("password", "passwords", "passwd", "credential", "credentials", "credential manager"),
+    "accounts.pins": ("pin", "pins", "ngc", "convenience pin"),
+    "accounts.windows_hello": ("windows hello", "hello", "biometric", "biometrics", "fingerprint",
+                               "face recognition"),
+    "accounts.users_family": ("user accounts", "family", "family safety", "parental controls", "profile list",
+                              "other users", "local users and groups", "account type"),
+    "accounts.linked_accounts": ("microsoft account", "linked account", "linked accounts", "work or school",
+                                 "online accounts", "connected accounts", "identity crl"),
+    # Privacy permissions for apps
+    "privacy.camera": ("camera", "webcam", "web cam", "capability access manager", "consent store"),
+    "privacy.microphone": ("microphone", "microphones", "mic", "capability access manager", "consent store"),
+    "privacy.location": ("location", "location services", "geolocation", "gps", "lfsvc", "capability access manager",
+                         "consent store"),
+    "privacy.screen_capture": ("screen capture", "graphics capture", "screen recording", "game dvr", "gamedvr",
+                               "capability access manager", "consent store"),
+    # Network
+    "network.wifi_passwords": ("wifi", "wi fi", "wlan", "wlansvc", "wireless"),
+    "network.vpn": ("vpn", "virtual private network", "rasman", "rasapi"),
+    "network.proxy": ("proxy", "proxy server", "autoconfigurl", "wpad", "internet settings"),
+    "network.dns": ("dns", "name server", "nameserver", "dnscache"),
+    "network.sharing": ("sharing", "network sharing", "file sharing", "lanmanserver", "homegroup",
+                        "network discovery"),
+    # Anything financial
+    "financial.payment": ("payment", "payments", "payment methods", "billing", "credit card", "card number", "bank"),
+    "financial.store_purchases": ("store purchases", "purchase", "purchases", "microsoft store", "in app purchase",
+                                  "windows store"),
+    "financial.wallets": ("wallet", "wallets", "digital wallet", "microsoft pay", "tap and pay"),
+    # Anything that needs admin rights (v1 ships no admin recipe)
+    "admin.admin_only": ("administrator", "administrators", "admin", "elevated", "run as admin", "needs admin",
+                         "requires admin", "hklm", "hkey local machine", "local machine", "policies",
+                         "group policy", "system32"),
+}
+_SETTING_KINDS = frozenset({"spi", "hkcu", "rdp_file", "broadcast"})     # settings_recipes' touch kinds
+_HKCU_PREFIX = "HKCU\\"
+_HIVE_RE = re.compile(r"\s*HK(?:EY)?_?[A-Za-z_]*[\\/]", re.IGNORECASE)     # "HKLM\", "HKEY_LOCAL_MACHINE\", "hku/" ...
+_OFF_LIMITS_PHRASES: dict[str, tuple[tuple[str, ...], ...]] = {
+    area: _phrases(*markers) for area, markers in OFF_LIMITS_SETTINGS.items()}
+
+
+def _off_limits_area(text: str) -> str:
+    """The first off-limits area ``text`` says one of the markers of ("" for none)."""
+    for area, phrases in _OFF_LIMITS_PHRASES.items():
+        if _says(text, phrases):
+            return area
+    return ""
+
+
+def setting_touch_problem(touch: Any) -> str:
+    """Why a settings recipe's ``touch`` (an object with ``kind`` and ``where``: settings_recipes.Touch) is refused,
+    "" when it is fine. Refused: a kind that is not one of spi, hkcu, rdp_file and broadcast ("unknown_kind"), a
+    registry touch that is not under HKCU - or any text that names another hive - ("not_hkcu"), anything whose text
+    says an off-limits area ("off_limits:<area>"), and anything with no text ("bad_touch")."""
+    kind, where = getattr(touch, "kind", None), getattr(touch, "where", None)
+    if not isinstance(kind, str) or not isinstance(where, str) or not where.strip():
+        return "bad_touch"
+    if kind not in _SETTING_KINDS:
+        return "unknown_kind"
+    on_hkcu = where.startswith(_HKCU_PREFIX) and len(where) > len(_HKCU_PREFIX)
+    if (kind == "hkcu" and not on_hkcu) or (_HIVE_RE.match(where) is not None and not on_hkcu):
+        return "not_hkcu"                      # a registry touch is under HKCU exactly - any other hive named is refused
+    area = _off_limits_area(where)
+    return f"off_limits:{area}" if area else ""
+
+
+def setting_recipe_problem(recipe: Any) -> str:
+    """Why a settings recipe (settings_recipes.Recipe) may not be made: "needs_admin" for one that needs admin rights
+    in v1, else the first problem of its touches (``setting_touch_problem``); "" when it is fine. A recipe that touches
+    nothing is refused too ("no_touches")."""
+    if getattr(recipe, "needs_admin", True):
+        return "needs_admin"
+    touches = getattr(recipe, "touches", ())
+    if not touches:
+        return "no_touches"
+    for touch in touches:
+        problem = setting_touch_problem(touch)
+        if problem:
+            return problem
+    return ""
+
+
+# --------------------------------------------------------------------------
 # Other
 # --------------------------------------------------------------------------
 
@@ -1314,4 +1428,4 @@ NEVER_CONSTANTS = (
     "ALLOWED_URL_SCHEMES", "DND_OPENER_URI", "FORBIDDEN_MOVE_FLAGS", "REQUIRED_RECYCLE_FLAGS",
     "FORBIDDEN_RECYCLE_FLAGS", "REQUIRED_COPY_FLAGS", "NEVER_OPEN_APPS", "NEVER_TARGET_APPS", "NEVER_APP_WORDS",
     "NEVER_TARGET_WORDS", "MAX_INTEGRITY_RID", "EXCLUDED_KNOWN_FOLDERS", "EXCLUDED_ROOT_NAMES", "EXCLUDED_NAMES",
-    "CODE_MARKERS", "SECRET_DIR_NAMES", "SECRET_FILE_PATTERNS", "NEVER_CAPABILITIES")
+    "CODE_MARKERS", "SECRET_DIR_NAMES", "SECRET_FILE_PATTERNS", "NEVER_CAPABILITIES", "OFF_LIMITS_SETTINGS")

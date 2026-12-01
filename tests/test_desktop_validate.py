@@ -883,6 +883,104 @@ class PhaseGateTests(unittest.TestCase):
                               refs=window_refs()), dv.NOT_YET)
 
 
+def change_setting(recipe: str = "animations", value: str = "on", **extra: object) -> dict:
+    return {"skill": "change_setting", "why": "x", "recipe": recipe, "value": value, **extra}
+
+
+class ChangeSettingTests(unittest.TestCase):
+    """A Windows setting by recipe (desktop.settings_recipes): only a recipe id and one of its own values, always a CARD,
+    and not shipped yet (the planner is not told of it: NOT_YET)."""
+
+    def test_the_skill_and_its_fields(self) -> None:
+        self.assertEqual(dv.CHANGE_SETTING, "change_setting")
+        self.assertEqual(dv.SKILL_FIELDS[dv.CHANGE_SETTING], frozenset({"recipe", "value"}))
+        self.assertEqual(dv.SKILL_PHASES[dv.CHANGE_SETTING], 2)
+        self.assertIn(dv.CHANGE_SETTING, dv.PHASE_2_SKILLS)
+        self.assertTrue({"recipe", "value"} <= set(dv.STEP_KEYS))
+        self.assertEqual(dv.skill_names({"change_setting", "volume", "open_app"}), ["open_app", "volume", "change_setting"])
+        self.assertEqual(dm.STRING_CAPS["recipe"], dm.STRING_CAPS["value"])
+
+    def test_not_shipped_yet_so_a_plan_naming_it_is_refused_and_the_planner_is_not_offered_it(self) -> None:
+        self.assertNotIn(dv.CHANGE_SETTING, dv.SHIPPED_SKILLS)
+        self.assertEqual(dv.SHIPPED_SKILLS, dv.PHASE_1_SKILLS + dv.ORGANISE_SKILLS)
+        from briefing_reader.ask import cli
+
+        self.assertNotIn("change_setting", cli.mode_schema_text(MODE_DESKTOP))
+        step = check(change_setting(), words="turn animations back on").steps[0]
+        self.assertFalse(step.ok)
+        self.assertEqual(step.skill, "change_setting")
+        self.assertIn(step.code, (dv.INTENT_NOT_LICENSED, dv.NOT_YET))
+
+    def test_the_tier_is_always_a_card_even_with_the_owners_exact_words(self) -> None:
+        for words in ("turn animations back on", "Windows keeps disabling animation effects", "animations on", TYPED, ""):
+            with self.subTest(words=words):
+                self.assertEqual(check(change_setting(), words=words).steps[0].tier, dv.CARD)
+        # Even licensed by the owner's own words (a licence added for the test) it is a CARD and still not shipped:
+        licence = dv.Licence(dv._p("animations"), frozenset({dv.CHANGE_SETTING}))
+        with mock.patch.object(dv, "LICENCES", dv.LICENCES + (licence,)):
+            step = check(change_setting(), words="turn animations back on").steps[0]
+        self.assertEqual((step.code, step.tier), (dv.NOT_YET, dv.CARD))
+        self.assertNotIn(step.tier, (dv.INSTANT, dv.ONE_CLICK))
+        self.assertEqual(dv.describe(step), "Step 1 - change_setting - refused: not_yet")
+
+    def test_a_recipe_that_is_not_in_the_library_is_refused(self) -> None:
+        for recipe in ("registry", "Animations", "animations ", "regedit", "dark_mode", "", "../animations"):
+            with self.subTest(recipe=recipe):
+                self.assertEqual(code(change_setting(recipe=recipe)), dv.SHAPE)
+
+    def test_a_value_that_is_not_that_recipes_own_is_refused(self) -> None:
+        for value in ("off", "ON", "On", "true", "1", "", "on ", "3", "custom"):
+            with self.subTest(value=value):
+                self.assertEqual(code(change_setting(value=value)), dv.SHAPE)
+
+    def test_a_missing_field_or_an_extra_one_is_refused(self) -> None:
+        cases = [
+            {"skill": "change_setting", "why": "x"},                                     # neither field
+            {"skill": "change_setting", "why": "x", "recipe": "animations"},             # no value
+            {"skill": "change_setting", "why": "x", "value": "on"},                      # no recipe
+            change_setting(files=["f1"]), change_setting(place="d1"), change_setting(app="a1"),
+            change_setting(url="https://example.org/"), change_setting(name="x"), change_setting(query="x"),
+            change_setting(action="set"), change_setting(minutes=5), change_setting(label="x"),
+            change_setting(window="w1"), change_setting(to="d1"), change_setting(kind="any"),
+        ]
+        for step in cases:
+            with self.subTest(step=step):
+                self.assertEqual(code(step), dv.SHAPE)
+        for other in ({"skill": "open_app", "why": "x", "app": "a1", "recipe": "animations"},
+                      {"skill": "volume", "why": "x", "action": "up", "value": "on"}):
+            with self.subTest(other=other["skill"]):
+                self.assertEqual(code(other), dv.SHAPE)                                  # another skill never carries them
+
+    def test_built_by_hand_the_same_checks_hold(self) -> None:
+        keys = frozenset({"skill", "why", "recipe", "value"})
+        good = dv.PlannedStep("change_setting", "x", keys, recipe="animations", value="on")
+        self.assertEqual(dv._shape(good), "")
+        for step in (dv.PlannedStep("change_setting", "x", keys, recipe="animations", value="off"),
+                     dv.PlannedStep("change_setting", "x", keys, recipe="nope", value="on"),
+                     dv.PlannedStep("change_setting", "x", keys),
+                     dv.PlannedStep("change_setting", "x", keys | {"files"}, recipe="animations", value="on"),
+                     dv.PlannedStep("change_setting", "x", keys | {"query"}, recipe="animations", value="on")):
+            self.assertEqual(dv._shape(step), dv.SHAPE)
+        self.assertEqual(repr(good), "PlannedStep(change_setting)")
+
+    def test_the_outline_reads_a_recipe_and_a_value_and_caps_them(self) -> None:
+        read = dm.plan_from({"say": "", "steps": [change_setting()]})
+        assert read is not None
+        self.assertEqual((read.steps[0].recipe, read.steps[0].value), ("animations", "on"))
+        self.assertIsNone(dm.plan_from({"say": "", "steps": [change_setting(recipe="x" * 41)]}))
+        self.assertIsNone(dm.plan_from({"say": "", "steps": [change_setting(value=5)]}))     # type: ignore[arg-type]
+        self.assertIsNone(dm.plan_from({"say": "", "steps": [change_setting(recipe=["animations"])]}))   # type: ignore[arg-type]
+        self.assertEqual(dv.RECIPE_VALUES, {"animations": ("on",)})
+
+    def test_every_library_recipe_and_value_passes_the_shape(self) -> None:
+        from briefing_reader.desktop import settings_recipes
+
+        for recipe_id, values in settings_recipes.RECIPE_VALUES.items():
+            for value in values:
+                with self.subTest(recipe=recipe_id, value=value):
+                    self.assertNotEqual(code(change_setting(recipe=recipe_id, value=value)), dv.SHAPE)
+
+
 class RateCapTests(unittest.TestCase):
     """At most 5 opens and 3 web pages a request (SPEC 2.1), counted over the steps that passed, in order."""
 

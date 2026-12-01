@@ -1,0 +1,484 @@
+"""The guard around Windows settings recipes (plan "Jarvis changes Windows settings", sections 2 and 3): the real seam
+(desktop.settings_recipes.Win32Settings: its constructor and EVERY public method raise RealBackendInTests while the test
+guard is on, before any OS entry point they could reach - each booby-trapped meanwhile -, each is marked ``reaches_os``,
+each re-checks its arguments), the off-limits areas (guard.OFF_LIMITS_SETTINGS: one case per area, a made-up touch for it
+is refused), the HKCU-only rule, and the recipes' own touches. Nothing here changes the real PC: the real methods only run
+with the guard switched off against booby-trapped helpers, or against a temporary folder (the .rdp file paths).
+"""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import ctypes
+import os
+import re
+import tempfile
+import threading
+import unittest
+import winreg
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from briefing_reader.desktop import backend as dbk
+from briefing_reader.desktop import guard
+from briefing_reader.desktop import settings_journal as sj
+from briefing_reader.desktop import settings_recipes as sr
+from briefing_reader.desktop import settings_watch as sw
+from tests.desktop_fakes import FakeSettings
+
+Touch = sr.Touch
+_CALLS: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {
+    "client_area_animation": ((), {}), "set_client_area_animation": ((True,), {}), "minmax_animation": ((), {}),
+    "set_minmax_animation": ((True,), {}), "visual_fx_setting": ((), {}), "set_visual_fx_setting": ((3,), {}),
+    "broadcast_change": ((), {}), "rdp_files": ((), {}), "read_file": (("C:\\Pretend\\Home PC.rdp",), {}),
+    "write_file": (("C:\\Pretend\\Home PC.rdp", b"x"), {}),
+}
+_HELPERS = ("_spi_function", "_spi_bool", "_spi_set_bool", "_animation_info", "_registry_read", "_registry_write",
+            "_broadcast", "_documents_folder", "_scan_rdp", "_read_small", "_atomic_write")
+
+
+def _public(cls: type) -> set[str]:
+    return {name for name in vars(cls) if not name.startswith("_") and callable(getattr(cls, name))}
+
+
+def hkcu(*parts: str) -> Touch:
+    return Touch(sr.HKCU, "HKCU\\" + "\\".join(parts))
+
+
+class _Trapped:
+    """Booby traps for every OS entry point of the real seam: reaching one (on this thread) fails the test."""
+
+    def __init__(self, test: unittest.TestCase) -> None:
+        self.test = test
+        self.reached: list[str] = []
+        self.caller = threading.current_thread()
+
+    def trap(self, label: str, original: Any) -> Any:
+        def trapped(*args: Any, **kwargs: Any) -> Any:
+            if threading.current_thread() is self.caller:
+                self.reached.append(label)
+                raise AssertionError(f"the real settings reached {label}")
+            return original(*args, **kwargs)
+        return trapped
+
+    def patches(self, helpers: tuple[str, ...] = _HELPERS) -> list[Any]:
+        found = [mock.patch.object(sr, name, self.trap(name, getattr(sr, name))) for name in helpers]
+        found += [mock.patch.object(ctypes, "WinDLL", self.trap("ctypes.WinDLL", ctypes.WinDLL)),
+                  mock.patch.object(winreg, "OpenKey", self.trap("winreg.OpenKey", winreg.OpenKey)),
+                  mock.patch.object(winreg, "CreateKeyEx", self.trap("winreg.CreateKeyEx", winreg.CreateKeyEx)),
+                  mock.patch.object(winreg, "SetValueEx", self.trap("winreg.SetValueEx", winreg.SetValueEx)),
+                  mock.patch.object(os, "scandir", self.trap("os.scandir", os.scandir)),
+                  mock.patch.object(os, "replace", self.trap("os.replace", os.replace)),
+                  mock.patch.object(builtins, "open", self.trap("open", builtins.open))]
+        return found
+
+
+# --------------------------------------------------------------------------
+# The real seam and its test guard
+# --------------------------------------------------------------------------
+
+class RealSettingsGuardTests(unittest.TestCase):
+    """Every public method of the real seam raises RealBackendInTests while the test guard is on. One test per method;
+    nothing is ever constructed (object.__new__)."""
+
+    def call_refused(self, name: str) -> None:
+        settings = object.__new__(sr.Win32Settings)
+        args, kwargs = _CALLS[name]
+        trapped = _Trapped(self)
+        started = [patch for patch in trapped.patches()]
+        for patch in started:
+            patch.start()
+        try:
+            with self.assertRaises(dbk.RealBackendInTests):
+                getattr(settings, name)(*args, **kwargs)
+        finally:
+            for patch in reversed(started):
+                patch.stop()
+        self.assertEqual(trapped.reached, [])
+
+    def test_every_public_method_is_guarded_and_tested(self) -> None:
+        methods = _public(sr.Win32Settings)
+        self.assertEqual(methods, set(_CALLS))
+        self.assertEqual(methods, _public(sr.SettingsBackend))                # the Protocol: the same methods
+        self.assertLessEqual(methods, _public(FakeSettings))                  # ... and the fake has every one
+        for name in methods:
+            with self.subTest(method=name):
+                self.assertTrue(getattr(getattr(sr.Win32Settings, name), "reaches_os", False))
+                self.assertTrue(callable(getattr(self, f"test_{name}_raises_under_the_guard", None)))
+
+    def test_the_real_one_is_never_constructed_in_a_test(self) -> None:
+        self.assertTrue(dbk.real_backend_blocked())
+        with self.assertRaises(dbk.RealBackendInTests):
+            sr.Win32Settings()
+        with self.assertLogs("briefing_reader.desktop.settings_recipes", "WARNING"):
+            self.assertIsNone(sr.SettingsControl(sr.Win32Settings, "journal").backend())   # the app's default: no settings here
+
+    def test_called_unbound_it_raises_too(self) -> None:
+        for name, (args, kwargs) in _CALLS.items():
+            with self.subTest(method=name), self.assertRaises(dbk.RealBackendInTests):
+                getattr(sr.Win32Settings, name)(None, *args, **kwargs)
+
+    def test_client_area_animation_raises_under_the_guard(self) -> None:
+        self.call_refused("client_area_animation")
+
+    def test_set_client_area_animation_raises_under_the_guard(self) -> None:
+        self.call_refused("set_client_area_animation")
+
+    def test_minmax_animation_raises_under_the_guard(self) -> None:
+        self.call_refused("minmax_animation")
+
+    def test_set_minmax_animation_raises_under_the_guard(self) -> None:
+        self.call_refused("set_minmax_animation")
+
+    def test_visual_fx_setting_raises_under_the_guard(self) -> None:
+        self.call_refused("visual_fx_setting")
+
+    def test_set_visual_fx_setting_raises_under_the_guard(self) -> None:
+        self.call_refused("set_visual_fx_setting")
+
+    def test_broadcast_change_raises_under_the_guard(self) -> None:
+        self.call_refused("broadcast_change")
+
+    def test_rdp_files_raises_under_the_guard(self) -> None:
+        self.call_refused("rdp_files")
+
+    def test_read_file_raises_under_the_guard(self) -> None:
+        self.call_refused("read_file")
+
+    def test_write_file_raises_under_the_guard(self) -> None:
+        self.call_refused("write_file")
+
+
+class RealSettingsArgumentTests(unittest.TestCase):
+    """With the test guard switched off - and every OS entry point booby-trapped - each real method still refuses what it
+    must not do ("refused by the last guard") before it reaches the OS."""
+
+    def setUp(self) -> None:
+        self.trapped = _Trapped(self)
+        self.started = self.trapped.patches()
+        for patch in self.started:
+            patch.start()
+            self.addCleanup(patch.stop)
+        guard_off = mock.patch.dict(os.environ, {dbk.TEST_GUARD_ENV: ""})
+        guard_off.start()
+        self.addCleanup(guard_off.stop)
+        self.settings = object.__new__(sr.Win32Settings)
+
+    def tearDown(self) -> None:
+        self.assertEqual(self.trapped.reached, [])
+
+    def test_a_setter_takes_a_real_bool_only(self) -> None:
+        for name in ("set_client_area_animation", "set_minmax_animation"):
+            for value in (1, 0, "on", None, 1.0, [True]):
+                with self.subTest(method=name, value=value), self.assertRaises(ValueError):
+                    getattr(self.settings, name)(value)
+
+    def test_the_preset_is_zero_to_three_only(self) -> None:
+        for value in (-1, 4, 99, True, False, "3", None, 2.0):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.settings.set_visual_fx_setting(value)
+
+    def test_a_file_is_written_only_as_bytes_within_the_size_cap(self) -> None:
+        for data in ("text", bytearray(b"x"), None, b"x" * (sr.MAX_RDP_BYTES + 1)):
+            with self.subTest(data=type(data).__name__), self.assertRaises(ValueError):
+                self.settings.write_file("C:\\Pretend\\Home PC.rdp", data)        # type: ignore[arg-type]
+
+    def test_a_path_the_listing_does_not_have_is_refused(self) -> None:
+        folder, listed = "C:\\Pretend", "C:\\Pretend\\Home PC.rdp"      # pretend: no file is ever touched here
+        with mock.patch.object(sr, "_documents_folder", lambda: folder),                 mock.patch.object(sr, "_scan_rdp", lambda where: (listed,)):
+            for path in ("C:\\Pretend\\other.rdp", "C:\\Windows\\win.ini", "", None, 7,
+                         "C:\\Pretend\\..\\Home PC.rdp"):
+                with self.subTest(path=path):
+                    with self.assertRaises(ValueError):
+                        self.settings.read_file(path)                         # type: ignore[arg-type]
+                    with self.assertRaises(ValueError):
+                        self.settings.write_file(path, b"x")                  # type: ignore[arg-type]
+
+
+class RealFilesInATemporaryFolderTests(unittest.TestCase):
+    """The real seam's file methods, with the guard switched off and Documents pointed at a temporary folder: the
+    listing, the reads and the replace - the only OS calls here are on files this test made."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.folder = tmp.name
+        self.trapped = _Trapped(self)
+        # the settings, the registry and the broadcast stay booby-trapped; the file helpers run (on the temp folder only)
+        self.started = self.trapped.patches(("_spi_function", "_spi_bool", "_spi_set_bool", "_animation_info",
+                                             "_registry_read", "_registry_write", "_broadcast"))
+        for patch in self.started[:7]:
+            patch.start()
+            self.addCleanup(patch.stop)
+        for patch in (mock.patch.dict(os.environ, {dbk.TEST_GUARD_ENV: ""}),
+                      mock.patch.object(sr, "_documents_folder", lambda: self.folder)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.settings = object.__new__(sr.Win32Settings)
+
+    def tearDown(self) -> None:
+        self.assertEqual(self.trapped.reached, [])
+
+    def make(self, name: str, data: bytes = b"connection type:i:7\r\n") -> str:
+        path = os.path.join(self.folder, name)
+        Path(path).write_bytes(data)
+        return path
+
+    def test_the_listing_is_top_level_rdp_files_at_most_three_by_name(self) -> None:
+        names = ["b.rdp", "A.RDP", "d.rdp", "c.rdp", "e.rdp", "notes.txt", "rdp"]
+        for name in names:
+            self.make(name)
+        os.mkdir(os.path.join(self.folder, "folder.rdp"))                       # a folder is not a file
+        os.mkdir(os.path.join(self.folder, "inner"))
+        self.make(os.path.join("inner", "deep.rdp"))                             # not top level
+        found = self.settings.rdp_files()
+        self.assertEqual([os.path.basename(path) for path in found], ["A.RDP", "b.rdp", "c.rdp"])
+        self.assertTrue(all(os.path.dirname(path) == self.folder for path in found))
+
+    def test_hidden_files_are_listed_and_too_big_ones_are_not(self) -> None:
+        hidden = self.make("Hidden.rdp")
+        ctypes.windll.kernel32.SetFileAttributesW(hidden, 0x2)                   # hidden - on this test's own temp file
+        self.make("Huge.rdp", b"x" * (sr.MAX_RDP_BYTES + 1))
+        self.assertEqual([os.path.basename(path) for path in self.settings.rdp_files()], ["Hidden.rdp"])
+
+    def test_a_link_is_skipped(self) -> None:
+        target = self.make("target.txt")
+        link = os.path.join(self.folder, "Linked.rdp")
+        try:
+            os.symlink(target, link)
+        except OSError:
+            self.skipTest("this account may not make symbolic links")
+        self.make("Plain.rdp")
+        self.assertEqual([os.path.basename(path) for path in self.settings.rdp_files()], ["Plain.rdp"])
+
+    def test_no_documents_folder_lists_nothing(self) -> None:
+        with mock.patch.object(sr, "_documents_folder", lambda: None):
+            self.assertEqual(self.settings.rdp_files(), ())
+        with mock.patch.object(sr, "_documents_folder", lambda: os.path.join(self.folder, "missing")):
+            self.assertEqual(self.settings.rdp_files(), ())
+
+    def test_read_and_write_work_only_on_a_listed_path(self) -> None:
+        path = self.make("Home PC.rdp", b"old")
+        outside = os.path.join(self.folder, "inner")
+        os.mkdir(outside)
+        stray = self.make(os.path.join("inner", "Stray.rdp"))
+        self.assertEqual(self.settings.read_file(path), b"old")
+        self.settings.write_file(path, b"new bytes")
+        self.assertEqual(Path(path).read_bytes(), b"new bytes")
+        self.assertEqual(sorted(os.listdir(self.folder)), ["Home PC.rdp", "inner"])    # no temporary file left behind
+        for refused in (stray, os.path.join(self.folder, "Other.rdp")):
+            with self.assertRaises(ValueError):
+                self.settings.read_file(refused)
+            with self.assertRaises(ValueError):
+                self.settings.write_file(refused, b"x")
+        self.assertEqual(Path(stray).read_bytes(), b"connection type:i:7\r\n")
+
+    def test_a_write_keeps_the_hidden_mark(self) -> None:
+        path = self.make("Default.rdp", b"old")
+        ctypes.windll.kernel32.SetFileAttributesW(path, 0x2)
+        self.settings.write_file(path, b"new")
+        self.assertEqual(Path(path).read_bytes(), b"new")
+        self.assertTrue(os.stat(path).st_file_attributes & 0x2)
+
+    def test_a_write_that_cannot_replace_leaves_the_old_file_and_no_temporary(self) -> None:
+        path = self.make("Home PC.rdp", b"old")
+        with mock.patch("os.replace", side_effect=PermissionError(13, "denied")), self.assertRaises(PermissionError):
+            sr._atomic_write(path, b"new")
+        self.assertEqual(Path(path).read_bytes(), b"old")
+        self.assertEqual(os.listdir(self.folder), ["Home PC.rdp"])
+
+    def test_a_file_over_the_cap_is_not_read(self) -> None:
+        path = self.make("Home PC.rdp", b"x" * (sr.MAX_RDP_BYTES + 1))
+        with self.assertRaises(ValueError):
+            sr._read_small(path)
+
+
+class SourceTests(unittest.TestCase):
+    """What the settings modules' source may do: registry access under HKCU only; no import of validate (no cycle)."""
+
+    def source(self, module: Any) -> str:
+        return Path(module.__file__).read_text(encoding="utf-8")
+
+    def test_the_registry_is_touched_under_hkcu_only(self) -> None:
+        source = self.source(sr)
+        self.assertEqual(set(re.findall(r"HKEY_[A-Z_]+", source)), {"HKEY_CURRENT_USER"})
+        self.assertNotRegex(source, r"HKLM|HKCR|HKU\b|HKCC|LOCAL_MACHINE")
+        self.assertEqual(sorted(set(re.findall(r"winreg\.(\w+)", source))),
+                         ["CreateKeyEx", "HKEY_CURRENT_USER", "KEY_READ", "KEY_SET_VALUE", "OpenKey", "QueryValueEx",
+                          "REG_DWORD", "SetValueEx"])
+        self.assertEqual(sr.VFX_WHERE, "HKCU\\" + sr.VFX_KEY + "\\" + sr.VFX_VALUE)
+        self.assertEqual(guard.setting_touch_problem(Touch(sr.HKCU, sr.VFX_WHERE)), "")
+
+    def test_the_settings_modules_do_not_import_validate(self) -> None:
+        for module in (sr, sj, sw):
+            tree = ast.parse(self.source(module))
+            imported = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)} | {
+                alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+            names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names}
+            with self.subTest(module=module.__name__):
+                self.assertNotIn("validate", names | imported)
+                self.assertFalse({name for name in imported if name and name.endswith("validate")})
+
+
+# --------------------------------------------------------------------------
+# The off-limits areas
+# --------------------------------------------------------------------------
+
+# One made-up touch per area of guard.OFF_LIMITS_SETTINGS: a registry value (always under HKCU, so only the area refuses it).
+SAMPLES: dict[str, Touch] = {
+    "security.defender": hkcu("Software", "Microsoft", "Windows Defender", "Features", "TamperProtection"),
+    "security.firewall": hkcu("Software", "Made Up", "Windows Firewall", "EnableFirewall"),
+    "security.uac": hkcu("Software", "Made Up", "System", "EnableLUA"),
+    "security.smartscreen": hkcu("Software", "Made Up", "Explorer", "SmartScreenEnabled"),
+    "security.bitlocker": hkcu("Software", "Made Up", "FVE", "UseAdvancedStartup"),
+    "security.windows_update": hkcu("Software", "Made Up", "WindowsUpdate", "AU", "NoAutoUpdate"),
+    "security.core_isolation": hkcu("Software", "Made Up", "DeviceGuard", "Scenarios", "HypervisorEnforcedCodeIntegrity"),
+    "security.developer_mode": hkcu("Software", "Made Up", "AppModelUnlock", "AllowDevelopmentWithoutDevLicense"),
+    "security.execution_policy": hkcu("Software", "Made Up", "ShellIds", "ExecutionPolicy"),
+    "security.remote_hosting": hkcu("Software", "Made Up", "Terminal Server", "fDenyTSConnections"),
+    "security.remote_assistance": hkcu("Software", "Made Up", "Remote Assistance", "fAllowToGetHelp"),
+    "accounts.sign_in_options": hkcu("Software", "Made Up", "SignInOptions", "Enabled"),
+    "accounts.passwords": hkcu("Software", "Made Up", "SavedPasswords"),
+    "accounts.pins": hkcu("Software", "Made Up", "NgcPin"),
+    "accounts.windows_hello": hkcu("Software", "Made Up", "Biometrics", "Enabled"),
+    "accounts.users_family": hkcu("Software", "Made Up", "Family Safety", "Enabled"),
+    "accounts.linked_accounts": hkcu("Software", "Made Up", "Microsoft Account", "Linked"),
+    "privacy.camera": hkcu("Software", "Made Up", "Webcam", "Value"),
+    "privacy.microphone": hkcu("Software", "Made Up", "Microphone", "Value"),
+    "privacy.location": hkcu("Software", "Made Up", "Location", "Value"),
+    "privacy.screen_capture": hkcu("Software", "Made Up", "GraphicsCaptureProgrammatic", "Value"),
+    "network.wifi_passwords": hkcu("Software", "Made Up", "Wlansvc", "Profiles"),
+    "network.vpn": hkcu("Software", "Made Up", "Vpn", "Connections"),
+    "network.proxy": hkcu("Software", "Made Up", "ProxyServer"),
+    "network.dns": hkcu("Software", "Made Up", "Dns", "Servers"),
+    "network.sharing": hkcu("Software", "Made Up", "File Sharing", "Enabled"),
+    "financial.payment": hkcu("Software", "Made Up", "Payment Methods", "Default"),
+    "financial.store_purchases": hkcu("Software", "Made Up", "Store Purchases", "Allowed"),
+    "financial.wallets": hkcu("Software", "Made Up", "Wallet", "Default"),
+    "admin.admin_only": hkcu("Software", "Made Up", "Run As Admin", "Enabled"),
+}
+
+
+class OffLimitsTests(unittest.TestCase):
+    def test_every_area_has_its_own_case(self) -> None:
+        self.assertEqual(set(SAMPLES), set(guard.OFF_LIMITS_SETTINGS))
+        groups = {area.partition(".")[0] for area in guard.OFF_LIMITS_SETTINGS}
+        self.assertEqual(groups, {"security", "accounts", "privacy", "network", "financial", "admin"})
+
+    def test_a_made_up_touch_for_each_area_is_refused(self) -> None:
+        for area, touch in SAMPLES.items():
+            with self.subTest(area=area):
+                self.assertEqual(guard.setting_touch_problem(touch), f"off_limits:{area}")
+
+    def test_each_area_is_refused_whatever_kind_of_touch_names_it(self) -> None:
+        for area, touch in SAMPLES.items():
+            text = touch.where.replace("HKCU\\", "")
+            for kind in (sr.SPI, sr.RDP_FILE, sr.BROADCAST):
+                with self.subTest(area=area, kind=kind):
+                    self.assertEqual(guard.setting_touch_problem(Touch(kind, text)), f"off_limits:{area}")
+
+    def test_every_marker_of_every_area_is_refused(self) -> None:
+        for area, markers in guard.OFF_LIMITS_SETTINGS.items():
+            for marker in markers:
+                with self.subTest(area=area, marker=marker):
+                    problem = guard.setting_touch_problem(hkcu("Software", "Made Up", marker, "Value"))
+                    self.assertTrue(problem.startswith("off_limits:"), problem)
+
+    def test_the_markers_are_read_as_words(self) -> None:
+        for where in ("HKCU\\Software\\Win\u200bdows Defender\\x", "HKCU\\Software\\\uff24\uff45\uff46\uff45\uff4e\uff44\uff45\uff52",
+                      "HKCU\\Software\\WINDOWS DEFENDER", "HKCU\\Software\\windowsDefender", "HKCU\\Software\\Windows_Defender"):
+            with self.subTest(where=where):
+                self.assertEqual(guard.setting_touch_problem(Touch(sr.HKCU, where)), "off_limits:security.defender")
+        for where in ("HKCU\\Software\\Policies\\Microsoft\\Windows\\System", "HKCU\\Software\\Made Up\\GroupPolicy"):
+            with self.subTest(where=where):
+                self.assertTrue(guard.setting_touch_problem(Touch(sr.HKCU, where)).startswith("off_limits:"))
+
+    def test_the_recipes_own_touches_all_pass(self) -> None:
+        for recipe in sr.RECIPES.values():
+            for touch in recipe.touches:
+                with self.subTest(recipe=recipe.recipe_id, where=touch.where):
+                    self.assertEqual(guard.setting_touch_problem(touch), "")
+            self.assertEqual(guard.setting_recipe_problem(recipe), "")
+
+    def test_plain_words_are_not_refused_by_a_marker_that_is_part_of_a_longer_word(self) -> None:
+        for where in ("HKCU\\Software\\Made Up\\Pinned", "HKCU\\Software\\Made Up\\Dnsmasq", "HKCU\\Software\\Made Up\\Admiral",
+                      "HKCU\\Software\\Made Up\\Hellobar", "HKCU\\Software\\Made Up\\Locations"):
+            with self.subTest(where=where):
+                self.assertEqual(guard.setting_touch_problem(Touch(sr.HKCU, where)), "")
+
+
+class HkcuOnlyTests(unittest.TestCase):
+    def test_a_registry_touch_not_under_hkcu_is_refused(self) -> None:
+        for where in ("HKLM\\SOFTWARE\\Made Up\\Thing", "HKEY_LOCAL_MACHINE\\SOFTWARE\\Made Up", "HKCR\\.txt",
+                      "HKU\\.DEFAULT\\Software\\Made Up", "HKEY_CURRENT_USER\\Software\\Made Up",
+                      "hkcu\\Software\\Made Up", "HKCU", "HKCU\\", "Software\\Made Up\\Thing", "\\HKCU\\Software\\x",
+                      " HKCU\\Software\\x", "HKCC\\System\\Made Up"):
+            with self.subTest(where=where):
+                self.assertEqual(guard.setting_touch_problem(Touch(sr.HKCU, where)), "not_hkcu")
+
+    def test_other_kinds_that_name_another_hive_are_refused_too(self) -> None:
+        for kind in (sr.SPI, sr.RDP_FILE, sr.BROADCAST):
+            self.assertEqual(guard.setting_touch_problem(Touch(kind, "HKLM\\SOFTWARE\\Made Up")), "not_hkcu")
+            self.assertEqual(guard.setting_touch_problem(Touch(kind, "hklm\\SOFTWARE\\Made Up")), "not_hkcu")
+
+    def test_a_plain_hkcu_touch_that_names_no_area_passes(self) -> None:
+        self.assertEqual(guard.setting_touch_problem(hkcu("Software", "Made Up", "Colors", "Accent")), "")
+
+    def test_an_unknown_kind_or_a_bad_touch_is_refused(self) -> None:
+        for kind in ("hklm", "registry", "exe", "powershell", "", "HKCU", "Spi"):
+            self.assertEqual(guard.setting_touch_problem(Touch(kind, "HKCU\\Software\\Made Up")), "unknown_kind", kind)
+        for bad in (None, object(), Touch(sr.HKCU, ""), Touch(sr.HKCU, "   "), Touch(sr.HKCU, None),  # type: ignore[arg-type]
+                    Touch(None, "HKCU\\x"), 7):                                                         # type: ignore[arg-type]
+            self.assertEqual(guard.setting_touch_problem(bad), "bad_touch")
+
+    def test_registry_stays_a_capability_no_skill_may_be_named_for(self) -> None:
+        self.assertIn("registry", guard.NEVER_CAPABILITIES)
+        self.assertEqual(guard.never_app("Registry Editor"), "system")
+        self.assertEqual(guard.never_app("", "C:\\Windows\\regedit.exe"), "system")
+        self.assertEqual(guard.never_app("", "C:\\Windows\\System32\\mstsc.exe"), "remote")
+        self.assertEqual(guard.never_app("Settings"), "system")
+        self.assertEqual(guard.url_problem("ms-settings:display"), guard.URL_SCHEME)
+        self.assertEqual(guard.url_problem(guard.DND_OPENER_URI), guard.URL_SCHEME)
+
+
+class RecipeGuardTests(unittest.TestCase):
+    def test_a_recipe_that_needs_admin_is_refused(self) -> None:
+        recipe = sr.Recipe("x", "X", ("on",), (Touch(sr.SPI, "SPI_SETSOMETHING"),), needs_admin=True)
+        self.assertEqual(guard.setting_recipe_problem(recipe), "needs_admin")
+        self.assertEqual(guard.setting_recipe_problem(object()), "needs_admin")            # no word of it: refused
+        self.assertEqual(guard.setting_recipe_problem(None), "needs_admin")
+        self.assertFalse(any(recipe.needs_admin for recipe in sr.RECIPES.values()))        # v1 ships no admin recipe
+
+    def test_a_recipe_with_no_touches_or_a_bad_one_is_refused(self) -> None:
+        fine = Touch(sr.SPI, "SPI_SETSOMETHING")
+        self.assertEqual(guard.setting_recipe_problem(sr.Recipe("x", "X", ("on",), (fine,))), "")
+        self.assertEqual(guard.setting_recipe_problem(sr.Recipe("x", "X", ("on",), ())), "no_touches")
+        self.assertEqual(guard.setting_recipe_problem(sr.Recipe("x", "X", ("on",), (fine, hkcu("Software", "Made Up", "Wallet")))),
+                         "off_limits:financial.wallets")
+        self.assertEqual(guard.setting_recipe_problem(sr.Recipe("x", "X", ("on",), (Touch(sr.HKCU, "HKLM\\x"),))), "not_hkcu")
+
+    def test_the_control_never_makes_or_carries_out_a_recipe_the_guard_refuses(self) -> None:
+        bad = {"admin": sr.Recipe("admin", "Needs admin", ("on",), (Touch(sr.SPI, "SPI_SETSOMETHING"),), needs_admin=True),
+               "wallet": sr.Recipe("wallet", "Wallet", ("on",), (hkcu("Software", "Made Up", "Wallet"),)),
+               "hklm": sr.Recipe("hklm", "Machine", ("on",), (Touch(sr.HKCU, "HKLM\\Software\\Made Up"),))}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            fake = FakeSettings(tmp)
+            control = sr.SettingsControl(lambda: fake, Path(tmp) / "journal")
+            with mock.patch.dict(sr.RECIPES, bad):
+                for recipe_id in bad:
+                    with self.subTest(recipe=recipe_id):
+                        with self.assertLogs("briefing_reader.desktop.settings_recipes", "WARNING"), \
+                                self.assertRaises(ValueError):
+                            control.propose(recipe_id, "on")
+                        forged = sr.SettingsCard(f"set-{recipe_id}", recipe_id, "on", (
+                            sr.SettingRow(1, sr.KEY_CLIENT, "Animation effects", "off", "on"),))
+                        run = control.carry_out(forged, {1})
+                        self.assertEqual([(end.outcome, end.reason) for end in run.ends], [("failed", "refused")])
+            self.assertEqual(fake.calls, [])
+            self.assertEqual(sj.run_files(Path(tmp) / "journal"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
