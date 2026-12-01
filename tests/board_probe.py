@@ -5559,6 +5559,37 @@ RETRACE_RECORDER = r"""(function () {
 })()"""
 
 
+GLIDE_RECORDER = r"""(function () {
+  var g = window.__gl = {on: false, t0: 0, samples: [], resizes: 0};
+  window.addEventListener('resize', function () { if (g.on) { g.resizes += 1; } });
+  function sample() {
+    if (!g.on) { return; }
+    var row = {};
+    Array.prototype.forEach.call(document.querySelectorAll('#board .frame, #board .task.head'), function (el, index) {
+      var b = el.getBoundingClientRect(), t = el.querySelector('.f-title, .t-h');
+      row[t && t.id ? t.id : 'n' + index] = [b.left, b.top, b.width, b.height];
+    });
+    g.samples.push(row);
+    requestAnimationFrame(sample);
+  }
+  g.start = function () { g.on = true; g.samples = []; g.resizes = 0; requestAnimationFrame(sample); return 1; };
+  g.stop = function () {                       // how far each frame (and the head) strays from where it started / ends up
+    g.on = false;
+    var first = g.samples[0] || {}, last = g.samples[g.samples.length - 1] || {}, away = 0, mid = 0;
+    function far(a, b) { return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]), Math.abs(a[3] - b[3])); }
+    g.samples.forEach(function (row) {
+      Object.keys(row).forEach(function (key) {
+        if (first[key]) { away = Math.max(away, far(row[key], first[key])); }
+        if (first[key] && last[key]) { mid = Math.max(mid, Math.min(far(row[key], first[key]), far(row[key], last[key]))); }
+      });
+    });
+    return JSON.stringify({away: Math.round(away * 10) / 10, mid: Math.round(mid * 10) / 10, samples: g.samples.length,
+                           resizes: g.resizes, heads: Object.keys(last).filter(function (k) { return /^task-/.test(k); }).length});
+  };
+  return 'ok';
+})()"""
+
+
 def _text_frames(prefix: str, count: int, words: str = "First words.") -> list[dict[str, Any]]:
     return [{"type": "frame", "id": f"{prefix}{index + 1}", "kind": "text", "title": f"Frame {prefix}{index + 1}",
              "meta": "Now", "body": {"text": f"{words} Number {index + 1} of a made-up answer."}}
@@ -5675,6 +5706,43 @@ def motion_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_e
     view.show()
     pump(1.2)
     report["retrace_shown"] = json.loads(main_world(board, "window.__rt.stop()"))
+    board.shutdown()
+    pump(0.3)
+
+    # 6. Home comes back (D0): the page was resized while away (the other screen's header) and hears of it a moment after it
+    # is shown, in two sizes, then its own again: the frames and the group's head stay where they were, nothing glides
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    board.set_motion("lively")
+    main_world(board, GLIDE_RECORDER)
+    _canvas2_put(board, _text_frames("w", 5), group="gw")
+    pump(3.5)                                  # the boots are over and the frames rest
+    view = board.web_view()
+    view.hide()
+    pump(0.5)
+    host.resize(1389, 816)
+    board.setGeometry(0, 0, 1389, 816)
+    pump(0.3)
+    main_world(board, "window.__gl.start()")
+    view.show()
+    pump(0.15)
+    host.resize(1389, 868)                     # (the header goes: the size the page had before)
+    board.setGeometry(0, 0, 1389, 868)
+    pump(1.6)
+    report["glide_return"] = json.loads(main_world(board, "window.__gl.stop()"))
+    board.shutdown()
+    pump(0.3)
+
+    # 7. ... and a page that is shown and still, resized by the owner, glides to the new places as it always has
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    board.set_motion("lively")
+    main_world(board, GLIDE_RECORDER)
+    _canvas2_put(board, _text_frames("v", 5), group="gv")
+    pump(3.5)
+    main_world(board, "window.__gl.start()")
+    host.resize(1000, 700)
+    board.setGeometry(0, 0, 1000, 700)
+    pump(1.6)
+    report["glide_visible"] = json.loads(main_world(board, "window.__gl.stop()"))
     board.shutdown()
     pump(0.3)
 

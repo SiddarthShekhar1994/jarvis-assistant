@@ -4552,6 +4552,11 @@
     watchCanvasPointer();
     document.addEventListener('visibilitychange', wake);     // seen again: it moves again
     document.addEventListener('visibilitychange', showPending);   // ... and what came meanwhile draws in (boot)
+    document.addEventListener('visibilitychange', function () {   // ... and the window's own re-layout that follows is no move
+      if (!document.hidden) {
+        lay.shownAt = performance.now();
+      }
+    });
     setInterval(scheduleChrome, CHROME_CHECK_MS);            // (a font, a fold, an open big card: sent only if moved)
     placeCanvas();
     if (stripParts) {                          // (nothing is "above" on the canvas: a parked answer is just new)
@@ -4887,7 +4892,14 @@
                     tidyAll: 'Tidy: put every frame back in its place',
                     pinnedOnly: 'Show the pinned frames only'};
   var lay = {timer: 0, mode: '', cells: new Map(), heads: new Map(), m: null, untidy: false, hold: 0, formTimer: 0,
-             over: 0, packs: 0, heads_made: 0, adopted: 0, packedAt: null};
+             over: 0, packs: 0, heads_made: 0, adopted: 0, packedAt: null, shownAt: -1e6, snap: false, still: false};
+  // The page is shown again after another screen (Settings -> Home): the window lays itself out once more, in two sizes a
+  // moment apart (the page hears the size of the visit to the other screen, then its own), and packing for each put the
+  // frames in a layout for the wrong size and glided them there and back. That is the window settling, not the owner moving
+  // anything: for SHOWN_QUIET_MS after the page is shown, a resize waits until the sizes stop (SETTLE_MS), packs once for the
+  // size it ended at (the same places as before: nothing moves) and, if the places did change, puts the frames there with
+  // no glide. A pack on a hidden page is without glide too (it would play on the first frame shown).
+  var SHOWN_QUIET_MS = 1000, SETTLE_MS = 250;
   var placed = new WeakMap();                  // an element -> the box it was last given (px, in the board's own box)
   var card = null;                             // the task card while Jarvis works (makeHead's parts)
 
@@ -5484,18 +5496,22 @@
     return same;
   }
 
-  function schedulePack(mode) {                // '' places what changed; 'full' packs everything again
+  function schedulePack(mode, wait) {         // '' places what changed; 'full' packs everything again; wait: later (once)
     if (!canvas) {
       return;
     }
     if (mode === 'full') {
       lay.mode = 'full';
     }
+    if (wait) {
+      clearTimeout(lay.timer);                 // (each call moves it on: the pack is for the size the window ends at)
+      lay.timer = 0;
+    }
     if (!lay.timer) {
       lay.timer = setTimeout(function () {
         lay.timer = 0;
         packCanvas(lay.mode);
-      }, PACK_MS);
+      }, wait || PACK_MS);
     }
   }
 
@@ -5507,6 +5523,8 @@
       return;
     }
     lay.packedAt = [root.clientWidth, root.clientHeight];   // part 5A: the room the last pack was for (probes wait on it)
+    lay.still = lay.snap || document.hidden;   // the window settling after the page came back: places, no glide
+    lay.snap = false;
     // Part 3: the task card takes no part in the frames' pack (it never makes them jump, and never makes Tidy show):
     // it keeps the mock's size and takes a free place of its own (applyPack: cardGridBox).
     var list = packItems();
@@ -5514,7 +5532,11 @@
     if (!found) {
       found = canonical(list, false, false);
     }
-    applyPack(found, list);
+    try {
+      applyPack(found, list);
+    } finally {
+      lay.still = false;
+    }
     // Something to tidy: a fresh pack would place something otherwise (after a fresh pack: only what the owner opened)
     lay.untidy = list.length > 0 && (mode === 'full'
       ? list.some(function (rec) { return rec.expanded && !rec.pinned; })
@@ -5562,7 +5584,7 @@
     el.style.height = box.h ? box.h + 'px' : '';
     el.classList.remove('unplaced');
     placed.set(el, box);
-    if (!was || fresh || K === 0) {
+    if (!was || fresh || K === 0 || lay.still) {
       return;
     }
     glide(el, was.x - box.x, was.y - box.y);
@@ -6366,7 +6388,9 @@
     window.addEventListener('resize', function () {
       placeBig();                              // first: the board keeps its own box in a wide view (open big)
       placeCanvas();                           // the canvas: the orb's place and size, the board's top
-      schedulePack('full');                    // ... and its frames packed for the new size
+      var settling = document.hidden || performance.now() - lay.shownAt < SHOWN_QUIET_MS;
+      lay.snap = lay.snap || settling;         // the page just came back: its frames take their places, they do not glide there
+      schedulePack('full', settling ? SETTLE_MS : 0);    // ... and its frames packed for the new size
       measureWidth();
       scheduleView();
       scheduleLayout();

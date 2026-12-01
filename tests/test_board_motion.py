@@ -18,6 +18,9 @@ B4  The boot class stays 150 ms past the last animation (the corner ticks end 10
 C1  The blocks page's small orb is a crisp canvas; a read part dims by opacity; the beams glow without a filter (B1 above).
 C2b A screen change is never cut by the owner's input (alive.ScreenTransition; tests/test_alive.py), only replaced by the next.
 C2c Home on the canvas gets a return effect: the board's frames re-trace their outlines ("retrace": protocol, page, view, ui).
+D0  Home comes back to the page (Settings -> Home): the window lays itself out again in two sizes a moment apart; the frames and
+    the group's head used to glide to a layout for the wrong size and back (the Now frame ~674 px, frames overlapping). They stay.
+    A visible page that is resized still glides its frames to their places.
 
 The pages' cases run in the real engine (tests/board_probe.py "motion", in a process of its own like the lockdown cases).
 """
@@ -504,6 +507,18 @@ class PageMotionTests(unittest.TestCase):
         shown = self.report["retrace_shown"]
         self.assertEqual(len([e for e in shown["ev"] if e[1] == "start" and e[2] == "trace"]), 5)
         self.assertEqual(shown["max_delta"], 0)
+
+    # D0
+    def test_frames_and_the_head_stay_put_when_the_page_comes_back_and_the_window_settles(self) -> None:
+        run = self.report["glide_return"]
+        self.assertGreater(run["samples"], 30)                                              # it was watched for the whole of it
+        self.assertGreaterEqual(run["resizes"], 2)                                          # the page heard both sizes
+        self.assertGreaterEqual(run["heads"], 1)                                            # the group's head was among them
+        self.assertLessEqual(run["away"], 4, run)                                           # nothing strayed (it was ~674 px)
+
+    def test_a_visible_page_that_is_resized_still_glides_its_frames(self) -> None:
+        run = self.report["glide_visible"]
+        self.assertGreater(run["mid"], 20, run)                                             # caught in flight between two places
 
     def test_the_page_closed_cleanly(self) -> None:
         self.assertEqual(self.report["children_end"], 0)
