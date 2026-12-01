@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ from briefing_reader import snapshot_engine, snapshots
 
 PROBE = Path(__file__).with_name("blocks_probe.py")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CASES = ("page", "shots", "canvas", "hud")
+CASES = ("page", "shots", "canvas", "hud", "orb", "trace")
 REPORTS: dict[str, dict] = {}
 FAILURES: dict[str, str] = {}
 SHOTS = tempfile.TemporaryDirectory()
@@ -345,6 +346,101 @@ class HudTests(BlocksProbeCase):
         self.assertEqual(report["shots"], ["blocks-hud-opened.png", "blocks-hud-reading.png", "blocks-hud-rest.png"])
         for name in report["shots"]:
             self.assertGreater((Path(SHOTS.name) / name).stat().st_size, 10_000, name)
+
+
+class SmallOrbTests(BlocksProbeCase):
+    """Motion fixes part C1: the strip's small orb is a crisp canvas; a part that has been read dims by opacity alone."""
+
+    def test_the_orb_is_one_canvas_at_the_screens_pixels_with_no_css_layers_left(self) -> None:
+        first = self.report("orb")["first"]
+        self.assertEqual((first["orbs"], first["old_layers"]), (1, 0))
+        self.assertEqual(first["css"], [64.0, 64.0])                       # a little larger than its 46 px box: the glow spills
+        self.assertEqual(first["box"], [46.0, 46.0])
+        self.assertEqual(first["px"], [round(64 * first["dpr"])] * 2)      # one canvas pixel per screen pixel
+        self.assertGreater(first["alpha"], 20000)                          # something is drawn
+
+    def test_it_turns_and_breathes_at_30_hz_at_most(self) -> None:
+        report = self.report("orb")
+        self.assertNotEqual(report["first"]["hash"], report["second"]["hash"])          # the rings turn
+        self.assertGreaterEqual(report["draws_per_second"], 10)
+        self.assertLessEqual(report["draws_per_second"], 38)              # ~30 a second (a 60 Hz page would give 60)
+
+    def test_his_voice_swells_it(self) -> None:
+        report = self.report("orb")
+        self.assertGreater(report["second"]["alpha"], report["quiet"]["alpha"])         # amp 0.5 (glow, ring) against 0
+
+    def test_nothing_is_drawn_while_the_page_is_hidden_and_it_draws_again_when_shown(self) -> None:
+        report = self.report("orb")
+        self.assertTrue(report["hidden_flag"])
+        self.assertEqual(report["hidden_draws"], 0)
+        self.assertGreater(report["shown_draws"], 0)
+
+    def test_motion_off_is_one_still_picture(self) -> None:
+        report = self.report("orb")
+        self.assertTrue(report["off_a"]["look"]["still"])
+        self.assertEqual(report["off_a"]["hash"], report["off_b"]["hash"])
+        self.assertEqual(report["off_a"]["look"]["draws"], report["off_b"]["look"]["draws"])
+
+    def test_a_read_part_dims_by_opacity_with_no_filter(self) -> None:
+        look = self.report("orb")["read_look"]
+        self.assertTrue(look["found"])
+        self.assertEqual(look["filter"], "none")
+        self.assertAlmostEqual(float(look["opacity"]), 0.8, places=2)
+        for filtered in look["beam_filters"]:
+            self.assertEqual(filtered, "none")                              # the beams glow without a filter either
+
+
+def _trace_times(run: dict) -> dict:
+    """The page's own clock (ms from the open): when the block opened, when its corner brackets and its outline ended."""
+    opened = next(iter(run["opened"].values()), None)
+    ends = [row for row in run["ev"] if row[1] == "end"]
+    runs = [row for row in run["ev"] if row[1] == "run"]
+    outline = [row[0] for row in ends if row[2] == "stroke-dashoffset" and row[3] == "rect"]
+    brackets = [row[0] for row in ends if row[2] == "transform" and row[3].startswith("cn")]
+    return {"opened": opened, "outline_end": max(outline) if outline else None,
+            "brackets_end": max(brackets) if brackets else None, "brackets": len(brackets), "runs": len(runs)}
+
+
+class BlockTraceTests(BlocksProbeCase):
+    """Part D6: a block opening traces its outline in like a board frame boots: brackets first, then the edges, ~450 ms."""
+
+    def test_the_outline_has_a_length_the_brackets_land_first_then_the_edges_in_about_450_ms(self) -> None:
+        run = self.report("trace")["trace_lively"]
+        self.assertEqual(run["path_length"], "100")                          # it was a 1 px dotted line without one
+        self.assertIn("100", run["dasharray"])
+        times = _trace_times(run)
+        self.assertEqual(times["brackets"], 4)                               # the four corners
+        span = times["outline_end"] - times["opened"]
+        self.assertTrue(380 <= span <= 700, span)                            # ~450 ms from the open to the last edge
+        self.assertLess(times["brackets_end"], times["outline_end"])         # the brackets are in before the edges finish
+        self.assertTrue(120 <= times["brackets_end"] - times["opened"] <= 380, times)   # ~200 ms
+        self.assertEqual((run["dashoffset"], run["cn_transform"], run["cn_opacity"]), ("0px", "none", "1"))   # it ended whole
+
+    def test_calm_is_slower_and_off_is_at_once(self) -> None:
+        report = self.report("trace")
+        lively, calm, off = (_trace_times(report[f"trace_{level}"]) for level in ("lively", "calm", "off"))
+        self.assertGreater(calm["outline_end"] - calm["opened"], (lively["outline_end"] - lively["opened"]) * 1.3)
+        self.assertEqual(off["runs"], 0)                                     # nothing runs: the outline is simply there
+        self.assertEqual(report["trace_off"]["dashoffset"], "0px")
+        self.assertEqual(report["trace_off"]["cn_transform"], "none")
+
+    def test_only_transform_opacity_and_stroke_dashoffset_move_and_nothing_loops(self) -> None:
+        sheet = (Path(__file__).resolve().parent.parent / "briefing_reader" / "board" / "assets" / "blocks.css").read_text(encoding="utf-8")
+        rules = [rule for rule in sheet.split("}") if "svg.edge rect" in rule or ".cn" in rule.split("{")[0]]
+        for rule in rules:
+            self.assertNotIn("infinite", rule)
+            self.assertNotIn("box-shadow", rule)
+            self.assertNotIn("filter", rule)
+            if "transition:" in rule:
+                names = re.findall(r"(?:^|,)\s*([a-z-]+)\s+calc\(", rule.split("transition:")[1])
+                self.assertTrue(names, rule)
+                self.assertLessEqual(set(names), {"transform", "opacity", "stroke-dashoffset"}, rule)
+
+    def test_the_hidden_page_runs_no_frame(self) -> None:
+        hidden = self.report("trace")["hidden"]
+        self.assertTrue(hidden["hidden"])
+        self.assertEqual(hidden["raf"], 0)                                   # no paint callback
+        self.assertEqual(hidden["timeline_moved"], 0)                        # and no animation advanced
 
 
 if __name__ == "__main__":

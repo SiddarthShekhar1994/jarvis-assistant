@@ -9,6 +9,9 @@ Cases:
             dims, rest shows every block whole with its buttons); a button posts its act, part, row and token and nothing
             else, a forged request on a second channel is dropped; "Full text" asks for the full text; then the worst
             case, script running in the page itself, tries every way out and gets none; off motion plays the end state
+    orb     motion fixes part C1: the strip's small orb is a canvas drawn crisp (its pixels are the screen's), drawn at 30 Hz at
+            most, not while the page is hidden, one still picture with motion off; and a part that has been read dims by
+            opacity alone (no filter)
     canvas  the app in its canvas mode ([look] board = true), 1920x1080 and 1536x864: how the blocks lay out and fit, and the
             screenshots blocks-canvas-reading.png / -rest.png
     shots   the whole app offscreen (tests.ui_fakes.AppHarness: nothing real reached) with the real page on the BRIEFING
@@ -323,6 +326,132 @@ def main(case: str, shots: str = "") -> dict[str, Any]:
         report["shots"] = sorted(path.name for path in out.glob("briefing-blocks-*.png"))
         finish(*views)
         harness.close()
+    elif case == "orb":
+        host = QWidget()
+        host.resize(1100, 640)
+        view = blocks_view.BlocksView(host, start_delay_ms=0)
+        view.setGeometry(0, 0, 1100, 640)
+        host.show()
+        wait_until(lambda: view.is_ready() or view.unavailable_reason(), 40)
+        pump(0.6)
+        ink = r"""(function () {
+          var c = document.querySelector('canvas.orbc'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, s = 0, h = 0;
+          for (var i = 0; i < d.length; i += 4) { s += d[i + 3]; h = (h * 31 + d[i] + 7 * d[i + 1] + 13 * d[i + 2] + 17 * d[i + 3]) % 1000003; }
+          var r = c.getBoundingClientRect(), b = c.parentNode.getBoundingClientRect();
+          return JSON.stringify({alpha: s, hash: h, css: [r.width, r.height], px: [c.width, c.height], box: [b.width, b.height],
+                                 dpr: window.devicePixelRatio, look: window.blocks.orb(), orbs: document.querySelectorAll('.orbc').length,
+                                 old_layers: document.querySelectorAll('.orb, .ring, .gy').length});
+        })()"""
+        draws = "window.blocks.orb().draws"
+        view.send(blocks.msg_load(sample_parts()))
+        view.send(blocks.msg_amp(0.5))
+        pump(0.6)
+        report["first"] = json.loads(world(view, ink))
+        n0 = world(view, draws)
+        pump(1.0)
+        n1 = world(view, draws)
+        report["draws_per_second"] = n1 - n0
+        report["second"] = json.loads(world(view, ink))
+        view.send(blocks.msg_amp(0.0))
+        pump(0.2)
+        report["quiet"] = json.loads(world(view, ink))
+        view.hide()
+        pump(0.4)
+        h0 = world(view, draws)
+        pump(1.0)
+        report["hidden_draws"] = world(view, draws) - h0
+        report["hidden_flag"] = world(view, "document.hidden")
+        view.show()
+        pump(0.5)
+        report["shown_draws"] = world(view, draws) - h0
+        view.send(blocks.msg_motion("off"))
+        pump(0.4)
+        report["off_a"] = json.loads(world(view, ink))
+        pump(1.0)
+        report["off_b"] = json.loads(world(view, ink))
+        view.send(blocks.msg_motion("lively"))
+        view.send(blocks.msg_open("items"))
+        view.send(blocks.msg_fill("items", 0, 300))
+        pump(0.5)
+        view.send(blocks.msg_open("week"))
+        pump(1.5)
+        report["read_look"] = json.loads(world(view, """JSON.stringify((function () {
+          var n = document.querySelector('.blk.read'), cs = n ? getComputedStyle(n) : null;
+          return {found: !!n, filter: cs ? cs.filter : '', opacity: cs ? cs.opacity : '',
+                  beam_filters: Array.prototype.map.call(document.querySelectorAll('#beams *'), function (e) { return getComputedStyle(e).filter; })};
+        })())"""))
+        finish(view)
+        host.close()
+    elif case == "trace":
+        # Part D6: a block opens and its outline traces in like a board frame boots: the corner brackets land first, then the
+        # outline draws round it, ~450 ms in all (calm slower, off at once), moving nothing else; it is a one-shot, no loop
+        host = QWidget()
+        host.resize(1100, 640)
+        view = blocks_view.BlocksView(host, start_delay_ms=0)
+        view.setGeometry(0, 0, 1100, 640)
+        host.show()
+        wait_until(lambda: view.is_ready() or view.unavailable_reason(), 40)
+        pump(0.6)
+        recorder = r"""(function () {
+          var t = window.__tr = {ev: [], opened: {}, t0: 0};
+          function name(n) { return (n.className && n.className.baseVal !== undefined ? n.className.baseVal : n.className) || n.tagName; }
+          ['transitionrun', 'transitionend', 'transitioncancel'].forEach(function (type) {
+            document.addEventListener(type, function (e) {
+              if (e.propertyName !== 'stroke-dashoffset' && e.propertyName !== 'transform') { return; }
+              var blk = e.target.closest ? e.target.closest('.blk') : null;
+              t.ev.push([Math.round(performance.now() - t.t0), type.slice(10) || 'run', e.propertyName, String(name(e.target)).slice(0, 20),
+                         blk && blk.getAttribute('aria-label') ? blk.getAttribute('aria-label').slice(0, 12) : '']);
+            }, true);
+          });
+          new MutationObserver(function (list) {
+            list.forEach(function (r) {
+              if (r.target.classList && r.target.classList.contains('blk') && r.target.classList.contains('open')
+                  && !t.opened[r.target.getAttribute('aria-label')]) {
+                t.opened[r.target.getAttribute('aria-label')] = Math.round(performance.now() - t.t0);
+              }
+            });
+          }).observe(document.body, {attributes: true, subtree: true, attributeFilter: ['class']});
+          t.start = function () { t.ev = []; t.opened = {}; t.t0 = performance.now(); return 1; };
+          t.stop = function () {
+            var r = document.querySelector('.blk.open svg.edge rect'), cn = document.querySelector('.blk.open .cn.a');
+            var cs = r ? getComputedStyle(r) : null, cc = cn ? getComputedStyle(cn) : null;
+            return JSON.stringify({ev: t.ev, opened: t.opened, path_length: r ? r.getAttribute('pathLength') : null,
+                                   dasharray: cs ? cs.strokeDasharray : '', dashoffset: cs ? cs.strokeDashoffset : '',
+                                   cn_transform: cc ? cc.transform : '', cn_opacity: cc ? cc.opacity : '',
+                                   running: document.getAnimations().filter(function (a) { return a.playState === 'running'; }).length,
+                                   hidden: document.hidden, html: document.documentElement.className});
+          };
+          return 1;
+        })()"""
+        view.send(blocks.msg_load(sample_parts()))
+        pump(0.5)
+        world(view, recorder)
+        for level in ("lively", "calm", "off"):
+            view.send(blocks.msg_motion(level))
+            view.send(blocks.msg_load(sample_parts()))
+            pump(0.5)
+            world(view, "window.__tr.start()")
+            view.send(blocks.msg_open("week"))
+            pump(1.6 if level == "calm" else 1.0)
+            report[f"trace_{level}"] = json.loads(world(view, "window.__tr.stop()"))
+        view.send(blocks.msg_motion("lively"))
+        view.send(blocks.msg_load(sample_parts()))
+        pump(0.5)
+        view.send(blocks.msg_open("week"))
+        pump(1.0)
+        # hidden: the open block is still; nothing runs on the page (the trace is a one-shot, and the page draws nothing)
+        view.hide()
+        pump(0.5)
+        raf = r"""(function () {
+          window.__raf = 0; function tick() { window.__raf += 1; requestAnimationFrame(tick); } requestAnimationFrame(tick); return 1;
+        })()"""
+        world(view, raf)
+        clock = world(view, "document.timeline.currentTime")
+        pump(1.0)
+        report["hidden"] = {"hidden": world(view, "document.hidden"), "raf": world(view, "window.__raf"),
+                            "timeline_moved": world(view, "document.timeline.currentTime") - clock}   # no animation advanced
+        finish(view)
+        host.close()
     elif case == "canvas":
         # The app in its canvas mode ([look] board = true: Home is the full-black canvas; the BRIEFING screen opens over it),
         # 1920x1080: the page mid-reading and at rest (screenshots), and how the page fits at 1920x1080 and 1536x864.

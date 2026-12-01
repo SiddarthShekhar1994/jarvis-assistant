@@ -12,7 +12,7 @@
 }
 :root.motion-calm { --k: 1.6; }
 :root.motion-off { --k: 0; }
-@media (prefers-reduced-motion: reduce) { :root { --k: 0; } }
+/* (no media rule for reduced motion here: the app sends the level, "off" while Windows animations are off - one source) */
 
 *, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
@@ -161,7 +161,13 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   display: grid; column-gap: 10px;
   grid-template-columns: fit-content(40%) minmax(0, 1fr) fit-content(35%);
 }
-.cal-now { grid-column: 1 / -1; display: flex; align-items: center; margin: 0 0 2px; }
+/* The now-line takes no room: a zero-height line in the grid, between two rows, its pill and hairline centred on the boundary
+   (overflowing equally above and below). board.js patchDay moves it to its new boundary a minute later and it slides there on
+   transform alone (700 ms ease-in-out, x --k; none when motion is off), so the rows never move and the day is never replaced. */
+.cal-now {
+  grid-column: 1 / -1; display: flex; align-items: center; height: 0; margin: 0; position: relative; z-index: 1;
+  pointer-events: none; transition: transform calc(700ms * var(--k)) ease-in-out;
+}
 .cal-pill {
   flex: none; padding: 0 5px; border-radius: 3px; background: var(--holo-hi); color: var(--holo-ink);
   font: 600 10px/16px var(--font-mono); letter-spacing: .06em; font-variant-numeric: tabular-nums;
@@ -228,29 +234,58 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   overflow-wrap: anywhere; unicode-bidi: plaintext;
 }
 
-/* to-dos: a box each; waits an amber diamond and WAITS; done a mint check, struck words and DONE */
+/* to-dos: a box each; waits an amber diamond and WAITS; done a mint check, struck words and DONE. An open or done row
+   with a key has a real button for a box (the tick: role checkbox, a 32 px hit area, Space and Enter); the tick is the
+   mock's (work/todo/mock-tick.html): the box presses (scale .86), fills mint and the check draws (200 ms), a line runs
+   through the words left to right across wrapped lines (300 ms), the words dim; an un-tick draws the line back in 180 ms.
+   Every duration is multiplied by --k, so motion "off" (the app's one source: it is also Windows' animations off)
+   changes the state with no movement. board.js slides the row to its place (FLIP, 340 ms) after the beat. */
 .td-row {
   display: grid; grid-template-columns: 16px minmax(0, 1fr) fit-content(40%); column-gap: 10px;
   align-items: center; padding: 6px 0; border-top: 1px solid var(--line-faint);
 }
 .f-body > .td-row:first-child { border-top: 0; padding-top: 0; }
+.td-row.sliding { position: relative; background: var(--tile); }       /* opaque while it slides over its neighbours */
 .td-box {
-  display: grid; place-items: center; width: 14px; height: 14px;
-  border: 1.5px solid var(--ink-3); border-radius: 3px;
+  display: grid; place-items: center; width: 14px; height: 14px; position: relative;
+  border: 1.5px solid var(--ink-3); border-radius: 3px; background: transparent; color: var(--ok-ink);
+  transition: background-color calc(140ms * var(--k)) var(--ease-out), border-color calc(140ms * var(--k)) var(--ease-out),
+              transform calc(120ms * var(--k)) var(--ease-out);
 }
+button.td-box::before { content: ""; position: absolute; inset: -11px; }      /* a hit area of 32 px or more (from the padding box) */
+button.td-box:hover { border-color: var(--ink-1); }
+button.td-box:active { transform: scale(.86); }
+button.td-box:focus-visible, :root.keys button.td-box:focus { outline: 2px solid var(--focus); outline-offset: 3px; }
 .td-row.waits .td-box { border: 0; }
+.td-box .td-mark { width: 11px; height: 11px; stroke-width: 2.6; }
 .td-row.waits .td-mark { width: 13px; height: 13px; color: var(--amber); }
+.td-box .g-check {
+  stroke-dasharray: 1; stroke-dashoffset: 1; opacity: 0;               /* pathLength 1: the check is drawn by its offset */
+  transition: stroke-dashoffset calc(200ms * var(--k)) var(--ease-out), opacity 0s linear calc(200ms * var(--k));
+}
 .td-row.done .td-box { border-color: var(--ok); background: var(--ok); color: var(--ok-ink); }
-.td-row.done .td-mark { width: 11px; height: 11px; stroke-width: 2.6; }
-.td-text { min-width: 0; color: var(--ink-1); font: 400 13px/18px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext; }
-.td-meta { color: var(--ink-3); text-align: right; overflow-wrap: anywhere; }
+.td-row.done .td-box .g-check {
+  stroke-dashoffset: 0; opacity: 1;
+  transition: stroke-dashoffset calc(200ms * var(--k)) var(--ease-out) calc(40ms * var(--k)), opacity 0s linear 0s;
+}
+.td-text {
+  min-width: 0; color: var(--ink-1); font: 400 13px/18px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext;
+  transition: color calc(280ms * var(--k)) var(--ease-out) calc(80ms * var(--k));
+}
+.td-text span {                                    /* an inline span: its line runs across wrapped lines, left to right */
+  background: linear-gradient(var(--ink-3), var(--ink-3)) 0 58% / 0% 1.5px no-repeat;
+  transition: background-size calc(300ms * var(--k)) var(--ease-out) calc(90ms * var(--k));
+}
+.td-row:not(.done) .td-text span { transition-duration: calc(180ms * var(--k)); transition-delay: 0s; }
+.td-meta { color: var(--ink-3); text-align: right; overflow-wrap: anywhere; transition: color calc(200ms * var(--k)) var(--ease-out); }
 .td-row.waits .td-text { color: var(--amber-tx); }
 .td-row.waits .td-meta { color: var(--amber); }
-.td-row.done .td-text {
-  color: var(--ink-4); text-decoration: line-through;
-  text-decoration-color: color-mix(in srgb, var(--ink-4) 70%, transparent);
-}
+.td-row.done .td-text { color: var(--ink-4); }
+.td-row.done .td-text span { background-size: 100% 1.5px; }
 .td-row.done .td-meta { color: var(--ok); }
+.td-row.done.unsaved .td-meta { color: var(--amber); }       /* done here, not in Notion yet: NOT SAVED */
+.td-note { margin: 8px 0 0; padding-top: 8px; border-top: 1px solid var(--line-faint); color: var(--amber-tx);
+           font: 400 12px/17px var(--font-body); }
 
 /* capture (build plan item 3): a row per item found - WAITS an amber diamond (it waits on Approvals), ON YOUR CALENDAR
    a mint check, DECIDED and PAST quiet, CAN'T ADD its reason on the second line; the note last */
@@ -1300,6 +1335,8 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
 :root.canvas .mt-text { margin-top: 4px; }
 :root.canvas .ml-subject { font: 400 13px/19px var(--font-body); }
 :root.canvas .td-box { border-radius: 1px; border-width: 1px; border-color: var(--ink-4); }
+:root.canvas button.td-box:hover { border-color: var(--ink-1); }
+:root.canvas .td-row.done .td-box { border-color: var(--ok); }
 :root.canvas .td-row.waits .td-text { color: #FFE2B0; }
 :root.canvas .cp-text { font: 400 13px/19px var(--font-body); }
 :root.canvas .cp-row.waits .cp-text { color: #FFE2B0; }
@@ -1440,6 +1477,32 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
 }
 :root.canvas #board .frame.boot .cal-span { transform-origin: 0 50%; }
 :root.canvas.motion-calm #board .frame.boot .ch-fl, :root.canvas.motion-calm #board .frame.boot .cal-span { animation-timing-function: cubic-bezier(.33, 1, .68, 1); }
+/* Home comes back (board.js retrace): only the outline draws itself again, a few frames staggered (--rd), ~450 ms in all, then
+   relaxes: the boot's own trace, with none of its ground, scan, rise or decode. Nothing moves, nothing reflows. */
+:root.canvas #board .frame.retrace .fx-outline {
+  display: block; animation: relax calc(160ms * var(--k)) linear calc(var(--rd, 0ms) + 240ms * var(--k)) forwards;
+}
+:root.canvas #board .frame.retrace .fx-outline rect {
+  rx: 1px; stroke: #fff; stroke-width: 1.4;
+  animation: trace calc(280ms * var(--k)) cubic-bezier(.55, 0, .2, 1) var(--rd, 0ms) both;
+}
+:root.canvas #board .frame.waits.retrace .fx-outline rect { stroke: #FFE2B0; }
+/* What waits for the owner's OK breathes: once its boot is over, its outline and glow layer (::before, which carries the amber
+   edge in place of the frame's own border while it breathes, and the glow) fades between opacity 1 and .55, 3.5 s each way on
+   an ease-in-out, endlessly. Opacity alone (a shadow is painted once and never animated: no GPU here), so nothing reflows: the
+   border is the same 1 px in the same place. Motion off: no animation and the frame's own border, as it rests; page hidden
+   (board.js puts .page-hidden on the root): none runs, so a hidden page costs nothing. */
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame.waits:not(.boot):not(.sat):not(.big-card):not(.closed) {
+  border-color: transparent;
+}
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame.waits:not(.boot):not(.sat):not(.big-card):not(.closed)::before {
+  border: 1px solid var(--amber);
+  animation: breathe calc(3500ms * var(--k)) ease-in-out infinite alternate;
+}
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame.waits:not(.boot):not(.sat):not(.big-card):not(.closed):is(:hover, :focus-within, .lit)::before {
+  border-color: #FFE2B0;                   /* the lighter edge the frame has under the pointer, in focus and while Jarvis speaks of it */
+}
+@keyframes breathe { from { opacity: 1; } to { opacity: .55; } }
 /* the heading decodes (board.js decode): its real words keep its size and its name, unseen, under the letters settling */
 :root.canvas .f-title.decoding { color: transparent; }
 :root.canvas .frame.waits .f-title.decoding { color: transparent; }

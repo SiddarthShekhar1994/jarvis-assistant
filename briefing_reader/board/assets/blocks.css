@@ -5,8 +5,10 @@
   --line:rgba(175,240,255,.82); --panel:rgba(3,10,13,.92); --amber:#F5B14A; --amberInk:#FFE2B0; --ok:#6CF0B0;
   --display:var(--font-display,"Chakra Petch",sans-serif); --body:var(--font-body,Sora,sans-serif);
   --mono:var(--font-mono,"JetBrains Mono",monospace);
-  --amp:0; color-scheme:dark;
+  --k:1;                              /* the motion level's multiplier on a block's outline trace: lively 1, calm 1.5 (as the orb's), off none */
+  color-scheme:dark;
 }
+:root.motion-calm{--k:1.5}
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--black);color:var(--ink);height:100%;overflow:hidden}
 body{font:400 13px/19px var(--body);display:flex;flex-direction:column;height:100vh}
@@ -23,18 +25,10 @@ button{font:inherit}
 /* the progress strip, with the small orb the beams leave from */
 #strip{flex:0 0 auto;display:flex;align-items:center;gap:14px;margin:6px 16px 0;height:52px;border-top:1px solid rgba(143,235,255,.18);border-bottom:1px solid rgba(143,235,255,.18);padding:0 2px}
 .orbbox{position:relative;width:46px;height:46px;flex:0 0 46px}
-.orb{position:absolute;left:0;top:0;width:300px;height:300px;transform:scale(.153);transform-origin:0 0;perspective:900px}
-.orb .bloom{position:absolute;inset:-30px;border-radius:50%;background:radial-gradient(circle,rgba(53,211,240,calc(.22 + var(--amp)*.25)),rgba(53,211,240,.06) 45%,transparent 70%)}
-.orb .gy{position:absolute;inset:0;transform-style:preserve-3d;animation:wob 9s ease-in-out infinite}
-@keyframes wob{0%,100%{transform:rotateX(12deg) rotateY(-16deg)}50%{transform:rotateX(-8deg) rotateY(14deg)}}
-.ring{position:absolute;left:50%;top:50%;border-radius:50%}
-.r1{width:290px;height:290px;margin:-145px 0 0 -145px;border:1.5px dashed rgba(143,235,255,.5);transform:translateZ(-60px)}
-.r2{width:252px;height:252px;margin:-126px 0 0 -126px;background:repeating-conic-gradient(#BFF4FF 0 .8deg,transparent .8deg 6deg);-webkit-mask:radial-gradient(circle,transparent 62%,#000 63%,#000 69%,transparent 70%);mask:radial-gradient(circle,transparent 62%,#000 63%,#000 69%,transparent 70%);animation:spin 40s linear infinite}
-.r3{width:220px;height:220px;margin:-110px 0 0 -110px;border:3px solid;border-color:var(--cyan) transparent transparent transparent;box-shadow:0 0 14px rgba(53,211,240,.5);animation:spin 5s linear infinite;transform:translateZ(30px)}
-.r4{width:180px;height:180px;margin:-90px 0 0 -90px;border:7px solid var(--cyan);box-shadow:0 0 calc(24px + var(--amp)*40px) calc(4px + var(--amp)*8px) rgba(53,211,240,.85),inset 0 0 24px 2px rgba(53,211,240,.7);transform:scale(calc(1 + var(--amp)*.07))}
-.r5{width:136px;height:136px;margin:-68px 0 0 -68px;border:2px solid #F2FDFF;box-shadow:0 0 14px rgba(143,235,255,.9)}
-.r6{width:156px;height:156px;margin:-78px 0 0 -78px;border:2px solid;border-color:#F2FDFF #F2FDFF transparent #F2FDFF;animation:spin 9s linear infinite reverse;transform:translateZ(50px)}
-@keyframes spin{to{transform:rotate(360deg)}}
+/* the small orb is a <canvas> that blocks.js draws (crisp at the screen's pixels, 30 Hz at most; a CSS layer that turned or tilted
+   was drawn soft, and a tilted one slowed the whole page to 14-23 fps in software). It is a little larger than its box: the glow
+   spills over the strip, as the installed orb's did. */
+.orbc{position:absolute;left:-9px;top:-9px;width:64px;height:64px;pointer-events:none}
 .state{color:var(--white);white-space:nowrap}
 .state em{font-style:normal;color:var(--ice)}
 .state em.wait{color:var(--amber)}
@@ -54,7 +48,7 @@ button{font:inherit}
 #board{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:12px;padding:10px 16px 14px;align-content:start;align-items:start;scrollbar-width:thin;scrollbar-color:#1c4d5a transparent}
 #board::-webkit-scrollbar{width:6px}
 #board::-webkit-scrollbar-thumb{background:#1c4d5a}
-.blk{position:relative;padding:11px 14px 10px;display:flex;flex-direction:column;min-width:0;opacity:0;pointer-events:none;transition:opacity .4s,filter .5s}
+.blk{position:relative;padding:11px 14px 10px;display:flex;flex-direction:column;min-width:0;opacity:0;pointer-events:none;transition:opacity .4s}
 .blk.open{opacity:1;pointer-events:auto}
 .blk .bg{position:absolute;inset:0;background:var(--panel);opacity:0;transition:opacity .45s .25s}
 .blk.open .bg{opacity:1}
@@ -63,17 +57,22 @@ button{font:inherit}
 .blk.open .glow{opacity:1}
 .blk.live .glow{box-shadow:0 0 30px rgba(53,211,240,.5),inset 0 0 30px rgba(53,211,240,.1)}
 .blk svg.edge{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}
-.blk svg.edge rect{x:.5px;y:.5px;width:calc(100% - 1px);height:calc(100% - 1px);fill:none;stroke:var(--line);stroke-width:1;stroke-dasharray:1;stroke-dashoffset:1;transition:stroke-dashoffset .75s cubic-bezier(.6,0,.2,1)}
-.blk.open svg.edge rect{stroke-dashoffset:0}
+/* A block opens like a board frame boots (the mock's open): the four corner brackets land first (0 to 200 ms), then the outline
+   draws itself round the block (150 to 450 ms); the panel and the glow come in behind. Only transform, opacity and
+   stroke-dashoffset move (blocks.js gives the rect pathLength 100, so 100 is the whole outline). */
+.blk svg.edge rect{x:.5px;y:.5px;width:calc(100% - 1px);height:calc(100% - 1px);fill:none;stroke:var(--line);stroke-width:1;stroke-dasharray:100 100;stroke-dashoffset:100;transition:stroke-dashoffset calc(120ms*var(--k)) linear}
+.blk.open svg.edge rect{stroke-dashoffset:0;transition:stroke-dashoffset calc(300ms*var(--k)) cubic-bezier(.6,0,.2,1) calc(150ms*var(--k))}
 .blk.live svg.edge rect{stroke:#E9FCFF}
-.blk.read{filter:saturate(.75) brightness(.82)}
-.blk.read:hover{filter:none}
-.cn{position:absolute;width:12px;height:12px;border-color:var(--ice);border-style:solid;border-width:0;opacity:0;transition:transform .5s cubic-bezier(.2,1.4,.3,1),opacity .2s}
-.cn.a{left:-4px;top:-4px;border-left-width:2px;border-top-width:2px;transform:translate(-16px,-16px)}
-.cn.b{right:-4px;top:-4px;border-right-width:2px;border-top-width:2px;transform:translate(16px,-16px)}
-.cn.c{left:-4px;bottom:-4px;border-left-width:2px;border-bottom-width:2px;transform:translate(-16px,16px)}
-.cn.d{right:-4px;bottom:-4px;border-right-width:2px;border-bottom-width:2px;transform:translate(16px,16px)}
-.blk.open .cn{opacity:1;transform:none}
+/* a part that has been read dims: opacity alone (on the black page it reads as the old saturate .75 / brightness .82 and is a
+   compositor-only change; the filter, animated over .5 s, was the dearest thing left while reading) */
+.blk.read{opacity:.8}
+.blk.read:hover{opacity:1}
+.cn{position:absolute;width:12px;height:12px;border-color:var(--ice);border-style:solid;border-width:0;opacity:0;transition:transform calc(120ms*var(--k)) ease-in,opacity calc(100ms*var(--k)) linear}
+.cn.a{left:-4px;top:-4px;border-left-width:2px;border-top-width:2px;transform:translate(-12px,-12px)}
+.cn.b{right:-4px;top:-4px;border-right-width:2px;border-top-width:2px;transform:translate(12px,-12px)}
+.cn.c{left:-4px;bottom:-4px;border-left-width:2px;border-bottom-width:2px;transform:translate(-12px,12px)}
+.cn.d{right:-4px;bottom:-4px;border-right-width:2px;border-bottom-width:2px;transform:translate(12px,12px)}
+.blk.open .cn{opacity:1;transform:none;transition:transform calc(200ms*var(--k)) cubic-bezier(.2,1.4,.3,1),opacity calc(80ms*var(--k)) linear}
 .blk .scan{position:absolute;left:0;right:0;top:0;height:60px;background:linear-gradient(180deg,transparent,rgba(143,235,255,.09),transparent);opacity:0;pointer-events:none}
 .blk.live .scan{opacity:1;animation:scan 2.6s linear infinite}
 @keyframes scan{from{transform:translateY(-60px)}to{transform:translateY(160px)}}
@@ -173,8 +172,10 @@ button{font:inherit}
 .blk.ask .r.on .tick{background:var(--amber);border-color:var(--amber);box-shadow:0 0 8px var(--amber)}
 
 #beams{position:fixed;left:0;top:0;width:100vw;height:100vh;pointer-events:none;overflow:visible}
-#beams line{stroke:var(--ice);stroke-width:1.2;filter:drop-shadow(0 0 4px var(--cyan))}
-#beams circle{fill:#fff;filter:drop-shadow(0 0 6px var(--cyan))}
+#beams line{stroke:var(--ice);stroke-width:1.2}
+#beams line.g{stroke:var(--cyan);stroke-width:5;opacity:.25}
+#beams circle{fill:#fff}
+#beams circle.g{fill:var(--cyan);opacity:.3}
 
 @media (max-width:899px){#board{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:760px){.week{grid-template-columns:78px 1fr}.big .n{font-size:52px;line-height:50px}}
@@ -193,12 +194,10 @@ button{font:inherit}
   .btn{padding:4px 8px}
 }
 
-/* no animation: the end state at once (the page's own motion off, or reduced motion asked for) */
+/* no animation: the end state at once (the app's level "off", which it sends while Windows' animations are off; the page
+   never asks Chromium, so this and the script cannot disagree) */
 .motion-off *,.motion-off *::before,.motion-off *::after{transition:none!important;animation:none!important}
-.motion-calm .blk .glow,.motion-calm .blk svg.edge rect{transition-duration:1.1s}
-@media (prefers-reduced-motion: reduce){
-  *,*::before,*::after{transition:none!important;animation:none!important}
-}
+.motion-calm .blk .glow{transition-duration:1.1s}
 
 /* Part B: the column over the desktop (layout "hud"; the mock's .cv.hud). The window is solid, so the page paints the dark
    backdrop itself; the frames keep their translucent black over it and the thin cyan outlines. Blocks that are not open take
@@ -211,7 +210,7 @@ button{font:inherit}
 .layout-hud #strip .state{flex:1;overflow:hidden;text-overflow:ellipsis}
 .layout-hud #strip .close{display:inline-block}
 .layout-hud #board{display:flex;flex-direction:column;gap:10px;padding:10px 12px 14px;align-content:normal;align-items:stretch}
-.layout-hud .blk{display:none;flex:0 0 auto;transition:max-height .6s cubic-bezier(.2,.8,.2,1),opacity .4s,filter .5s}
+.layout-hud .blk{display:none;flex:0 0 auto;transition:max-height .6s cubic-bezier(.2,.8,.2,1),opacity .4s}
 .layout-hud .blk.here{display:flex}
 .layout-hud .blk .in{overflow:hidden}
 .layout-hud .blk .bg{background:rgba(2,8,11,.9)}

@@ -272,6 +272,12 @@ class Win32:
         """This app's session is a Remote Desktop one."""
         return bool(self._user32.GetSystemMetrics(SM_REMOTESESSION))
 
+    def watch_session(self, hwnd: int) -> bool:
+        """Windows sends ``hwnd`` WM_WTSSESSION_CHANGE (this session connects, disconnects, locks, unlocks)."""
+        wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        wts.WTSRegisterSessionNotification.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        return bool(wts.WTSRegisterSessionNotification(hwnd, 0))           # NOTIFY_FOR_THIS_SESSION
+
     def ex_style(self, hwnd: int) -> int:
         return int(self._user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)) & 0xFFFFFFFF
 
@@ -425,6 +431,17 @@ class NativeChrome:
             return False
         api.set_ex_style(hwnd, new)
         return True
+
+    def watch_session(self, hwnd: int) -> bool:
+        """Ask Windows to send the window WM_WTSSESSION_CHANGE (Remote Desktop connects or disconnects, the PC locks or
+        unlocks): without the ask it never comes. True when it was asked; False when it could not be (the window then
+        reads the animation setting only when it is activated)."""
+        if not hwnd:
+            return False
+        try:
+            return bool(self.api().watch_session(int(hwnd)))
+        except Exception:  # noqa: BLE001 - a stand-in or a Windows without it: nothing to watch
+            return False
 
     def active(self, hwnd: int) -> bool:
         """Windows' answers are the app's now: wanted, and the window has the styles (not full screen)."""

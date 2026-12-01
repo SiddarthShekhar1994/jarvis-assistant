@@ -58,7 +58,7 @@ TITLE_LINES = 2                 # a title on the second screen, at most (part 7 
 HIDDEN = "Text hidden on this screen"
 ON_MAIN = "On the main screen, Ctrl+3"
 PICTURE_ONLY = "Picture only"
-WAITS_WORD, DONE_WORD = "Waits", "Done"
+WAITS_WORD, DONE_WORD, UNSAVED_WORD = "Waits", "Done", "Not saved"
 KEY_CAP = "Ctrl 3"
 CHANGED = "Changed"
 MORE = "+{count} MORE"
@@ -805,7 +805,8 @@ class _Builder:
                               _color(holo.INK_3), radius=self.px(3)))
             bottom = text.rect.bottom()
             if word:
-                color = holo.AMBER if state == "waits" else holo.OK if state == "done" else holo.INK_3
+                unsaved = state == "done" and word == UNSAVED_WORD
+                color = holo.AMBER if state == "waits" or unsaved else holo.OK if state == "done" else holo.INK_3
                 stamp = _text_op(word, "badge", self.right - meta_w, top + (line - t.line("badge")) / 2, meta_w,
                                  color, t, align="right")
                 ops.append(stamp)
@@ -1340,6 +1341,8 @@ def _side(row: Mapping[str, Any]) -> str:
 
 def _todo_word(row: Mapping[str, Any]) -> str:
     state = row.get("state")
+    if state == "done" and row.get("unsaved") is True:      # done here, not in Notion yet (a to-do of the Notion list)
+        return UNSAVED_WORD
     return WAITS_WORD if state == "waits" else DONE_WORD if state == "done" else str(row.get("meta", ""))
 
 

@@ -11,9 +11,10 @@ also while Windows' "Show animations in Windows" is off).
     (``main_panels(page)``) assemble: lively - each fades in, rises 14 px and is revealed from the top
     down (450 ms, 70 ms apart, at most 4 staggered) under one scan-line wipe that crosses the stage in
     550 ms; calm - the panels only fade in (600 ms, 90 ms apart), no wipe. The real page is underneath
-    all the time: clicks go straight to it, and the first key, click or wheel turn in the window ends
-    the effect at once (``finish()``), as does hiding it. ``set_ground(fn)`` paints the window's
-    ground (``fn(painter, widget)``); ``is_running()``, ``elapsed()``, ``panel_rects()``, ``wipe_y()``.
+    all the time: clicks, keys and the wheel go straight to it and never cut the effect short (it plays
+    to its end; only a new screen change replaces it, or hiding the window ends it at once with ``finish()``).
+    ``set_ground(fn)`` paints the window's ground (``fn(painter, widget)``); ``is_running()``, ``elapsed()``,
+    ``panel_rects()``, ``wipe_y()``.
 ``ScanSweep(parent)``
     The start-up's one scan line: a 2 px cyan line with a soft glow crossing ``parent`` top to bottom
     in 1.6 s (``play()``, ``is_running()``, ``line_y()``); it repaints only the band it crosses. Its painting is
@@ -48,6 +49,11 @@ also while Windows' "Show animations in Windows" is off).
     ``after_tick(fn)`` calls ``fn`` at the next step (or the end); ``set_hud(scene)`` (the HUD's pictures anew);
     ``elapsed()`` (the timeline, lively ms), ``length()``, ``total_ms()``, ``handover_ms()``, ``direction()``,
     ``is_running()``, ``parts()``, ``state(part)``, ``orb_state()``, ``scenes()``.
+``SwitchFade(clock=time.monotonic)``
+    The window <-> HUD switch when it cannot fly (window minimised or hidden, HUD on another screen, a flight that could
+    not be set up) and motion is on: ``play(picture, rect, screen)`` fades what appears in and grows it from 96 % in
+    200 ms (calm 1.5 x; off: nothing) in a click-through window of its own; the real windows are live under it
+    (desktop_ui). ``state()``, ``tick()``, ``stop()``, ``is_running()``, ``total_ms()``.
 ``StartupPresence(play, clock=time.monotonic)``
     When the start-up plays: ``arm()`` (the app started), then ``note_shown(bool)`` as the window
     is shown, hidden or minimised: the first time it is shown after ``arm()``, and again when it is
@@ -69,7 +75,7 @@ from PySide6.QtCore import (QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSi
                             Signal)
 from PySide6.QtGui import (QBrush, QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                            QRadialGradient, QRegion)
-from PySide6.QtWidgets import QAbstractScrollArea, QApplication, QScrollArea, QWidget
+from PySide6.QtWidgets import QAbstractScrollArea, QScrollArea, QWidget
 
 from . import holo
 
@@ -77,8 +83,6 @@ REPLAY_AFTER_S = 30 * 60
 FLIGHT_MS = 600
 WIPE_BAND = 120.0
 BOOT_FADE_MS = 240              # the canvas look: a panel's traced outline fades into its own edge over this
-_ENDING_EVENTS = (QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick,
-                  QEvent.Type.Wheel)
 _OUT = holo.bezier(holo.EASE_OUT)
 _WIPE_EASE = holo.bezier((0.5, 0.0, 0.5, 1.0))
 _IN_OUT = holo.bezier(holo.CSS_EASE_IN_OUT)
@@ -147,7 +151,6 @@ class _Overlay(QWidget):
 class ScreenTransition(_Overlay):
     """See the module docstring."""
 
-    _watching = False
     _anim: QVariantAnimation | None = None
 
     def __init__(self, stage: QWidget) -> None:
@@ -162,7 +165,6 @@ class ScreenTransition(_Overlay):
         self._boots: list[QRectF] = []          # the canvas look: what each panel's boot traces (boot_rect)
         self._level = holo.MOTION_OFF
         self._elapsed = 0.0
-        self._watching = False
         self._generation = 0
         self._anim = QVariantAnimation(self)
         self._anim.setStartValue(0.0)
@@ -207,7 +209,6 @@ class ScreenTransition(_Overlay):
         self._elapsed = 0.0
         self._generation += 1
         self._cover()
-        self._watch(True)
         total = self.total_ms()
         self._anim.setEndValue(float(total))
         self._anim.setDuration(total)
@@ -221,7 +222,6 @@ class ScreenTransition(_Overlay):
         self._generation += 1
         if self._anim.state() == QVariantAnimation.State.Running:
             self._anim.stop()
-        self._watch(False)
         self._pixmap = None
         self._page = None
         self._panels = []
@@ -272,24 +272,11 @@ class ScreenTransition(_Overlay):
         self._boots = [boot_rect(w, page) for w in panels]
         self.update()
 
-    # ---- the owner's input ends it -----------------------------------------------------------------
-
-    def _watch(self, on: bool) -> None:
-        app = QApplication.instance()
-        if app is None or on == self._watching:
-            return
-        self._watching = on
-        if on:
-            app.installEventFilter(self)
-        else:
-            app.removeEventFilter(self)
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802 - Qt override
-        if self._watching and event.type() in _ENDING_EVENTS and isinstance(watched, QWidget):
-            if watched.window() is self.window():
-                QTimer.singleShot(0, self.finish)       # the event goes on to its widget untouched
-            return False
-        return super().eventFilter(watched, event)
+    # ---- the owner's input never ends it ------------------------------------------------------------
+    # A click, a key or a wheel turn goes straight to the real page underneath (this overlay ignores the mouse and never
+    # takes the focus) and the effect plays on to its end (~900 ms): it is no longer cut to the end state by the first
+    # input. Only a new screen change replaces it (``play`` ends this one and starts from the empty ground, as any
+    # screen change does), or the window being hidden or minimised.
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
         super().hideEvent(event)
@@ -1320,6 +1307,142 @@ class WindowFlight(QWidget):
                 painter.end()
             self._head = image
         return self._head
+
+
+# --------------------------------------------------------------------------
+# The switch when it cannot fly: a short fade-and-scale-in of what appears (motion fixes, part C)
+# --------------------------------------------------------------------------
+
+FADE_IN_MS = 200                               # lively; calm 1.5 x (holo.motion_ms); motion off: nothing is made
+FADE_IN_SCALE = 0.96                           # it grows from this to its own size while it fades in
+_FADE_OUT = holo.bezier((0.2, 0.8, 0.2, 1.0))
+
+
+class SwitchFade(QWidget):
+    """The window <-> HUD switch when the flight cannot play (the window minimised or hidden, the HUD on another
+    screen, a flight that could not be set up) and motion is on: a picture of what appears (``picture``, over
+    ``rect``, global) fades in and grows from 96 % to its size in 200 ms (``cubic-bezier(.2,.8,.2,1)``; calm 1.5 x;
+    motion off: ``play`` makes nothing and returns False - the instant swap). It is a window of its own like the
+    flight's (``FLIGHT_FLAGS``: on top, click-through, never takes the focus) and only its pixels change (opacity and
+    scale of one picture: no layout); the real windows are live under it from the first moment, so input is never held
+    up. ``painted`` once its first frame is up, ``finished`` when it ends by itself (never after ``stop()``),
+    ``interrupted`` when something hides it earlier. ``tick()`` steps it to the clock (``set_clock``: a fake clock in
+    the tests), ``state()`` is (opacity, scale) now, ``elapsed()``, ``total_ms()``, ``is_running()``."""
+
+    painted = Signal()
+    finished = Signal()
+    interrupted = Signal()
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        super().__init__(None, FLIGHT_FLAGS)
+        self.setObjectName("JarvisSwitchFade")
+        self.setWindowTitle("Jarvis")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._clock = clock
+        self._picture: QPixmap | None = None
+        self._k = 1.0
+        self._started = 0.0
+        self._elapsed = 0.0                      # real ms since it began
+        self._running = False
+        self._shown = False
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setInterval(FLIGHT_TICK_MS)
+        self._timer.timeout.connect(self.tick)
+
+    def set_clock(self, clock: Callable[[], float]) -> None:
+        self._clock = clock
+
+    def play(self, picture: QPixmap, rect: QRect, screen: Any = None) -> bool:
+        """Fade ``picture`` in over ``rect``; False (nothing made, nothing shown) when motion is off."""
+        if holo.motion_level() == holo.MOTION_OFF or picture is None or picture.isNull() or rect.isEmpty():
+            return False
+        self._picture = picture
+        self._k = holo.motion_ms(1000) / 1000.0
+        self._elapsed = 0.0
+        self._shown = False
+        if screen is not None and shiboken6.isValid(screen):
+            self.setScreen(screen)
+        self.setGeometry(rect)
+        self._started = self._clock()
+        self._running = True
+        handle = self.windowHandle()
+        if handle is not None:
+            handle.setProperty("_q_showWithoutActivating", True)
+        self.show()
+        self._timer.start()
+        return True
+
+    def tick(self) -> None:
+        """Step to the clock now (its timer does this every 16 ms while it runs)."""
+        if not self._running:
+            return
+        self._elapsed = round(max(0.0, (self._clock() - self._started) * 1000.0), 3)   # (to the microsecond, as the flight)
+        if not self._shown:
+            self._shown = True
+            self.painted.emit()
+        if self._elapsed >= self.total_ms():
+            self._running = False
+            self._timer.stop()
+            self.hide()
+            self.finished.emit()
+            return
+        self.update()
+
+    def stop(self) -> None:
+        """End at once with nothing shown and no signal (the application quits, or the next switch starts)."""
+        self._running = False
+        self._timer.stop()
+        if self.isVisible():
+            self.hide()
+
+    def is_running(self) -> bool:
+        return self._running
+
+    def elapsed(self) -> float:
+        return self._elapsed
+
+    def total_ms(self) -> int:
+        return round(FADE_IN_MS * self._k)
+
+    def state(self) -> tuple[float, float]:
+        """(opacity, scale) now."""
+        total = float(self.total_ms()) or 1.0
+        progress = _FADE_OUT(_clamp(self._elapsed / total))
+        return progress, FADE_IN_SCALE + (1.0 - FADE_IN_SCALE) * progress
+
+    def showEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        handle = self.windowHandle()
+        if handle is not None:
+            handle.setProperty("_q_showWithoutActivating", True)
+
+    def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
+        super().hideEvent(event)
+        if self._running:                        # hidden from outside before its end
+            self._running = False
+            self._timer.stop()
+            self.interrupted.emit()
+
+    def paintEvent(self, _event: Any) -> None:  # noqa: N802 - Qt override
+        picture = self._picture
+        if picture is None:
+            return
+        opacity, scale = self.state()
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.setOpacity(opacity)
+            dpr = picture.devicePixelRatio() or 1.0
+            width, height = picture.width() / dpr, picture.height() / dpr
+            target = QRectF((self.width() - width * scale) / 2.0, (self.height() - height * scale) / 2.0,
+                            width * scale, height * scale)
+            painter.drawPixmap(target, picture, QRectF(picture.rect()))
+        finally:
+            painter.end()
 
 
 class StartupPresence:

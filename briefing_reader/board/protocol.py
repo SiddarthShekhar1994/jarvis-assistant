@@ -24,8 +24,17 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                                   "state" CALENDAR_STATES}]}
                     mail_thread  {"sender", "time", "text"}       (the text clamped to 3 lines by the page's style only)
                     mail_list    {"rows": [{"sender", "time", "subject", "meta", "unread"}]}
-                    todos        {"rows": [{"text", "meta", "state" open / waits / done}]}
-                    capture      {"rows": [{"text", "meta", "state" CAPTURE_STATES, "detail"}], "note"}   (build plan
+                    todos        {"rows": [{"text", "meta", "state" open / waits / done, "key"?, "unsaved"?}], "note"?}
+                                  ("key": the row's id for its tick - a Todo card's action id, a deadline's
+                                  agenda.deadline_key or a Notion row's "nt-" and its page's 32 hex characters, 1 to
+                                  TODO_KEY_CAP letters, digits, "-" or "_"; "" or absent: no box to press - a WAITS row
+                                  and the "+N MORE" row never have one; "meta" is the row's due words in every state;
+                                  "unsaved": true only on a done row with a key - its change is kept on this PC, not in
+                                  Notion yet, so its badge says NOT SAVED in amber; "note": a code of TODO_NOTES - the
+                                  page's own words under the list: "unsaved" (Notion did not answer, the changes are
+                                  kept and sent at the next rescan) or "share" (the to-do database is not shared with
+                                  Jarvis); "" or absent: none. No word of the data is ever a note)
+                    capture     {"rows": [{"text", "meta", "state" CAPTURE_STATES, "detail"}], "note"}   (build plan
                                   item 3: what a capture found - each item WAITS, ON YOUR CALENDAR, DECIDED, PAST or
                                   CAN'T ADD; "meta" its day and time, "detail" a second line (WORDS_CAP: a series' repeat
                                   words, a can't-add row's reason; never on the "+N MORE" row); "note" WORDS_CAP, ""
@@ -64,6 +73,11 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                  "compact" (the folded Dock's narrow column) drops the frames count
         desk     {"state": enter / leave}: the desk formed (the board fades and slides in) or folded
         reveal   {"group"}: the board scrolls to that group (a conversation turn's "4 frames on the board")
+        retrace  {}: motion fixes part C - Home is shown again (the owner came back from another screen): the canvas frames'
+                 outlines draw once more, staggered, ~450 ms (nothing when motion is off; not queued before the page is up)
+        todo_refused {"id", "key"}: the to-do tick - the app did not take the box's press (a frame it sent, the row's
+                 key as that frame has it): the page lets go of the owner's tick for that row and shows the frame as the
+                 app last sent it, so the row is as it was
       Part 5b, the board's ways (DESIGN-SPEC 3.1, 3.3, 3.5, 3.6):
         group    + "parked" (only when given): the answer came while the owner was reading the board - the page keeps
                  it out of sight with the pill "New answer above · Show" and its dashed entries on top of the index
@@ -185,6 +199,12 @@ Out (page -> app): check_request(kind, payload, known, retryable=()) -> Request
                           (BRIEFING_ACTS). The app looks the row up in its own table of that frame and does nothing
                           when the token is not the row's now (a double press, or a press before the frame was drawn
                           again); nothing of the row's words comes back
+      The to-do tick:
+        todo {"id", "key", "done"}  the box of a "todos" frame's row: the frame (one the app sent), the row's key as the
+                          page was sent it (1 to TODO_KEY_CAP letters, digits, "-" or "_") and whether the owner
+                          ticked it (true) or un-ticked it (false). The app looks the key up in that frame's rows and
+                          in its own to-dos and does nothing when it is not a row it sent that can be ticked; nothing
+                          of the row's words comes back
       The window brief:
         chrome {"w", "bar", "holes", "max"}     where the page's top band is, for Windows' hit-test: the view's width
                           the page measured, the band's height, the boxes in it that are the page's own controls
@@ -256,7 +276,8 @@ MATHS_OPS = {"+": (2, 8), "-": (1, 2), "*": (2, 8), "/": (2, 2), "=": (2, 4), "f
              "root": (1, 2), "()": (1, 1), "or": (2, 4)}
 
 MESSAGE_TYPES = ("frame", "lit", "remove", "clear", "motion", "picture", "group", "remove_group", "bar", "desk",
-                 "reveal", "cleared", "focus_part", "backdrop", "big", "orb", "canvas", "task", "chrome")
+                 "reveal", "cleared", "focus_part", "backdrop", "big", "orb", "canvas", "task", "chrome", "retrace",
+                 "todo_refused")
 # The canvas, part 1: the orb's states (the native ring's looks: orb.IDLE ...), its three forms, its levels' range, the
 # corners' words' caps and tones, the page's own buttons the app may show, and the words a button may send back.
 ORB_STATES = ("idle", "listening", "thinking", "speaking", "needs", "waiting")
@@ -299,6 +320,9 @@ FOCUS_OUT = ("ask", "conversation")                  # focus_out's "to"
 CALENDAR_STATES = ("", "past", "now", "next", "free", "new", "struck", "today")
 SPAN_KINDS = ("busy", "next", "free")
 TODO_STATES = ("open", "waits", "done")
+TODO_KEY_CAP = 40                # a to-do row's key: an action id (16 hex), agenda.deadline_key ("dl-" and 12 hex) or a
+                                 # Notion row's ("nt-" and 32 hex = 35)
+TODO_NOTES = ("", "unsaved", "share")    # the line under a to-do list, by code ("" none): the page holds the words
 CAPTURE_STATES = ("waits", "on_calendar", "decided", "past", "cant_add")
 MOTION_LEVELS = ("lively", "calm", "off")
 # The briefing rundown (PLAN-briefing part 3): its frames' styles, caps and button words.
@@ -317,10 +341,12 @@ BRIEFING_HOST_CAP = 120          # the host an Open opens (and the IDN warning)
 BRIEFING_TOKEN_RE = re.compile(r"[0-9a-f]{%d}" % BRIEFING_TOKEN_LEN)
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
-                 "retry", "briefing")
+                 "retry", "briefing", "todo")
 _ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
+_TODO_KEY = re.compile(r"[A-Za-z0-9_-]{1,%d}" % TODO_KEY_CAP)
+_NOTION_KEY = re.compile(r"nt-[0-9a-f]{32}")      # a Notion row's key (todo_notion.KEY_PREFIX): exactly this, or not a key
 _BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 _JPEG = b"\xff\xd8\xff"
 # A number's words as board.ask_frames writes them ("3,400", "0.25", "−4"; a chart's value also "3.4k") and a maths name.
@@ -386,6 +412,7 @@ class Request:
     row: int = 0                                     # briefing: the row of the frame its button is on ...
     act: str = ""                                    # ... the button's word (BRIEFING_ACTS) ...
     token: str = ""                                  # ... and the row's token as the page had it
+    key: str = ""                                    # todo: the row's key as the page had it (``on``: ticked or not)
 
 
 def kind_word(kind: Any) -> str:
@@ -397,6 +424,13 @@ def units(text: str) -> int:
     """The length of ``text`` as the page counts it (JavaScript's String length: UTF-16 code units; a character outside
     the Basic Multilingual Plane counts two)."""
     return len(text) + sum(1 for char in text if ord(char) > 0xFFFF)
+
+
+def is_todo_key(value: Any) -> bool:
+    """A to-do row's key: 1 to TODO_KEY_CAP letters, digits, "-" or "_" (the builder's caller gives it); one that begins
+    "nt-" is a Notion row's: "nt-" and exactly 32 lowercase hex characters."""
+    return type(value) is str and _TODO_KEY.fullmatch(value) is not None and (
+        not value.startswith("nt-") or _NOTION_KEY.fullmatch(value) is not None)
 
 
 def is_frame_id(value: Any) -> bool:
@@ -546,16 +580,41 @@ def _mail_list_body(body: Any) -> dict[str, Any]:
     return {"rows": _rows(fields.get("rows", []), _mail_row)}
 
 
+def _todo_key(value: Any) -> str:
+    """A to-do row's key: 1 to TODO_KEY_CAP letters, digits, "-" or "_" (what a frame id is, with its own cap)."""
+    if type(value) is not str:
+        raise Refused(R_SHAPE)
+    if not is_todo_key(value):
+        raise Refused(R_ID)
+    return value
+
+
 def _todo_row(value: Any) -> dict[str, Any]:
-    fields = _fields(value, ("text", "meta", "state"))
-    return {"text": _text(fields.get("text", ""), TITLE_CAP), "meta": _text(fields.get("meta", ""), META_CAP),
-            "state": _choice(fields.get("state", "open"), TODO_STATES)}
+    fields = _fields(value, ("text", "meta", "state", "key", "unsaved"))
+    state = _choice(fields.get("state", "open"), TODO_STATES)
+    text = _text(fields.get("text", ""), TITLE_CAP)
+    key = fields.get("key", "")
+    if key != "":
+        _todo_key(key)
+        if state == "waits" or not text:     # a WAITS row and the "+N MORE" row have no box to press
+            raise Refused(R_SHAPE)
+    clean = {"text": text, "meta": _text(fields.get("meta", ""), META_CAP), "state": state, "key": key}
+    if "unsaved" in fields:
+        if not _flag(fields["unsaved"]) or state != "done" or key == "":   # only a done row with a box is "not saved"
+            raise Refused(R_SHAPE)
+        clean["unsaved"] = True
+    return clean
 
 
 def _todos_body(body: Any) -> dict[str, Any]:
-    """To-dos: a box each; one that waits on the owner's OK an amber diamond and WAITS; a done one a check and DONE."""
-    fields = _fields(body, ("rows",))
-    return {"rows": _rows(fields.get("rows", []), _todo_row)}
+    """To-dos: a box each; one that waits on the owner's OK an amber diamond and WAITS; a done one a check and DONE;
+    an open or done one with a key is a box the owner can press (the "todo" request)."""
+    fields = _fields(body, ("rows", "note"))
+    clean: dict[str, Any] = {"rows": _rows(fields.get("rows", []), _todo_row)}
+    note = _choice(fields.get("note", ""), TODO_NOTES)
+    if note:
+        clean["note"] = note
+    return clean
 
 
 def _capture_row(value: Any) -> dict[str, Any]:
@@ -1041,6 +1100,13 @@ def check_message(message: Any, known: Collection[str] = (), groups: Collection[
     elif kind == "chrome":
         fields = _fields(message, ("type", "hover"), ("type", "hover"))
         clean = {"type": "chrome", "hover": _flag(fields["hover"])}
+    elif kind == "retrace":
+        _fields(message, ("type",))
+        clean = {"type": "retrace"}
+    elif kind == "todo_refused":
+        fields = _fields(message, ("type", "id", "key"), ("type", "id", "key"))
+        frame_id = _known_id(fields["id"], known)
+        clean = {"type": "todo_refused", "id": frame_id, "key": _todo_key(fields["key"])}
     else:   # motion
         fields = _fields(message, ("type", "level"), ("type", "level"))
         clean = {"type": "motion", "level": _choice(fields["level"], MOTION_LEVELS)}
@@ -1158,6 +1224,9 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
         fields = _fields(value, ("id", "row", "token", "act"), ("id", "row", "token", "act"))
         return Request("briefing", _known_id(fields["id"], known), row=_number(fields["row"], 0, ROWS_CAP - 1),
                        act=_choice(fields["act"], BRIEFING_ACTS), token=_briefing_token(fields["token"], empty=False))
+    if kind == "todo":
+        fields = _fields(value, ("id", "key", "done"), ("id", "key", "done"))
+        return Request("todo", _known_id(fields["id"], known), key=_todo_key(fields["key"]), on=_flag(fields["done"]))
     if kind not in _ID_KINDS:
         raise Refused(R_KIND)
     fields = _fields(value, ("id",), ("id",))

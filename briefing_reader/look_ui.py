@@ -491,6 +491,11 @@ class LookController(QObject):
             self.sounds.play(sounds.WAITS)
         self._pending = count
 
+    def on_pending_silent(self, count: int) -> None:
+        """The same count as ``on_pending``, taken as the new baseline with no sound: cards a quiet rescan of the to-do
+        sources (ui.AppController.rescan_todos) changed. The next ordinary rise is measured from here."""
+        self._pending = max(0, int(count))
+
     def on_action_result(self, status: str, failed: bool) -> None:
         """An approved card's action came back: DONE, or FAILED."""
         from .actions import STATUS_CREATED, STATUS_EXISTS, STATUS_FAILED, STATUS_SENT

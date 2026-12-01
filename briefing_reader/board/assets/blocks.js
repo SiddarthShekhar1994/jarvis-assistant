@@ -22,9 +22,9 @@
   var bridge = null, readySent = false, level = 'lively', layoutMode = 'tab';
   var board, strip, beams, stateEl, segsEl, orbEl, waveBars = [];
   var parts = [], byId = {}, names = {}, liveId = '', ampLevel = 0, ampSynthetic = false, ampStart = 0;
-  var reduceQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  var orbCtx = null, orbAmp = 0, orbDirty = true, orbDrawn = 0, orbClock = 0, orbDpr = 0, orbDraws = 0;
 
-  function reduced() { return level === 'off' || !!(reduceQuery && reduceQuery.matches); }
+  function reduced() { return level === 'off'; }     // the app's level only ("off" while Windows' animations are off)
   function make(tag, cls, text) {
     var node = document.createElement(tag);
     if (cls) { node.className = cls; }
@@ -138,7 +138,9 @@
     var edge = svgMake('svg');
     edge.setAttribute('class', 'edge');
     edge.setAttribute('aria-hidden', 'true');
-    edge.appendChild(svgMake('rect'));
+    var outline = svgMake('rect');
+    outline.setAttribute('pathLength', '100');   // the outline is 100 long whatever the block's size: blocks.css traces it in
+    edge.appendChild(outline);
     node.appendChild(edge);
     ['a', 'b', 'c', 'd'].forEach(function (c) { node.appendChild(make('i', 'cn ' + c)); });
     var inner = make('div', 'in');
@@ -193,11 +195,10 @@
     var box = make('div', 'orbbox');
     box.setAttribute('role', 'img');
     box.setAttribute('aria-label', 'Jarvis’s orb, glowing with his voice');
-    orbEl = make('div', 'orb');
-    orbEl.appendChild(make('div', 'bloom'));
-    var gy = make('div', 'gy');
-    ['r1', 'r2', 'r3', 'r4', 'r5', 'r6'].forEach(function (c) { gy.appendChild(make('div', 'ring ' + c)); });
-    orbEl.appendChild(gy);
+    orbEl = make('canvas', 'orbc');            // the small orb, drawn crisp at the screen's own pixels (see "the small orb")
+    orbEl.setAttribute('aria-hidden', 'true');
+    orbCtx = orbEl.getContext ? orbEl.getContext('2d') : null;
+    orbDirty = true;
     box.appendChild(orbEl);
     strip.appendChild(box);
     stateEl = make('span', 'mono state');
@@ -311,24 +312,36 @@
     var to = b.el.getBoundingClientRect();
     var x1 = from.left + from.width / 2, y1 = from.top + from.height / 2;
     var x2 = Math.max(to.left + 2, 2), y2 = Math.max(Math.min(to.top + 2, window.innerHeight - 2), from.bottom);
-    var line = svgMake('line');
-    line.setAttribute('x1', x1); line.setAttribute('y1', y1); line.setAttribute('x2', x2); line.setAttribute('y2', y2);
+    // The glow is a wider, fainter copy underneath (a filter: drop-shadow on the moving line was redrawn at every frame and was
+    // the dearest thing on the page); the dot moves with a transform, the line draws itself with its dash.
     var length = Math.hypot(x2 - x1, y2 - y1);
-    line.style.strokeDasharray = length;
-    line.style.strokeDashoffset = length;
-    line.style.transition = 'stroke-dashoffset .45s cubic-bezier(.6,0,.2,1),opacity .5s .5s';
-    var dot = svgMake('circle');
-    dot.setAttribute('r', 3.5); dot.setAttribute('cx', x1); dot.setAttribute('cy', y1);
-    dot.style.transition = 'cx .45s cubic-bezier(.6,0,.2,1),cy .45s cubic-bezier(.6,0,.2,1),opacity .4s .5s';
-    beams.appendChild(line);
-    beams.appendChild(dot);
+    var made = [];
+    function strand(glow) {
+      var line = svgMake('line');
+      line.setAttribute('class', glow ? 'g' : 'c');
+      line.setAttribute('x1', x1); line.setAttribute('y1', y1); line.setAttribute('x2', x2); line.setAttribute('y2', y2);
+      line.style.strokeDasharray = length;
+      line.style.strokeDashoffset = length;
+      line.style.transition = 'stroke-dashoffset .45s cubic-bezier(.6,0,.2,1),opacity .5s .5s';
+      var dot = svgMake('circle');
+      dot.setAttribute('class', glow ? 'g' : 'c');
+      dot.setAttribute('r', glow ? 9 : 3.5); dot.setAttribute('cx', x1); dot.setAttribute('cy', y1);
+      dot.style.transition = 'transform .45s cubic-bezier(.6,0,.2,1),opacity .4s .5s';
+      beams.appendChild(line);
+      beams.appendChild(dot);
+      made.push(line, dot);
+      return {line: line, dot: dot};
+    }
+    var strands = [strand(true), strand(false)];
     requestAnimationFrame(function () {
       requestAnimationFrame(function () {
-        line.style.strokeDashoffset = 0; line.style.opacity = 0;
-        dot.setAttribute('cx', x2); dot.setAttribute('cy', y2); dot.style.opacity = 0;
+        strands.forEach(function (one) {
+          one.line.style.strokeDashoffset = 0; one.line.style.opacity = 0;
+          one.dot.style.transform = 'translate(' + (x2 - x1) + 'px,' + (y2 - y1) + 'px)'; one.dot.style.opacity = 0;
+        });
       });
     });
-    setTimeout(function () { line.remove(); dot.remove(); }, 1400);
+    setTimeout(function () { made.forEach(function (node) { node.remove(); }); }, 1400);
   }
 
   function countUp(node, to, ms) {
@@ -532,6 +545,115 @@
     }
   }
 
+  // ---- the small orb ----------------------------------------------------------------------------------------------
+  // Drawn on a 2D canvas, as the board's ring orb is, at the screen's own pixels (devicePixelRatio): every ring is a crisp
+  // line, with its glow as soft bands (a tilted or turning CSS layer is drawn soft, and a tilted one is slow). The same six
+  // rings as the installed orb, in its colours, in mock units (a 300 px orb, drawn 46 px): the dashed outer ring, the dotted
+  // tick ring that turns (40 s), the cyan quarter arc that turns (5 s), the thick cyan ring that swells with his voice
+  // (--amp: its glow and its size), the thin white ring and the white arc that turns back (9 s); the whole orb breathes
+  // (7 s). 30 Hz at most; not at all while the page is hidden; one still frame while motion is off (the calm level turns
+  // 1.5x slower). Only the canvas's own pixels change: no layout, no CSS animation.
+  var ORB_CSS = 64, ORB_U = 46 / 300, ORB_MS = 28;
+  var ICE = [143, 235, 255], WHITE = [242, 253, 255], CYAN = [53, 211, 240], TICK = [191, 244, 255];
+  function rgba(c, a) { return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + Math.max(0, Math.min(1, a)).toFixed(3) + ')'; }
+  function thin(w) { return Math.max(w, 3.4); }       // a line is never finer than about 0.5 css px (it would be soft)
+
+  function orbGlow(ctx, from, to, alpha, colour) {    // a soft band: ``alpha`` at radius ``from``, clear at ``to``
+    var lo = Math.max(0, Math.min(from, to)), hi = Math.max(from, to), outward = to > from;
+    var g = ctx.createRadialGradient(0, 0, lo, 0, 0, hi);
+    [0, 0.2, 0.4, 0.6, 0.8, 1].forEach(function (s) {
+      g.addColorStop(outward ? s : 1 - s, rgba(colour, alpha * Math.pow(1 - s, 2)));
+    });
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, hi, 0, 2 * Math.PI);
+    ctx.arc(0, 0, lo, 0, 2 * Math.PI, true);
+    ctx.fill('evenodd');
+  }
+
+  function orbRing(ctx, radius, width, colour, from, to) {
+    ctx.lineWidth = width;
+    ctx.strokeStyle = colour;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, from || 0, to === undefined ? 2 * Math.PI : to);
+    ctx.stroke();
+  }
+
+  function drawOrbPicture(ctx, scale, breath, turn2, turn3, turn6, amp) {
+    var TAU = 2 * Math.PI, pad = ORB_CSS / 2;
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.clearRect(0, 0, ORB_CSS, ORB_CSS);
+    ctx.translate(pad, pad);
+    ctx.scale(ORB_U, ORB_U);
+    ctx.lineCap = 'butt';
+    var bloom = ctx.createRadialGradient(0, 0, 0, 0, 0, 180);      // the light behind it
+    bloom.addColorStop(0, rgba(CYAN, 0.22 + amp * 0.25));
+    bloom.addColorStop(0.637, rgba(CYAN, 0.06));
+    bloom.addColorStop(0.989, rgba(CYAN, 0));
+    ctx.fillStyle = bloom;
+    ctx.beginPath();
+    ctx.arc(0, 0, 180, 0, TAU);
+    ctx.fill();
+    var grow = 1 + 0.045 * breath;                                // the whole orb breathes
+    ctx.save();
+    ctx.scale(grow, grow);
+    ctx.globalAlpha = 0.92 + 0.08 * breath;
+    ctx.save();                                                   // r1: the dashed outer ring
+    ctx.setLineDash([9, 8]);
+    orbRing(ctx, 136, thin(2.2), rgba(ICE, 0.32));
+    ctx.restore();
+    ctx.save();                                                   // r2: the dotted tick ring, turning
+    ctx.rotate(turn2 * TAU);
+    ctx.lineWidth = thin(2.4);
+    ctx.strokeStyle = rgba(TICK, 1);
+    ctx.beginPath();
+    for (var i = 0; i < 60; i += 1) {
+      var a = i * TAU / 60;
+      ctx.moveTo(Math.cos(a) * 111, Math.sin(a) * 111);
+      ctx.lineTo(Math.cos(a) * 122, Math.sin(a) * 122);
+    }
+    ctx.stroke();
+    ctx.restore();
+    orbGlow(ctx, 113.7, 130, 0.26, CYAN);                         // r3: its glow, and the quarter arc, turning
+    ctx.save();
+    ctx.rotate(turn3 * TAU);
+    orbRing(ctx, 112.2, thin(3.1), rgba(CYAN, 1), -0.75 * Math.PI, -0.25 * Math.PI);
+    ctx.restore();
+    var swell = 1 + amp * 0.07, spread = 4 + amp * 8, blur = 24 + amp * 40;
+    ctx.save();                                                   // r4: the thick ring, its glow in and out
+    ctx.scale(swell, swell);
+    orbGlow(ctx, 90, 90 + blur - spread, 0.54, CYAN);
+    orbGlow(ctx, 83, 57, 0.4, CYAN);
+    orbRing(ctx, 86.5, 7, rgba(CYAN, 1));
+    ctx.restore();
+    orbGlow(ctx, 68, 82, 0.45, ICE);                              // r5: the thin white ring
+    orbRing(ctx, 67, 5, rgba(WHITE, 1));
+    ctx.save();                                                   // r6: the white arc, turning back
+    ctx.rotate(turn6 * TAU);
+    orbRing(ctx, 77, 4.4, rgba(WHITE, 1), 0.75 * Math.PI, 2.25 * Math.PI);
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function drawOrbFrame(now) {
+    if (!orbCtx || !orbEl) { return; }
+    if (document.hidden) { orbDrawn = 0; orbDirty = true; return; }   // not drawn while nobody sees it
+    var still = reduced();
+    if (still ? !orbDirty : now - orbDrawn < ORB_MS) { return; }
+    var dt = orbDrawn ? Math.min(0.1, (now - orbDrawn) / 1000) : 0;
+    orbDrawn = now;
+    orbDirty = false;
+    orbDraws += 1;
+    if (!still) { orbClock += dt / (level === 'calm' ? 1.5 : 1); }
+    var dpr = window.devicePixelRatio || 1;
+    if (dpr !== orbDpr) {
+      orbDpr = dpr;
+      orbEl.width = orbEl.height = Math.max(1, Math.round(ORB_CSS * dpr));
+    }
+    var breath = 0.5 - 0.5 * Math.cos(2 * Math.PI * orbClock / 7);
+    drawOrbPicture(orbCtx, orbEl.width / ORB_CSS, breath, orbClock / 40, orbClock / 5, -orbClock / 9, orbAmp);
+  }
+
   function amp(value) {
     var v = Number(value);
     if (!isFinite(v)) { return; }
@@ -541,7 +663,7 @@
   }
 
   function paintAmp(v) {
-    if (orbEl) { orbEl.style.setProperty('--amp', v.toFixed(3)); }
+    if (v !== orbAmp) { orbAmp = v; orbDirty = true; }
     var b = byId[liveId];
     if (b) {
       var t = performance.now() / 60;
@@ -551,6 +673,7 @@
 
   function tick() {
     if (ampSynthetic && liveId) { paintAmp(0.3 + 0.3 * Math.abs(Math.sin(performance.now() / 140))); }
+    drawOrbFrame(performance.now());
     requestAnimationFrame(tick);
   }
 
@@ -561,6 +684,7 @@
   function setMotion(word) {
     level = word === 'calm' || word === 'off' ? word : 'lively';
     syncRoot();
+    orbDirty = true;
   }
 
   function setLayout(word) {
@@ -635,10 +759,13 @@
     if (window.MutationObserver) {
       new MutationObserver(scheduleSize).observe(board, {attributes: true, subtree: true, attributeFilter: ['class']});
     }
+    document.addEventListener('visibilitychange', function () { orbDrawn = 0; orbDirty = true; });
     requestAnimationFrame(tick);
     connect();
   }
 
-  window.blocks = {apply: apply};
+  // what the orb shows, in numbers (the tests read it): how many pictures it has drawn, their pixels, the screen's ratio
+  function orbLook() { return {draws: orbDraws, w: orbEl ? orbEl.width : 0, h: orbEl ? orbEl.height : 0, dpr: orbDpr, still: reduced()}; }
+  window.blocks = {apply: apply, orb: orbLook};
   if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', start); } else { start(); }
 })();

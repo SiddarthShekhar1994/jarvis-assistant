@@ -399,7 +399,9 @@ class TodoTests(unittest.TestCase):
                                 ("LING essay draft", "2D", "open"),
                                 ("Lab report", "3D", "open"),
                                 ("Book the dentist", "5D", "open"),
-                                ("Print boarding pass", "", "done")])
+                                ("Print boarding pass", "TOMORROW", "done")])     # a done row keeps its due words
+        self.assertEqual([bool(row["key"]) for row in frame["body"]["rows"]],
+                         [True, False, True, True, True, True])                 # a WAITS row has no box to press
         self.assertEqual((frame["title"], frame["meta"]), (frames.TODOS_TITLE, "6 · 1 waits"))
 
     def test_nothing_to_do_is_the_empty_state_and_many_are_cut_at_eight(self) -> None:
@@ -408,7 +410,7 @@ class TodoTests(unittest.TestCase):
         many = [Deadline(f"Task {n}", date(2026, 11, 18) + timedelta(days=n)) for n in range(11)]
         rows = frame_of(frames.from_todos([], many, frame_id="t3", now=NOW))["body"]["rows"]
         self.assertEqual(len(rows), protocol.ROWS_CAP)
-        self.assertEqual(rows[-1], {"text": "", "meta": "+4 MORE", "state": "open"})
+        self.assertEqual(rows[-1], {"text": "", "meta": "+4 MORE", "state": "open", "key": ""})
 
 
 class FollowupTests(unittest.TestCase):
@@ -507,7 +509,7 @@ GOOD = {
     "mail_thread": {"sender": "Dana Whitfield", "time": "8:12 AM", "text": "Here are the numbers."},
     "mail_list": {"rows": [{"sender": "City Hack", "time": "YESTERDAY", "subject": "Registration closes Friday",
                             "meta": "", "unread": True}]},
-    "todos": {"rows": [{"text": "Book the dentist", "meta": "5D", "state": "open"}]},
+    "todos": {"rows": [{"text": "Book the dentist", "meta": "5D", "state": "open", "key": "a1b2c3d4e5f60718"}]},
     "capture": {"rows": [{"text": "Chem lab", "meta": "Tue Dec 1", "state": "waits", "detail": "weekly on Tue"}],
                 "note": ""},                                            # build plan item 3
     "picture": {"caption": "city-hack.example.org"},

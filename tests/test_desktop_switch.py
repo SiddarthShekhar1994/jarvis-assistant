@@ -458,7 +458,7 @@ class FlightRulesTests(FlightApp):
         forced.assert_not_called()
         self.assertEqual(asked, [])                     # neither flight was activated, raised or focused
 
-    def test_a_second_enter_or_leave_during_a_flight_changes_nothing(self) -> None:
+    def test_a_second_enter_during_a_flight_changes_nothing_and_a_second_leave_on_the_way_back_neither(self) -> None:
         self.make()
         menu = self.c._make_tray_menu()
         self.addCleanup(menu.deleteLater)
@@ -466,15 +466,11 @@ class FlightRulesTests(FlightApp):
         for ms in (0, 300, 900, 1501):
             self.at(ms)
             self.assertFalse(self.desktop.enter_hud(), ms)
-            self.assertFalse(self.desktop.leave_hud(), ms)
-            self.assertFalse(self.desktop.leave_hud(ui.SCREEN_APPROVALS), ms)
-            self.reading.desktopRequested.emit()
-            self.hud().bringBackClicked.emit()
-            self.hud().chipClicked.emit(hud_overlay.CHIP_APPROVALS)
-            self.c._tray_back_action.trigger()
+            self.reading.desktopRequested.emit()                           # (a "back" is queued: the tests below)
             settle()
             self.assertIs(self.desktop.flight(), flight, ms)
             self.assertTrue(self.desktop.is_hud() and self.desktop.is_switching())
+            self.assertFalse(self.desktop.back_queued())
         self.land()
         self.assert_on_hud()
         self.assertEqual(self.changes, [True])
@@ -763,6 +759,283 @@ class FlightRulesTests(FlightApp):
             forced.assert_not_called()
             self.assertEqual(self.closes, [])
             self.assertEqual(self.c.state, ui.STATE_QUITTING)
+
+
+class SwitchFadeTests(FlightApp):
+    """Part C (2a): when the flight cannot play and motion is on, what appears fades and grows in over ~200 ms; a "back"
+    asked while the flight to the HUD is on its way runs when it has landed."""
+
+    def fade_at(self, ms: float) -> None:
+        self.now[0] = self.t0 + ms / 1000.0
+        fade = self.desktop.fade()
+        if fade is not None:
+            fade.tick()
+        settle()
+
+    def enter_without_flight(self, how: str) -> alive.SwitchFade:
+        if how == "hidden":
+            self.window.hide()
+        else:
+            self.window.showMinimized()
+        settle()
+        self.now[0] += 10.0
+        self.t0 = self.now[0]
+        with mock.patch.object(alive, "WindowFlight", wraps=alive.WindowFlight) as made:
+            self.assertTrue(self.desktop.enter_hud())
+        made.assert_not_called()                                           # no flight: the window is not shown
+        self.assertIsNone(self.desktop.flight())
+        fade = self.desktop.fade()
+        self.assertIsNotNone(fade)
+        return fade
+
+    def test_a_hidden_or_minimised_window_gets_the_hud_with_a_200_ms_fade_and_grow(self) -> None:
+        for how in ("hidden", "minimised"):
+            self.make()
+            fade = self.enter_without_flight("hidden" if how == "hidden" else "minimised")
+            with self.subTest(how):
+                self.assertTrue(self.desktop.is_hud() and self.desktop.overlay.is_shown() and self.hud().isVisible())
+                self.assertFalse(self.desktop.is_switching())                 # the instant swap: nothing waits for it
+                self.assertTrue(fade.is_running() and fade.isVisible())
+                self.assertEqual(fade.total_ms(), 200)
+                self.assertEqual(fade.objectName(), "JarvisSwitchFade")
+                self.assertEqual(self.hud().windowOpacity(), 0.0)             # the real HUD is live under the picture
+                self.assertEqual(fade.state(), (0.0, alive.FADE_IN_SCALE))
+                self.fade_at(100)
+                opacity, scale = fade.state()
+                self.assertTrue(0.5 < opacity < 1.0 and alive.FADE_IN_SCALE < scale < 1.0, (opacity, scale))
+                self.assertEqual(self.hud().windowOpacity(), 0.0)
+                self.fade_at(199)
+                self.assertIs(self.desktop.fade(), fade)
+                self.fade_at(200)                                             # 200 ms: it ends, the real windows are seen
+                self.assertIsNone(self.desktop.fade())
+                self.assertFalse(fade.isVisible())
+                self.assertEqual(self.hud().windowOpacity(), 1.0)
+                self.assertEqual(self.changes, [True])
+                self.assertEqual([w.windowOpacity() for w in self.desktop.overlay.windows()],
+                                 [1.0] * len(self.desktop.overlay.windows()))
+                self.assertEqual(flights_shown(), [])
+            if how == "hidden":
+                self.window.show()                                            # (the next round starts again)
+
+    def test_it_is_click_through_on_top_never_focused_and_only_as_large_as_what_appears(self) -> None:
+        self.make()
+        self.window.hide()
+        fade = self.enter_without_flight("hidden")
+        flags = fade.windowFlags()
+        self.assertTrue(all(has(flags, flag) for flag in (
+            Qt.WindowType.FramelessWindowHint, Qt.WindowType.WindowStaysOnTopHint,
+            Qt.WindowType.WindowDoesNotAcceptFocus, Qt.WindowType.WindowTransparentForInput)))
+        self.assertTrue(fade.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+        self.assertEqual(fade.focusPolicy(), Qt.FocusPolicy.NoFocus)
+        self.assertEqual(fade.geometry(), self.hud().geometry())              # the HUD's own rect, nothing more
+        self.assertIn(int(fade.winId()), self.native.excluded)                # out of capture like the HUD's windows
+
+    def test_input_is_never_held_up_a_click_on_the_hud_during_the_fade_works_at_once(self) -> None:
+        self.make()
+        self.window.hide()
+        fade = self.enter_without_flight("hidden")
+        self.fade_at(60)
+        self.assertTrue(fade.is_running())
+        QTest.mouseClick(self.hud().back_button, Qt.MouseButton.LeftButton)   # Bring Jarvis back, 60 ms in
+        settle()
+        self.assertIsNone(self.desktop.fade())                                # the fade landed first, at once
+        self.assertEqual(self.hud().windowOpacity(), 1.0)
+        self.assertFalse(self.desktop.is_hud() and self.desktop.fade() is not None)
+        flight = self.desktop.flight()
+        self.assertIsNotNone(flight)                                          # the HUD was shown: the way back flies
+        self.t0 = self.now[0]
+        self.land()
+        self.assert_in_window(ui.SCREEN_HOME)
+
+    def test_motion_off_is_at_once_calm_is_slower(self) -> None:
+        self.make()
+        holo.set_motion_level(holo.MOTION_OFF)
+        self.window.hide()
+        with mock.patch.object(alive, "SwitchFade", wraps=alive.SwitchFade) as made:
+            self.assertTrue(self.desktop.enter_hud())
+        made.assert_not_called()                                              # no fade window at all
+        self.assert_on_hud()
+        self.assertEqual(self.hud().windowOpacity(), 1.0)
+        self.assertTrue(self.desktop.leave_hud())
+        self.assert_in_window(ui.SCREEN_HOME)
+        holo.set_motion_level(holo.MOTION_CALM)
+        self.window.hide()
+        settle()
+        self.now[0] += 10.0
+        self.t0 = self.now[0]
+        fade = self.desktop.enter_hud() and self.desktop.fade()
+        self.assertEqual(fade.total_ms(), 300)                                # calm: 1.5 x
+        self.fade_at(299)
+        self.assertTrue(fade.is_running())
+        self.fade_at(300)
+        self.assertIsNone(self.desktop.fade())
+
+    def test_the_way_back_without_a_flight_fades_the_window_in(self) -> None:
+        self.make()
+        flight = self.start_enter()
+        self.land()
+        self.assert_on_hud()
+        with mock.patch.object(self.desktop.overlay, "hud_screen", return_value=object()):     # not the window's screen
+            self.now[0] += 10.0
+            self.t0 = self.now[0]
+            with self.assertLogs("briefing_reader.desktop_ui", level="INFO") as logs:
+                self.assertTrue(self.desktop.leave_hud(ui.SCREEN_APPROVALS))
+        self.assertIsNone(self.desktop.flight())                              # no flight: the screens differ
+        fade = self.desktop.fade()
+        self.assertIsNotNone(fade)
+        self.assertTrue(any("instant switch, fading in 200 ms" in line for line in logs.output), logs.output)
+        self.assertTrue(self.window.isVisible())
+        self.assertEqual(self.window.windowOpacity(), 0.0)                    # live under the picture
+        self.assertEqual(fade.geometry(), self.window.geometry())
+        self.fade_at(120)
+        self.assertTrue(fade.is_running())
+        self.fade_at(200)
+        self.assertIsNone(self.desktop.fade())
+        self.assertEqual(self.window.windowOpacity(), 1.0)
+        self.assert_in_window(ui.SCREEN_APPROVALS)
+        self.assertEqual(self.changes, [True, False])
+        self.assertIsNotNone(flight)
+
+    def test_shutdown_during_a_fade_leaves_nothing_on_screen_or_see_through(self) -> None:
+        self.make()
+        self.window.hide()
+        fade = self.enter_without_flight("hidden")
+        self.c.shutdown()
+        settle()
+        self.assertIsNone(self.desktop.fade())
+        self.assertFalse(fade.isVisible())
+        self.assertEqual(self.hud().windowOpacity(), 1.0)
+
+
+class SwitchFadeUnitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        saved = holo.configured_motion()
+        holo.set_reduced_motion(False)
+        self.addCleanup(holo.set_reduced_motion, None)
+        self.addCleanup(holo.set_motion_level, saved)
+        holo.set_motion_level(holo.MOTION_LIVELY)
+        self.now = [50.0]
+        self.fade = alive.SwitchFade(clock=lambda: self.now[0])
+        self.addCleanup(self.fade.deleteLater)
+        pixmap = QPixmap(120, 80)
+        pixmap.fill(QColor(53, 211, 240))
+        self.pixmap = pixmap
+
+    def test_it_eases_out_opacity_and_scale_only_and_ends_by_itself(self) -> None:
+        ended: list[bool] = []
+        self.fade.finished.connect(lambda: ended.append(True))
+        self.assertTrue(self.fade.play(self.pixmap, QRect(100, 100, 120, 80)))
+        self.assertEqual(self.fade.geometry(), QRect(100, 100, 120, 80))      # the picture's own rect: no layout, no growth
+        seen = []
+        for ms in (0, 25, 50, 100, 150, 199):
+            self.now[0] = 50.0 + ms / 1000.0
+            self.fade.tick()
+            seen.append(self.fade.state())
+        opacities = [o for o, _ in seen]
+        scales = [sc for _, sc in seen]
+        self.assertEqual(seen[0], (0.0, alive.FADE_IN_SCALE))
+        self.assertEqual(opacities, sorted(opacities))                         # only ever in
+        self.assertEqual(scales, sorted(scales))
+        self.assertGreater(opacities[2], 0.5)                                  # ease-out: most of it in the first quarter
+        self.assertTrue(0.96 <= min(scales) and max(scales) <= 1.0)
+        self.assertFalse(self.fade.grab().isNull())                            # it paints
+        self.now[0] = 50.2
+        self.fade.tick()
+        self.assertEqual(ended, [True])
+        self.assertFalse(self.fade.is_running() or self.fade.isVisible())
+        self.assertEqual(self.fade.state(), (1.0, 1.0))
+
+    def test_motion_off_makes_nothing_and_calm_takes_one_and_a_half_times_as_long(self) -> None:
+        holo.set_motion_level(holo.MOTION_OFF)
+        self.assertFalse(self.fade.play(self.pixmap, QRect(0, 0, 120, 80)))
+        self.assertFalse(self.fade.isVisible())
+        holo.set_motion_level(holo.MOTION_CALM)
+        self.assertTrue(self.fade.play(self.pixmap, QRect(0, 0, 120, 80)))
+        self.assertEqual(self.fade.total_ms(), 300)
+        self.assertFalse(self.fade.play(QPixmap(), QRect(0, 0, 120, 80)))       # nothing to show: nothing made
+        self.fade.stop()
+        self.assertFalse(self.fade.isVisible())
+
+
+class QueuedBackTests(FlightApp):
+    """Part C (2a): "back" asked while the flight to the HUD is on its way is not lost."""
+
+    def test_a_back_asked_mid_flight_runs_when_the_flight_has_landed(self) -> None:
+        self.make()
+        menu = self.c._make_tray_menu()
+        self.addCleanup(menu.deleteLater)
+        flight = self.start_enter()
+        self.at(400)
+        self.assertTrue(self.desktop.leave_hud())                              # asked 0.4 s in: queued, not lost
+        self.assertTrue(self.desktop.back_queued())
+        self.assertIs(self.desktop.flight(), flight)                           # the flight goes on, undisturbed
+        self.assertTrue(self.desktop.is_hud() and self.desktop.is_switching())
+        self.assertEqual(self.changes, [True])
+        self.at(1500)
+        self.assertIs(self.desktop.flight(), flight)
+        with self.assertLogs("briefing_reader.desktop_ui", level="INFO") as logs:
+            self.at(flight.total_ms())                                         # it lands ...
+            settle()
+        ran = [line for line in logs.output if "queued way back runs" in line]
+        self.assertEqual(len(ran), 1, logs.output)                             # ... one log line when the queue runs
+        self.assertFalse(self.desktop.back_queued())
+        back = self.desktop.flight()
+        self.assertIsNotNone(back)                                             # and the way back has started
+        self.assertEqual(back.direction(), alive.TO_WINDOW)
+        self.assertIsNot(back, flight)
+        self.t0 = self.now[0]
+        self.at(back.total_ms())
+        self.assertIsNone(self.desktop.flight())
+        self.assert_in_window(ui.SCREEN_HOME)
+        self.assertEqual(self.changes, [True, False])
+        self.assertEqual(self.closes, [])
+
+    def test_a_chips_screen_is_kept_and_the_tray_and_the_window_key_queue_too(self) -> None:
+        self.make()
+        menu = self.c._make_tray_menu()
+        self.addCleanup(menu.deleteLater)
+        self.start_enter()
+        self.at(900)
+        self.c._tray_back_action.trigger()                                     # the tray's Bring Jarvis back
+        self.assertTrue(self.desktop.back_queued())
+        self.assertTrue(self.desktop.leave_hud(ui.SCREEN_APPROVALS))           # a chip's, later: the last one wins
+        self.at(self.desktop.flight().total_ms())
+        settle()
+        back = self.desktop.flight()
+        self.assertIsNotNone(back)
+        self.t0 = self.now[0]
+        self.at(back.total_ms())
+        self.assert_in_window(ui.SCREEN_APPROVALS)
+
+    def test_a_back_asked_on_the_way_back_or_with_no_hud_is_not_queued(self) -> None:
+        self.make()
+        self.assertFalse(self.desktop.leave_hud())                             # not on the HUD at all
+        self.assertFalse(self.desktop.back_queued())
+        self.start_enter()
+        self.land()
+        self.start_back()
+        self.at(300)
+        self.assertFalse(self.desktop.leave_hud())                             # already on its way back: nothing queued
+        self.assertFalse(self.desktop.back_queued())
+        self.land()
+        self.assert_in_window(ui.SCREEN_HOME)
+        self.assertEqual(self.changes, [True, False])
+
+    def test_shutdown_or_the_application_quitting_mid_flight_drops_the_queued_back(self) -> None:
+        for how in ("shutdown", "quit"):
+            self.make()
+            self.start_enter()
+            self.at(500)
+            self.assertTrue(self.desktop.leave_hud())
+            self.assertTrue(self.desktop.back_queued())
+            if how == "shutdown":
+                self.c.shutdown()
+            else:
+                self.desktop.set_quitting()
+            settle()
+            self.assertFalse(self.desktop.back_queued(), how)
+            self.assertIsNone(self.desktop.flight(), how)
+            self.assertFalse(self.desktop.leave_hud(), how)
 
 
 if __name__ == "__main__":

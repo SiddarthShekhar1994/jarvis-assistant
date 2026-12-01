@@ -70,6 +70,13 @@ LIVE
     it made, each line as its ACTIVITY row says it. Runs from before this start are not posted (LIVE is this session
     only).
 
+Running now
+    The runner writes a small mark per job while its Claude run lasts (standing.running: ``standing_running/<id>.json``).
+    The controller watches that folder (QFileSystemWatcher, a short wake after the last event; the 30 s folder check is the
+    fallback) and, only while the Agents screen is shown, builds it again when the set of running jobs changed:
+    ``JobRow.running`` gives the row its heartbeat. A mark whose process is gone, that is older than its run's time limit
+    or that cannot be read is not a run, so a crash never leaves a heart beating.
+
 Radar (build plan item 6)
     While Documents are on, the Radar card offers the ready-made agents not added yet (standing.radar) and Hide
     (AppState "radar_hidden"; the line's link "standing:radar" brings it back); it steps aside while a setup card shows
@@ -93,7 +100,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal
 
 from . import holo, standing_setup
 from . import live as live_events
@@ -108,6 +115,8 @@ from .standing.model import (KIND_AGENT, KIND_RULE, STATUS_DRAFT, STATUS_LIVE, S
                              DefinitionError, Rule, with_status)
 from .standing.store import (AppState, Definitions, RunFiles, RunRequests, StandingFiles, Usage, parse_stamp,
                              read_runner_state)
+from .standing.running import RunningFiles
+from .standing.running import folder as running_folder
 from .standing.setup import SetupRefused, check_words
 from .standing_view import (LOOK_AMBER, LOOK_DANGER, LOOK_GHOST, LOOK_GO, SIGN_IN_TEXT, ActivityRow, AgentsInfo,
                             CardButton, JobRow, NoticeCard, ReportRow)
@@ -119,6 +128,7 @@ TEST_GUARD_ENV = "JARVIS_DESKTOP_TEST_GUARD"     # "1" while the tests run: no r
 CHECK_MS = 30_000                 # the folder check
 FALLBACK_MS = 5 * 60_000          # the app starts a check itself this often while no scheduled check is fresh
 HELD_RECHECK_MS = 60_000          # a held line is tried again
+RUNNING_WAKE_MS = 150             # a change in the running marks is read this long after the last event
 TELL_WITHIN = timedelta(hours=12)   # an older run that needs the owner is shown, never said
 FRESH_CHECK = timedelta(minutes=15)  # a background check this recent: background runs are on
 REPLY_OK_FOR_S = 120.0            # a passed Reply check holds this long
@@ -553,6 +563,10 @@ class StandingController(QObject):
         self.start_runner: Callable[[], bool] = _start_runner
         self.start_app_check: Callable[[], bool] = lambda: _start_runner("app")
         self._fallback: QTimer | None = None
+        self.running = RunningFiles(self.files)             # which job has a Claude run going (the runner writes it)
+        self._running_seen: frozenset[str] = frozenset()    # ... as the screen last showed it
+        self._running_watch: QFileSystemWatcher | None = None
+        self._running_wake: QTimer | None = None
         self.reader_for: Callable[[str], Any] = self._reader
         self.thread_runner: Callable[[Callable[[], None]], None] = self._in_thread
         self.engine_factory: Callable[[], Any] = lambda: standing_setup.app_engine(self.config)
@@ -617,6 +631,7 @@ class StandingController(QObject):
             self._timer.setInterval(CHECK_MS)
             self._timer.timeout.connect(self._tick)
         self._timer.start()
+        self._watch_running()
         if self._fallback is None:
             self._fallback = QTimer(self)
             self._fallback.setInterval(FALLBACK_MS)
@@ -640,9 +655,11 @@ class StandingController(QObject):
 
     def shutdown(self) -> None:
         self._closed = True
-        for timer in (self._timer, self._held_timer, self._fallback):
+        for timer in (self._timer, self._held_timer, self._fallback, self._running_wake):
             if timer is not None:
                 timer.stop()
+        if self._running_watch is not None:
+            self._running_watch.removePaths(self._running_watch.directories())
 
     def _files_signature(self) -> tuple[Any, ...]:
         def mtime(path: Path) -> float:
@@ -663,7 +680,41 @@ class StandingController(QObject):
         if self._files_signature() != self._signature:
             self.reload(announce=True)
         elif self._on_screen():
-            self._show()
+            self._show()                    # (this also reads the running marks again: the watcher's fallback)
+
+    # ---- which job runs now (standing_running/, written by the runner) -----------------------------------------
+
+    def _watch_running(self) -> None:
+        """Watch the runner's running marks: a mark appearing or going wakes ``refresh_running`` (no polling). The folder
+        is made here so it can be watched before the first run; where watching fails the 30 s check still sees it."""
+        if self._running_watch is not None:
+            return
+        folder = running_folder(self.files)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        self._running_watch = QFileSystemWatcher(self)
+        self._running_watch.addPath(str(folder))
+        self._running_watch.directoryChanged.connect(self._on_running_dir)
+        self._running_wake = QTimer(self)
+        self._running_wake.setSingleShot(True)
+        self._running_wake.setInterval(RUNNING_WAKE_MS)
+        self._running_wake.timeout.connect(self.refresh_running)
+
+    def _on_running_dir(self, _path: str) -> None:
+        if not self._closed and self._running_wake is not None:
+            self._running_wake.start()           # a start's write and its replace come as a burst: one look
+
+    def refresh_running(self) -> bool:
+        """Read the marks again; the screen is built again only when the set of running jobs changed. True then.
+        Nothing is read while the Agents screen is not shown: it reads them when it comes up (``_on_tab``)."""
+        if self._closed or not self._on_screen():
+            return False
+        if self.running.active(self._now()) == self._running_seen:
+            return False
+        self._show()
+        return True
 
     def _on_tab(self, index: int) -> None:
         """The Agents screen comes up: built again now, so what changed elsewhere meanwhile (an account signed in
@@ -913,6 +964,7 @@ class StandingController(QObject):
         today = self.usage.peek()
         paused_all = self.app_state.paused_all
         consented = self.app_state.consented()
+        self._running_seen = self.running.active(now)     # the jobs with a Claude run going now (a stale mark: none)
         meta, notes = self._status(now, state, today, paused_all, consented)
         notes = [*notes, *self._docs_notes()]
         jobs_rows = []
@@ -1083,7 +1135,7 @@ class StandingController(QObject):
                       can_pause=live_or_paused, paused=agent.status == STATUS_PAUSED,
                       can_turn_on=draft, turn_on_tip=self._turn_on_tip(agent, problem), tooltip=agent.words,
                       can_edit=draft and not self._busy,
-                      sign_ins=self._sign_in_buttons(agent) if draft else ())
+                      sign_ins=self._sign_in_buttons(agent) if draft else (), running=agent.id in self._running_seen)
 
     def _rule_row(self, rule: Rule, now: datetime, today: Any, hour24: bool) -> JobRow:
         meta = [f"Watches {rule.account} mail"]           # which account, said on every row (live ones too)
@@ -1120,7 +1172,7 @@ class StandingController(QObject):
                       can_turn_on=rule.status == STATUS_TRIED and self._busy != f"dry:{rule.id}",
                       turn_on_tip=self._turn_on_tip(rule, problem) if rule.status == STATUS_TRIED else "",
                       tooltip=rule.sentence, sign_ins=self._sign_in_buttons(rule) if not_on else (),
-                      can_edit=not_on and not self._busy)
+                      can_edit=not_on and not self._busy, running=rule.id in self._running_seen)
 
     def _activity(self, now: datetime, hour24: bool) -> tuple[list[ActivityRow], list[ReportRow]]:
         rows: list[ActivityRow] = []

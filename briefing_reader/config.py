@@ -124,7 +124,7 @@ _MISSING = object()
 _KNOWN_TABLES = ("voice", "prompt", "polling", "sections", "notion", "calendar", "actions",
                  "accounts", "schedule", "hotkey", "agenda", "display", "ask", "research", "assistant", "live",
                  "productivity", "ui", "meetings", "desktop", "agent", "talk", "instant", "standing", "look",
-                 "docs", "wake", "mcp", "microsoft", "local_model", "briefing")
+                 "docs", "wake", "mcp", "microsoft", "local_model", "briefing", "todo")
 # Library loggers kept at WARNING, also under --debug. The Google sign-in libraries log the
 # authorization code, the access token and the refresh token at DEBUG (requests_oauthlib),
 # before Jarvis could register them for redaction, so they never get DEBUG here.
@@ -685,6 +685,25 @@ class BriefingConfig:
     timeout_s: int = 90
 
 
+# [todo] rescan_hours (todo_rescan.py): 0 turns the quiet rescan off; otherwise inside these hours.
+TODO_RESCAN_RANGE = (0.5, 24.0)
+
+
+@dataclass(frozen=True)
+class TodoConfig:
+    """``[todo]``: the To-dos frame's quiet rescan (todo_rescan.py; the table may be absent from config.toml: these
+    defaults hold). While Jarvis runs he reads the briefing page and the calendar again every ``rescan_hours`` (0.5 to
+    24; 0 turns it off): free reads only, nothing said or shown, no Claude run. The owner's own "rescan my to-dos"
+    works with it off.
+
+    ``notion_database``: the id of the Notion to-do database (todo_notion.py; 32 hex characters, or the database's URL;
+    "" = off: the list is the briefing page's and the calendar's, as before). It is not a secret, but the repo is public:
+    the owner's own id is set in the installed config.toml only."""
+
+    rescan_hours: float = 3.0
+    notion_database: str = ""
+
+
 @dataclass(frozen=True)
 class Config:
     notion_token: str = field(repr=False)   # "" when missing; NEVER logged
@@ -727,6 +746,7 @@ class Config:
     microsoft: MicrosoftConfig = field(default_factory=MicrosoftConfig)
     local_model: LocalModelConfig = field(default_factory=LocalModelConfig)
     briefing: BriefingConfig = field(default_factory=BriefingConfig)
+    todo: TodoConfig = field(default_factory=TodoConfig)
     # Settings changed in the app (overrides.py: settings.json in the data folder, merged before the parsers): the
     # "table.key" names in use here, and what config.toml alone gives each of them. hash=False keeps Config hashable.
     overridden: frozenset[str] = frozenset()
@@ -882,6 +902,7 @@ def load_config(project_root: Path | None = None, *,
         microsoft=_parse_microsoft(doc),
         local_model=_parse_local_model(doc),
         briefing=_parse_briefing(doc),
+        todo=_parse_todo(doc),
         overridden=overridden,
         toml_values=MappingProxyType(toml_values),
     )
@@ -999,6 +1020,25 @@ class _TableReader:
         clamped = min(max(number, low), high)
         if clamped != number:
             self._invalid(key, value, f"is outside {low}..{high}", clamped)
+        return clamped
+
+    def hours(self, key: str, default: float, low: float, high: float) -> float:
+        """A number of hours: 0 is kept (off), a smaller one than ``low`` or a larger one than ``high`` is brought
+        inside them."""
+        value = self._get(key)
+        if value is _MISSING:
+            return default
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            self._invalid(key, value, "is not a number", default)
+            return default
+        if value < 0:
+            self._invalid(key, value, "must not be negative", default)
+            return default
+        if value == 0:
+            return 0.0
+        clamped = min(max(float(value), low), high)
+        if clamped != value:
+            self._invalid(key, value, f"is outside {low:g}..{high:g}", clamped)
         return clamped
 
     def boolean(self, key: str, default: bool) -> bool:
@@ -1686,6 +1726,26 @@ def _parse_briefing(doc: Mapping[str, Any]) -> BriefingConfig:
     r = _TableReader(doc, "briefing", _field_names(BriefingConfig))
     numbers = {name: r.integer(name, getattr(d, name), low, high) for name, (low, high) in BRIEFING_RANGES.items()}
     return BriefingConfig(rundown=r.boolean("rundown", d.rundown), **numbers)
+
+
+def _parse_todo(doc: Mapping[str, Any]) -> TodoConfig:
+    """``[todo]`` from config.toml, or the defaults when the table is absent."""
+    d = TodoConfig()
+    r = _TableReader(doc, "todo", _field_names(TodoConfig))
+    return TodoConfig(rescan_hours=r.hours("rescan_hours", d.rescan_hours, *TODO_RESCAN_RANGE),
+                      notion_database=_database_id(r.table.get("notion_database", "")))
+
+
+def _database_id(raw: object) -> str:
+    """``[todo] notion_database`` as 32 lowercase hex characters ("" = off). A value that is not an id or a Notion URL is
+    off with a warning that does not repeat it."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return ""
+    try:
+        return normalize_page_id(raw)       # type: ignore[arg-type]
+    except ValueError:
+        logger.warning("config.toml: todo.notion_database is not a Notion database id or URL; the Notion to-do list is off")
+        return ""
 
 
 def _parse_docs(doc: Mapping[str, Any]) -> DocsConfig:

@@ -3798,6 +3798,8 @@ something you have not seen):
   next and last run and its runs today (your own words are its tooltip), and
   **Run now**, **Pause** / **Resume** and **Delete** (with **Undo** for 10
   minutes). Pausing or deleting a job withdraws its cards that still wait.
+  While a job's Claude run lasts, its row's outline beats (lub-dub every 2.4
+  seconds; calm slower, motion off a still outline) and stops when the run ends.
 - **RULES**: one row each with its sentence, its dry run ("Dry run: 3 of 8
   yes"), the mails it checked today and its tidy-up, and **Dry run**, **Turn
   on**, **Pause** / **Resume** and **Delete**.
@@ -5861,6 +5863,8 @@ file to go back to `config.toml` for all of them.
 | `[briefing] rundown` | `true` | [The short rundown](#using-it): Jarvis says only the few things that matter and puts the rest on the board. `false`: the whole page is read, as before. |
 | `[briefing] max_items` | `5` | Top items in the rundown (1-5). |
 | `[briefing] max_questions` | `3` | Quick "is this important?" questions at most (0-3). |
+| `[todo] rescan_hours` | `3` | While Jarvis runs he reads the briefing page and the calendar again this often, and once more when the PC wakes, so the To-dos frame stays current (0.5-24 hours; `0` turns it off). Free reads only: nothing is said or shown and no Claude run starts. Saying "rescan my to-dos" does it on request. |
+| `[todo] notion_database` | `""` | The id (or the address) of your Notion to-do database, after you share it with Jarvis in Notion (its ... menu, Connections). Then the To-dos frame lists that database's rows (Status not Done, due from 30 days back to 14 days ahead, or In progress with no date), and a tick on the frame sets the row's Status to Done in Notion (an un-tick sets it back). That is the one thing Jarvis ever writes there, and only for a box you click. Offline, the last good copy shows and a tick is kept (NOT SAVED) and sent at the next rescan. Empty: the list is the briefing page's deadlines and the calendar's, as before. |
 | `[briefing] timeout_s` | `90` | How long one rundown run may take before Jarvis ranks the page himself (30-300 s). |
 | `[sections] ignore` | `["Ignore"]` | Sections skipped unless you click Read everything. Matching ignores case, emoji and a trailing count, and catches headings that start with the name ("Ignore (14)", "Ignored"). A toggle or callout with such a title (its contents are skipped) and a short paragraph used as a title ("Ignore (2)", "Ignore:") count too. `[]` reads everything. |
 | `[sections.announce]` | the four headings | `"Heading on the page" = "What to say"`. Headings not listed are announced as written. |
@@ -6409,6 +6413,7 @@ Other files in `%LOCALAPPDATA%\briefing-reader`:
 | `standing_state.json` | The background check's own state: per job its last run and its last time slot, per job and account the Gmail ids it saw and how far it has read, what it proposed (stable keys, so nothing is proposed twice), a hold after a plan limit, the last check (and the last one the scheduled task started), the runs not told yet and an account it could not read. Written only by the check; no subject, sender or text. |
 | `standing_runs\` | One file per run (`<date>-<time>-<id>.json`), written once: an agent's report, the run's cards (with a draft and its recipients) and its receipts (each matched mail's sender, subject and Gmail ids, the values a rule found, each tidy-up with the labels before and after). Private: they hold what was written from your mail. Kept `[standing] keep_days` (7) days, then deleted by the check; **Clear** on the Agents screen deletes them at once (a run with a card still waiting keeps its file until you decide that card). |
 | `standing_requests\` | A **Run now** request (`<job id>.json`), taken and deleted by the next check. |
+| `standing_running\` | A small mark (`<job id>.json`: the check's process id, the start and the run's time limit) while that job's Claude run lasts, so the Agents screen can show which row is running; removed when the run ends, and the next check removes the marks of runs that died. The app ignores a mark whose process is gone or that is older than the run's limit. Nothing of your mail is in it. |
 | `standing_usage.json` | Claude runs, rule checks and tidy-ups by local date and job id, for the caps (the last 8 days; counts only), shared by the app's setup and dry runs and the background check (`standing_usage.json.lock` next to it only takes turns between processes). |
 | `standing_tidy.jsonl` | The check's tidy-up journal: one line per step ("doing" written before Gmail is called, then "done" with the labels after, or "failed"), with the rule's id, the account name and Gmail's message, thread and label ids only. An entry left at "doing" shows on the Agents screen as "Not known". |
 | `standing_tidy_undo.jsonl` | The same journal for the app's **Undo** of a tidy-up. |
@@ -6817,7 +6822,8 @@ Jarvis builds of their answers, the tidy-up holds and the dry run;
 `test_standing_runner.py` for one check end to end, its holds, caps and lock;
 `test_standing_cards.py` for their cards on Approvals;
 `test_standing_app.py` for the Agents screen, the spoken line and a Reply
-checked again at the click; `test_standing_setup.py` for setting jobs up from
+checked again at the click; `test_standing_running.py` and
+`test_standing_heart.py` for the running mark and the running row's heartbeat; `test_standing_setup.py` for setting jobs up from
 the chat; `test_standing_tidy.py` for the tidy-up's gates, its journal and its
 exact Undo; `test_standing_radar.py` for Radar's ready-made agents, their
 drafts made without a run and the Radar card; and `standing_fakes.py`, their invented jobs, run files and Gmail)

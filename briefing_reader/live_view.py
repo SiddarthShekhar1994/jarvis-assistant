@@ -37,7 +37,9 @@ Public API
     BY OTHER PEOPLE`` on every email, search and page picture and on a step whose text is other people's
     (never left out), a page's ``READ IN FULL`` / ``CITED, NOT READ``. A picture on its way, unavailable
     or not kept: a dashed border without brackets and its note. A step without a picture is drawn as
-    text (its title, summary, status and fields). Nothing in it is a link.
+    text (its title, summary, status and fields). Nothing in it is a link. When a new picture arrives in a shown frame, a thin
+    cyan scan line sweeps down it in 450 ms (``sweeping()``; calm x1.5, off none, stopped when the frame hides): the new
+    picture above the line, what was there below it.
 
 ``ExactText``
     "Show the exact text" / "Hide the exact text" (a cyan text link with a chevron; collapsed at first)
@@ -67,8 +69,8 @@ from collections.abc import Callable
 from typing import Any
 
 import shiboken6
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPen, QTextLayout, QTextOption
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPen, QPixmap, QTextLayout, QTextOption
 from PySide6.QtWidgets import (
     QAbstractButton,
     QHBoxLayout,
@@ -97,7 +99,10 @@ FRAME_HEADER = 28
 FRAME_FOOTER = 26
 FRAME_BRACKET = 14
 FRAME_EMPTY_H = 180
-THUMB = (160, 100)            # the timeline's picture thumbnails (spec 10)
+SWEEP_MS = 450                # a new picture arrives: a thin cyan scan line sweeps down it (lively; holo.motion_ms scales it)
+SWEEP_BAND = 26               # the line's soft trail above it, px
+SWEEP_EASE = (0.45, 0.0, 0.25, 1.0)    # the board's scan line curve (board.css scan)
+THUMB = (160, 100)           # the timeline's picture thumbnails (spec 10)
 EXACT_MAX_H = 240             # the open exact text grows to this, then scrolls
 EXACT_MIN_H = 48              # ... and keeps at least this (3 lines) when the screen is short, then scrolls
 
@@ -411,6 +416,17 @@ class PictureFrame(QAbstractButton):
         self._texts: dict[int, tuple[list[tuple[QFont, str, str, float, float]], float]] = {}
         self._heights: dict[int, int] = {}
         self._focus_visible = False
+        # A new picture arrives: a thin cyan scan line sweeps down it, the new picture showing above the line and what was
+        # there below it (``_sweep_old``: the frame as it was). One short run (450 ms, calm x1.5, off none, never while it is
+        # not shown); nothing runs between pictures.
+        self._sweep = QVariantAnimation(self)
+        self._sweep.setStartValue(0.0)
+        self._sweep.setEndValue(1.0)
+        self._sweep.setEasingCurve(holo.qt_easing(SWEEP_EASE))
+        self._sweep.valueChanged.connect(self._on_sweep)
+        self._sweep.finished.connect(self._end_sweep)
+        self._sweep_at = 1.0           # how far down the line is (1: no sweep)
+        self._sweep_old: QPixmap | None = None
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         policy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -446,6 +462,9 @@ class PictureFrame(QAbstractButton):
         held = bool(held)
         if same and held == self._held:
             return
+        behind = None
+        if not same and self._sweep_wanted(view):
+            behind = self.grab() if old is not None else QPixmap()   # the frame as it is, to show below the line
         if not same:
             self._pixmaps.clear()
             self._texts.clear()
@@ -456,7 +475,43 @@ class PictureFrame(QAbstractButton):
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus if ready else Qt.FocusPolicy.NoFocus)
         self.setAccessibleName(self.accessible_text())
         self.updateGeometry()
+        if not same:
+            if behind is not None:
+                self._start_sweep(behind)
+            else:
+                self._end_sweep()
         self.update()
+
+    # ---- the scan line of a new picture ---------------------------------------------------------
+
+    def _sweep_wanted(self, view: live_events.StepView | None) -> bool:
+        """A new picture comes (a step whose picture is ready) while the frame is shown and motion is on."""
+        picture = getattr(view, "picture", None)
+        return (picture is not None and picture.state == live_events.PICTURE_READY and self.isVisible()
+                and self.width() > 0 and self.height() > 0 and holo.motion_ms(SWEEP_MS) > 0)
+
+    def _start_sweep(self, behind: QPixmap) -> None:
+        self._sweep.stop()
+        self._sweep.setDuration(holo.motion_ms(SWEEP_MS))
+        self._sweep_old = behind if not behind.isNull() else None
+        self._sweep_at = 0.0
+        self._sweep.start()
+
+    def _end_sweep(self) -> None:
+        if self._sweep.state() != QVariantAnimation.State.Stopped:
+            self._sweep.stop()
+        self._sweep_old = None
+        if self._sweep_at < 1.0:
+            self._sweep_at = 1.0
+            self.update()
+
+    def _on_sweep(self, value: Any) -> None:
+        self._sweep_at = float(value)
+        self.update()
+
+    def sweeping(self) -> bool:
+        """The scan line is on its way down the picture."""
+        return self._sweep_at < 1.0
 
     def tick(self) -> None:
         """The log's timer ticked: nothing in the frame counts (a hold shows no number)."""
@@ -711,7 +766,10 @@ class PictureFrame(QAbstractButton):
         painter.save()
         painter.setClipRect(canvas)
         if state == READY:
-            self._paint_picture(painter, canvas)
+            if self._sweep_at < 1.0:
+                self._paint_sweep(painter, canvas)
+            else:
+                self._paint_picture(painter, canvas)
         elif state == TEXT:
             self._paint_text(painter, canvas)
         else:
@@ -745,6 +803,31 @@ class PictureFrame(QAbstractButton):
             painter.setOpacity(1.0)
             return
         painter.drawPixmap(QPointF(canvas.left(), canvas.top()), self._pixmap(canvas.width(), canvas.height()))
+
+    def _paint_sweep(self, painter: QPainter, canvas: QRectF) -> None:
+        """The new picture above the scan line, what was there below it, and the line: a 2 px ``holo-hi`` line with a
+        soft trail of ``SWEEP_BAND`` px above it (the board's scan line, in cyan)."""
+        line = float(round(canvas.top() + canvas.height() * max(0.0, min(1.0, self._sweep_at))))   # whole pixels: a crisp line
+        painter.save()
+        painter.setClipRect(QRectF(canvas.left(), canvas.top(), canvas.width(), line - canvas.top()),
+                            Qt.ClipOperation.IntersectClip)
+        self._paint_picture(painter, canvas)
+        painter.restore()
+        if self._sweep_old is not None:
+            painter.save()
+            painter.setClipRect(QRectF(canvas.left(), line, canvas.width(), canvas.bottom() - line),
+                                Qt.ClipOperation.IntersectClip)
+            painter.drawPixmap(0, 0, self._sweep_old)
+            painter.restore()
+        trail = min(float(SWEEP_BAND), line - canvas.top())
+        if trail > 2.0:
+            band = QRectF(canvas.left(), line - trail, canvas.width(), trail)
+            gradient = QLinearGradient(band.topLeft(), band.bottomLeft())
+            gradient.setColorAt(0.0, holo.alpha(holo.HOLO, 0.0))
+            gradient.setColorAt(1.0, holo.alpha(holo.HOLO, 0.22))
+            painter.fillRect(band, gradient)
+        if line > canvas.top():
+            painter.fillRect(QRectF(canvas.left(), max(canvas.top(), line - 2.0), canvas.width(), 2.0), QColor(holo.HOLO_HI))
 
     def _paint_text(self, painter: QPainter, canvas: QRectF) -> None:
         ops, height = self._text_ops(int(canvas.width()))
@@ -802,6 +885,7 @@ class PictureFrame(QAbstractButton):
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
         super().hideEvent(event)
+        self._end_sweep()       # nothing runs while it is not seen
         self._pixmaps.clear()   # drawn again on the next paint; nothing kept while it is not seen
 
 

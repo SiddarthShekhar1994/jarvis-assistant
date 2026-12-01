@@ -387,6 +387,8 @@ class ConfigFileTests(ProjectTestCase):
             "instant": {f.name for f in dataclasses.fields(config.InstantConfig)},
             "standing": {f.name for f in dataclasses.fields(config.StandingConfig)},
             "look": {f.name for f in dataclasses.fields(config.LookConfig)},
+            # Build plan "to-do rescan" (PLAN-todo part 3): [todo] rescan_hours is listed, at its default.
+            "todo": {f.name for f in dataclasses.fields(config.TodoConfig)},
         }
         self.assertEqual(set(doc), set(expected_keys))
         for table, keys in expected_keys.items():
@@ -418,6 +420,7 @@ class ConfigFileTests(ProjectTestCase):
         self.assertEqual(cfg.hotkey, HotkeyConfig())
         self.assertEqual(cfg.agenda, AgendaConfig())
         self.assertEqual(cfg.display, DisplayConfig(clock="12h"))
+        self.assertEqual(cfg.todo, config.TodoConfig())
         # Ask Jarvis ships off, with the defaults (no path or address in the public file).
         self.assertEqual(cfg.ask, AskConfig())
         self.assertFalse(cfg.ask.enabled)

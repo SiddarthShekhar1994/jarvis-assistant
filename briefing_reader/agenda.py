@@ -22,6 +22,7 @@ counts are logged, never text.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import re
@@ -46,6 +47,8 @@ DEFAULT_DEADLINE_LIMIT = 8
 DEFAULT_HEADINGS = ("Deadlines",)
 DEFAULT_KEYWORDS = ("due", "deadline", "exam", "midterm", "final", "quiz", "submit",
                     "submission", "assignment", "lab report", "application")
+
+DEADLINE_KEY_PREFIX = "dl-"  # a deadline's row key on the board (a Todo card's key is its action id)
 
 ORIGIN_PAGE = "page"
 ORIGIN_CALENDAR = "calendar"
@@ -288,7 +291,8 @@ def extract_deadlines(lines: Sequence[FlatLine],
     The section is found and removed exactly like actions.extract_actions
     finds the "Proposed actions" section, so it is never spoken. Returns
     (the readable deadlines in page order, the page without the section).
-    Unreadable lines are skipped with a DEBUG log.
+    Unreadable lines are skipped with a DEBUG log. A Notion to-do block that is
+    ticked (``checked``) is done: it is left out, never a deadline.
 
     A heading named in ``stop_names`` (the "Proposed actions" headings) ends
     the section at any level and is kept, so a "Proposed actions" heading
@@ -298,13 +302,17 @@ def extract_deadlines(lines: Sequence[FlatLine],
     """
     body, kept, sections = _split_section(lines, heading_names, stop_names)
     deadlines: list[Deadline] = []
+    ticked = 0
     for line in body:
+        if getattr(line, "checked", None) is True:
+            ticked += 1                         # a Notion to-do the owner ticked there: done, so no deadline
+            continue
         deadline = parse_deadline_line(line.text)
         if deadline is not None:
             deadlines.append(deadline)
     if sections:
-        logger.info("Deadlines: %d line(s), %d read, %d skipped", len(body), len(deadlines),
-                    len(body) - len(deadlines))
+        logger.info("Deadlines: %d line(s), %d read, %d skipped%s", len(body), len(deadlines),
+                    len(body) - len(deadlines) - ticked, f", {ticked} ticked in Notion" if ticked else "")
     return deadlines, kept
 
 
@@ -517,6 +525,16 @@ def _same_deadline(a: Deadline, b: Deadline, now: datetime) -> bool:
     if _due_point(a.due, now)[0] != _due_point(b.due, now)[0]:
         return False
     return same_title(a.title, b.title)
+
+
+def deadline_key(title: str, due: datetime | date, now: datetime) -> str:
+    """A deadline's stable key (its row id on the board, its key in the done list): "dl-" and 12 hex characters of
+    its due day and its title as same_title reads it (lead words, case and punctuation never count), so a rescan that
+    words it a little differently ("DUE: Essay draft") keeps the key. The day is as the panel shows it (``now``'s
+    zone), so a caller with the same ``now`` zone gets the same key."""
+    day = _due_point(due, now)[0]
+    text = f"{day.isoformat()}\x1f{_title_key(strip_lead(title))}"
+    return DEADLINE_KEY_PREFIX + hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
 
 
 def strip_lead(title: str) -> str:

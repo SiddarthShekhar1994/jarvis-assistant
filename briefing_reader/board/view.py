@@ -10,7 +10,8 @@ its place when it can't be.
                           openRequested(id), closeRequested(id), pinRequested(id, on), bringBackRequested(id),
                           approvalsRequested(id), holdRequested(id, on) (a closed frame's row has the pointer or the
                           keyboard focus: its Bring back stays offered), retryRequested(id) (a failed frame's Try
-                          again: only one the app sent with "retry", once per sending). When the web engine is missing (no
+                          again: only one the app sent with "retry", once per sending), todoRequested(id, key, done) (the
+                          box of a to-do frame's row: ticked or not). When the web engine is missing (no
                           QtWebEngine 6.8+, no scheme), refuses to start (a sandbox turned off, unsafe flags), the page
                           does not say it is ready within READY_TIMEOUT_MS, or its renderer stops more than
                           MAX_RESTARTS times, it shows
@@ -519,6 +520,7 @@ class BoardView(QWidget):
     retryRequested = Signal(str)           # a failed frame's Try again (only a frame the app sent with "retry", once)
     briefingRequested = Signal(str, int, str, str)   # a briefing frame's button: the frame, its row, the word
     #                                                  (BRIEFING_ACTS) and the row's token
+    todoRequested = Signal(str, str, bool)           # a to-do frame's box: the frame, the row's key, ticked (True) or not
     # Part 5b: the bar's Clear, the cleared row's Bring back, the pill's Show, the owner at the board (the pointer over
     # it, the focus in it), and the keyboard focus out of it (Esc, F6: "ask" / "conversation").
     clearRequested = Signal()
@@ -700,6 +702,8 @@ class BoardView(QWidget):
             elif checked.type == "reveal":
                 self._reveal_tiles(checked.group_id)
             return True
+        if checked.type == "retrace" and self._phase != _READY:
+            return True                                  # a moment's effect: never kept for a page that is not up yet
         self._counts[f"sent:{checked.type}"] += 1
         if self._phase == _READY:
             self._run(checked.text)
@@ -849,6 +853,13 @@ class BoardView(QWidget):
             logger.debug("Board: the focus did not move (%s)", type(exc).__name__)
             return False
         return self.apply({"type": "focus_part", "part": part})
+
+    def retrace(self) -> bool:
+        """Home is shown again: the frames' outlines draw once more (the page's "retrace"; ~450 ms, staggered). Nothing is
+        sent while motion is off or the page is not up (an effect is never kept for later). True when it was sent."""
+        if self._phase != _READY or holo.motion_level() == holo.MOTION_OFF:
+            return False
+        return self.apply({"type": "retrace"})
 
     def set_motion(self, level: str) -> bool:
         """The motion the page plays: "lively", "calm" (x1.6) or "off" (each moment's end state at once), as holo's
@@ -1120,6 +1131,8 @@ class BoardView(QWidget):
             self.chromeReported.emit(request)
         elif kind == "briefing":
             self.briefingRequested.emit(request.frame_id, request.row, request.act, request.token)
+        elif kind == "todo":
+            self.todoRequested.emit(request.frame_id, request.key, request.on)
 
     def _on_ready(self) -> None:
         if self._phase != _LOADING or self._load_pending:

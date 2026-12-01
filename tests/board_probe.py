@@ -74,8 +74,14 @@ Cases:
                view's edge and the keyboard moved to the frame (the hold let go); the keyboard stays in the closed
                frame at the expiry (no reading or focus report, no scroll; Enter, P and Delete there do nothing), then
                a staying frame has it, never <body>; lively and off
-    reduced    part 5c fixes, round 5: the page's own reduced motion (Chromium told reduced motion, as this PC's "Show
-               animations" off would tell it): lively plays as off (K and --k 0)
+    reduced    part 5c fixes, round 5, changed by the motion fixes: Chromium told reduced motion (as this PC's "Show
+               animations" off would tell it) no longer decides anything - the page plays the level the app sends
+               (holo.motion_level, "off" while Windows' animations are off): lively plays lively (K and --k 1)
+    motion     the motion fixes (part A): frames that come while the page is hidden stay pending, sound nothing and
+               draw in (boot, then land) when it is shown; a frame filled again while it boots keeps its body
+               visible; a frame is not folded to a tile while it boots, and folds when its boot ends
+               (part B) the CHANGED light of a frame filled again is never cut: a refill meanwhile lets it finish, and a
+               frame is not folded to a tile under it
     typed      part 6, Ask's typed frames: a model's answer (invented) with markup, scripts, javascript: and http:
                addresses and bidi characters in every string, through board.ask_frames and board.protocol into the
                real page - every element in a frame's body one the renderers make, no attribute there from data, no
@@ -129,6 +135,15 @@ Cases:
                frames keep their places); the corner's "Now" shown only while the app says so, a press posting "now";
                a day with nothing booked ("empty") only as tall as its words;
                hostile bodies put into board.apply directly refused by the page
+    todo_tick  the to-do tick (PLAN-todo part 1) in the real canvas page: the boxes of open and done rows are real
+               buttons (role checkbox, a 32 px hit area, none on a WAITS row); a real click ticks (the classes, the
+               strike across the words, DONE, the app told once with the frame, the key and the state), the row slides
+               to the bottom after the beat and a second click un-ticks it back to its place; Space and Enter on the
+               focused box; the app's frame arriving while the tick plays waits (the row is never replaced under its
+               animation, never shows open again, its changed light does not play) and a frame that does not have the
+               tick yet never flashes it open; motion "off": the same with no animation at all; hostile words stay
+               text and no attribute holds a word of the data; bodies with a key on a WAITS row or a bad key are
+               refused by the page and the protocol
     canvas_now  the resting group "Now" (its group message "rest") with 3, 4 and 5 frames at 1120x700, 1389x868 and
                1920x1080: the layout in numbers and the group's rows (each row's frames, their lines, widths, heights,
                bottoms and any cut); with JARVIS_PROBE_STILLS set, a still of each saved there
@@ -458,6 +473,9 @@ def shown_words(frame: dict[str, Any]) -> list[str]:
         if isinstance(value, str):
             found.append(value)
     for row in body.get("rows", []):
+        if frame["kind"] == "todos":              # a to-do's key is never shown, nor its due words once it waits or is done
+            row = {name: value for name, value in row.items()
+                   if name != "key" and not (name == "meta" and row["state"] != "open")}
         found += [value for value in row.values() if isinstance(value, str) and value not in ("", "open", "waits",
                                                                                               "done", *_STATES)]
     for tick in body.get("ticks", []):
@@ -1059,6 +1077,8 @@ def main(case: str) -> dict[str, Any]:
         report.update(canvas_case(make, wait_until, pump, main_world, settle_end))
     elif case == "capture":
         report.update(capture_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "todo_tick":
+        report.update(todo_tick_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_layout":
         report.update(canvas_layout_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_ways":
@@ -1073,8 +1093,12 @@ def main(case: str) -> dict[str, Any]:
         report.update(canvas_hear_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_5b":
         report.update(canvas_5b_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "motion":
+        report.update(motion_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "motion_d":
+        report.update(motion_d_case(make, wait_until, pump, main_world, settle_end))
     elif case == "reduced":
-        # The page's own reduced motion, Chromium told reduced motion (REDUCED_MOTION): lively plays as off.
+        # Chromium told reduced motion (REDUCED_MOTION): the page still plays the level the app sends (lively).
         host, board = make()
         host.show()
         wait_until(board.is_ready, 40)
@@ -5451,6 +5475,787 @@ def capture_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
     report["protocol_refuses"] = refused
     report["bad_frames"] = main_world(board, "document.querySelectorAll('#title-bad').length")
     settle_end(report, board)
+    return report
+
+
+# The motion fixes (part A): what the page does with frames that come while it is hidden, with a frame filled again
+# while it boots and with a frame that a repack would fold to a tile while it boots.
+MOTION_RECORDER = r"""(function () {
+  if (window.__mo) { return 'again'; }
+  var m = window.__mo = {viol: [], boots: {}, traces: {}, min_body: {}, jump_body: {}, mark: false, lights: {}};
+  var prev = {}, last_op = {};
+  function id(el) { var t = el.querySelector('.f-title'); return t && t.id ? t.id.replace('title-', '') : ''; }
+  ['animationstart', 'animationend', 'animationcancel'].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      if (e.animationName !== 'changed-light') { return; }
+      var f = e.target.closest ? e.target.closest('.frame') : null;
+      if (!f) { return; }
+      var row = m.lights[id(f)] = m.lights[id(f)] || {start: 0, end: 0, cancel: 0};
+      row[type.slice(9)] += 1;
+    }, true);
+  });
+  document.addEventListener('animationstart', function (e) {
+    if (e.animationName === 'trace') {
+      var f = e.target.closest ? e.target.closest('.frame') : null;
+      if (f) { m.traces[id(f)] = (m.traces[id(f)] || 0) + 1; }
+    }
+  }, true);
+  m.start_mark = function () { m.mark = true; m.min_body = {}; m.jump_body = {}; last_op = {}; return 1; };
+  function sample() {
+    var list = document.querySelectorAll('#board .frame');
+    for (var i = 0; i < list.length; i += 1) {
+      var el = list[i], key = id(el), sat = el.classList.contains('sat'), boot = el.classList.contains('boot');
+      var was = prev[key];
+      if (was && sat && !was.sat && boot && was.boot) { m.viol.push(key); }
+      if (boot && !(was && was.boot)) { m.boots[key] = (m.boots[key] || 0) + 1; }
+      prev[key] = {sat: sat, boot: boot};
+      var body = el.querySelector(':scope > .f-body');
+      if (m.mark && body) {
+        var op = parseFloat(getComputedStyle(body).opacity);
+        m.min_body[key] = key in m.min_body ? Math.min(m.min_body[key], op) : op;
+        if (key in last_op) { m.jump_body[key] = Math.max(m.jump_body[key] || 0, Math.abs(op - last_op[key])); }
+        last_op[key] = op;
+      }
+    }
+    requestAnimationFrame(sample);
+  }
+  requestAnimationFrame(sample);
+  return 'ok';
+})()"""
+MOTION_STATE = r"""JSON.stringify((function () {
+  var out = {hidden: document.hidden, frames: {}};
+  Array.prototype.forEach.call(document.querySelectorAll('#board .frame'), function (el) {
+    var t = el.querySelector('.f-title'), body = el.querySelector(':scope > .f-body');
+    out.frames[t.id.replace('title-', '')] = {boot: el.classList.contains('boot'), sat: el.classList.contains('sat'),
+      title: t.textContent, decoding: t.classList.contains('decoding'), text: body ? body.textContent : '',
+      body_opacity: body ? parseFloat(getComputedStyle(body).opacity) : -1};
+  });
+  var mo = window.__mo || {};
+  out.viol = mo.viol || []; out.boots = mo.boots || {}; out.traces = mo.traces || {};
+  out.min_body = mo.min_body || {}; out.jump_body = mo.jump_body || {}; out.lights = mo.lights || {};
+  return out;
+})())"""
+
+
+# Part C (Home comes back): what the page does for "retrace" - which outlines trace and relax and when, whether anything moved
+# or reflowed (every frame's box sampled at each paint), and whether a boot, a decode or a scan ran (none should).
+RETRACE_RECORDER = r"""(function () {
+  var r = window.__rt = {on: false, t0: 0, ev: [], boxes: {}, max_delta: 0, boot_seen: false, deco_seen: false, scan_seen: false,
+                         classes_end: []};
+  function id(el) { var t = el.querySelector('.f-title'); return t && t.id ? t.id.replace('title-', '') : ''; }
+  ['animationstart', 'animationend'].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      if (!r.on || (e.animationName !== 'trace' && e.animationName !== 'relax')) { return; }
+      var f = e.target.closest ? e.target.closest('.frame') : null;
+      if (f) { r.ev.push([Math.round(performance.now() - r.t0), type.slice(9), e.animationName, id(f), f.classList.contains('retrace')]); }
+    }, true);
+  });
+  function sample() {
+    if (!r.on) { return; }
+    Array.prototype.forEach.call(document.querySelectorAll('#board .frame'), function (el) {
+      var b = el.getBoundingClientRect(), key = id(el), now = [b.left, b.top, b.width, b.height];
+      if (r.boxes[key]) { r.max_delta = Math.max(r.max_delta, Math.abs(now[0] - r.boxes[key][0]), Math.abs(now[1] - r.boxes[key][1]),
+                                                  Math.abs(now[2] - r.boxes[key][2]), Math.abs(now[3] - r.boxes[key][3])); }
+      r.boxes[key] = now;
+      if (el.classList.contains('boot')) { r.boot_seen = true; }
+      if (el.querySelector('.decoding, .d-fx')) { r.deco_seen = true; }
+      if (el.classList.contains('retrace') && el.querySelector('.fx-scanbox') && getComputedStyle(el.querySelector('.fx-scanbox')).display !== 'none') { r.scan_seen = true; }
+    });
+    requestAnimationFrame(sample);
+  }
+  r.start = function () { r.on = true; r.t0 = performance.now(); r.ev = []; r.boxes = {}; r.max_delta = 0; requestAnimationFrame(sample); return 1; };
+  r.stop = function () {
+    r.on = false;
+    r.classes_end = Array.prototype.map.call(document.querySelectorAll('#board .frame.retrace'), id);
+    return JSON.stringify({ev: r.ev, max_delta: r.max_delta, boot_seen: r.boot_seen, deco_seen: r.deco_seen, scan_seen: r.scan_seen,
+                           classes_end: r.classes_end, frames: Object.keys(r.boxes).length,
+                           rd: Array.prototype.map.call(document.querySelectorAll('#board .frame'), function (f) { return f.style.getPropertyValue('--rd'); })});
+  };
+  return 'ok';
+})()"""
+
+
+GLIDE_RECORDER = r"""(function () {
+  var g = window.__gl = {on: false, t0: 0, samples: [], resizes: 0};
+  window.addEventListener('resize', function () { if (g.on) { g.resizes += 1; } });
+  function sample() {
+    if (!g.on) { return; }
+    var row = {};
+    Array.prototype.forEach.call(document.querySelectorAll('#board .frame, #board .task.head'), function (el, index) {
+      var b = el.getBoundingClientRect(), t = el.querySelector('.f-title, .t-h');
+      row[t && t.id ? t.id : 'n' + index] = [b.left, b.top, b.width, b.height];
+    });
+    g.samples.push(row);
+    requestAnimationFrame(sample);
+  }
+  g.start = function () { g.on = true; g.samples = []; g.resizes = 0; requestAnimationFrame(sample); return 1; };
+  g.stop = function () {                       // how far each frame (and the head) strays from where it started / ends up
+    g.on = false;
+    var first = g.samples[0] || {}, last = g.samples[g.samples.length - 1] || {}, away = 0, mid = 0;
+    function far(a, b) { return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]), Math.abs(a[3] - b[3])); }
+    g.samples.forEach(function (row) {
+      Object.keys(row).forEach(function (key) {
+        if (first[key]) { away = Math.max(away, far(row[key], first[key])); }
+        if (first[key] && last[key]) { mid = Math.max(mid, Math.min(far(row[key], first[key]), far(row[key], last[key]))); }
+      });
+    });
+    return JSON.stringify({away: Math.round(away * 10) / 10, mid: Math.round(mid * 10) / 10, samples: g.samples.length,
+                           resizes: g.resizes, heads: Object.keys(last).filter(function (k) { return /^task-/.test(k); }).length});
+  };
+  return 'ok';
+})()"""
+
+
+def _text_frames(prefix: str, count: int, words: str = "First words.") -> list[dict[str, Any]]:
+    return [{"type": "frame", "id": f"{prefix}{index + 1}", "kind": "text", "title": f"Frame {prefix}{index + 1}",
+             "meta": "Now", "body": {"text": f"{words} Number {index + 1} of a made-up answer."}}
+            for index in range(count)]
+
+
+def motion_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    report: dict[str, Any] = {}
+
+    def state(board: Any) -> dict[str, Any]:
+        return json.loads(main_world(board, MOTION_STATE))
+
+    # 1. frames that come while the page is hidden stay pending, sound nothing, and draw in when it is shown
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    report["ready"] = board.is_ready()
+    landed: list[list[str]] = []
+    board.frameLanded.connect(lambda frame_id, step: landed.append([frame_id, step]))
+    board.set_motion("lively")
+    report["recorder"] = main_world(board, MOTION_RECORDER)
+    view = board.web_view()
+    view.hide()
+    pump(0.5)
+    report["hidden_page"] = main_world(board, "document.hidden")
+    _canvas2_put(board, _text_frames("h", 4), group="gh")
+    pump(3.0)                                  # longer than the 2 s after which a hidden page's timers had ended every boot
+    report["hidden_3s"] = {"state": state(board), "landed": [list(item) for item in landed]}
+    view.show()
+    pump(0.6)
+    report["shown_0_6s"] = {"state": state(board), "landed": [list(item) for item in landed]}
+    pump(2.5)
+    report["shown_3s"] = {"state": state(board), "landed": [list(item) for item in landed]}
+    board.shutdown()
+    pump(0.3)
+
+    # 2. a frame filled again while it boots: its body is never blank, its boot goes on and ends
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    board.set_motion("lively")
+    main_world(board, MOTION_RECORDER)
+    frames = _text_frames("r", 3)
+    _canvas2_put(board, frames, group="gr")
+    pump(0.45)
+    main_world(board, "window.__mo.start_mark()")
+    again = dict(frames[1], title="Frame r2 again", body={"text": "Other words, the same frame."}, group="gr")
+    board.apply(again)
+    pump(0.12)
+    report["refill_early"] = state(board)
+    pump(2.2)
+    report["refill_end"] = state(board)
+    board.shutdown()
+    pump(0.3)
+
+    # 4. the CHANGED light (part B): a refill while it runs does not cut it, and a frame that a small room would fold to
+    # a tile is not folded under it
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    board.set_motion("lively")
+    main_world(board, MOTION_RECORDER)
+    frames = _text_frames("l", 3)
+    _canvas2_put(board, frames, group="gl")
+    pump(3.0)
+    changed = dict(frames[1], group="gl", changed=True, title="Frame l2 changed")
+    board.apply(dict(changed, body={"text": "Changed words one."}))
+    pump(0.3)
+    board.apply(dict(changed, body={"text": "Changed words two."}))
+    pump(2.0)
+    report["light_refill"] = state(board)
+    board.shutdown()
+    pump(0.3)
+    host, board = _canvas2_start(make, wait_until, pump, (900, 600))
+    board.set_motion("lively")
+    main_world(board, MOTION_RECORDER)
+    frames = _text_frames("k", 5)
+    _canvas2_put(board, frames, group="gk")
+    pump(0.5)
+    _canvas2_put(board, _text_frames("n", 5), group="gn")    # a second answer: the first group's frames fold when their boot ends
+    pump(0.2)
+    board.apply(dict(frames[1], group="gk", changed=True, title="Frame k2 changed", body={"text": "Changed words."}))
+    pump(4.0)
+    report["light_fold"] = state(board)
+    board.shutdown()
+    pump(0.3)
+
+    # 5. Home comes back (part C): "retrace" draws the outlines again, staggered, ~450 ms; nothing moves, nothing boots; motion off:
+    # nothing; asked while the page is hidden: it plays when the page is shown
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    board.set_motion("lively")
+    main_world(board, RETRACE_RECORDER)
+    _canvas2_put(board, _text_frames("t", 5), group="gt")
+    pump(3.5)                                  # the boots are over
+    main_world(board, "window.__rt.start()")
+    report["retrace_sent"] = board.apply({"type": "retrace"})
+    pump(1.2)
+    report["retrace"] = json.loads(main_world(board, "window.__rt.stop()"))
+    board.set_motion("calm")
+    main_world(board, "window.__rt.start()")
+    board.apply({"type": "retrace"})
+    pump(1.6)
+    report["retrace_calm"] = json.loads(main_world(board, "window.__rt.stop()"))
+    board.set_motion("off")
+    pump(0.2)
+    main_world(board, "window.__rt.start()")
+    board.apply({"type": "retrace"})
+    pump(0.8)
+    report["retrace_off"] = json.loads(main_world(board, "window.__rt.stop()"))
+    board.set_motion("lively")
+    pump(0.2)
+    view = board.web_view()
+    view.hide()
+    pump(0.5)
+    main_world(board, "window.__rt.start()")
+    board.apply({"type": "retrace"})
+    pump(0.3)
+    report["retrace_hidden"] = json.loads(main_world(board, "window.__rt.stop()"))
+    main_world(board, "window.__rt.start()")
+    view.show()
+    pump(1.2)
+    report["retrace_shown"] = json.loads(main_world(board, "window.__rt.stop()"))
+    board.shutdown()
+    pump(0.3)
+
+    # 6. Home comes back (D0): the page was resized while away (the other screen's header) and hears of it a moment after it
+    # is shown, in two sizes, then its own again: the frames and the group's head stay where they were, nothing glides
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    board.set_motion("lively")
+    main_world(board, GLIDE_RECORDER)
+    _canvas2_put(board, _text_frames("w", 5), group="gw")
+    pump(3.5)                                  # the boots are over and the frames rest
+    view = board.web_view()
+    view.hide()
+    pump(0.5)
+    host.resize(1389, 816)
+    board.setGeometry(0, 0, 1389, 816)
+    pump(0.3)
+    main_world(board, "window.__gl.start()")
+    view.show()
+    pump(0.15)
+    host.resize(1389, 868)                     # (the header goes: the size the page had before)
+    board.setGeometry(0, 0, 1389, 868)
+    pump(1.6)
+    report["glide_return"] = json.loads(main_world(board, "window.__gl.stop()"))
+    board.shutdown()
+    pump(0.3)
+
+    # 7. ... and a page that is shown and still, resized by the owner, glides to the new places as it always has
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    board.set_motion("lively")
+    main_world(board, GLIDE_RECORDER)
+    _canvas2_put(board, _text_frames("v", 5), group="gv")
+    pump(3.5)
+    main_world(board, "window.__gl.start()")
+    host.resize(1000, 700)
+    board.setGeometry(0, 0, 1000, 700)
+    pump(1.6)
+    report["glide_visible"] = json.loads(main_world(board, "window.__gl.stop()"))
+    board.shutdown()
+    pump(0.3)
+
+    # 3. a second answer while the first one boots: nothing folds under its boot, everything folds when it ends
+    host, board = _canvas2_start(make, wait_until, pump, (900, 600))
+    board.set_motion("lively")
+    main_world(board, MOTION_RECORDER)
+    _canvas2_put(board, _text_frames("f", 5), group="g1")
+    pump(0.5)
+    _canvas2_put(board, _text_frames("s", 5), group="g2")
+    pump(0.6)
+    report["second_early"] = state(board)
+    pump(3.0)
+    report["second_end"] = state(board)
+    settle_end(report, board)
+    return report
+
+
+TODO_ROWS = """JSON.stringify(Array.from(document.querySelectorAll('#board .td-row')).map(function (r) {
+  var b = r.querySelector('button.td-box');
+  var strike = getComputedStyle(r.querySelector('.td-text span')).backgroundSize;
+  return {text: r.querySelector('.td-text').textContent, cls: r.className, btn: !!b, tag: r.querySelector('.td-box').tagName,
+          checked: b ? b.getAttribute('aria-checked') : null, role: b ? b.getAttribute('role') : null,
+          meta: r.querySelector('.td-meta').textContent, top: Math.round(r.getBoundingClientRect().top),
+          strike: strike, label: b ? b.getAttribute('aria-labelledby') : null};
+}))"""
+
+TODO_RECORDER = """(function () {
+  window.__seq = [];
+  window.__anim = 0;
+  var real = Element.prototype.animate;
+  Element.prototype.animate = function () { window.__anim += 1; return real.apply(this, arguments); };
+  window.__row = Array.from(document.querySelectorAll('#board .td-row')).find(function (r) {
+    return r.textContent.indexOf('Print the poster') >= 0; });
+  window.__timer = setInterval(function () {
+    var r = Array.from(document.querySelectorAll('#board .td-row')).find(function (x) {
+      return x.textContent.indexOf('Print the poster') >= 0; });
+    window.__seq.push(r ? (r.classList.contains('done') ? 'd' : 'o') : '-');
+  }, 16);
+  return 'recording';
+})()"""
+
+
+def todo_tick_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """PLAN-todo part 1: the To-dos frame's boxes in the real canvas page (see the module doc's "todo_tick")."""
+    from datetime import date, datetime
+
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from briefing_reader.actions import STATUS_CREATED, parse_action_line
+    from briefing_reader.agenda import Deadline
+    from briefing_reader.board import frames, protocol
+
+    report: dict[str, Any] = {}
+    now = datetime(2026, 11, 17, 10, 0)
+    hostile = "Print the poster <img src=x onerror=window.pwned=41>"
+    cards = {
+        "A": parse_action_line(f"Todo: title={hostile} | due=2026-11-18 | block=2026-11-17 19:00-21:00 | acct= | link="),
+        "B": parse_action_line("Todo: title=Send the budget notes | due=2026-11-19 | block= | acct= | link="),
+        "C": parse_action_line("Todo: title=Lab write-up for the chemistry seminar, section two | due=2026-11-20 | "
+                               "block=2026-11-18 19:00-21:00 | acct= | link="),
+        "E": parse_action_line("Todo: title=Read chapter 7 | due=2026-11-21 | block=2026-11-18 20:00-21:00 | acct= | "
+                               "link="),
+    }
+    deadline = Deadline("Final exam", date(2026, 11, 19))
+
+    def model(*finished: str, changed: bool = False) -> dict[str, Any]:
+        statuses = {cards[name].id: ("done" if name in finished else STATUS_CREATED) for name in "ACE"}
+        built = frames.from_todos(list(cards.values()), [deadline], frame_id="td1", now=now, statuses=statuses)
+        return dict(built.frame, group="g1", changed=changed)
+
+    host, board = _canvas2_start(make, wait_until, pump, (1280, 800))
+    report["ready"] = board.is_ready()
+    board.set_motion("lively")
+    asked: list[list[Any]] = []
+    board.todoRequested.connect(lambda frame_id, key, done: asked.append([frame_id, key, done]))
+    first = model()
+    report["keys"] = {name: card.id for name, card in cards.items()}
+    report["deadline_key"] = [row["key"] for row in first["body"]["rows"] if row["text"] == "Final exam"][0]
+    _canvas2_put(board, [first])
+    pump(2.0)                                      # drawn in; the page's layout done
+
+    def rows() -> list[dict[str, Any]]:
+        return json.loads(main_world(board, TODO_ROWS))
+
+    def box(text: str) -> dict[str, float]:
+        script = ("JSON.stringify((function () { var r = Array.from(document.querySelectorAll('#board .td-row'))"
+                  ".find(function (x) { return x.textContent.indexOf(%s) >= 0; }).querySelector('.td-box')"
+                  ".getBoundingClientRect(); return {left: r.left, top: r.top, width: r.width, height: r.height}; })())")
+        return json.loads(main_world(board, script % json.dumps(text)))
+
+    def click(text: str) -> None:
+        at = box(text)
+        QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         QPoint(int(at["left"] + at["width"] / 2), int(at["top"] + at["height"] / 2)))
+
+    def of(text: str) -> dict[str, Any]:
+        return next(row for row in rows() if text in row["text"])
+
+    report["before"] = rows()
+    stills = os.environ.get("JARVIS_PROBE_STILLS", "")        # a still of each step, when asked (made-up words)
+
+    def still(name: str) -> None:
+        if stills:
+            Path(stills).mkdir(parents=True, exist_ok=True)
+            host.grab().save(str(Path(stills) / f"todo_{name}.png"))
+
+    still("1_before")
+    report["hit"] = json.loads(main_world(board, "JSON.stringify((function () { var b = document.querySelector("
+                                                 "'#board button.td-box'); var s = getComputedStyle(b, '::before'); "
+                                                 "var r = b.getBoundingClientRect(); return {box: [r.width, r.height], "
+                                                 "area: [s.width, s.height]}; })())"))
+    report["no_markup"] = json.loads(main_world(board, """JSON.stringify({pwned: typeof window.pwned,
+        attrs: Array.from(document.querySelectorAll('#board .frame *')).some(function (el) {
+          return Array.from(el.attributes).some(function (a) { return /pwned|onerror/.test(a.value); }); }),
+        made: document.querySelectorAll('#board .frame img, #board .frame a, #board .frame script').length})"""))
+
+    # 1. a real click ticks; the app's frame (changed light and all) arrives while it plays and waits
+    main_world(board, TODO_RECORDER)
+    # the page itself notes, two frames after the click, which transitions run on the words' strike (not a sample
+    # timed from here, which a loaded PC can land before the line starts or after it is drawn)
+    main_world(board, "window.__strikeRuns = null; document.addEventListener('click', function (e) { "
+                      "var row = e.target.closest && e.target.closest('.td-row'); if (!row) { return; } "
+                      "var span = row.querySelector('.td-text span'); requestAnimationFrame(function () { "
+                      "requestAnimationFrame(function () { window.__strikeRuns = span.getAnimations().map("
+                      "function (a) { return a.transitionProperty || ''; }); }); }); }, {capture: true, once: true}); "
+                      "'ok'")
+    click("Print the poster")
+    pump(0.15)
+    report["early"] = of("Print the poster")
+    report["strike_runs"] = json.loads(main_world(board, "JSON.stringify(window.__strikeRuns)"))
+    still("2_early")
+    report["asked_first"] = [list(item) for item in asked]
+    pump(0.15)
+    board.apply(model("A", changed=True))          # the app saved it and sends the frame at once: it must wait
+    pump(0.5)                                      # (0.8 s in: before the beat is over)
+    report["held_alive"] = main_world(board, "String(document.contains(window.__row))")
+    report["held_state"] = of("Print the poster")
+    pump(1.0)                                      # (1.8 s in: the beat, the slide and the held frame are over)
+    report["settled"] = rows()
+    still("3_settled")
+    report["rebuilt"] = main_world(board, "String(!document.contains(window.__row))")
+    report["lap"] = json.loads(main_world(board, "JSON.stringify({lap: document.querySelectorAll('#board .frame.lap')."
+                                                 "length, changed: document.querySelectorAll('#board .frame.changed')."
+                                                 "length})"))
+    report["anim_lively"] = main_world(board, "String(window.__anim)")
+    pump(0.5)
+    main_world(board, "clearInterval(window.__timer); 1")
+    report["seq"] = "".join(json.loads(main_world(board, "JSON.stringify(window.__seq)")))
+
+    # 2. a second click un-ticks it: the line draws back and it returns to its place
+    click("Print the poster")
+    pump(0.15)
+    report["unticked_early"] = of("Print the poster")
+    pump(1.0)
+    board.apply(model())                           # the app saved the un-tick
+    pump(0.8)
+    report["unticked"] = rows()
+    report["asked_second"] = [list(item) for item in asked]
+
+    # 3. the keyboard: Space and Enter on the focused box
+    main_world(board, "Array.from(document.querySelectorAll('#board .td-row')).find(function (x) { return x.textContent"
+                      ".indexOf('Read chapter 7') >= 0; }).querySelector('button.td-box').focus(); 1")
+    pump(0.2)
+    focus = board.web_view().focusProxy()
+    QTest.keyClick(focus, Qt.Key.Key_Space)
+    pump(0.3)
+    report["space"] = of("Read chapter 7")["checked"]
+    QTest.keyClick(focus, Qt.Key.Key_Return)
+    pump(0.3)
+    report["enter"] = of("Read chapter 7")["checked"]
+    report["asked_keys"] = [list(item) for item in asked[len(report["asked_second"]):]]
+    pump(1.5)
+
+    # 3b. the keyboard stays on its box when the app's frame rebuilds the frame: Space again un-ticks
+    board.apply(model())
+    pump(0.4)
+    chapter = ("Array.from(document.querySelectorAll('#board .td-row')).find(function (x) { return x.textContent"
+               ".indexOf('Read chapter 7') >= 0; })")
+    focused = ("JSON.stringify((function () { var a = document.activeElement; var r = %s; return {on: !!a && a === "
+               "r.querySelector('button.td-box'), tag: a ? a.tagName : ''}; })())" % chapter)
+    main_world(board, chapter + ".querySelector('button.td-box').focus(); 1")
+    pump(0.2)
+    kept = len(asked)
+    QTest.keyClick(focus, Qt.Key.Key_Space)
+    pump(0.3)
+    report["kb_ticked"] = of("Read chapter 7")["checked"]
+    board.apply(model("E"))                        # the app saved it: held until the beat is over, then it rebuilds
+    pump(2.0)
+    report["kb_focus"] = json.loads(main_world(board, focused))
+    QTest.keyClick(focus, Qt.Key.Key_Space)
+    pump(0.4)
+    report["kb_unticked"] = of("Read chapter 7")["checked"]
+    report["kb_asked"] = [list(item) for item in asked[kept:]]
+    board.apply(model())
+    pump(1.6)
+    report["kb_end"] = of("Read chapter 7")["cls"]
+
+    # 3c. a press the app turns down ("todo_refused") goes back at once; one it never answers goes back at the hold's end
+    click("Read chapter 7")
+    pump(0.2)
+    report["refused_early"] = of("Read chapter 7")["checked"]
+    board.apply({"type": "todo_refused", "id": "td1", "key": cards["E"].id})
+    pump(0.4)
+    report["refused_back"] = of("Read chapter 7")
+    pump(1.2)
+    report["refused_still"] = of("Read chapter 7")["cls"]
+    click("Read chapter 7")
+    pump(1.6)
+    report["silent_early"] = of("Read chapter 7")["checked"]    # (no frame comes: the owner's tick stands for now)
+    pump(7.0)                                      # past the hold (8 s) with no frame that says the same
+    report["silent_end"] = of("Read chapter 7")
+    report["bad_refusal"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in (
+        {"type": "todo_refused", "id": "td1"}, {"type": "todo_refused", "id": "td1", "key": "a b"},
+        {"type": "todo_refused", "id": "td1", "key": "a1b2c3d4e5f60718", "x": 1},
+        {"type": "todo_refused", "id": "zz", "key": "a1b2c3d4e5f60718"})]
+
+    # 4. a frame that does not have the tick yet (the app is slow to save) never flashes it open
+    board.apply(model())
+    pump(0.3)
+    click("Lab write-up")
+    pump(1.6)
+    board.apply(model())                           # still not saved: the page keeps what the owner did
+    pump(0.6)
+    report["not_saved_yet"] = of("Lab write-up")
+    board.apply(model("C"))                        # now saved
+    pump(0.6)
+    report["saved"] = of("Lab write-up")
+
+    # 5. a WAITS row has no box to press
+    report["waits_row"] = of("Send the budget notes")
+    before = len(asked)
+    at = json.loads(main_world(board, "JSON.stringify((function () { var r = Array.from(document.querySelectorAll("
+                                      "'#board .td-row')).find(function (x) { return x.textContent.indexOf('Send the "
+                                      "budget') >= 0; }).querySelector('.td-box').getBoundingClientRect(); return {left: "
+                                      "r.left, top: r.top, width: r.width, height: r.height}; })())"))
+    QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(int(at["left"] + at["width"] / 2), int(at["top"] + at["height"] / 2)))
+    pump(0.4)
+    report["waits_asked"] = len(asked) - before
+
+    # 6. motion off: the state changes with no movement at all
+    board.apply(model())
+    pump(0.5)
+    board.set_motion("off")
+    pump(0.3)
+    main_world(board, "window.__anim = 0; 1")
+    click("Read chapter 7")
+    pump(0.1)
+    report["off_early"] = of("Read chapter 7")
+    pump(1.3)
+    report["off_end"] = rows()
+    report["off_anim"] = main_world(board, "String(window.__anim)")
+    report["off_running"] = main_world(board, "String(document.getAnimations().filter(function (a) { return a.effect "
+                                              "&& a.effect.target && a.effect.target.classList.contains('td-row'); })"
+                                              ".length)")
+    board.set_motion("lively")
+
+    # 7. bodies the page and the protocol refuse
+    base = {"type": "frame", "id": "bad", "kind": "todos", "title": "Bad", "meta": "", "status": "ok",
+            "status_text": "", "status_meta": "", "waits": "", "changed": False, "pinned": False, "closed": False}
+    row = {"text": "x", "meta": "", "state": "open", "key": "a1b2c3d4e5f60718"}
+    bad = [
+        dict(base, body={"rows": [dict(row, state="waits")]}),
+        dict(base, body={"rows": [dict(row, key="a b")]}),
+        dict(base, body={"rows": [dict(row, key="x" * 41)]}),
+        dict(base, body={"rows": [dict(row, key=7)]}),
+        dict(base, body={"rows": [dict(row, text="", meta="+1 MORE")]}),
+        dict(base, body={"rows": [dict(row, link="https://example.org")]}),
+    ]
+    report["page_refuses"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in bad]
+    refused = []
+    for item in bad:
+        try:
+            protocol.check_message(item, set())
+            refused.append(False)
+        except protocol.Refused:
+            refused.append(True)
+    report["protocol_refuses"] = refused
+    report["bad_frames"] = main_world(board, "document.querySelectorAll('#title-bad').length")
+    counts = board.counts()
+    report["blocked"] = counts.get("blocked", {})
+    report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
+    settle_end(report, board)
+    return report
+
+
+# Part D (the new animations). D1: a frame that waits for the owner's OK breathes - its glow layer's own animation, read from the
+# page's computed style, and its opacity sampled at each paint.
+BREATH_LOOK = r"""JSON.stringify((function () {
+  var f = document.querySelector('#board .frame.waits');
+  if (!f) { return {frame: false}; }
+  var cs = getComputedStyle(f, '::before');
+  return {frame: true, name: cs.animationName, duration: cs.animationDuration, iteration: cs.animationIterationCount,
+          direction: cs.animationDirection, ease: cs.animationTimingFunction, boot: f.classList.contains('boot'),
+          hidden_class: document.documentElement.classList.contains('page-hidden'), hidden: document.hidden,
+          running: document.getAnimations().filter(function (a) { return a.animationName === 'breathe'; }).length,
+          all_running: document.getAnimations().filter(function (a) { return a.playState === 'running'; }).length,
+          opacity: parseFloat(cs.opacity), box: [f.offsetWidth, f.offsetHeight],
+          border: getComputedStyle(f).borderTopColor, border_width: getComputedStyle(f).borderTopWidth,
+          edge: cs.borderTopColor, edge_width: cs.borderTopWidth};
+})())"""
+BREATH_RECORDER = r"""(function () {
+  var r = window.__br = {on: false, t0: 0, v: []};
+  function sample(now) {
+    if (!r.on) { return; }
+    var f = document.querySelector('#board .frame.waits');
+    if (f) { r.v.push([Math.round(now - r.t0), parseFloat(getComputedStyle(f, '::before').opacity)]); }
+    requestAnimationFrame(sample);
+  }
+  r.start = function () { r.on = true; r.v = []; r.t0 = performance.now(); requestAnimationFrame(sample); return 1; };
+  r.stop = function () {
+    r.on = false;
+    var o = r.v.map(function (x) { return x[1]; });
+    return JSON.stringify({n: o.length, min: Math.min.apply(null, o), max: Math.max.apply(null, o), span: r.v.length ? r.v[r.v.length - 1][0] : 0,
+                           v: r.v.filter(function (x, i) { return i % 12 === 0; })});
+  };
+  return 'ok';
+})()"""
+
+
+# D2: the Now group's day frame: the now-line is one zero-height positioned element; a minute later it slides on transform. The
+# rows and the body are the same nodes after (marked), no row moves, the line is sampled at each paint.
+NOWLINE_RECORDER = r"""(function () {
+  var r = window.__nl = {on: false, t0: 0, ev: [], v: [], max_row_delta: 0, rows0: null};
+  ['transitionrun', 'transitionend', 'transitioncancel'].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      if (r.on && e.propertyName === 'transform' && e.target.classList && e.target.classList.contains('cal-now')) {
+        r.ev.push([Math.round(performance.now() - r.t0), type.slice(10) || 'run']);
+      }
+    }, true);
+  });
+  function sample(now) {
+    if (!r.on) { return; }
+    var line = document.querySelector('.cal-now'), table = document.querySelector('.cal-rows');
+    if (line && table) {
+      var top = table.getBoundingClientRect().top;
+      var rows = Array.prototype.map.call(table.querySelectorAll('.cal-row'), function (n) { return n.getBoundingClientRect().top - top; });
+      if (!r.rows0) { r.rows0 = rows; }
+      rows.forEach(function (y, i) { r.max_row_delta = Math.max(r.max_row_delta, Math.abs(y - (r.rows0[i] || 0))); });
+      r.v.push([Math.round(now - r.t0), Math.round((line.getBoundingClientRect().top - top) * 10) / 10]);
+    }
+    requestAnimationFrame(sample);
+  }
+  r.mark = function () {
+    var table = document.querySelector('.cal-rows');
+    table.__keep = 1; table.parentNode.__keep = 1;
+    Array.prototype.forEach.call(table.querySelectorAll('.cal-row'), function (n) { n.__keep = 1; });
+    document.querySelector('.cal-now').__keep = 1;
+    var t = document.querySelector('.cal-tick'); r.tick0 = t ? t.getAttribute('style') : null;
+    return 1;
+  };
+  r.start = function () { r.on = true; r.t0 = performance.now(); r.ev = []; r.v = []; r.max_row_delta = 0; r.rows0 = null; requestAnimationFrame(sample); return 1; };
+  r.stop = function () {
+    r.on = false;
+    var table = document.querySelector('.cal-rows'), line = document.querySelector('.cal-now');
+    var ys = r.v.map(function (x) { return x[1]; });
+    return JSON.stringify({ev: r.ev, v: r.v.filter(function (x, i) { return i % 4 === 0; }), n: r.v.length,
+      first: ys[0], last: ys[ys.length - 1], distinct: Object.keys(ys.reduce(function (o, y) { o[y] = 1; return o; }, {})).length,
+      max_row_delta: r.max_row_delta,
+      kept: !!table && !!table.__keep && !!table.parentNode.__keep && !!line && !!line.__keep
+            && Array.prototype.every.call(table.querySelectorAll('.cal-row'), function (n) { return n.__keep === 1; }),
+      tick0: r.tick0, tick: (function () { var t = document.querySelector('.cal-tick'); return t ? t.getAttribute('style') : null; })(),
+      pill: line ? line.querySelector('.cal-pill').textContent : '', rows: table ? table.querySelectorAll('.cal-row').length : 0,
+      states: Array.prototype.map.call(table ? table.querySelectorAll('.cal-row') : [], function (n) { return n.className.replace('cal-row', '').trim(); }),
+      before: line && line.nextElementSibling ? line.nextElementSibling.querySelector('.cal-title').textContent : '(end)',
+      height: line ? line.offsetHeight : -1, transition: line ? getComputedStyle(line).transitionDuration : ''});
+  };
+  return 'ok';
+})()"""
+
+
+def _day_frame(hour: int, minute: int, frame_id: str = "n2") -> dict[str, Any]:
+    """The Now group's day frame as the page gets it at ``hour:minute`` (made-up events: the same four all day)."""
+    from datetime import datetime
+
+    from briefing_reader import pictures
+    from briefing_reader.board import frames as board_frames
+    from briefing_reader.gcal import CalendarEvent
+
+    base = datetime.now().astimezone().replace(hour=9, minute=41, second=0, microsecond=0)
+
+    def at(hour_: int, minute_: int = 0) -> datetime:
+        return base.replace(hour=hour_, minute=minute_)
+
+    events = [CalendarEvent("Team stand-up", start=at(11, 45), end=at(12, 0)),
+              CalendarEvent("Lunch with Maya", start=at(13), end=at(14)),
+              CalendarEvent("Study group", start=at(15), end=at(16)),
+              CalendarEvent("Gym", start=at(18), end=at(19))]
+    now = at(hour, minute)
+    picture = pictures.plan_picture({"personal": events}, (), day=now.date(), now=now)
+    return dict(board_frames.from_picture(picture, frame_id=frame_id, now=now, title="Today").messages[0])
+
+
+def _waits_frame(frame_id: str = "w1") -> dict[str, Any]:
+    from briefing_reader.board import resting
+
+    return dict(resting.from_approvals(2, [("REPLY · WORK", "Re: Budget numbers"), ("EVENT", "Study group moved")],
+                                       frame_id=frame_id).messages[0])
+
+
+def motion_d_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """Part D, the new animations, in the real page."""
+    report: dict[str, Any] = {}
+
+    # D1: a frame that waits for the owner's OK: its glow layer breathes after the boot, never before it; calm slower;
+    # off none; hidden none (and again when shown)
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    report["ready"] = board.is_ready()
+    board.set_motion("lively")
+    main_world(board, BREATH_RECORDER)
+    _canvas2_put(board, [_waits_frame()] + _text_frames("t", 2), group="gb")
+    pump(0.5)
+    report["d1_booting"] = json.loads(main_world(board, BREATH_LOOK))
+    pump(3.5)
+    report["d1_lively"] = json.loads(main_world(board, BREATH_LOOK))
+    main_world(board, "window.__br.start()")
+    pump(4.4)
+    report["d1_swing"] = json.loads(main_world(board, "window.__br.stop()"))
+    board.set_motion("calm")
+    pump(0.3)
+    report["d1_calm"] = json.loads(main_world(board, BREATH_LOOK))
+    board.set_motion("off")
+    pump(0.3)
+    report["d1_off"] = json.loads(main_world(board, BREATH_LOOK))
+    main_world(board, "window.__br.start()")
+    pump(1.0)
+    report["d1_off_swing"] = json.loads(main_world(board, "window.__br.stop()"))
+    board.set_motion("lively")
+    pump(0.3)
+    view = board.web_view()
+    view.hide()
+    pump(0.6)
+    report["d1_hidden"] = json.loads(main_world(board, BREATH_LOOK))
+    clock = main_world(board, "document.timeline.currentTime")
+    main_world(board, "window.__raf = 0; (function t() { requestAnimationFrame(function () { window.__raf += 1; t(); }); })(); 1")
+    pump(1.0)
+    report["d1_hidden_idle"] = {"timeline_moved": main_world(board, "document.timeline.currentTime") - clock,
+                                "raf": main_world(board, "window.__raf")}
+    view.show()
+    pump(0.6)
+    report["d1_shown"] = json.loads(main_world(board, BREATH_LOOK))
+    board.shutdown()
+    pump(0.3)
+
+    # D2: the Now group's day frame: a minute later the now-line slides to its new place (the body and the rows are the same
+    # nodes, nothing else moves); calm slower; off at once; a frame filled while the page is hidden: no slide
+    def day(board_: Any, hour: int, minute: int) -> None:
+        board_.apply(dict(_day_frame(hour, minute), group="gd"))
+
+    def day_run(level: str, hour: int, minute: int, seconds: float, before: tuple[int, int] | None = None) -> dict[str, Any]:
+        """The clock goes to ``hour:minute``. ``before``: it is first put there (and left to settle), so that only the
+        minute that ends an event is the one watched (a free gap that is over leaves the day when the next event starts)."""
+        board_.set_motion("lively" if before else level)
+        if before:
+            day(board_, *before)
+            pump(1.2)
+            board_.set_motion(level)
+        pump(0.2)
+        main_world(board_, "window.__nl.mark()")
+        main_world(board_, "window.__nl.start()")
+        day(board_, hour, minute)
+        pump(seconds)
+        return json.loads(main_world(board_, "window.__nl.stop()"))
+
+    host, board_ = _canvas2_start(make, wait_until, pump, (1389, 868))
+    board_.set_motion("lively")
+    main_world(board_, NOWLINE_RECORDER)
+    _canvas2_put(board_, [_day_frame(9, 41)] + _text_frames("t", 2), group="gd")
+    pump(3.5)
+    report["d2_rest"] = day_run("lively", 9, 42, 0.8)             # a minute, no event passed: the line stays, only its pill changes
+    report["d2_slide"] = day_run("lively", 12, 1, 1.6, before=(11, 59))     # the stand-up is over: the line goes down a row
+    report["d2_calm"] = day_run("calm", 14, 1, 2.6, before=(13, 59))        # the lunch is over: one more, slower
+    report["d2_off"] = day_run("off", 16, 1, 0.6, before=(15, 59))          # the study group is over: at once, no slide
+    board_.set_motion("lively")
+    day(board_, 18, 30)
+    pump(1.2)
+    view = board_.web_view()
+    view.hide()
+    pump(0.5)
+    main_world(board_, "window.__nl.mark()")
+    main_world(board_, "window.__nl.start()")
+    day(board_, 19, 30)                                           # (the gym is over: the line goes to the end)
+    pump(0.6)
+    report["d2_hidden"] = json.loads(main_world(board_, "window.__nl.stop()"))
+    view.show()
+    pump(0.6)
+    report["d2_shown"] = json.loads(main_world(board_, "window.__nl.stop()"))
+    # an event that changed (a new title): the day is not the same, the body is replaced as before
+    main_world(board_, "window.__nl.mark()")
+    main_world(board_, "window.__nl.start()")
+    board_.apply(dict(_day_frame(19, 30), group="gd", title="Today again", meta="6 events",
+                      body=dict(_day_frame(19, 30)["body"], rows=_day_frame(19, 30)["body"]["rows"][:-1])))
+    pump(0.5)
+    report["d2_changed"] = json.loads(main_world(board_, "window.__nl.stop()"))
+    settle_end(report, board_)
     return report
 
 

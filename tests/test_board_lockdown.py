@@ -57,7 +57,7 @@ no scroll, its keys doing nothing), then a staying frame has it after remove_gro
 lively and off (the canvas-pins brief: first the keyboard on its Bring back holds the row past the app's CLOSE_S - no
 expiry, no removal, the hold told the app - and moving it to the frame lets the hold go); and every probe's page
 plays the probe's own motion level whatever this PC's "Show animations" says (Chromium told no reduced motion), with
-one probe told reduced motion showing the page's own rule still holds. Part
+one probe told reduced motion showing the page still plays the app's level (the app decides, not Chromium). Part
 6, Ask's typed frames: a model's answer with markup, scripts, javascript: and http: addresses and bidi characters in
 every string, through board.ask_frames and board.protocol into the real page - only elements its renderers make,
 no attribute from data in a frame's body, no request, no script run, its words whole as text; the page refusing what
@@ -85,7 +85,7 @@ PROBE = Path(__file__).with_name("board_probe.py")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CASES = ("lockdown", "control", "media", "keys", "fallback", "shell", "kinds", "desk", "desk_x15", "ways", "lit", "big",
          "big_x15", "expiry", "reduced", "typed", "canvas", "canvas_layout", "canvas_ways", "canvas_fixes",
-         "canvas_resting", "canvas_now", "canvas_hear", "canvas_5b", "capture")
+         "canvas_resting", "canvas_now", "canvas_hear", "canvas_5b", "capture", "todo_tick")
 # Round 5: what each probe's engine is told of reduced motion (tests/board_probe.py NO_REDUCED_MOTION, REDUCED_MOTION).
 NO_REDUCED_MOTION = "--force-prefers-no-reduced-motion"
 REDUCED_MOTION = "--force-prefers-reduced-motion"
@@ -355,14 +355,15 @@ class ShellTests(BoardProbeCase):
         self.assertEqual((look["reduce"], look["k"], look["level"]), (False, "1", ["motion-lively"]))
         self.assertIn("arriving", look["classes"])
 
-    def test_the_page_s_own_reduced_motion_plays_lively_as_off(self) -> None:
-        # Round 5: the one probe whose engine is told reduced motion (as that Windows setting off tells it): the page's
-        # own rule still holds - K 0 (no draw-in) and board.css's --k 0, at lively.
+    def test_chromium_s_reduced_motion_no_longer_decides_the_page_plays_the_apps_level(self) -> None:
+        # Round 5, changed by the motion fixes (one source of truth): the one probe whose engine is told reduced motion
+        # (as that Windows setting off tells it) still plays lively when the app says lively - K 1 (the draw-in) and
+        # board.css's --k 1. The app sends "off" itself while Windows' animations are off (holo.motion_level).
         report = self.report("reduced")
         self.assertTrue(report["ready"])
         look = report["lively"]
-        self.assertEqual((look["reduce"], look["k"], look["level"]), (True, "0", ["motion-lively"]))
-        self.assertEqual((look["classes"], look["trace"]), (["frame"], "0s"))
+        self.assertEqual((look["reduce"], look["k"], look["level"]), (True, "1", ["motion-lively"]))
+        self.assertEqual((look["classes"], look["trace"]), (["frame", "arriving"], "0.26s"))
 
     def test_calm_is_slower_by_1_6_without_the_rise(self) -> None:
         self.assertEqual(self.report("shell")["calm"], {"classes": ["frame", "arriving"], "trace": "0.416s",
@@ -2570,3 +2571,96 @@ class CaptureFrameTests(BoardProbeCase):
         self.assertEqual(report["page_refuses"], [False] * 8)
         self.assertEqual(report["protocol_refuses"], [True] * 8)
         self.assertEqual(report["bad_frames"], 0)
+
+
+class TodoTickTests(BoardProbeCase):
+    """PLAN-todo part 1: the To-dos frame's boxes, in the real canvas page with real clicks and keys."""
+
+    poster = "Print the poster"
+
+    def row(self, rows: list, text: str) -> dict:
+        return next(row for row in rows if text in row["text"])
+
+    def test_open_and_done_rows_have_a_real_checkbox_and_a_waits_row_has_none(self) -> None:
+        report = self.report("todo_tick")
+        self.assertTrue(report["ready"])
+        before = report["before"]
+        self.assertEqual([(row["btn"], row["checked"]) for row in before],
+                         [(True, "false"), (False, None), (True, "false"), (True, "false"), (True, "false")])
+        self.assertEqual(self.row(before, "Send the budget")["cls"], "td-row waits")
+        self.assertEqual(report["waits_row"]["tag"], "I")
+        self.assertEqual(report["waits_asked"], 0)                             # a click on its diamond asks nothing
+        self.assertTrue(all(side >= 32 for side in map(float, [dim[:-2] for dim in report["hit"]["area"]])))
+        no_markup = report["no_markup"]
+        self.assertEqual((no_markup["pwned"], no_markup["attrs"], no_markup["made"]), ("undefined", False, 0))
+        self.assertEqual(report["page_refuses"], [False] * 6)
+        self.assertEqual(report["protocol_refuses"], [True] * 6)
+        self.assertEqual(report["bad_frames"], 0)
+        self.assertEqual(report["blocked"], {})
+        self.assertEqual(report["messages_refused"], {})
+
+    def test_a_real_click_ticks_strikes_tells_the_app_once_and_the_row_slides_to_the_bottom(self) -> None:
+        report = self.report("todo_tick")
+        early = report["early"]
+        self.assertEqual((early["cls"], early["checked"], early["role"], early["meta"]),
+                         ("td-row done", "true", "checkbox", "Done"))
+        self.assertIn("background-size", report["strike_runs"] or [],
+                      "the line is drawn across the words (a running transition), not snapped on")
+        self.assertEqual(report["asked_first"], [["td1", report["keys"]["A"], True]])
+        self.assertEqual(report["held_state"]["strike"], "100% 1.5px")
+        self.assertEqual(report["held_state"]["top"], report["before"][0]["top"])      # not moved yet: the beat
+        settled = report["settled"]
+        self.assertEqual([row["cls"] for row in settled],
+                         ["td-row waits", "td-row open", "td-row open", "td-row open", "td-row done"])
+        self.assertIn(self.poster, settled[-1]["text"])                                # done rows last
+        self.assertGreater(int(report["anim_lively"]), 0)                              # it slid (FLIP)
+
+    def test_the_apps_frame_arriving_meanwhile_waits_and_nothing_flashes(self) -> None:
+        report = self.report("todo_tick")
+        self.assertEqual(report["held_alive"], "true")                                 # not replaced under its animation
+        self.assertEqual(report["rebuilt"], "true")                                    # but there once it was over
+        self.assertEqual(report["lap"], {"lap": 0, "changed": 0})                      # the owner's own tick lights nothing
+        self.assertTrue(report["seq"].startswith("o"))
+        self.assertNotIn("o", report["seq"].lstrip("o"), "once ticked it never showed open again")
+        self.assertEqual(report["not_saved_yet"]["cls"], "td-row done")                # the app had not saved it yet
+        self.assertEqual(report["not_saved_yet"]["top"], report["saved"]["top"])       # and it stayed at the bottom
+        self.assertEqual(report["saved"]["cls"], "td-row done")
+
+    def test_a_second_click_draws_the_line_back_and_the_row_returns_to_its_place(self) -> None:
+        report = self.report("todo_tick")
+        early = report["unticked_early"]
+        self.assertEqual((early["cls"], early["checked"], early["meta"]), ("td-row open", "false", "TOMORROW"))
+        self.assertLess(float(early["strike"].split("%")[0]), 100)
+        self.assertEqual([row["cls"] for row in report["unticked"]],
+                         ["td-row open", "td-row waits", "td-row open", "td-row open", "td-row open"])
+        self.assertIn(self.poster, report["unticked"][0]["text"])
+        self.assertEqual(report["asked_second"][-1], ["td1", report["keys"]["A"], False])
+
+    def test_space_and_enter_press_the_focused_box(self) -> None:
+        report = self.report("todo_tick")
+        self.assertEqual((report["space"], report["enter"]), ("true", "false"))
+        self.assertEqual(report["asked_keys"], [["td1", report["keys"]["E"], True], ["td1", report["keys"]["E"], False]])
+
+    def test_the_keyboard_stays_on_the_box_when_the_apps_frame_rebuilds_it_so_space_again_un_ticks(self) -> None:
+        report = self.report("todo_tick")
+        self.assertEqual(report["kb_ticked"], "true")
+        self.assertEqual(report["kb_focus"], {"on": True, "tag": "BUTTON"})            # the new box has the keyboard
+        self.assertEqual(report["kb_unticked"], "false")
+        self.assertEqual(report["kb_asked"], [["td1", report["keys"]["E"], True], ["td1", report["keys"]["E"], False]])
+        self.assertEqual(report["kb_end"], "td-row open")
+
+    def test_a_refused_press_goes_back_at_once_and_one_nobody_answers_goes_back_at_the_holds_end(self) -> None:
+        report = self.report("todo_tick")
+        self.assertEqual(report["refused_early"], "true")                              # shown done as it was pressed
+        self.assertEqual((report["refused_back"]["cls"], report["refused_back"]["checked"]),
+                         ("td-row open", "false"))                                     # then as the app had it
+        self.assertEqual(report["refused_still"], "td-row open")                       # and it stays
+        self.assertEqual(report["silent_early"], "true")                               # the tick stands a while
+        self.assertEqual((report["silent_end"]["cls"], report["silent_end"]["checked"]), ("td-row open", "false"))
+        self.assertEqual(report["bad_refusal"], [False, False, False, True])           # (a frame gone: nothing to do)
+
+    def test_motion_off_changes_the_state_with_no_animation_at_all(self) -> None:
+        report = self.report("todo_tick")
+        self.assertEqual((report["off_early"]["cls"], report["off_early"]["strike"]), ("td-row done", "100% 1.5px"))
+        self.assertEqual((report["off_anim"], report["off_running"]), ("0", "0"))
+        self.assertEqual(report["off_end"][-1]["cls"], "td-row done")

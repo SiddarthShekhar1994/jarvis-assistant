@@ -1268,5 +1268,121 @@ class FeedTests(AppCase):
         self.assertGreaterEqual(feed.drains, 1)
 
 
+def _picture_step(step_id: int, picture: object, revision: int = 1) -> live.StepView:
+    """A made-up finished step carrying ``picture`` (None: no picture, the step is drawn as text)."""
+    return live.StepView(id=step_id, task_id=1, seq=step_id, kind=live.WEB_FETCH, key=f"k{step_id}", title="A page",
+                         status=live.STATUS_OK, status_text="", summary="Opened.", started=0.0, ended=1.0, at=AT,
+                         deadline=None, fields=(), items=(), items_more=0, notes=(), notes_more=0, blocks=(),
+                         open_hint=False, revision=revision, picture=picture)
+
+
+class SweepTests(unittest.TestCase):
+    """Part D4: a new picture in a shown Live frame is swept by a thin cyan scan line, ~450 ms (calm x1.5, off none)."""
+
+    def setUp(self) -> None:
+        from briefing_reader import holo
+        from tests.test_live_picture_view import page_picture
+
+        saved = (holo.configured_motion(), holo._reduced_override)  # noqa: SLF001
+        self.addCleanup(lambda: (holo.set_motion_level(saved[0]), holo.set_reduced_motion(saved[1])))
+        holo.set_reduced_motion(False)
+        holo.set_motion_level(holo.MOTION_LIVELY)
+        self.holo = holo
+        self.picture = page_picture()
+        self.frame = live_view.PictureFrame()
+        self.addCleanup(self.frame.deleteLater)
+        self.frame.resize(640, 420)
+
+    def shown(self) -> live_view.PictureFrame:
+        self.frame.show()
+        settle(3)
+        return self.frame
+
+    def test_a_new_picture_is_swept_in_450_ms_and_the_line_is_gone_after(self) -> None:
+        frame = self.shown()
+        frame.set_step(_picture_step(1, self.picture))
+        self.assertTrue(frame.sweeping())
+        self.assertEqual(frame._sweep.duration(), 450)                 # noqa: SLF001
+        self.assertEqual(frame._sweep.state(), frame._sweep.State.Running)   # noqa: SLF001
+        wait_for(lambda: not frame.sweeping(), timeout=3.0)
+        self.assertFalse(frame.sweeping())
+        self.assertEqual(frame._sweep.state(), frame._sweep.State.Stopped)   # noqa: SLF001
+
+    def test_the_line_is_painted_mid_sweep_and_absent_at_rest(self) -> None:
+        frame = self.shown()
+        frame.set_step(_picture_step(1, self.picture))
+        wait_for(lambda: not frame.sweeping(), timeout=3.0)
+        frame.set_step(_picture_step(2, self.picture))                  # the next picture: now it has one to swap
+        frame._sweep.pause()                                            # noqa: SLF001 - hold it half way
+        frame._sweep.setCurrentTime(225)                                # noqa: SLF001
+        settle(2)
+        hi = QColor(self.holo.HOLO_HI)
+
+        def line_rows(image: QImage) -> int:
+            rows = 0
+            for y in range(image.height()):
+                hits = sum(1 for x in range(60, image.width() - 60, 40) if QColor(image.pixel(x, y)).rgb() == hi.rgb())
+                rows += hits >= 3
+            return rows
+
+        mid = frame.grab().toImage()
+        self.assertGreaterEqual(line_rows(mid), 1)                      # the 2 px line is on the picture
+        frame._end_sweep()                                              # noqa: SLF001
+        settle(2)
+        self.assertEqual(line_rows(frame.grab().toImage()), 0)          # ... and not once it is over
+
+    def test_calm_is_slower_and_off_is_none(self) -> None:
+        self.holo.set_motion_level(self.holo.MOTION_CALM)
+        frame = self.shown()
+        frame.set_step(_picture_step(1, self.picture))
+        self.assertTrue(frame.sweeping())
+        self.assertEqual(frame._sweep.duration(), self.holo.motion_ms(450))   # noqa: SLF001
+        self.assertGreater(frame._sweep.duration(), 450)                # noqa: SLF001
+        frame._end_sweep()                                              # noqa: SLF001
+        self.holo.set_motion_level(self.holo.MOTION_OFF)
+        frame.set_step(_picture_step(2, self.picture))
+        self.assertFalse(frame.sweeping())                              # the picture is simply there
+        self.assertEqual(frame._sweep.state(), frame._sweep.State.Stopped)   # noqa: SLF001
+        self.holo.set_motion_level(self.holo.MOTION_LIVELY)
+        self.holo.set_reduced_motion(True)                              # Windows' animations off: the same
+        frame.set_step(_picture_step(3, self.picture))
+        self.assertFalse(frame.sweeping())
+
+    def test_nothing_runs_while_the_frame_is_hidden(self) -> None:
+        frame = self.frame                                              # never shown: a picture comes, no sweep starts
+        frame.set_step(_picture_step(1, self.picture))
+        self.assertFalse(frame.sweeping())
+        frame = self.shown()
+        frame.set_step(_picture_step(2, self.picture))
+        self.assertTrue(frame.sweeping())
+        frame.hide()                                                    # hidden mid-sweep: it stops and lets go of its picture
+        self.assertFalse(frame.sweeping())
+        self.assertEqual(frame._sweep.state(), frame._sweep.State.Stopped)   # noqa: SLF001
+        self.assertIsNone(frame._sweep_old)                             # noqa: SLF001
+
+    def test_only_a_new_picture_is_swept(self) -> None:
+        frame = self.shown()
+        frame.set_step(_picture_step(1, self.picture))
+        frame._end_sweep()                                              # noqa: SLF001
+        frame.set_step(_picture_step(1, self.picture), True)            # the same step, its hold look: no sweep
+        self.assertFalse(frame.sweeping())
+        frame.set_step(_picture_step(1, self.picture, revision=2))      # the same step with a new picture: a sweep
+        self.assertTrue(frame.sweeping())
+        frame._end_sweep()                                              # noqa: SLF001
+        frame.set_step(_picture_step(2, None))                          # a step with no picture, drawn as text: none
+        self.assertFalse(frame.sweeping())
+        frame.set_step(None)
+        self.assertFalse(frame.sweeping())
+
+    def test_the_sweep_is_one_short_run_with_no_endless_timer(self) -> None:
+        from pathlib import Path
+
+        source = Path(live_view.__file__).read_text(encoding="utf-8")
+        body = source[source.index("class PictureFrame"):source.index("class _ExactToggle")]
+        self.assertNotIn("QTimer", body)                               # a QVariantAnimation of one run, no endless timer
+        self.assertNotIn("setLoopCount", body)
+        self.assertIn("self._end_sweep()       # nothing runs while it is not seen", body)
+
+
 if __name__ == "__main__":
     unittest.main()

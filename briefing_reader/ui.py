@@ -126,7 +126,7 @@ from PySide6.QtWidgets import (
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_fx)
-from . import canvas_view, desk_view, overrides
+from . import canvas_view, desk_view, overrides, todo_done, todo_notion, todo_rescan
 from . import dock as dock_mod
 from . import holo, home, hud, window_chrome
 from .board import view as board_view
@@ -191,8 +191,10 @@ from .actions import (
     with_error,
 )
 from .agenda import (
+    DEADLINE_KEY_PREFIX,
     Deadline,
     agenda_window,
+    deadline_key,
     deadlines_from_events,
     due_label,
     event_rows,
@@ -1814,6 +1816,8 @@ class ReadingView(QWidget):
         self._sync_canvas_chrome()              # the canvas: the header (with Back) on every screen but Home
         if not (self._canvas and index == SCREEN_HOME):
             self.transition.play(page)          # the wipe and the panels assembling (never blocks a click)
+        else:
+            self._retrace_home()                # the canvas's Home: its frames' outlines draw once more (part C)
         if index == SCREEN_MEMORY:
             self._set_memory_unread(False)
         elif index == SCREEN_APPROVALS:
@@ -1821,6 +1825,19 @@ class ReadingView(QWidget):
         self._sync_header_hold()
         self.sections_popover.hide()
         self.tabChanged.emit(index)
+
+    def _retrace_home(self) -> bool:
+        """Back on the canvas's Home from another screen: the board's frames re-trace their outlines (a short staggered
+        effect in the page, ~450 ms; nothing when motion is off, nothing before the page is up). Never blocks a click."""
+        view = self._board_view
+        retrace = getattr(view, "retrace", None) if view is not None and shiboken6.isValid(view) else None
+        if not callable(retrace):
+            return False
+        try:
+            return bool(retrace())
+        except Exception as exc:  # noqa: BLE001 - an effect only
+            logger.debug("Home: the retrace did not play (%s)", type(exc).__name__)
+            return False
 
     def replay_screen(self) -> bool:
         """The screen shown assembles again as at a screen change (alive.ScreenTransition): the window is back from
@@ -4527,6 +4544,7 @@ class BriefingWindow(hud.HudWindowFrame):
         self._screens_watched = False
         self._watched_screens: list[Any] = []   # the screens whose size and scaling this window watches
         self.refits = 0                        # how many times the window re-fitted (the tests read it)
+        self._session_watched = False          # Windows was asked for session changes (Remote Desktop, lock, unlock)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt override
         event.ignore()   # the controller decides what closing means
@@ -4542,6 +4560,8 @@ class BriefingWindow(hud.HudWindowFrame):
         self._keep_solid()
         if _native_windows():
             self._solid_timer.start()
+            if not self._session_watched:
+                self._session_watched = self._chrome.watch_session(int(self.winId()))
         self.visibilityChanged.emit()
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
@@ -4574,6 +4594,7 @@ class BriefingWindow(hud.HudWindowFrame):
         elif event.type() == QEvent.Type.ActivationChange:
             if self.isActiveWindow():
                 orb_mod.note_activity()       # a window activation ends deep idle
+                holo.refresh_reduced_motion() # the animation setting again (one call; it emits only on a real change)
             self.activeChanged.emit(self.isActiveWindow())
 
     def nativeEvent(self, event_type: Any, message: Any) -> Any:  # noqa: N802 - Qt override
@@ -4588,6 +4609,8 @@ class BriefingWindow(hud.HudWindowFrame):
                     QTimer.singleShot(0, holo.refresh_reduced_motion)
                 elif msg.message in (window_chrome.WM_DISPLAYCHANGE, window_chrome.WM_WTSSESSION_CHANGE):
                     QTimer.singleShot(0, self._keep_solid)   # Remote Desktop may have just connected
+                    if msg.message == window_chrome.WM_WTSSESSION_CHANGE:
+                        QTimer.singleShot(0, holo.refresh_reduced_motion)   # ... and its animation setting differs
                     self.screen_changed()
                 elif msg.message == _WM_DPICHANGED:
                     self.screen_changed()
@@ -5702,6 +5725,8 @@ class _Bridge(QObject):
     undoResult = Signal(str, object)                  # action id, executor.RunOutcome of its Undo
     eventPeek = Signal(int, object)                   # request id, {action id: (EventDetails | None, error | None)}
     agendaResult = Signal(int, object, str, str)      # request id, events | None, _PROBLEM_* or "", message
+    todoRescan = Signal(int, object, object)          # rescan id, Briefing | None, NotionError | None (the quiet rescan)
+    todoNotion = Signal(int, int, object)             # job id, rescan id (0: none), todo_notion.SyncResult (part 2)
     instantCalendar = Signal(int, object, object)     # request id, {alias: events}, {alias: _PROBLEM_*} (round 2)
     outlookMail = Signal(object)                      # {alias: unread messages | [] | None}: Outlook's unread headers
     accountConnect = Signal(str, str, str, str)       # alias, _CONNECT_* stage, failure message, PROBLEM_*
@@ -6865,6 +6890,15 @@ class AppController(QObject):
         if action_store is None:
             action_store = ActionStore(config.data_dir / ACTIONS_FILE)
         self._store = action_store
+        self._todo_done = todo_done.TodoDoneStore(Path(config.data_dir) / todo_done.TODO_DONE_FILE)   # ticked deadlines
+        # The Notion to-do database ([todo] notion_database; todo_notion): its last good read, the ticks not sent yet. None
+        # while the setting is empty: nothing of it exists then and the list is the page's and the calendar's.
+        self._tn_db = str(getattr(getattr(config, "todo", None), "notion_database", "") or "")
+        self._tn: todo_notion.TodoNotionStore | None = (
+            todo_notion.TodoNotionStore(Path(config.data_dir), self._tn_db, clock=lambda: self._now()) if self._tn_db else None)
+        self._tn_busy = False                      # a worker is sending ticks or reading the database
+        self._tn_job = 0
+        self._tn_want: int | None = None           # a rescan waits for the running worker to read after it (its id)
         self._calendars: dict[str, Any]
         self._senders: dict[str, Any]
         self._google_accounts: dict[str, Any] = {}   # build_accounts' (no factories): shared by Ask's readers
@@ -7170,6 +7204,21 @@ class AppController(QObject):
         self._agenda_requested_at = -math.inf     # time.monotonic() of the last read
         self._page_deadlines: list[Deadline] = []  # the page's "Deadlines" section
         self._merged_deadlines: list[Deadline] = []   # DEADLINES as last shown (page + calendar; a plan's d rows)
+        # The quiet rescan of the to-do sources (todo_rescan; rescan_todos): when each source was last read right (the
+        # To-dos frame's "as of"), when a rescan may begin, and the one that runs (its id, the sources not yet back).
+        self._todo_stamps = todo_rescan.ReadStamps()
+        if self._tn is not None and self._tn.read_at is not None:    # the cache's time: "as of" the last good read
+            self._todo_stamps.stamp(todo_rescan.SOURCE_NOTION, self._tn.read_at)
+        self._rescan = todo_rescan.RescanSchedule(getattr(getattr(self.config, "todo", None), "rescan_hours", 0.0))
+        self._rescan_id = 0
+        self._rescan_open: set[str] = set()
+        self._rescan_ok = False                    # something was read right during the running rescan
+        self._rescan_reason = ""
+        self._rescan_quiet = False                 # the rescan's cards are being taken: no sound for them
+        self._rescan_take_gen = 0                  # _take_gen when the rescan began (a page taken since is newer)
+        self._take_gen = 0                         # counts _take_actions calls (the page taken last)
+        self._rescan_agenda_id: int | None = None  # the calendar read that is the rescan's (its request id)
+        self._rescan_agenda_after = False          # a read of the visible screen was on its way: the rescan's follows it
         self._context_tiles: list[context_view.TileInfo] = []   # Home's context tiles waiting for the line to start
         self._context_timer: QTimer | None = None
 
@@ -7211,6 +7260,9 @@ class AppController(QObject):
         # Only while the reading screen is visible (no timer at all while hidden).
         self._agenda_timer = self._make_timer(self._on_agenda_tick, single_shot=False,
                                               interval_ms=_AGENDA_TICK_MS)
+        # While Jarvis runs, window up or not (started in start() while [todo] rescan_hours is on): the rescan's watch.
+        self._rescan_timer = self._make_timer(self._on_rescan_watch, single_shot=False,
+                                              interval_ms=todo_rescan.WATCH_MS)
         # Only while a Send's or Cancel's hidden hold runs (it goes on when minimised or locked).
         self._send_hold_timer = self._make_timer(self._on_send_hold_tick, single_shot=False,
                                                  interval_ms=_HOLD_TICK_MS)
@@ -7249,6 +7301,8 @@ class AppController(QObject):
         bridge.undoResult.connect(self._on_undo_result, queued)
         bridge.eventPeek.connect(self._on_event_peek, queued)
         bridge.agendaResult.connect(self._on_agenda_result, queued)
+        bridge.todoRescan.connect(self._on_todo_rescan_page, queued)
+        bridge.todoNotion.connect(self._on_todo_notion, queued)
         bridge.outlookMail.connect(self._on_outlook_mail, queued)
         bridge.instantCalendar.connect(self._on_instant_calendar, queued)
         bridge.accountConnect.connect(self._on_account_connect, queued)
@@ -7572,6 +7626,8 @@ class AppController(QObject):
         else:
             self._sweep_meetings()  # [meetings] off: meetings kept from before still go at 7 / 30 days
         self._start_calendar()
+        self._start_rescan_watch()   # [todo] rescan_hours: the To-dos frame's quiet rescan runs from now
+        self._tn_request(query=True)   # [todo] notion_database: ticks not sent yet go, then the database is read
         self._update_service_chips()
         if self.ask is not None:
             self.ask.start()   # checks Claude Code on the ask thread (no model request)
@@ -8059,6 +8115,7 @@ class AppController(QObject):
                         self._freshness(briefing).fresh)
             self._fetch_error = None
             self._checked_at = time.monotonic()
+            self._todo_stamps.stamp(todo_rescan.SOURCE_PAGE, self._now())   # the To-dos frame's "as of"
             self._log_fetch(briefing)
             if self._fetch_attempts == 1 and self._polling and not self._freshness(briefing).fresh:
                 self._activity(hud.TAG_WAIT, f"Waiting for the {self._fetch_poll_run} briefing",
@@ -8346,6 +8403,7 @@ class AppController(QObject):
         Polling reads the same page every minute, so the sections are only
         parsed again when the page content changed.
         """
+        self._take_gen += 1   # a to-do rescan's page read that began before this is older than what is taken now
         key = briefing.content_key
         if key != self._actions_key:
             # Deadlines first, ending at a "Proposed actions" heading: either section may be
@@ -8966,7 +9024,8 @@ class AppController(QObject):
         total = sum(1 for action in self._actions if action.decidable)
         self.window.prompt.set_pending(pending)
         self.window.reading.set_pending(pending, total)
-        self._look_call("on_pending", pending)          # the soft "waits on you" when a new card waits
+        # the soft "waits on you" when a new card waits; a quiet rescan's cards only move the baseline (no sound)
+        self._look_call("on_pending_silent" if self._rescan_quiet else "on_pending", pending)
         self._sync_mail_cards()
         self._sync_batch_bar()
         self._update_service_chips()
@@ -9906,6 +9965,51 @@ class AppController(QObject):
         self._show_card_state(action.id)
         self._activity(hud.TAG_DONE, f"Done: {_activity_title(action)}", kind_label(action).upper())
         self._refresh_actions_ui()
+
+    def on_todo_tick(self, key: str, done: bool) -> bool:
+        """The box of a row of the board's to-do frame (desk_ui, after the page's "todo" request and its own check that
+        the frame has the row). A Todo card whose block was added: Done as the Approvals Done makes it, or - an un-tick -
+        back to the status it had before (actions.ActionStore.tick_done / reopen_done); a card that waits on the owner's
+        OK, is dismissed, runs or is held, or whose Undo is on offer, is never ticked here. A deadline (a key of
+        agenda.deadline_key that the deadlines now shown still have): kept in the done list (todo_done), so it stays done
+        through every rescan of the page and the calendar. True when the press was taken; False when it was not (the
+        caller tells the page, which puts the row back as the app last showed it). A Notion row (key "nt-" and its page's 32
+        hex characters, todo_notion): only a page the last read of the database (or the cache) holds; the row shows the
+        change at once and Notion's Status is set from a thread of its own (todo_notion.sync), the answer coming back to
+        _on_todo_notion."""
+        if self.state == STATE_QUITTING or not isinstance(key, str):
+            return False
+        page_id = todo_notion.page_id_of(key)
+        if page_id:                                    # a row of the Notion to-do database (todo_notion)
+            target = self._tn.tick(page_id, bool(done)) if self._tn is not None else None
+            if target is None:                         # not a page of its last read (or the cache), or as it is asked
+                return False
+            logger.info("A Notion to-do was %s on the board", "ticked" if done else "un-ticked")
+            self._tn_request(query=False)
+            return True
+        if key.startswith(DEADLINE_KEY_PREFIX):
+            now = self._now()
+            if key not in {deadline_key(item.title, item.due, now) for item in self._merged_deadlines}:
+                return False
+            logger.info("A deadline was %s on the board", "ticked" if done else "un-ticked")
+            self._todo_done.set(key, bool(done))
+            return True
+        action = self._current(key)
+        if action is None or action.kind != TODO or key in self._jobs or key in self._undos:
+            return False
+        if done:
+            changed = self._store.tick_done(key, kind=action.kind, account=action.account)
+        else:
+            changed = self._store.reopen_done(key)
+        if not changed:
+            return False
+        logger.info("Action %s %s on the board", key, "ticked" if done else "un-ticked")
+        self._hints.pop(key, None)
+        self._show_card_state(key)
+        if done:
+            self._activity(hud.TAG_DONE, f"Done: {_activity_title(action)}", kind_label(action).upper())
+        self._refresh_actions_ui()
+        return True
 
     def deny_action(self, action_id: str) -> None:
         if self._decision_click_too_soon() or self._locked_out(action_id):
@@ -10851,9 +10955,12 @@ class AppController(QObject):
             self._request_agenda()
         self._render_agenda()
 
-    def _request_agenda(self) -> None:
-        """Read the agenda on the calendar worker: one read at a time, never a sign-in."""
-        if self.state != STATE_READING or not self.config.calendar.enabled:
+    def _request_agenda(self, *, quiet: bool = False) -> None:
+        """Read the agenda on the calendar worker: one read at a time, never a sign-in. Only while the reading screen
+        is up, except for the to-do rescan (``quiet``: rescan_todos), which reads it with the window hidden too."""
+        if self.state == STATE_QUITTING or not self.config.calendar.enabled:
+            return
+        if self.state != STATE_READING and not quiet:
             return
         worker = self._start_calendar()
         if worker is None:
@@ -10877,13 +10984,24 @@ class AppController(QObject):
         job = self._agenda_job
         if self.state == STATE_QUITTING or job is None or job.request_id != request_id:
             return   # stale: not the read this controller waits for
+        mine = request_id == self._rescan_agenda_id   # the to-do rescan's own read (not one of the visible screen's)
+        if mine:
+            self._rescan_agenda_id = None
         self._agenda_job = None
         self._live_agenda_done(events, problem, message)
-        if not problem:
+        if mine and problem:
+            # A rescan's read that failed (offline, signed out, not set up) changes nothing the owner sees: the last good
+            # events, the status line and the sign-in chip stay; the visible screen reads again when it shows.
+            logger.info("To-do rescan: the calendar was not read (%s); the last events stay", problem)
+            self._agenda_requested_at = -math.inf
+            if self._agenda_status == _AGENDA_LOADING and self._agenda_events is None:
+                self._agenda_status = _AGENDA_INIT
+        elif not problem:
             self._agenda_events, self._agenda_range = list(events or ()), (job.start, job.end)
             self._remember_days(DEFAULT_ACCOUNT, _pictures.SOURCE_AGENDA, job.start, job.end, self._agenda_events,
                                 self._now())
             self._agenda_status, self._agenda_problem, self._connect_note = _AGENDA_OK, "", ""
+            self._todo_stamps.stamp(todo_rescan.SOURCE_CALENDAR, self._now())   # the To-dos frame's "as of"
             logger.debug("Agenda: %d event(s)", len(self._agenda_events))
             self._set_signed_in(True)
         elif problem == _PROBLEM_ERROR:
@@ -10899,8 +11017,18 @@ class AppController(QObject):
                 self._set_signed_in(False)
         if self._agenda_again:
             self._agenda_again = False
-            self._request_agenda()
+            self._request_agenda(quiet=self._rescan_agenda_after)
+        if self._rescan_agenda_after:                  # the rescan's read was waiting for this one to answer
+            self._rescan_agenda_after = False
+            if self._agenda_job is None:
+                self._request_agenda(quiet=True)
+            if self._agenda_job is not None:
+                self._rescan_agenda_id = self._agenda_job.request_id
+            else:
+                self._rescan_answered(todo_rescan.SOURCE_CALENDAR, ok=False)
         self._render_agenda()
+        if mine:
+            self._rescan_answered(todo_rescan.SOURCE_CALENDAR, ok=not problem)
 
     def _agenda_covers(self, start: datetime, end: datetime) -> bool:
         """The last read covers the agenda day from ``start`` to ``end``."""
@@ -10984,6 +11112,248 @@ class AppController(QObject):
         self._merged_deadlines = list(items)   # a day plan's deadline rows (_mode_inputs)
         panel.set_deadlines(_deadline_rows(items, now), f"No deadlines in the {_next_days(agenda.deadline_days)}")
         panel.set_deadlines_meta(_plural(agenda.deadline_days, "day"))   # the horizon: "14 DAYS"
+
+    # ---- the quiet rescan of the to-do sources ([todo] rescan_hours; todo_rescan) ------------------------------------
+
+    def _start_rescan_watch(self) -> None:
+        """The watch timer runs from the app's start, window up or not, while [todo] rescan_hours is on."""
+        if self._rescan.enabled:
+            self._rescan_timer.start()
+
+    def _on_rescan_watch(self) -> None:
+        """The watch timer (every minute, window up or not): the schedule says whether a rescan is due (its hours are
+        up, or the PC woke from sleep), and rescan_todos has the last word."""
+        if self.state == STATE_QUITTING:
+            return
+        reason = self._rescan.look()
+        if reason:
+            self.rescan_todos(reason)
+
+    def rescan_todos(self, reason: str = todo_rescan.REASON_TIMER) -> bool:
+        """THE entry point to read the to-do sources again (the watch timer, the PC waking, "rescan my to-dos"); True
+        when a rescan began. Quiet by design: the same free reads as the reading screen's - the briefing page (GET
+        blocks/children, on a thread of its own: never the fetch that plays, announces or replaces the shown briefing,
+        so nothing is said, shown or popped up) and the calendar agenda - then the merged deadlines and the page's cards
+        are built again from what came back. No Claude run, no rundown. A read that fails leaves the last good list as it
+        was (one log line); a card the owner decided stays decided (its id) and a tick stays ticked (todo_done,
+        ActionStore).
+        Never two at once, and not within RESCAN_FLOOR_S of the last (todo_rescan.RescanSchedule), the owner's words
+        aside."""
+        if self.state == STATE_QUITTING or self._closing.is_set() or not self._rescan.allow(reason):
+            logger.debug("To-do rescan (%s): not now", reason)
+            return False
+        self._rescan.began()
+        self._rescan_id += 1
+        self._rescan_open, self._rescan_ok, self._rescan_reason = set(), False, reason
+        self._rescan_take_gen = self._take_gen
+        self._rescan_agenda_id, self._rescan_agenda_after = None, False
+        logger.info("To-do rescan (%s): reading the briefing page and the calendar", reason)
+        self._rescan_start_page()
+        if self.config.calendar.enabled:
+            before = self._agenda_job
+            self._request_agenda(quiet=True)
+            job = self._agenda_job
+            if job is not None:
+                self._rescan_open.add(todo_rescan.SOURCE_CALENDAR)
+                if job is before:
+                    self._rescan_agenda_after = True   # a read of the visible screen is on its way: ours follows it
+                else:
+                    self._rescan_agenda_id = job.request_id
+        self._rescan_extra_sources(reason)
+        if not self._rescan_open:
+            self._rescan_finish()
+        return True
+
+    def _rescan_extra_sources(self, reason: str) -> None:
+        """The rescan's one hook for more to-do sources (PLAN-todo part 2): while ``[todo] notion_database`` is set, the
+        ticks not saved yet go first (Status on the row; the owner's click was the click), then the Notion to-do database
+        is read (POST databases/{id}/query, a read) and its rows are the list (todo_notion). Both on one thread of its
+        own; the rescan waits for its answer as for any source (``_rescan_open``, ``_rescan_answered``)."""
+        if self._tn is None:
+            return
+        self._rescan_open.add(todo_rescan.SOURCE_NOTION)
+        if not self._tn_request(query=True, rescan_id=self._rescan_id):
+            self._rescan_open.discard(todo_rescan.SOURCE_NOTION)      # (the app is closing: nothing to wait for)
+
+    # ---- the Notion to-do database ([todo] notion_database; todo_notion) -----------------------------------------------
+
+    def todo_notion_view(self) -> todo_notion.NotionView | None:
+        """What the To-dos frame takes from the database now (todo_notion.view_of): None while the setting is empty or
+        nothing was read yet and there is no cache."""
+        return self._tn.view(self._now().date()) if self._tn is not None else None
+
+    def _tn_request(self, *, query: bool, rescan_id: int = 0) -> bool:
+        """Send the ticks not saved yet and, with ``query``, read the database, on a thread of its own (todo_notion.sync;
+        the answer: todoNotion). One at a time: a worker already on its way takes a read after it (``_tn_want``). True
+        when it began or will; False when there is nothing to do or the app is closing."""
+        store = self._tn
+        if store is None or self.state == STATE_QUITTING or self._closing.is_set():
+            return False
+        if self._tn_busy:
+            if query:
+                self._tn_want = rescan_id
+            return query
+        pending = dict(store.pending)
+        known = frozenset(row.page_id for row in store.rows)      # (only pages of this database's list are ever written)
+        if not query and not pending:
+            return False
+        self._tn_busy = True
+        self._tn_job += 1
+        client, database, today = self.client, self._tn_db, self._now().date()
+        bridge, closing, job = self._bridge, self._closing, self._tn_job
+
+        def work() -> None:
+            try:
+                result = todo_notion.sync(client, database, pending, query=query, known=known, today=today)
+            except Exception:  # noqa: BLE001 - sync does not raise; if it does, nothing was read or sent
+                result = todo_notion.SyncResult((), None, todo_notion.ERROR_OFFLINE, query)
+            _emit_from_worker(bridge, "todoNotion", closing, job, rescan_id, result)
+
+        threading.Thread(target=work, name=f"todo-notion-{job}", daemon=True).start()
+        return True
+
+    def _on_todo_notion(self, job: int, rescan_id: int, result: todo_notion.SyncResult) -> None:
+        """A worker's answer (GUI thread): each tick it sent is taken, refused (the row goes back) or kept in the outbox
+        (flagged NOT SAVED); a read replaces the list, or says it is not shared, or leaves the cache. One log line per
+        thing, counts and kinds only."""
+        self._tn_busy = False
+        store = self._tn
+        if store is None or self.state == STATE_QUITTING:
+            return
+        taken = refused = kept = 0
+        for page_id, status, outcome in result.sent:
+            if outcome == todo_notion.OK:
+                store.sent(page_id, status)
+                taken += 1
+            elif outcome == todo_notion.REFUSED:
+                store.refused(page_id, status)
+                refused += 1
+            else:
+                store.failed_write(page_id, status)
+                kept += 1
+        if kept:                                       # (the sending stopped at the first: the rest wait the same)
+            store.failed.update(store.pending)
+        if result.sent:
+            logger.info("To-do changes sent to Notion: %d saved, %d refused (rows put back), %d kept for the next rescan",
+                        taken, refused, kept)
+        answered = False
+        if result.queried:
+            parsed = result.parsed
+            if parsed is not None:
+                now = self._now()
+                store.replace_rows(parsed.rows, now)
+                self._todo_stamps.stamp(todo_rescan.SOURCE_NOTION, now)
+                answered = True
+                logger.info("To-do database read: %d row(s) kept, %d skipped, %d out of range", len(parsed.rows),
+                            parsed.skipped, parsed.outside)
+                if parsed.missing:
+                    logger.warning("To-do database: no row has the property for %s (renamed? see todo_notion.PROPS)",
+                                   ", ".join(parsed.missing))
+            elif result.error == todo_notion.ERROR_UNSHARED:
+                store.unshared = True
+                logger.info("To-do database: Notion says it is not shared with Jarvis (HTTP %s); the old sources show "
+                            "with a note", result.status)
+            else:
+                logger.info("To-do database could not be read (%s); the last good copy shows",
+                            f"HTTP {result.status}" if result.status else "no answer")
+            if rescan_id and rescan_id == self._rescan_id:
+                self._rescan_answered(todo_rescan.SOURCE_NOTION, ok=answered)
+        want, self._tn_want = self._tn_want, None
+        if want is not None:                           # a rescan waited for this worker: its read comes now
+            if not self._tn_request(query=True, rescan_id=want) and want and want == self._rescan_id:
+                self._rescan_answered(todo_rescan.SOURCE_NOTION, ok=False)
+        elif any(page_id not in store.failed for page_id in store.pending):
+            self._tn_request(query=False)              # the owner ticked again while the worker ran
+
+    def _rescan_start_page(self) -> None:
+        """The briefing page, read on a thread of its own (the answer: todoRescan). Not while a fetch of the page is
+        already on its way (a scheduled run's poll, a loading screen): it hands the page over itself."""
+        if self.startup_error or self.fetching:
+            logger.debug("To-do rescan: the briefing page is not read (%s)",
+                         "a fetch is on its way" if self.fetching else "no page set up")
+            return
+        self._rescan_open.add(todo_rescan.SOURCE_PAGE)
+        client, page_id = self.client, self.config.page_id
+        bridge, closing, rescan_id = self._bridge, self._closing, self._rescan_id
+
+        def work() -> None:
+            try:
+                briefing, error = fetch_briefing(client, page_id), None
+            except NotionError as exc:
+                briefing, error = None, exc
+            except Exception as exc:  # noqa: BLE001 - a read that can't be made is only logged
+                briefing, error = None, NotionError(f"Unexpected error while reading the page ({type(exc).__name__}).")
+            _emit_from_worker(bridge, "todoRescan", closing, rescan_id, briefing, error)
+
+        threading.Thread(target=work, name=f"todo-rescan-{rescan_id}", daemon=True).start()
+
+    def _on_todo_rescan_page(self, rescan_id: int, briefing: Briefing | None, error: NotionError | None) -> None:
+        if rescan_id != self._rescan_id or self.state == STATE_QUITTING:
+            return
+        if briefing is None:
+            logger.info("To-do rescan: the briefing page was not read (%s); the list stays as it was",
+                        type(error).__name__ if error is not None else "no answer")
+            self._rescan_answered(todo_rescan.SOURCE_PAGE, ok=False)
+            return
+        if self._take_gen != self._rescan_take_gen:
+            # A page was taken (a fetch, a newer briefing) after this read began: that one is newer, and this late one
+            # must not replace its cards or deadlines, nor reset the page key.
+            logger.info("To-do rescan: the briefing page read was dropped (a newer page was taken meanwhile)")
+            self._rescan_answered(todo_rescan.SOURCE_PAGE, ok=True)
+            return
+        self._todo_stamps.stamp(todo_rescan.SOURCE_PAGE, self._now())
+        now = time.monotonic()
+        busy = (self._script is not None or self._dialog is not None or self._send_hold is not None
+                or self._batch is not None or bool(self._jobs) or self.fetching or self._pending_briefing is not None
+                or any(now < offer.until for offer in self._undos.values()))
+        if busy:
+            # A reading, an open Edit, a send, a fetch on its way, a newer briefing waiting or an Undo on offer: the
+            # cards are left alone (a card must not change under a click, nor lose its Undo); the deadlines, which are
+            # never spoken, follow, and the cards are taken when the page is next shown.
+            self._page_deadlines, _lines = extract_deadlines(briefing.lines, stop_names=self.config.actions.headings)
+        else:
+            self._rescan_quiet = True       # the cards it changes make no sound (look_ui.on_pending_silent)
+            try:
+                self._take_actions(briefing)   # the page's cards and deadlines; self._briefing (the shown page) stays
+            finally:
+                self._rescan_quiet = False
+        self._rescan_answered(todo_rescan.SOURCE_PAGE, ok=True)
+
+    def _rescan_answered(self, source: str, *, ok: bool) -> None:
+        """One source of the running rescan is back (``ok``: it was read right); the last one ends the rescan."""
+        if source not in self._rescan_open:
+            return
+        self._rescan_open.discard(source)
+        self._rescan_ok = self._rescan_ok or ok
+        if not self._rescan_open:
+            self._rescan_finish()
+
+    def _rescan_finish(self) -> None:
+        """Every source answered: the merged deadlines are built again as of now (also when nothing could be read: the
+        day may have turned), the schedule told (nothing read: a retry in RETRY_S), one line logged."""
+        self._rescan.ended(self._rescan_ok)
+        self._render_agenda()
+        logger.info("To-do rescan (%s) finished: %s", self._rescan_reason,
+                    "read" if self._rescan_ok else "nothing could be read; the list stays as it was")
+
+    def _todo_sources(self) -> frozenset[str]:
+        """The sources a rescan reads now: the briefing page while one is set up, the calendar while it is on and the
+        personal account is signed in. The frame shows "as of" only when each has been read right this session."""
+        found = set()
+        if not self.startup_error:
+            found.add(todo_rescan.SOURCE_PAGE)
+        if self.config.calendar.enabled and self._calendar_signed_in:
+            found.add(todo_rescan.SOURCE_CALENDAR)
+        if self._tn is not None and self._tn.has_data and not self._tn.unshared:
+            found.add(todo_rescan.SOURCE_NOTION)     # (the database is read, or its cache is the list)
+        return frozenset(found)
+
+    def _instant_rescan(self) -> bool | None:
+        """"Rescan my to-dos" (instant answers): True when a rescan began, False when one is running, None while
+        Jarvis is closing (nothing is said)."""
+        if self.state == STATE_QUITTING or self._closing.is_set():
+            return None
+        return self.rescan_todos(todo_rescan.REASON_SPOKEN)
 
     # ---- the LIVE view's "Background reads" ([live] background) -----------------------------------
 
@@ -14240,7 +14610,8 @@ class AppController(QObject):
         calendar_read = self._instant_calendar_read if self._any_calendar_configured() else None
         store = instant_ui.TownStore(instant_ui.instant_file(self.config.data_dir))   # round 2: the weather's town
         controller = instant_ui.InstantController(self.config, timers=timers, calendar_read=calendar_read,
-                                                  now=self._instant_now, store=store, parent=self)
+                                                  todo_rescan=self._instant_rescan, now=self._instant_now,
+                                                  store=store, parent=self)
         controller.answered.connect(self._on_instant)
         controller.waiting.connect(self._on_instant_waiting)
         controller.fallback.connect(self._on_instant_fallback)
@@ -17926,7 +18297,7 @@ class AppController(QObject):
         self._closing.set()
         for timer in (self._ignore_timer, self._tick_timer, self._snooze_timer, self._note_timer,
                       self._recheck_timer, self._agenda_timer, self._send_hold_timer, self._undo_timer,
-                      self._greeting_timer, self._held_timer, self._ack_timer):
+                      self._greeting_timer, self._held_timer, self._ack_timer, self._rescan_timer):
             timer.stop()
         self._undos.clear()
         if getattr(self, "agent", None) is not None:

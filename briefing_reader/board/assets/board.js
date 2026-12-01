@@ -3,8 +3,9 @@
    no address is ever opened. The app sends board.apply(<JSON text>), checked in Python first and checked here again;
    the page answers on its web channel with bridge.post(kind, <JSON text>), the short list Python accepts (ready, layout,
    focus, open, close, pin, bring_back, go_approvals, clear, restore, show_new, reading, focus_out, landed, big,
-   go, hold, retry - a failed frame's Try again, drawn only when the app sends the frame with "retry" - and briefing: a
-   button of the briefing rundown's frames, its frame, row and word only). The canvas (PLAN-canvas part 1): the same page is Home itself - the orb and the corners' controls under
+   go, hold, retry - a failed frame's Try again, drawn only when the app sends the frame with "retry" - briefing: a
+   button of the briefing rundown's frames, its frame, row and word only - and todo: the box of a to-do row, its frame,
+   the row's key and ticked or not, only). The canvas (PLAN-canvas part 1): the same page is Home itself - the orb and the corners' controls under
    the board (makeCanvas, at the first orb or canvas message; a board beside a conversation has none of it). Part 2: on
    the canvas the frames are laid out over the whole screen on a 12-column grid (packCanvas), in the mock's glowing
    style, with the task card, the boot of an arriving frame, Tidy and Clear view's lines into the orb.
@@ -33,6 +34,12 @@
   var CALENDAR_STATES = ['', 'past', 'now', 'next', 'free', 'new', 'struck', 'today'];
   var SPAN_KINDS = ['busy', 'next', 'free'];
   var TODO_STATES = ['open', 'waits', 'done'];
+  var TODO_KEY = /^[A-Za-z0-9_-]{1,40}$/;      // a to-do row's key (board.protocol.TODO_KEY_CAP)
+  var NOTION_KEY = /^nt-[0-9a-f]{32}$/;         // a Notion row's key (board.protocol._NOTION_KEY): exactly this, or no key
+  var TODO_NOTES = ['unsaved', 'share'];       // the words under a to-do list, by code (board.protocol.TODO_NOTES)
+  // The to-do tick (the mock's timings, each x --k except the beat): the row slides to its place SLIDE_MS after the
+  // beat BEAT_MS (an un-tick: UNDO_MS), and the owner's tick stands in for the app's frame for HOLD_MS at most.
+  var TICK = {beat: 900, undo: 250, slide: 340, hold: 8000, grace: 80};
   var CAPTURE_STATES = ['waits', 'on_calendar', 'decided', 'past', 'cant_add'];   // board.protocol.CAPTURE_STATES
   var MOTIONS = {lively: 1, calm: 1.6, off: 0};
   var MAX_FRAMES = 24;
@@ -105,7 +112,8 @@
     changed: 'Changed', tryAgain: 'Try again', bringBack: 'Bring back', closed: 'Closed: ',
     keysFirst: 'Enter open big · P pin', keysSecond: 'Del close · Esc ask bar', dot: '·',
     approvalsKey: 'Ctrl 3', pin: 'Pin', unpin: 'Unpin', openBig: 'Open big', close: 'Close', frameWord: ' frame',
-    waits: 'Waits', done: 'Done', pictureOnly: 'Picture only', unread: 'Unread',
+    waits: 'Waits', done: 'Done', tick: 'Mark done', untick: 'Mark not done', pictureOnly: 'Picture only', unread: 'Unread',
+    notSaved: 'Not saved',
     board: 'Board', frame: ' frame', frames: ' frames', waitsCount: ' waits', all: 'All', pinned: 'Pinned',
     clear: 'Clear', show: 'Show', newAbove: 'New answer above', moreBelow: ' more below', boardCleared: 'Board cleared',
     pinsFull: '6 pins at most · unpin one first', strip: 'Frames on the board', waitsOnYou: ', waits on you',
@@ -116,6 +124,9 @@
     ran: 'Ran ', nextRun: 'Next ', notRun: 'Not run yet', nothingNew: 'Nothing new', proposed: ' proposed',
     proposalWaits: '1 proposal waits', proposalsWait: ' proposals wait', dotSep: ' · '
   };
+  // The line under a to-do list, by the code the app sent (board.protocol.TODO_NOTES): the words are the page's own.
+  var TODO_NOTE_WORDS = {unsaved: "Notion didn't answer, so these are kept here. Jarvis saves them at the next rescan.",
+                         share: "Share the To-do's database with Jarvis in Notion."};
   var STATE_WORDS = {done: 'Done', next: 'Next', due: 'Due'};   // a timeline node's state, its non-colour cue
   // Each kind's glyph (holo's icons, drawn by tokens.css) and its name (the index strip's accessible names).
   var GLYPHS = {text: 'read-all', calendar: 'calendar', mail_thread: 'mail', mail_list: 'inbox', todos: 'todos',
@@ -304,29 +315,324 @@
 
   KINDS.todos = function (body, frame) {
     var data = frame.body;
-    if (!onlyKeys(data, ['rows'])) {
+    if (!onlyKeys(data, ['rows', 'note'])
+        || (data.note !== undefined && data.note !== '' && TODO_NOTES.indexOf(data.note) < 0)) {
       throw new TypeError('todos');
     }
-    var rows = rowsOf(data, ['text', 'meta', 'state'], function (row) {
-      return words(row.text, CAPS.title) && words(row.meta, CAPS.meta) && TODO_STATES.indexOf(row.state) >= 0;
-    });
-    rows.forEach(function (row) {
+    var rows = rowsOf(data, ['text', 'meta', 'state', 'key', 'unsaved'], function (row) {
+      return words(row.text, CAPS.title) && words(row.meta, CAPS.meta) && TODO_STATES.indexOf(row.state) >= 0
+        && (row.key === undefined || row.key === ''       // a key: a row with words that is not WAITS (a box to press)
+            || (todoKey(row.key) && row.text !== '' && row.state !== 'waits'))
+        && (row.unsaved === undefined      // true only on a done row with a box: its change is kept here, not in Notion yet
+            || (row.unsaved === true && row.state === 'done' && typeof row.key === 'string' && row.key !== ''));
+    }, ['key', 'unsaved']);
+    var standing = false;                      // a row shows the owner's tick, not the app's state
+    rows.forEach(function (row, index) {
       if (!row.text) {
         body.appendChild(more(row.meta));
         return;
       }
-      var line = make('div', 'td-row ' + row.state);
-      var box = make('i', 'td-box');
-      if (row.state === 'waits') {
-        box.appendChild(glyph('diamond', 'td-mark', true));
-      } else if (row.state === 'done') {
-        box.appendChild(glyph('check', 'td-mark'));
+      var key = row.key || '';
+      var state = row.state;
+      var mine = key ? ticks.get(frame.id + '|' + key) : undefined;
+      var order = index;
+      if (mine && (state === 'done') !== mine.done && performance.now() - mine.at <= TICK.hold) {
+        state = mine.done ? 'done' : 'open';      // the owner's tick stands until the app's frame says the same
+        order = !mine.done && mine.home !== undefined ? mine.home : index;     // (an un-tick: back where it was)
+        standing = true;
       }
-      var state = row.state === 'waits' ? WORDS.waits : row.state === 'done' ? WORDS.done : row.meta;
-      line.append(box, make('span', 'td-text', row.text), make('span', 'td-meta t-badge', state));
+      var unsaved = row.unsaved === true && state === 'done';
+      var line = make('div', 'td-row ' + state + (unsaved ? ' unsaved' : ''));
+      var box = make(key ? 'button' : 'i', 'td-box');
+      var text = make('span', 'td-text');
+      text.appendChild(make('span', '', row.text));   // inside, so the line through the words runs across wrapped lines
+      var side = make('span', 'td-meta t-badge', state === 'waits' ? WORDS.waits
+                      : state === 'done' ? (unsaved ? WORDS.notSaved : WORDS.done) : row.meta);
+      var info = {frame: frame.id, key: key, order: order, meta: row.meta, done: state === 'done', box: box,
+                  metaEl: side, word: null, timer: 0, unsaved: unsaved};
+      if (state === 'waits') {
+        box.appendChild(glyph('diamond', 'td-mark', true));
+      } else if (key || state === 'done') {
+        box.appendChild(tickMark());
+      }
+      line.append(box, text, side);
+      if (key) {
+        // A real checkbox, named by reference (the page's "Mark done" + the row's words): no attribute holds a word of the
+        // data. The press asks the app (post "todo") and plays the tick at once; the app's frame follows.
+        todoSeq += 1;
+        info.word = make('span', '', state === 'done' ? WORDS.untick : WORDS.tick);
+        info.word.hidden = true;
+        info.word.id = 'td-w-' + todoSeq;
+        text.id = 'td-t-' + todoSeq;
+        box.type = 'button';
+        box.setAttribute('role', 'checkbox');
+        box.setAttribute('aria-checked', String(state === 'done'));
+        box.setAttribute('aria-labelledby', info.word.id + ' ' + text.id);
+        box.addEventListener('click', function (event) {
+          event.stopPropagation();
+          tickRow(line);
+        });
+        line.appendChild(info.word);
+      }
+      tickRows.set(line, info);
       body.appendChild(line);
     });
+    if (standing) {
+      placeIn(body, todoOrder(body));         // a tick the app's frame does not have yet is where the owner's tick put it
+    }
+    if (data.note) {
+      body.appendChild(make('p', 'td-note', TODO_NOTE_WORDS[data.note]));
+    }
   };
+
+  // ---- the to-do tick (PLAN-todo part 1; the mock's timings) ---------------------------------------------------------
+
+  function tickMark() {                        // the check, drawn by its stroke offset (board.css .g-check)
+    var mark = glyph('check', 'td-mark');
+    mark.firstChild.setAttribute('pathLength', '1');
+    return mark;
+  }
+
+  function todoRows(frameId, key) {            // every copy of a row (the frame's and the open big frame's)
+    return Array.prototype.filter.call(document.querySelectorAll('.td-row'), function (line) {
+      var info = tickRows.get(line);
+      return !!info && info.frame === frameId && info.key === key;
+    });
+  }
+
+  function tickRow(line) {                     // the owner pressed a box: the state changes now, the app is told, the row settles
+    var info = tickRows.get(line);
+    if (!info || !info.key) {
+      return;
+    }
+    var done = !info.done;
+    var id = info.frame + '|' + info.key;
+    var before = ticks.get(id);
+    var home = before && before.home !== undefined ? before.home : (info.done ? undefined : info.order);   // its first place
+    var at = performance.now();
+    ticks.set(id, {done: done, at: at, home: home});
+    post('todo', {id: info.frame, key: info.key, done: done});
+    setTimeout(function () {                   // the app never took it (no frame said the same): the row is the app's again
+      var entry = ticks.get(id);
+      if (entry && entry.at === at) {
+        ticks.delete(id);
+        showTodos(frames.get(info.frame));
+      }
+    }, TICK.hold + TICK.grace);
+    var beat = (done ? TICK.beat : TICK.undo) * (K > 0 ? K : 1);       // (motion off: the same beat, then it just moves)
+    var rec = frames.get(info.frame);
+    if (rec) {                                 // the app's frames wait while it plays: a rebuild never cuts or restarts it
+      rec.tickUntil = Math.max(rec.tickUntil || 0, performance.now() + beat + TICK.slide * K + TICK.grace);
+    }
+    todoRows(info.frame, info.key).forEach(function (el) {
+      tickTo(el, done, beat, done ? undefined : home);
+    });
+  }
+
+  function boxFocus(within) {                  // the key of the to-do box that has the keyboard inside this, if one has it
+    var active = document.activeElement;
+    if (!active || !active.classList || !active.classList.contains('td-box') || !within.contains(active)) {
+      return '';
+    }
+    var info = tickRows.get(active.parentNode);
+    return info && info.key ? info.key : '';
+  }
+
+  function refocusBox(within, key) {           // a rebuilt body: the box with the same key takes the keyboard back
+    var line = Array.prototype.find.call(within.querySelectorAll('.td-row'), function (row) {
+      var info = tickRows.get(row);
+      return !!info && info.key === key;
+    });
+    if (!line || !line.firstChild || typeof line.firstChild.focus !== 'function') {
+      return false;
+    }
+    line.firstChild.focus({preventScroll: true});
+    return document.activeElement === line.firstChild;
+  }
+
+  function showTodos(rec) {                    // a to-do frame as the app last sent it (the owner's ticks it still holds apply)
+    if (!rec || !current(rec) || rec.kind !== 'todos') {
+      return;
+    }
+    var latest = rec.todoHold || rec.data;
+    if (!latest || latest.kind !== 'todos' || latest.status !== 'ok') {
+      return;
+    }
+    if (rec.todoTimer) {
+      clearTimeout(rec.todoTimer);
+      rec.todoTimer = 0;
+    }
+    rec.todoHold = null;
+    if (!(rec.tickUntil > performance.now())) {
+      HANDLERS.frame(latest);
+    } else {
+      rec.todoHold = latest;                   // (a tick still plays: it waits for it, as any frame of the app does)
+      rec.todoTimer = setTimeout(function () {
+        rec.todoTimer = 0;
+        var held = rec.todoHold;
+        rec.todoHold = null;
+        if (held && current(rec)) {
+          HANDLERS.frame(held);
+        }
+      }, Math.max(0, rec.tickUntil - performance.now()) + 20);
+    }
+  }
+
+  function tickTo(el, done, beat, home) {
+    var info = tickRows.get(el);
+    if (!info) {
+      return;
+    }
+    info.done = done;
+    if (home !== undefined) {
+      info.order = home;                       // an un-tick: back to where it was
+    }
+    el.classList.toggle('done', done);
+    el.classList.toggle('open', !done);
+    info.box.setAttribute('aria-checked', String(done));
+    info.word.textContent = done ? WORDS.untick : WORDS.tick;
+    if (!done) {
+      info.unsaved = false;                    // (a row put back is not "not saved": the app says again when it is)
+    }
+    el.classList.toggle('unsaved', done && info.unsaved);
+    info.metaEl.textContent = done ? (info.unsaved ? WORDS.notSaved : WORDS.done) : info.meta;
+    clearTimeout(info.timer);
+    info.timer = setTimeout(function () {
+      info.timer = 0;
+      settleTodos(el.parentNode);
+    }, beat);
+  }
+
+  function todoOrder(parent) {                 // the body's nodes in order: open rows by their order, done rows last, then the rest
+    var rows = Array.prototype.filter.call(parent.children, function (child) { return tickRows.has(child); });
+    var others = Array.prototype.filter.call(parent.children, function (child) { return !tickRows.has(child); });
+    return rows.sort(function (a, b) {
+      var left = tickRows.get(a), right = tickRows.get(b);
+      return (left.done ? 1 : 0) - (right.done ? 1 : 0) || left.order - right.order;
+    }).concat(others);
+  }
+
+  function settleTodos(parent) {               // each row slides to its place
+    if (!parent) {
+      return;
+    }
+    var rows = Array.prototype.filter.call(parent.children, function (child) { return tickRows.has(child); });
+    var first = new Map(rows.map(function (el) { return [el, el.getBoundingClientRect().top]; }));
+    placeIn(parent, todoOrder(parent));
+    slideRows(rows, first);
+  }
+
+  function slideRows(rows, first) {            // FLIP: each row that moved glides from where it was (none: motion off)
+    if (!(K > 0)) {
+      return;
+    }
+    rows.forEach(function (el) {
+      var from = first.get(el);
+      var dy = from === undefined ? 0 : from - el.getBoundingClientRect().top;
+      if (!dy || typeof el.animate !== 'function') {
+        return;
+      }
+      el.classList.add('sliding');
+      after(el.animate([{transform: 'translateY(' + dy + 'px)'}, {transform: 'none'}],
+                       {duration: TICK.slide * K, easing: 'cubic-bezier(.22, 1, .36, 1)'}),
+            function () { el.classList.remove('sliding'); });
+    });
+  }
+
+  function todoTops(body) {                    // key -> top, of a to-do body about to be replaced
+    var tops = new Map();
+    Array.prototype.forEach.call(body.querySelectorAll('.td-row'), function (line) {
+      var info = tickRows.get(line);
+      if (info && info.key) {
+        tops.set(info.key, line.getBoundingClientRect().top);
+      }
+    });
+    return tops;
+  }
+
+  function slideTodos(body, tops) {            // the new body's rows glide from where the same keys were
+    var first = new Map();
+    var rows = Array.prototype.slice.call(body.querySelectorAll('.td-row'));
+    rows.forEach(function (line) {
+      var info = tickRows.get(line);
+      if (info && info.key && tops.has(info.key)) {
+        first.set(line, tops.get(info.key));
+      }
+    });
+    slideRows(rows, first);
+  }
+
+  function holdTodos(rec, message) {           // a to-do frame comes while the owner's tick plays: it waits (the newest one)
+    if (message.kind !== 'todos' || rec.kind !== 'todos' || message.status !== 'ok'
+        || !(rec.tickUntil > performance.now())) {
+      return false;
+    }
+    makeBody(message);                         // data the kind can't show throws now (refused), not later
+    rec.todoHold = message;
+    if (!rec.todoTimer) {
+      rec.todoTimer = setTimeout(function () {
+        rec.todoTimer = 0;
+        var held = rec.todoHold;
+        rec.todoHold = null;
+        if (held && current(rec)) {
+          HANDLERS.frame(held);                // (held again while another tick still plays)
+        }
+      }, Math.max(0, rec.tickUntil - performance.now()) + 20);
+    }
+    return true;
+  }
+
+  function ownTicks(before, message) {         // what changed in a to-do frame is only the owner's own ticks (no CHANGED light)
+    if (message.kind !== 'todos' || message.status !== 'ok' || !before || before.kind !== 'todos'
+        || before.status !== 'ok' || before.title !== message.title || before.meta !== message.meta) {
+      return false;
+    }
+    var rows = message.body.rows, was = before.body.rows;
+    if (rows.length !== was.length) {
+      return false;
+    }
+    var old = new Map();
+    var loose = Object.create(null);           // the rows without a key, as words
+    was.forEach(function (row) {
+      if (row.key) {
+        old.set(row.key, row);
+      } else {
+        loose[JSON.stringify(row)] = (loose[JSON.stringify(row)] || 0) + 1;
+      }
+    });
+    return rows.every(function (row) {
+      if (!row.key) {
+        var text = JSON.stringify(row);
+        return loose[text] > 0 && (loose[text] -= 1) >= 0;
+      }
+      var other = old.get(row.key);
+      return !!other && other.text === row.text && other.meta === row.meta
+        && (other.state === row.state || ticks.has(message.id + '|' + row.key));
+    });
+  }
+
+  function settleTicks(message) {              // the app's frame is in: a tick it says the same of (or never took) is the app's now
+    if (message.kind !== 'todos' || message.status !== 'ok') {
+      return;
+    }
+    var states = new Map();
+    message.body.rows.forEach(function (row) {
+      if (row.key) {
+        states.set(row.key, row.state);
+      }
+    });
+    var now = performance.now();
+    ticks.forEach(function (entry, id) {
+      var at = id.indexOf('|');
+      if (id.slice(0, at) !== message.id) {
+        return;
+      }
+      var state = states.get(id.slice(at + 1));
+      if ((state !== undefined && (state === 'done') === entry.done) || now - entry.at > TICK.hold) {
+        ticks.delete(id);
+      }
+    });
+  }
 
   // A capture (build plan item 3): what was found, a row each - WAITS (amber diamond: it waits on Approvals), ON YOUR
   // CALENDAR (a check), DECIDED, PAST or CAN'T ADD - its day and time, and a second line (a series' repeat, a can't-add
@@ -754,6 +1060,9 @@
   var barPinned = 0;                           // the app's count of pinned frames (its bar message)
   var reading = {pointer: false, focus: false, sentAt: 0, sent: ''};
   var dropped = Object.create(null);
+  var tickRows = new WeakMap();                // a to-do row's element -> {frame, key, order, meta, done, box, metaEl, word, timer}
+  var ticks = new Map();                       // 'frame|key' -> {done, at, home}: the owner's tick, until the app's frame says the same
+  var todoSeq = 0;                             // ids of a to-do row's words (its box is named by reference, never by an attribute)
 
   // ---- small helpers ------------------------------------------------------------------------------------------------
 
@@ -827,10 +1136,15 @@
       && new Set(value).size === value.length;
   }
 
-  function rowsOf(data, keys, check) {         // a body's rows, each with exactly its keys and checked; else throws
-    var rows = data.rows;
+  function todoKey(value) {                    // a to-do row's key: TODO_KEY, and a "nt-" one exactly NOTION_KEY
+    return typeof value === 'string' && TODO_KEY.test(value) && (value.indexOf('nt-') !== 0 || NOTION_KEY.test(value));
+  }
+
+  function rowsOf(data, keys, check, optional) {   // a body's rows, each with exactly its keys (``optional`` ones may be
+    var rows = data.rows;                          // left out) and checked; else throws
     if (!list(rows, CAPS.rows) || !rows.every(function (row) {
-      return onlyKeys(row, keys) && keys.every(function (key) { return key in row; }) && check(row);
+      return onlyKeys(row, keys) && keys.every(function (key) { return key in row || (optional || []).indexOf(key) >= 0; })
+        && check(row);
     })) {
       throw new TypeError('rows');
     }
@@ -1204,10 +1518,6 @@
     return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   }
 
-  function reducedMotion() {
-    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-  }
-
   function drop(why) {
     dropped[why] = (dropped[why] || 0) + 1;
     try {
@@ -1411,8 +1721,104 @@
     return body;
   }
 
+  function bootClock(body) {                   // ms the body's draw-in has run (its CSS animation's clock); null: none
+    var list = typeof body.getAnimations === 'function' ? body.getAnimations() : [];
+    return list.length && list[0].currentTime !== null ? Number(list[0].currentTime) : null;
+  }
+
+  function joinBoot(body, ran) {                // a body made while the frame boots: its animations (the rise, its bars)
+    if (typeof body.getAnimations !== 'function') {      // were all started with the frame's boot class, so they take
+      return;                                  // its clock and go on from where the old body was, not from the start
+    }
+    body.getAnimations({subtree: true}).forEach(function (animation) {
+      animation.currentTime = ran;
+    });
+  }
+
+  // The day frame a minute later (the Now group): the same events, the clock and the horizon moved. Its body is NOT replaced: the
+  // rows take their new states in place and the now-line, a zero-height positioned line between two rows, slides to its new place
+  // on transform (it is put in its place at once, drawn where it was, then let go to slide: FLIP; board.css has the transition,
+  // --k scales it, motion off has none). False: not the same day (an event, a title or the count changed) - the caller replaces it.
+  function dayRows(table) {
+    return Array.prototype.filter.call(table.children, function (node) { return !node.classList.contains('cal-now'); });
+  }
+
+  function sameDay(old, fresh) {
+    var table = old.querySelector('.cal-rows'), next = fresh.querySelector('.cal-rows');
+    if (!table || !next || old.childElementCount !== fresh.childElementCount) {
+      return false;
+    }
+    var rows = dayRows(table), later = dayRows(next);
+    if (rows.length !== later.length || !table.querySelector('.cal-now') !== !next.querySelector('.cal-now')) {
+      return false;
+    }
+    return rows.every(function (row, index) {
+      var other = later[index];
+      if (row.tagName !== other.tagName || row.classList.contains('cal-row') !== other.classList.contains('cal-row')) {
+        return false;
+      }
+      return !row.classList.contains('cal-row')
+        || (row.firstChild.textContent === other.firstChild.textContent
+            && row.children[1].textContent === other.children[1].textContent);       // the same time and title: the same event
+    });
+  }
+
+  function alike(a, b) {                       // the same element tree (tags, classes, places, words), compared node by node
+    if (a.tagName !== b.tagName || a.className !== b.className || a.getAttribute('style') !== b.getAttribute('style')
+        || a.childNodes.length !== b.childNodes.length) {
+      return false;
+    }
+    return Array.prototype.every.call(a.childNodes, function (node, index) {
+      var other = b.childNodes[index];
+      return node.nodeType === 3 ? other.nodeType === 3 && node.data === other.data : other.nodeType === 1 && alike(node, other);
+    });
+  }
+
+  function patchDay(old, fresh) {
+    if (!sameDay(old, fresh)) {
+      return false;
+    }
+    var table = old.querySelector('.cal-rows'), next = fresh.querySelector('.cal-rows');
+    ['.cal-bar', '.cal-hours'].forEach(function (selector) {      // the day bar and its hours (the next event, the now tick)
+      var was = old.querySelector(selector), now = fresh.querySelector(selector);
+      if (was && now && !alike(was, now)) {
+        was.replaceWith(now);
+      }
+    });
+    var rows = dayRows(table), later = dayRows(next);
+    rows.forEach(function (row, index) {
+      var other = later[index];
+      row.className = other.className;                           // its state (past, now, next ...)
+      if (row.classList.contains('cal-row')) {
+        row.children[2].textContent = other.children[2].textContent;   // "in 12 min" counts down in place
+      } else {
+        row.textContent = other.textContent;
+      }
+    });
+    var line = table.querySelector('.cal-now'), mark = next.querySelector('.cal-now');
+    if (line && mark) {
+      line.firstChild.textContent = mark.firstChild.textContent;   // the pill: the clock
+      var slot = rows[later.indexOf(mark.nextElementSibling)] || null;   // the row it goes before (none: after the last)
+      if (line.nextElementSibling !== slot) {
+        var from = line.getBoundingClientRect().top;
+        table.insertBefore(line, slot);
+        var by = from - line.getBoundingClientRect().top;
+        if (K > 0 && by !== 0 && !document.hidden) {             // where it was, then released: the transition slides it
+          line.style.transition = 'none';
+          line.style.transform = 'translateY(' + by.toFixed(2) + 'px)';
+          void line.offsetWidth;
+          line.style.transition = '';
+          line.style.transform = '';
+        }
+      }
+    }
+    return true;
+  }
+
   function fill(rec, message, body) {
-    if (rec.kind !== message.kind) {
+    var tops = rec.kind === 'todos' && message.kind === 'todos' && !rec.booting ? todoTops(rec.body) : null;
+    var sameKind = rec.kind === message.kind;
+    if (!sameKind) {
       var name = GLYPHS[message.kind] || 'read-all';
       var mark = glyph(name, 'f-glyph');
       rec.glyph.replaceWith(mark);
@@ -1428,8 +1834,24 @@
     }
     rec.heading.textContent = message.title;
     rec.meta.textContent = message.meta;
-    rec.body.replaceWith(body);
-    rec.body = body;
+    var drawn = rec.booting ? bootClock(rec.body) : null;   // filled again while it draws in: how far its rise has run
+    if (sameKind && message.kind === 'calendar' && message.status === 'ok' && !rec.booting && rec.data
+        && rec.data.status === 'ok' && patchDay(rec.body, body)) {
+      body = rec.body;                         // the day went on in place (the now-line slides): nothing replaced
+    } else {
+      var held = boxFocus(rec.body);
+      rec.body.replaceWith(body);
+      rec.body = body;
+      if (held) {
+        refocusBox(body, held);                // the owner's keyboard stays on the box it pressed (Space again un-ticks)
+      }
+      if (drawn !== null) {
+        joinBoot(body, drawn);                 // the new body takes the old one's place in the draw-in: never blank
+      }
+    }
+    if (tops) {
+      slideTodos(body, tops);                  // a to-do row the app moved glides there (none while motion is off)
+    }
     placePicture(rec);                         // an update in place keeps the frame's picture
     rec.waitWords.textContent = message.waits;
     var asks = message.kind === 'briefing' && message.body.style === 'questions';   // the quick questions: amber
@@ -1550,7 +1972,8 @@
     frames.forEach(function (rec) {
       var group = groupOf(rec);
       rec.away = rec.cleared || (filter === 'pinned' && !rec.pinned);
-      rec.sat = canvas ? (rec.fold && !rec.closed)                          // the canvas: by room (packCanvas)
+      rec.sat = canvas ? (rec.fold && !rec.closed && (rec.sat || !rec.booting))   // the canvas: by room (packCanvas);
+                                                                                  // an open one folds after its boot
         : (!!group && group.older && !rec.pinned && !rec.expanded && !rec.closed);
       rec.el.classList.toggle('away', rec.away && !rec.folding);
       rec.el.classList.toggle('sat', rec.sat);
@@ -1680,10 +2103,15 @@
     var html = document.documentElement;
     html.classList.remove('motion-lively', 'motion-calm', 'motion-off');
     html.classList.add('motion-' + level);
-    K = reducedMotion() ? 0 : MOTIONS[level];
+    K = MOTIONS[level];                        // the app decides (holo.motion_level: "off" while Windows' animations are off);
+                                               // the page never asks Chromium, so CSS --k and this K cannot disagree
     if (canvas) {                              // the orb's own moves: calm slower, off still
       orbMotionChanged();
     }
+  }
+
+  function syncHidden() {                      // the page is not drawn (view hidden, window hidden or minimized): no loop runs
+    document.documentElement.classList.toggle('page-hidden', document.hidden);   // (board.css takes its endless animations off)
   }
 
   function landed(rec, step) {                 // the board's sounds (part 5c): the app hears a frame land, then settle
@@ -1724,19 +2152,38 @@
 
   function lap(rec) {                          // one light round the border, then CHANGED stays
     var el = rec.el;
+    if (el.classList.contains('lap')) {
+      return;                                  // one is running (a refill meanwhile): it is not cut - it finishes, and
+    }                                          // its end shows CHANGED as the frame says by then
     clearTimeout(rec.lapTimer);
-    el.classList.remove('lap');
     if (motion !== 'lively' || K === 0) {
       el.classList.add('changed');             // calm: the badge only; off: the end state
       return;
     }
+    if (!rec.lapListener) {
+      rec.lapListener = function (event) {     // the light ends with its animation, not with a timer that can run ahead
+        if ((event.animationName === 'changed-light' || event.animationName === 'lap') && el.classList.contains('lap')) {
+          endLap(rec);
+        }
+      };
+      el.addEventListener('animationend', rec.lapListener);
+    }
     el.classList.remove('changed');
-    void el.getBoundingClientRect();           // the lap starts again from the top
+    void el.getBoundingClientRect();
     el.classList.add('lap');
-    rec.lapTimer = setTimeout(function () {
-      el.classList.remove('lap');
-      el.classList.toggle('changed', !!(rec.data && rec.data.changed));
-    }, LAP_MS * K + 30);
+    rec.lapTimer = setTimeout(function () {    // (the animation did not play - the page hidden: the end is the same)
+      endLap(rec);
+    }, LAP_MS * K + 600);
+  }
+
+  function endLap(rec) {
+    var el = rec.el;
+    clearTimeout(rec.lapTimer);
+    el.classList.remove('lap');
+    el.classList.toggle('changed', !!(rec.data && rec.data.changed));
+    if (canvas && rec.fold && !rec.sat && !rec.closed) {
+      schedulePack('');                        // it folds now if its place is a tile's (it waited out its light)
+    }
   }
 
   function resize(el, from, done) {            // close / bring back / expand: fade 160 ms, height 200 ms
@@ -2581,7 +3028,17 @@
     if (!rec && frames.size >= MAX_FRAMES) {
       return drop('full');
     }
+    if (rec && holdTodos(rec, message)) {
+      return true;                             // a to-do frame while the owner's tick plays: it comes right after
+    }
+    var mine = !!rec && ownTicks(rec.data, message);
     var body = makeBody(message);              // throws on data its kind can't show: nothing changes
+    if (rec) {
+      rec.todoHold = null;                     // (what was held is older than this one)
+    }
+    if (mine) {
+      message.changed = false;                 // the owner's own tick is no change to light up
+    }
     var before = rec ? rec.data : null;
     if (!rec) {
       rec = build(message.id);
@@ -2592,6 +3049,7 @@
       placeFrame(rec, message.group || '');
     }
     fill(rec, message, body);
+    settleTicks(message);
     if (!before) {
       if (!parked(rec)) {
         arrive(rec);                           // a parked answer's frames draw in when it lands
@@ -2987,6 +3445,29 @@
     return true;
   };
 
+  HANDLERS.retrace = function (message) {     // Home is shown again: the frames' outlines draw once more (see retrace)
+    if (!onlyKeys(message, ['type'])) {
+      return drop('shape');
+    }
+    retrace();
+    return true;
+  };
+
+  HANDLERS.todo_refused = function (message) {   // the app did not take a box's press: the row is as the app last had it
+    if (!onlyKeys(message, ['type', 'id', 'key']) || typeof message.id !== 'string' || !ID.test(message.id)
+        || !todoKey(message.key)) {
+      return drop('shape');
+    }
+    var rec = frames.get(message.id);
+    if (!rec) {
+      return true;                             // (the frame has gone since: nothing to put back)
+    }
+    ticks.delete(message.id + '|' + message.key);
+    rec.tickUntil = 0;                         // no animation plays for a press the app turned down
+    showTodos(rec);
+    return true;
+  };
+
   HANDLERS.motion = function (message) {
     if (!onlyKeys(message, ['type', 'level']) || typeof message.level !== 'string'
         || !Object.prototype.hasOwnProperty.call(MOTIONS, message.level)) {
@@ -3219,8 +3700,12 @@
     card.className = 'frame big-card' + (data.waits || data.kind === 'approvals' ? ' waits' : '') + (data.status === 'failed' ? ' failed' : '')
       + (data.status === 'empty' ? ' empty' : '');
     var inside = card.contains(document.activeElement) && document.activeElement !== card;
+    var held = boxFocus(card);
     card.replaceChildren.apply(card, parts);
     body.addEventListener('scroll', function () { cutCue(body); }, {passive: true});
+    if (held && refocusBox(body, held)) {
+      inside = false;                          // a to-do box had it: the same box has it again
+    }
     if (inside) {
       card.focus({preventScroll: true});       // a control of it had the focus: it stays in the big frame
     }
@@ -4273,7 +4758,7 @@
     var busy = orbBusy(now);
     // At rest its moves are slow: every other frame is enough - every sixth while Jarvis's window is not the one the
     // owner works in (the app says so: "away"); a move or an active state draws every frame.
-    var every = busy ? 1 : (o.away ? 6 : 2);
+    var every = busy ? 1 : (o.away && !(o.state === 'needs' && !o.muted) ? 6 : 2);   // (needs you: that is the attention state)
     o.parity = (o.parity + 1) % every;
     if (o.parity === 0) {
       drawOrb(now);
@@ -4508,6 +4993,12 @@
     document.body.appendChild(menu);
     watchCanvasPointer();
     document.addEventListener('visibilitychange', wake);     // seen again: it moves again
+    document.addEventListener('visibilitychange', showPending);   // ... and what came meanwhile draws in (boot)
+    document.addEventListener('visibilitychange', function () {   // ... and the window's own re-layout that follows is no move
+      if (!document.hidden) {
+        lay.shownAt = performance.now();
+      }
+    });
     setInterval(scheduleChrome, CHROME_CHECK_MS);            // (a font, a fold, an open big card: sent only if moved)
     placeCanvas();
     if (stripParts) {                          // (nothing is "above" on the canvas: a parked answer is just new)
@@ -4843,7 +5334,14 @@
                     tidyAll: 'Tidy: put every frame back in its place',
                     pinnedOnly: 'Show the pinned frames only'};
   var lay = {timer: 0, mode: '', cells: new Map(), heads: new Map(), m: null, untidy: false, hold: 0, formTimer: 0,
-             over: 0, packs: 0, heads_made: 0, adopted: 0, packedAt: null};
+             over: 0, packs: 0, heads_made: 0, adopted: 0, packedAt: null, shownAt: -1e6, snap: false, still: false};
+  // The page is shown again after another screen (Settings -> Home): the window lays itself out once more, in two sizes a
+  // moment apart (the page hears the size of the visit to the other screen, then its own), and packing for each put the
+  // frames in a layout for the wrong size and glided them there and back. That is the window settling, not the owner moving
+  // anything: for SHOWN_QUIET_MS after the page is shown, a resize waits until the sizes stop (SETTLE_MS), packs once for the
+  // size it ended at (the same places as before: nothing moves) and, if the places did change, puts the frames there with
+  // no glide. A pack on a hidden page is without glide too (it would play on the first frame shown).
+  var SHOWN_QUIET_MS = 1000, SETTLE_MS = 250;
   var placed = new WeakMap();                  // an element -> the box it was last given (px, in the board's own box)
   var card = null;                             // the task card while Jarvis works (makeHead's parts)
 
@@ -5440,18 +5938,22 @@
     return same;
   }
 
-  function schedulePack(mode) {                // '' places what changed; 'full' packs everything again
+  function schedulePack(mode, wait) {         // '' places what changed; 'full' packs everything again; wait: later (once)
     if (!canvas) {
       return;
     }
     if (mode === 'full') {
       lay.mode = 'full';
     }
+    if (wait) {
+      clearTimeout(lay.timer);                 // (each call moves it on: the pack is for the size the window ends at)
+      lay.timer = 0;
+    }
     if (!lay.timer) {
       lay.timer = setTimeout(function () {
         lay.timer = 0;
         packCanvas(lay.mode);
-      }, PACK_MS);
+      }, wait || PACK_MS);
     }
   }
 
@@ -5463,6 +5965,8 @@
       return;
     }
     lay.packedAt = [root.clientWidth, root.clientHeight];   // part 5A: the room the last pack was for (probes wait on it)
+    lay.still = lay.snap || document.hidden;   // the window settling after the page came back: places, no glide
+    lay.snap = false;
     // Part 3: the task card takes no part in the frames' pack (it never makes them jump, and never makes Tidy show):
     // it keeps the mock's size and takes a free place of its own (applyPack: cardGridBox).
     var list = packItems();
@@ -5470,7 +5974,11 @@
     if (!found) {
       found = canonical(list, false, false);
     }
-    applyPack(found, list);
+    try {
+      applyPack(found, list);
+    } finally {
+      lay.still = false;
+    }
     // Something to tidy: a fresh pack would place something otherwise (after a fresh pack: only what the owner opened)
     lay.untidy = list.length > 0 && (mode === 'full'
       ? list.some(function (rec) { return rec.expanded && !rec.pinned; })
@@ -5518,7 +6026,7 @@
     el.style.height = box.h ? box.h + 'px' : '';
     el.classList.remove('unplaced');
     placed.set(el, box);
-    if (!was || fresh || K === 0) {
+    if (!was || fresh || K === 0 || lay.still) {
       return;
     }
     glide(el, was.x - box.x, was.y - box.y);
@@ -5610,7 +6118,8 @@
       ensureFx(rec);
       var tile = cell.kind === 'tile', held = el.contains(document.activeElement), wasSat = rec.sat;
       rec.fold = tile && !rec.closed;          // (a closed frame's row is no tile: brought back, it is whole)
-      rec.sat = rec.fold;
+      rec.sat = rec.fold && (wasSat || !(rec.booting || el.classList.contains('lap')));   // a frame drawing in or in its changed
+                                                        // light is not folded under it: it folds when that ends (the timers pack again)
       el.classList.toggle('sat', rec.sat);
       el.classList.toggle('wide', !tile && cell.cw > m.span);
       el.tabIndex = rec.sat || rec.closed ? -1 : 0;
@@ -5680,6 +6189,9 @@
       if (!rec.wantBoot) {
         return;
       }
+      if (K > 0 && document.hidden && !rec.el.classList.contains('over')) {
+        return;                                // nobody sees it: it stays pending and draws in when the page is shown
+      }                                        // (showPending), its sounds with it; motion off: there at once, as ever
       rec.wantBoot = false;
       if (K === 0 || index >= BOOT.max || rec.el.classList.contains('over')) {
         landed(rec, 'done');                   // there at once
@@ -5687,6 +6199,55 @@
       }
       boot(rec, base + index * BOOT.stagger * K);
       index += 1;
+    });
+  }
+
+  function showPending() {                     // the page is shown: frames that came while it was not draw in now
+    if (canvas && root && !document.hidden) {
+      bootPending(packItems());
+      if (retraceAsked && performance.now() - retraceAsked < 1500) {
+        retrace();                             // asked a moment ago, while it still thought itself hidden
+      }
+      retraceAsked = 0;
+    }
+  }
+
+  // ---- Home comes back: the frames' outlines re-trace (part C) ------------------------------------------------------
+  // The app sends "retrace" when the owner returns to Home from another screen (the other screens assemble; the canvas used to
+  // show nothing). Each frame that is shown has its outline drawn again, a few frames staggered (the boot's own outline, with
+  // no ground, no scan, no rise, no decode and no count-up: nothing moves or reflows, ~450 ms in all), then it relaxes. Motion
+  // off: nothing at all (the frames are there); calm: the same, 1.6x slower.
+
+  var RETRACE = {stagger: 30, spread: 4, total: 400}, retraceAsked = 0;
+
+  function retrace() {
+    if (!canvas || !root || K === 0) {
+      return;
+    }
+    if (document.hidden) {                     // (Home is being shown: the page hears of it a moment after the app's message)
+      retraceAsked = performance.now();
+      return;
+    }
+    retraceAsked = 0;
+    var view = root.getBoundingClientRect();
+    var list = packItems().filter(function (rec) {
+      var cell = lay.cells && lay.cells.get(rec.el), box = rec.el.getBoundingClientRect();
+      return !rec.booting && !rec.closed && !!cell && !rec.el.classList.contains('over') && !rec.el.classList.contains('unplaced')
+        && box.width > 0 && box.bottom > view.top && box.top < view.bottom;
+    });
+    list.forEach(function (rec) {
+      rec.el.classList.remove('retrace');
+    });
+    void root.offsetWidth;                     // (one reflow for all: the animations start anew)
+    list.forEach(function (rec, index) {
+      var el = rec.el;
+      el.style.setProperty('--rd', Math.round(Math.min(index, RETRACE.spread - 1) * RETRACE.stagger * K) + 'ms');
+      el.classList.add('retrace');
+      clearTimeout(rec.retraceTimer);
+      rec.retraceTimer = setTimeout(function () {
+        el.classList.remove('retrace');
+        el.style.removeProperty('--rd');
+      }, ((RETRACE.spread - 1) * RETRACE.stagger + RETRACE.total) * K + 400);   // (a busy page delivers an animation's end late: the class waits)
     });
   }
 
@@ -5705,7 +6266,10 @@
       el.style.removeProperty('--d');
       rec.booting = false;
       landed(rec, 'done');
-    }, delay + BOOT.total * K + 50);
+      if (canvas && rec.fold && !rec.sat && !rec.closed) {
+        schedulePack('');                      // its place was a tile's, and it waited out its boot: it folds now
+      }
+    }, delay + BOOT.total * K + 150);          // (the corner ticks end 1080 ms in: the class stays until they have)
     if (motion === 'lively' && !rec.sat) {     // (calm: no decode, no count-up)
       decode(rec, delay + BOOT.content);
       Array.prototype.forEach.call(rec.body.querySelectorAll('.ch-v, .nb-fig'), function (node) {
@@ -6262,11 +6826,15 @@
     root.addEventListener('focusout', onFocusOut);
     root.addEventListener('scroll', onScroll, {passive: true});
     document.addEventListener('animationend', entranceOver);
+    document.addEventListener('visibilitychange', syncHidden);   // an endless loop (a waiting frame's breath) runs only while seen
+    syncHidden();
     document.addEventListener('dragstart', function (event) { event.preventDefault(); });   // nothing leaves the page
     window.addEventListener('resize', function () {
       placeBig();                              // first: the board keeps its own box in a wide view (open big)
       placeCanvas();                           // the canvas: the orb's place and size, the board's top
-      schedulePack('full');                    // ... and its frames packed for the new size
+      var settling = document.hidden || performance.now() - lay.shownAt < SHOWN_QUIET_MS;
+      lay.snap = lay.snap || settling;         // the page just came back: its frames take their places, they do not glide there
+      schedulePack('full', settling ? SETTLE_MS : 0);    // ... and its frames packed for the new size
       measureWidth();
       scheduleView();
       scheduleLayout();
