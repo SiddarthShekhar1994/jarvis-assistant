@@ -22,6 +22,9 @@
            on recorded, a filter that names a sender and a dry run of at most 90 matches, never archiving mail from
            someone the owner has written to (recipients.json, read only), and the rule's tidy-ups a day. Each
            change is journalled before the call (standing_tidy.jsonl) and its receipt says what happened.
+           While a job's Claude run lasts a small mark says so (standing_running/<id>.json, standing.running: the pid,
+           the start, the run's time limit); it goes when the run ends however it ends, and a check removes the
+           marks of runs that died (the app never believes a stale one).
         6. Old run files pruned, the state saved, the heartbeat written.
         7. Telling the owner, for runs that need them: a running Jarvis gets the activation {"cmd": "standing"};
            a closed one is started with --standing-show (shown without focus, announced once) unless it is quiet
@@ -48,6 +51,7 @@ from .mailwatch import Batch, anything_new, new_mail, read_message
 from .model import (KIND_AGENT, KIND_RULE, TRIGGER_EVERY, TRIGGER_MAIL, TRIGGER_MANUAL, TRIGGER_TIME, Agent, Rule,
                     live)
 from .rules import Item
+from .running import RunningFiles
 from . import tidy as tidy_mod
 from .dryrun import NARROW_FOR_TIDY
 from .filters import senders as filter_senders
@@ -132,6 +136,16 @@ class _Check:
                 self._own = []
                 self._own_failed = True                    # no tidy-up in this check: the owner's mail can't be told
         return self._own
+
+    def run_claude(self, job: Agent | Rule, prompt: str, **options: Any) -> Any:
+        """One Claude run of ``job``, marked as running for the app while it lasts (standing_running/<job id>.json:
+        written when it starts, removed when it ends however it ends; a crash leaves a mark the app does not believe)."""
+        running = RunningFiles(self.files)
+        running.begin(job.id, job.kind, self.deps.clock(), float(options.get("timeout_s") or self.cfg.timeout_seconds))
+        try:
+            return self.deps.engine.run(prompt, **options)
+        finally:
+            running.end(job.id)
 
     def late(self) -> bool:
         return time.monotonic() - self.started >= self.deps.deadline_s
@@ -284,8 +298,8 @@ class _Check:
             self.keep_mark(rule.id, rule.account, found)
             return
         prompt = rules.rule_prompt(rule, items, now=self.now, time_zone_name=self.deps.time_zone_name)
-        outcome = self.deps.engine.run(prompt, kind=KIND_RULE, model=self.cfg.rule_model,
-                                       timeout_s=self.cfg.timeout_seconds, read=rules.read_rule, cancel=self.cancel)
+        outcome = self.run_claude(rule, prompt, kind=KIND_RULE, model=self.cfg.rule_model,
+                                  timeout_s=self.cfg.timeout_seconds, read=rules.read_rule, cancel=self.cancel)
         self.note_limit(outcome)
         if outcome.failure is not None:
             self.write(rule, trigger=TRIGGER_MAIL, status=RUN_FAILED, started=started,
@@ -510,10 +524,10 @@ class _Check:
                                             time_zone_name=self.deps.time_zone_name, own=self.own(), aliases=aliases,
                                             **({"sheet": sheet} if sheet is not None else {}))
         rows_extra = {"schema_extra": {"rows": agents.rows_property(len(sheet[1]))}} if sheet is not None else {}
-        outcome = self.deps.engine.run(prompt, kind=KIND_AGENT, model=self.cfg.model,
-                                       timeout_s=self.cfg.timeout_seconds,
-                                       read=agents.agent_reader(len(sheet[1])) if sheet is not None else agents.read_agent,
-                                       cancel=self.cancel, **rows_extra)
+        outcome = self.run_claude(agent, prompt, kind=KIND_AGENT, model=self.cfg.model,
+                                  timeout_s=self.cfg.timeout_seconds,
+                                  read=agents.agent_reader(len(sheet[1])) if sheet is not None else agents.read_agent,
+                                  cancel=self.cancel, **rows_extra)
         self.note_limit(outcome)
         if outcome.failure is not None:
             self.write(agent, trigger=due_kind, status=RUN_FAILED, started=started, problem=outcome.failure.kind,
@@ -616,6 +630,7 @@ def run_check(config: Any, deps: Deps, *, origin: str = ORIGIN_TASK) -> CheckRes
         state.save()
         return CheckResult(status)
     check = _Check(config, deps, origin)
+    RunningFiles(files).sweep(check.now)                  # a crashed check's running marks go
     definitions = Definitions(files, min_every=standing.min_every_minutes)
     all_agents, all_rules = definitions.load()
     jobs = live([*all_agents, *all_rules])
