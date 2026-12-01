@@ -212,7 +212,7 @@ class RunnerTests(unittest.TestCase):
         self.engine.next = [StandingResult(failure=stream.failure(stream.TIMEOUT, "timeout"))]
         self.check()
         self.assertEqual((len(self.engine.seen), self.marks()), (1, []))
-        self.now += timedelta(minutes=6)
+        self.now += timedelta(minutes=runner.BACKOFF_MINUTES[0] + 1)      # past the failure's wait
         self.engine.raises = RuntimeError("the run broke")
         self.check()                                                    # the check goes on past one job's error
         self.assertEqual((len(self.engine.seen), self.marks()), (2, []))
