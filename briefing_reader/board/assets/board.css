@@ -1481,6 +1481,22 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
   animation: trace calc(280ms * var(--k)) cubic-bezier(.55, 0, .2, 1) var(--rd, 0ms) both;
 }
 :root.canvas #board .frame.waits.retrace .fx-outline rect { stroke: #FFE2B0; }
+/* What waits for the owner's OK breathes: once its boot is over, its outline and glow layer (::before, which carries the amber
+   edge in place of the frame's own border while it breathes, and the glow) fades between opacity 1 and .55, 3.5 s each way on
+   an ease-in-out, endlessly. Opacity alone (a shadow is painted once and never animated: no GPU here), so nothing reflows: the
+   border is the same 1 px in the same place. Motion off: no animation and the frame's own border, as it rests; page hidden
+   (board.js puts .page-hidden on the root): none runs, so a hidden page costs nothing. */
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame.waits:not(.boot):not(.sat):not(.big-card):not(.closed) {
+  border-color: transparent;
+}
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame.waits:not(.boot):not(.sat):not(.big-card):not(.closed)::before {
+  border: 1px solid var(--amber);
+  animation: breathe calc(3500ms * var(--k)) ease-in-out infinite alternate;
+}
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame.waits:not(.boot):not(.sat):not(.big-card):not(.closed):is(:hover, :focus-within, .lit)::before {
+  border-color: #FFE2B0;                   /* the lighter edge the frame has under the pointer, in focus and while Jarvis speaks of it */
+}
+@keyframes breathe { from { opacity: 1; } to { opacity: .55; } }
 /* the heading decodes (board.js decode): its real words keep its size and its name, unseen, under the letters settling */
 :root.canvas .f-title.decoding { color: transparent; }
 :root.canvas .frame.waits .f-title.decoding { color: transparent; }

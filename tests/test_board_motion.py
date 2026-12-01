@@ -21,6 +21,7 @@ C2c Home on the canvas gets a return effect: the board's frames re-trace their o
 D0  Home comes back to the page (Settings -> Home): the window lays itself out again in two sizes a moment apart; the frames and
     the group's head used to glide to a layout for the wrong size and back (the Now frame ~674 px, frames overlapping). They stay.
     A visible page that is resized still glides its frames to their places.
+D1  A frame that waits for the owner's OK breathes: its glow layer fades 1 <-> .55, 3.5 s each way, after its boot.
 
 The pages' cases run in the real engine (tests/board_probe.py "motion", in a process of its own like the lockdown cases).
 """
@@ -519,6 +520,97 @@ class PageMotionTests(unittest.TestCase):
     def test_a_visible_page_that_is_resized_still_glides_its_frames(self) -> None:
         run = self.report["glide_visible"]
         self.assertGreater(run["mid"], 20, run)                                             # caught in flight between two places
+
+    def test_the_page_closed_cleanly(self) -> None:
+        self.assertEqual(self.report["children_end"], 0)
+        self.assertFalse(self.report["profile_warning"])
+
+
+# ---- D1: the new animations on the board, in the real page ----------------------------------------------------------------
+
+class WaitsSourceTests(unittest.TestCase):
+    """D1: the sources - only opacity moves, it is tied to --k and has no motion-off or hidden run."""
+
+    def test_the_breath_moves_opacity_alone_on_the_glow_layer_and_stops_when_off_or_hidden(self) -> None:
+        sheet, script = _asset("board.css"), _asset("board.js")
+        rule = re.search(r"(:root\.canvas:not\(\.motion-off\):not\(\.page-hidden\) #board \.frame\.waits[^{]*::before) \{([^}]*)\}", sheet)
+        self.assertIsNotNone(rule)
+        self.assertIn("animation: breathe calc(3500ms * var(--k)) ease-in-out infinite alternate;", rule.group(2))
+        self.assertIn("border: 1px solid var(--amber);", rule.group(2))     # the outline is the layer's, so it breathes too
+        self.assertRegex(sheet, r"#board \.frame\.waits:not\(\.boot\)[^{]*\{\s*border-color: transparent;")   # (the frame's own one goes)
+        self.assertRegex(sheet, r"@keyframes breathe \{ from \{ opacity: 1; \} to \{ opacity: \.55; \} \}")
+        keyframes = re.search(r"@keyframes breathe \{[^\n]*\}", sheet).group(0)
+        for word in ("transform", "box-shadow", "filter", "blur", "width", "height", "margin", "top", "left"):
+            self.assertNotIn(word, keyframes)
+        for state in (":not(.boot)", ":not(.sat)"):                          # not while it boots, not folded to a tile
+            self.assertIn(state, rule.group(1))
+        self.assertIn("document.documentElement.classList.toggle('page-hidden', document.hidden)", script)
+        self.assertIn("document.addEventListener('visibilitychange', syncHidden)", script)
+
+@unittest.skipUnless(snapshot_engine.webengine_available(), "this PySide6 has no QtWebEngine 6.8+")
+class PageMotionDTests(unittest.TestCase):
+    report: dict = {}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        case, report, failure = _run("motion_d")
+        if report is None:
+            case, report, failure = _run("motion_d")                        # a machine busy with the suite: once more
+        cls.failure = failure
+        cls.report = report or {}
+
+    def setUp(self) -> None:
+        if not self.report:
+            self.fail(f"probe motion_d failed: {self.failure}")
+
+    # D1
+    def test_a_waiting_frame_breathes_after_its_boot_and_not_during_it(self) -> None:
+        booting, rest = self.report["d1_booting"], self.report["d1_lively"]
+        self.assertTrue(booting["boot"])
+        self.assertNotEqual(booting["name"], "breathe")                      # the boot's own show/trace, no breath yet
+        self.assertFalse(rest["boot"])
+        self.assertEqual((rest["name"], rest["duration"], rest["iteration"], rest["direction"]),
+                         ("breathe", "3.5s", "infinite", "alternate"))
+        self.assertEqual(rest["ease"], "ease-in-out")
+        self.assertEqual(rest["running"], 1)                                 # one frame waits: one breath
+
+    def test_the_outline_is_the_breathing_layers_while_it_breathes_and_the_frames_own_when_it_does_not(self) -> None:
+        rest, off, hidden = self.report["d1_lively"], self.report["d1_off"], self.report["d1_hidden"]
+        self.assertEqual((rest["border"], rest["edge"]), ("rgba(0, 0, 0, 0)", "rgb(245, 177, 74)"))   # amber on the layer
+        self.assertEqual((rest["border_width"], rest["edge_width"]), ("1px", "1px"))                     # the same 1 px edge
+        self.assertEqual(off["border"], "rgb(245, 177, 74)")                                             # the frame's own, as before
+        for still in (off, hidden):
+            self.assertEqual(still["edge_width"], "0px")                                                 # no second outline, nothing doubled
+        # (hidden: the frame's own border is still fading back in, a page that is not drawn runs no transition)
+
+    def test_its_glow_swings_between_one_and_a_little_over_half(self) -> None:
+        swing = self.report["d1_swing"]
+        self.assertGreater(swing["n"], 100)                                  # watched for 4.4 s of paints
+        self.assertGreaterEqual(swing["max"], 0.97)                          # opacity 1 at one end ...
+        self.assertLessEqual(swing["min"], 0.58)                             # ... .55 at the other (3.5 s in, so it was reached)
+        self.assertGreaterEqual(swing["min"], 0.54)                          # (never below it)
+
+    def test_calm_is_slower_and_off_does_not_run_at_all(self) -> None:
+        self.assertEqual(self.report["d1_calm"]["duration"], "5.6s")        # 3.5 s x 1.6, the app's calm
+        off = self.report["d1_off"]
+        self.assertEqual((off["name"], off["running"]), ("none", 0))
+        still = self.report["d1_off_swing"]
+        self.assertEqual(still["min"], still["max"])                         # the glow does not change at all
+
+    def test_a_hidden_page_runs_no_breath_and_it_comes_back_when_shown(self) -> None:
+        hidden, shown = self.report["d1_hidden"], self.report["d1_shown"]
+        self.assertTrue(hidden["hidden"])
+        self.assertTrue(hidden["hidden_class"])
+        self.assertEqual((hidden["name"], hidden["running"]), ("none", 0))
+        idle = self.report["d1_hidden_idle"]                                 # a second with the page hidden: nothing is drawn
+        self.assertEqual(idle["raf"], 0)                                     # no paint callback
+        self.assertEqual(idle["timeline_moved"], 0)                          # no animation advanced
+        self.assertFalse(shown["hidden_class"])
+        self.assertEqual((shown["name"], shown["running"]), ("breathe", 1))
+
+    def test_the_breath_moves_nothing(self) -> None:
+        self.assertEqual(self.report["d1_lively"]["box"], self.report["d1_calm"]["box"])
+        self.assertEqual(self.report["d1_lively"]["box"], self.report["d1_shown"]["box"])
 
     def test_the_page_closed_cleanly(self) -> None:
         self.assertEqual(self.report["children_end"], 0)

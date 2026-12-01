@@ -2024,6 +2024,10 @@
     }
   }
 
+  function syncHidden() {                      // the page is not drawn (view hidden, window hidden or minimized): no loop runs
+    document.documentElement.classList.toggle('page-hidden', document.hidden);   // (board.css takes its endless animations off)
+  }
+
   function landed(rec, step) {                 // the board's sounds (part 5c): the app hears a frame land, then settle
     if (current(rec) && onDesk()) {
       post('landed', {id: rec.id, step: step});
@@ -6736,6 +6740,8 @@
     root.addEventListener('focusout', onFocusOut);
     root.addEventListener('scroll', onScroll, {passive: true});
     document.addEventListener('animationend', entranceOver);
+    document.addEventListener('visibilitychange', syncHidden);   // an endless loop (a waiting frame's breath) runs only while seen
+    syncHidden();
     document.addEventListener('dragstart', function (event) { event.preventDefault(); });   // nothing leaves the page
     window.addEventListener('resize', function () {
       placeBig();                              // first: the board keeps its own box in a wide view (open big)

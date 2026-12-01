@@ -1095,6 +1095,8 @@ def main(case: str) -> dict[str, Any]:
         report.update(canvas_5b_case(make, wait_until, pump, main_world, settle_end))
     elif case == "motion":
         report.update(motion_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "motion_d":
+        report.update(motion_d_case(make, wait_until, pump, main_world, settle_end))
     elif case == "reduced":
         # Chromium told reduced motion (REDUCED_MOTION): the page still plays the level the app sends (lively).
         host, board = make()
@@ -6042,6 +6044,94 @@ def todo_tick_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settl
     report["blocked"] = counts.get("blocked", {})
     report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
     settle_end(report, board)
+    return report
+
+
+# Part D (the new animations). D1: a frame that waits for the owner's OK breathes - its glow layer's own animation, read from the
+# page's computed style, and its opacity sampled at each paint.
+BREATH_LOOK = r"""JSON.stringify((function () {
+  var f = document.querySelector('#board .frame.waits');
+  if (!f) { return {frame: false}; }
+  var cs = getComputedStyle(f, '::before');
+  return {frame: true, name: cs.animationName, duration: cs.animationDuration, iteration: cs.animationIterationCount,
+          direction: cs.animationDirection, ease: cs.animationTimingFunction, boot: f.classList.contains('boot'),
+          hidden_class: document.documentElement.classList.contains('page-hidden'), hidden: document.hidden,
+          running: document.getAnimations().filter(function (a) { return a.animationName === 'breathe'; }).length,
+          all_running: document.getAnimations().filter(function (a) { return a.playState === 'running'; }).length,
+          opacity: parseFloat(cs.opacity), box: [f.offsetWidth, f.offsetHeight],
+          border: getComputedStyle(f).borderTopColor, border_width: getComputedStyle(f).borderTopWidth,
+          edge: cs.borderTopColor, edge_width: cs.borderTopWidth};
+})())"""
+BREATH_RECORDER = r"""(function () {
+  var r = window.__br = {on: false, t0: 0, v: []};
+  function sample(now) {
+    if (!r.on) { return; }
+    var f = document.querySelector('#board .frame.waits');
+    if (f) { r.v.push([Math.round(now - r.t0), parseFloat(getComputedStyle(f, '::before').opacity)]); }
+    requestAnimationFrame(sample);
+  }
+  r.start = function () { r.on = true; r.v = []; r.t0 = performance.now(); requestAnimationFrame(sample); return 1; };
+  r.stop = function () {
+    r.on = false;
+    var o = r.v.map(function (x) { return x[1]; });
+    return JSON.stringify({n: o.length, min: Math.min.apply(null, o), max: Math.max.apply(null, o), span: r.v.length ? r.v[r.v.length - 1][0] : 0,
+                           v: r.v.filter(function (x, i) { return i % 12 === 0; })});
+  };
+  return 'ok';
+})()"""
+
+
+def _waits_frame(frame_id: str = "w1") -> dict[str, Any]:
+    from briefing_reader.board import resting
+
+    return dict(resting.from_approvals(2, [("REPLY · WORK", "Re: Budget numbers"), ("EVENT", "Study group moved")],
+                                       frame_id=frame_id).messages[0])
+
+
+def motion_d_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """Part D, the new animations, in the real page."""
+    report: dict[str, Any] = {}
+
+    # D1: a frame that waits for the owner's OK: its glow layer breathes after the boot, never before it; calm slower;
+    # off none; hidden none (and again when shown)
+    host, board = _canvas2_start(make, wait_until, pump, (1389, 868))
+    report["ready"] = board.is_ready()
+    board.set_motion("lively")
+    main_world(board, BREATH_RECORDER)
+    _canvas2_put(board, [_waits_frame()] + _text_frames("t", 2), group="gb")
+    pump(0.5)
+    report["d1_booting"] = json.loads(main_world(board, BREATH_LOOK))
+    pump(3.5)
+    report["d1_lively"] = json.loads(main_world(board, BREATH_LOOK))
+    main_world(board, "window.__br.start()")
+    pump(4.4)
+    report["d1_swing"] = json.loads(main_world(board, "window.__br.stop()"))
+    board.set_motion("calm")
+    pump(0.3)
+    report["d1_calm"] = json.loads(main_world(board, BREATH_LOOK))
+    board.set_motion("off")
+    pump(0.3)
+    report["d1_off"] = json.loads(main_world(board, BREATH_LOOK))
+    main_world(board, "window.__br.start()")
+    pump(1.0)
+    report["d1_off_swing"] = json.loads(main_world(board, "window.__br.stop()"))
+    board.set_motion("lively")
+    pump(0.3)
+    view = board.web_view()
+    view.hide()
+    pump(0.6)
+    report["d1_hidden"] = json.loads(main_world(board, BREATH_LOOK))
+    clock = main_world(board, "document.timeline.currentTime")
+    main_world(board, "window.__raf = 0; (function t() { requestAnimationFrame(function () { window.__raf += 1; t(); }); })(); 1")
+    pump(1.0)
+    report["d1_hidden_idle"] = {"timeline_moved": main_world(board, "document.timeline.currentTime") - clock,
+                                "raf": main_world(board, "window.__raf")}
+    view.show()
+    pump(0.6)
+    report["d1_shown"] = json.loads(main_world(board, BREATH_LOOK))
+    settle_end(report, board)
+    board.shutdown()
+    pump(0.3)
     return report
 
 
