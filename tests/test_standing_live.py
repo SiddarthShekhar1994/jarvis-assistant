@@ -78,7 +78,8 @@ class StandingRunsInLiveTests(_Base):
         self.assertEqual(task.status, live.STATUS_FAILED)
         self.assertEqual([step.kind for step in task.steps], [live.STANDING_START, live.STANDING_READ,
                                                              live.STANDING_RUN])
-        self.assertEqual({field.label: field.value for field in task.steps[2].fields}["Why"], "timeout")
+        self.assertEqual({field.label: field.value for field in task.steps[2].fields}["Why"],
+                         standing_ui.FAIL_WHY["timeout"])                  # plain words, not the code
         self.assertEqual(task.steps[2].status, live.STATUS_FAILED)
 
     def test_a_run_that_could_not_run_has_no_run_step(self) -> None:
