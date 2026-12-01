@@ -1763,6 +1763,17 @@
     });
   }
 
+  function alike(a, b) {                       // the same element tree (tags, classes, places, words), compared node by node
+    if (a.tagName !== b.tagName || a.className !== b.className || a.getAttribute('style') !== b.getAttribute('style')
+        || a.childNodes.length !== b.childNodes.length) {
+      return false;
+    }
+    return Array.prototype.every.call(a.childNodes, function (node, index) {
+      var other = b.childNodes[index];
+      return node.nodeType === 3 ? other.nodeType === 3 && node.data === other.data : other.nodeType === 1 && alike(node, other);
+    });
+  }
+
   function patchDay(old, fresh) {
     if (!sameDay(old, fresh)) {
       return false;
@@ -1770,7 +1781,7 @@
     var table = old.querySelector('.cal-rows'), next = fresh.querySelector('.cal-rows');
     ['.cal-bar', '.cal-hours'].forEach(function (selector) {      // the day bar and its hours (the next event, the now tick)
       var was = old.querySelector(selector), now = fresh.querySelector(selector);
-      if (was && now && was.outerHTML !== now.outerHTML) {
+      if (was && now && !alike(was, now)) {
         was.replaceWith(now);
       }
     });

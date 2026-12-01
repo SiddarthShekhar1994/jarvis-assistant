@@ -6109,6 +6109,7 @@ NOWLINE_RECORDER = r"""(function () {
     table.__keep = 1; table.parentNode.__keep = 1;
     Array.prototype.forEach.call(table.querySelectorAll('.cal-row'), function (n) { n.__keep = 1; });
     document.querySelector('.cal-now').__keep = 1;
+    var t = document.querySelector('.cal-tick'); r.tick0 = t ? t.getAttribute('style') : null;
     return 1;
   };
   r.start = function () { r.on = true; r.t0 = performance.now(); r.ev = []; r.v = []; r.max_row_delta = 0; r.rows0 = null; requestAnimationFrame(sample); return 1; };
@@ -6121,6 +6122,7 @@ NOWLINE_RECORDER = r"""(function () {
       max_row_delta: r.max_row_delta,
       kept: !!table && !!table.__keep && !!table.parentNode.__keep && !!line && !!line.__keep
             && Array.prototype.every.call(table.querySelectorAll('.cal-row'), function (n) { return n.__keep === 1; }),
+      tick0: r.tick0, tick: (function () { var t = document.querySelector('.cal-tick'); return t ? t.getAttribute('style') : null; })(),
       pill: line ? line.querySelector('.cal-pill').textContent : '', rows: table ? table.querySelectorAll('.cal-row').length : 0,
       states: Array.prototype.map.call(table ? table.querySelectorAll('.cal-row') : [], function (n) { return n.className.replace('cal-row', '').trim(); }),
       before: line && line.nextElementSibling ? line.nextElementSibling.querySelector('.cal-title').textContent : '(end)',

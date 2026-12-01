@@ -634,6 +634,7 @@ class PageMotionDTests(unittest.TestCase):
         self.assertTrue(rest["kept"])
         self.assertEqual(rest["ev"], [])                                     # the line did not move: no slide
         self.assertEqual(rest["pill"], "9:42")
+        self.assertNotEqual(rest["tick"], rest["tick0"])                     # the day bar's now tick moved with the clock
         self.assertEqual(rest["before"], "Team stand-up")
 
     def test_calm_slides_slower_and_off_puts_the_line_at_once(self) -> None:
