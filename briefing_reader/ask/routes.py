@@ -54,6 +54,13 @@ the sentence as typed after the colon); "run <name>" with the exact name of one 
 (the live agents, compared without case) is that agent's Run now (Route.part "run", Route.payload the name as the app
 knows it). Any other "run ..." stays a normal Ask.
 
+CODE ("Jarvis codes for you"; always on, not gated on [desktop]): "code: <task>" (the words after the colon are the
+task) and "<verb> ... in|to|on my <name> (app|project|repo|site|website)" with a verb of VERBS_CODE ("add dark mode to my
+planner app", "fix the login bug in my planner project"), alone or followed by a "," ";" ":" or "." and more words.
+Route.payload is the task as typed, Route.part the project's name words ("planner" in the examples; "" when the task names
+none). The app shows its project picker and starts nothing until the owner's click; nothing here reads a folder.
+"add milk to my shopping list" and "put it on my calendar" are not coding (no app, project, repo, site or website).
+
 Pure; nothing is logged (Route's repr names its kind only).
 """
 
@@ -73,6 +80,10 @@ ROUTE_STANDING = "standing"
 # Build plan item 3: "capture: <text>" - the text as a capture (the app reads it as soon as it is typed: the Enter
 # is the click). Route.payload is the text after the colon. Always on (a capture needs Ask on, as every Claude run).
 ROUTE_CAPTURE = "capture"
+# "Jarvis codes for you": Route.payload is the task as typed, Route.part the project's name words ("" none).
+ROUTE_CODE = "code"
+VERBS_CODE = ("add", "fix", "change", "make", "build", "update", "write", "refactor", "rename", "remove", "implement",
+              "create")
 STANDING_AGENT, STANDING_RULE, STANDING_RUN = "agent", "rule", "run"
 MEMORY_ROUTES = frozenset({ROUTE_MEMORY_SAVE, ROUTE_MEMORY_FORGET, ROUTE_MEMORY_SHOW})
 # The parts of a day a plan route names (the same words as ask.dayplan.PART_*).
@@ -130,6 +141,12 @@ _BRIEFING_RE = _pattern(
     r"|brief\s+me(?:\s+(?:please|now|today))*")
 _STANDING_RE = _pattern(r"(?P<kind>agent|rule)\s*:\s*(?P<words>\S.*)")
 _CAPTURE_RE = re.compile(r"capture\s*:\s*(?P<words>\S.*)", re.IGNORECASE | re.DOTALL)
+_CODE_WHERE = (r"(?:in|to|on)\s+my\s+(?P<name>[A-Za-z0-9][\w.'-]*(?:\s+[\w.'-]+){0,3}?)\s+"
+               r"(?:app|project|repo|repository|site|website)\b")
+_CODE_COLON_RE = _pattern(r"code\s*:\s*(?P<task>\S.*)")
+_CODE_VERB_RE = _pattern(r"(?P<task>(?:" + "|".join(VERBS_CODE) + r")\b\s*\S.*?\s+" + _CODE_WHERE
+                         + r"(?:\s+(?:please|now))*(?:\s*[,;:.]\s*\S.*)?)")
+_CODE_NAME_RE = re.compile(r"\b" + _CODE_WHERE, re.IGNORECASE)
 _RUN_RE = _pattern(r"run\s+(?:my\s+|the\s+)?(?P<name>\S.*?)(?:\s+now)?")
 _FOLLOWUPS_RE = _pattern(r"(?:show\s+(?:me\s+)?)?(?:my\s+)?follow[- ]?ups?\??|any\s+follow[- ]?ups\??"
                          r"|what(?:'s|\s+is)\s+waiting\s+on\s+me\??|what\s+am\s+i\s+waiting\s+(?:on|for)\??"
@@ -154,6 +171,9 @@ def route(text: str, flags: RouteFlags) -> Route:
     match = _CAPTURE_RE.fullmatch(text)
     if match:
         return Route(ROUTE_CAPTURE, match.group("words").strip())
+    match = _CODE_COLON_RE.fullmatch(text)
+    if match:
+        return _code_route(match.group("task"))
     if flags.standing:
         found = _standing_route(text, flags.standing_names)
         if found is not NO_ROUTE:
@@ -181,12 +201,22 @@ def route(text: str, flags: RouteFlags) -> Route:
     asked = settings_request(text)
     if asked is not None:                     # not gated on flags.desktop: settings work with [desktop] off
         return Route(ROUTE_SETTING, asked[0], asked[1])
+    match = _CODE_VERB_RE.fullmatch(text)
+    if match:
+        return _code_route(match.group("task"))
     if flags.desktop:
         from ..desktop.routes import desktop_request
 
         if desktop_request(text):
             return Route(ROUTE_DESKTOP, text)
     return NO_ROUTE
+
+
+def _code_route(task: str) -> Route:
+    """A coding request: the task as typed, and the project's name words when it names one ("in my planner app")."""
+    task = task.strip().rstrip(".!").rstrip()
+    named = _CODE_NAME_RE.search(task)
+    return Route(ROUTE_CODE, task, " ".join(named.group("name").split()) if named else "")
 
 
 def _standing_route(text: str, names: tuple[str, ...]) -> Route:

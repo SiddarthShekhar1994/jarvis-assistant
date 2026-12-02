@@ -22,6 +22,7 @@ from briefing_reader.ask.routes import (
     ROUTE_NONE,
     ROUTE_PLAN,
     ROUTE_PREP,
+    ROUTE_CODE,
     ROUTE_DESKTOP,
     ROUTE_SETTING,
     Route,
@@ -305,6 +306,55 @@ class SettingRouteTests(unittest.TestCase):
         self.assertEqual(route("capture: turn animations back on", RouteFlags()).kind, "capture")
         self.assertEqual(route("rule: turn animations back on", RouteFlags(standing=True)).kind, "standing")
         self.assertEqual(route("plan my day", PLAN_ON).kind, ROUTE_PLAN)
+
+
+class CodeRouteTests(unittest.TestCase):
+    """"Jarvis codes for you": ROUTE_CODE, always on (never gated on [desktop]); Route.payload is the task as typed and
+    Route.part the project's name words. Every name is invented."""
+
+    ASKS = {
+        "code: add dark mode to my planner app": ("add dark mode to my planner app", "planner"),
+        "Code : fix the login bug": ("fix the login bug", ""),
+        "jarvis, please code: rename the helper in my budget-tracker repo.": ("rename the helper in my budget-tracker repo",
+                                                                              "budget-tracker"),
+        "add dark mode to my planner app": ("add dark mode to my planner app", "planner"),
+        "Fix the login bug in my planner project.": ("Fix the login bug in my planner project", "planner"),
+        "update the readme in my cool_tool repo please": ("update the readme in my cool_tool repo please", "cool_tool"),
+        "refactor the parser in my budget tracker website": ("refactor the parser in my budget tracker website",
+                                                             "budget tracker"),
+        "make the header sticky on my portfolio site, then run the tests": (
+            "make the header sticky on my portfolio site, then run the tests", "portfolio"),
+        "please write a test to my billing app": ("write a test to my billing app", "billing"),
+    }
+
+    def test_the_owners_words_take_the_route_whatever_the_flags_say(self) -> None:
+        every = RouteFlags(memory=True, plan=True, prep=True, followups=True, desktop=True, standing=True, briefing=True)
+        for flags in (RouteFlags(), RouteFlags(desktop=True), every):
+            for text, (task, name) in self.ASKS.items():
+                with self.subTest(text=text, desktop=flags.desktop):
+                    found = route(text, flags)
+                    self.assertEqual((found.kind, found.payload, found.part), (ROUTE_CODE, task, name))
+        self.assertEqual(ROUTE_CODE, "code")
+        self.assertEqual(repr(route("code: add dark mode to my planner app", RouteFlags())), "Route(code)")
+
+    def test_other_sentences_are_not_coding(self) -> None:
+        for text in ("add milk to my shopping list", "put it on my calendar", "make a note on my site",
+                     "add an appointment to my planner", "open my planner app", "fix my planner app", "code",
+                     "code:", "what is code: a poem?", "move the meeting to my other calendar",
+                     "send the report to my project manager", "remove the event from my calendar", "update me on my app"):
+            with self.subTest(text=text):
+                self.assertNotEqual(route(text, RouteFlags(desktop=True)).kind, ROUTE_CODE)
+
+    def test_the_other_shortcuts_still_win_their_own_words(self) -> None:
+        self.assertEqual(route("capture: add dark mode to my planner app", RouteFlags()).kind, "capture")
+        self.assertEqual(route("remember that I add dark mode to my planner app", ON).kind, ROUTE_MEMORY_SAVE)
+        self.assertEqual(route("rule: add a label to my invoices", RouteFlags(standing=True)).kind, "standing")
+        self.assertEqual(route("turn animations back on", RouteFlags()).kind, ROUTE_SETTING)
+        self.assertEqual(route("plan my day", PLAN_ON).kind, ROUTE_PLAN)
+        self.assertEqual(route("turn the volume up", RouteFlags(desktop=True)).kind, ROUTE_DESKTOP)
+
+    def test_the_words_never_appear_in_the_repr(self) -> None:
+        self.assertNotIn("planner", repr(route("add dark mode to my planner app", RouteFlags())))
 
 
 if __name__ == "__main__":

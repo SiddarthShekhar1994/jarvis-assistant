@@ -2853,6 +2853,55 @@ the **kinds** of ask that had no recipe (and "off_limits:<area>" for the refused
 never your words. The fixed list of pages is `SETTINGS_PAGES` in `desktop\guard.py`; none is a security, account,
 privacy, network, payment or admin page, and a test checks that.
 
+### Jarvis codes for you
+
+Say or type **"code: add dark mode to my planner app"** (or "fix the login bug in my planner project", "rename the
+helper in my budget tracker repo") and Jarvis runs **your own Claude Code** in that project's folder: Opus leads and
+plans, Sonnet writes and checks the code (`[coder] model` and `sub_model`). It runs on your Claude plan, no API key, and
+a coding job uses the plan like the same job typed into Claude Code, far more than an Ask. It works with `[desktop]`
+off and needs `[ask]` on.
+
+**Nothing starts until you click.** The words only make the **project picker** on the CODE screen: the folders one
+level under `[coder] roots` (default `C:\Projects`) whose name matches what you said (dashes, underscores and spaces
+count the same), the best match first. Each shows when it was last opened, **Git · undo works** or **No git · undo not
+possible**, and **Has tests**. Folders Jarvis never works in (its own data and installed folders, AppData, Windows,
+Program Files, your Claude settings, a drive's root, your user folder) are never offered. Even one match shows the
+picker: the click on **Use this one** is your OK to spend a job. **Never mind** drops it. No match: one plain line. A
+second job while one runs: "I'm still on ... Stop it first?" The corner's **Code** button shows the job (or the last
+that ended; pressed again on an end card it goes).
+
+**The cards.** Every step Claude Code needs the owner for (installing a package, anything on the network, deleting,
+a secret file, a path outside the folder, `git push`, a test command it changed) is an amber card with the exact
+command, what it would change and **Claude's own words, labelled as Claude's**. **Allow once**, **Deny** and **Stop the
+job** only work by click: a said "allow" or "yes" gets "Click Allow or Deny on the card." and nothing else, and no
+answer in 10 minutes is a Deny. The canvas orb turns amber while a card waits. Jarvis's own sentences while it works
+("Reading the code." "Three files changed. Now the tests.") are fixed words with counts, at most one every 20 seconds;
+Claude's words are shown, never spoken, but the first sentence of its summary at the end.
+
+**Voice, for coding jobs only** (words you say, not type; both are recoverable): **"stop the job"**, "stop coding",
+"kill the project", "scrap it" or "cancel the job" stops it and puts every change back (the work is first kept on its
+branch as "scrapped"); **"backtrack"**, "go back a step" or "undo the last change" puts back only the last change and
+keeps the earlier work. Voice never allows a card, runs an Undo or pushes. Typed words go to Ask as usual.
+
+**Undo.** In a git folder Jarvis saves a checkpoint of the whole folder (new and uncommitted files too) and works on a
+new branch `jarvis/<title>`; at the end it commits what the job changed there, locally. **Undo the changes** (a click)
+puts every file back as it was at the checkpoint and removes the files the job made; a file you changed after the job
+is left as it is and counted. The branch is kept. No git: the picker says "No git · undo not possible" and Jarvis says
+so before it starts.
+
+**Open a PR...** pushes nothing by itself. It opens an amber confirm card with the remote (`github.com/owner/repo`), the
+branch and the one it would go into, the commits, the files and a title Jarvis drafts, after a secret scan of every
+commit's added lines and the net diff (key and token patterns, `.env` and key files, your own addresses). A hit or a
+refusal switches the button off and says where (file, line, kind; never the text). Only a click on **Allow** runs
+`git push -u origin <branch>` (the branch only, never `--force`, never the main branch) and `gh pr create`; without
+`gh`, GitHub's compare page. The done card then says the pull request's address, and **Open a PR...** opens it.
+Claude Code itself can never push: `git push` from it is always a red card.
+
+**The honest gap.** A test run is allowed without a card (the owner's choice): running the tests runs code Claude just
+wrote. It runs with the cleaned environment (no API keys) and ends with **Stop the job**, but it has the network.
+`[coder]` in `config.toml` sets the models, the turn cap and the folders; the job also stops at 45 minutes.
+Logs hold job ids, kinds, counts and times, never a path, a command, your words or Claude's.
+
 ### Jarvis on your desktop (the HUD)
 
 Jarvis can work on your desktop. He **opens** the files, apps, folders and web
@@ -5909,6 +5958,10 @@ file to go back to `config.toml` for all of them.
 | `[briefing] max_questions` | `3` | Quick "is this important?" questions at most (0-3). |
 | `[todo] rescan_hours` | `3` | While Jarvis runs he reads the briefing page and the calendar again this often, and once more when the PC wakes, so the To-dos frame stays current (0.5-24 hours; `0` turns it off). Free reads only: nothing is said or shown and no Claude run starts. Saying "rescan my to-dos" does it on request. |
 | `[todo] notion_database` | `""` | The id (or the address) of your Notion to-do database, after you share it with Jarvis in Notion (its ... menu, Connections). Then the To-dos frame lists that database's rows (Status not Done, due from 30 days back to 14 days ahead, or In progress with no date), and a tick on the frame sets the row's Status to Done in Notion (an un-tick sets it back). That is the one thing Jarvis ever writes there, and only for a box you click. Offline, the last good copy shows and a tick is kept (NOT SAVED) and sent at the next rescan. Empty: the list is the briefing page's deadlines and the calendar's, as before. |
+| `[coder] model` | `"opus"` | The model that leads a coding job and plans ("Jarvis codes for you"; `"opus"`, `"sonnet"` or `"haiku"`). |
+| `[coder] sub_model` | `"sonnet"` | The model of the two helpers that write the code (`coder`) and run the tests and review (`checker`). |
+| `[coder] max_turns` | `40` | The most turns a coding job may take before it stops (5-200). |
+| `[coder] roots` | `["C:\\Projects"]` | The folders Jarvis looks in for a project: each one's sub-folders, one level deep, matched by name. |
 | `[briefing] timeout_s` | `90` | How long one rundown run may take before Jarvis ranks the page himself (30-300 s). |
 | `[sections] ignore` | `["Ignore"]` | Sections skipped unless you click Read everything. Matching ignores case, emoji and a trailing count, and catches headings that start with the name ("Ignore (14)", "Ignored"). A toggle or callout with such a title (its contents are skipped) and a short paragraph used as a title ("Ignore (2)", "Ignore:") count too. `[]` reads everything. |
 | `[sections.announce]` | the four headings | `"Heading on the page" = "What to say"`. Headings not listed are announced as written. |
@@ -7552,6 +7605,8 @@ briefing_reader/canvas_ui.py  Home as the canvas: starts its page with the windo
 briefing_reader/canvas_view.py  the canvas's native half: the ask line, the caption and the one tile over the page
 briefing_reader/canvas_now.py  the resting "Now" group: what waits for your OK, today, to-dos and agents, kept current
 briefing_reader/window_chrome.py  the canvas window's Windows behaviour: snap, Win+arrows, the taskbar, Snap Layouts, the system menu
+briefing_reader/coder_ui.py    "Jarvis codes for you": the picker, the job's CODE screen, the cards only a click answers, the voice words, the pull request's confirm card
+briefing_reader/coder/        the coder's parts: argv, policy, git (checkpoint and Undo), state, runner, frames, finder (the project search), speech, pr (Open a PR)
 briefing_reader/desk_cue.py   the lit frame and its cue line while Jarvis speaks
 briefing_reader/desk_big.py   open big
 briefing_reader/second_screen.py  the second-screen display, when it hides, and the broker of "the other screen"

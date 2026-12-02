@@ -389,6 +389,8 @@ class ConfigFileTests(ProjectTestCase):
             "look": {f.name for f in dataclasses.fields(config.LookConfig)},
             # Build plan "to-do rescan" (PLAN-todo part 3): [todo] rescan_hours is listed, at its default.
             "todo": {f.name for f in dataclasses.fields(config.TodoConfig)},
+            # Coder part 5: [coder] (model, sub_model, max_turns, roots) is listed, at its defaults.
+            "coder": {f.name for f in dataclasses.fields(config.CoderConfig)},
         }
         self.assertEqual(set(doc), set(expected_keys))
         for table, keys in expected_keys.items():
@@ -1816,6 +1818,52 @@ class DesktopConfigTests(ProjectTestCase):
 
         self.assertEqual(config.DesktopConfig().folders, backend.ROOT_FOLDERS)
         self.assertTrue(set(backend.ROOT_FOLDERS) <= set(backend.KNOWN_FOLDERS))
+
+
+# --------------------------------------------------------------------------
+class CoderConfigTests(ProjectTestCase):
+    """[coder]: "Jarvis codes for you" - the lead model, the model that codes and checks, the turn cap and the folders a
+    project is looked for in. Absent: the defaults."""
+
+    def test_defaults_and_an_absent_table(self) -> None:
+        d = self.load_quietly().coder
+        self.assertEqual(d, config.CoderConfig())
+        self.assertEqual((d.model, d.sub_model, d.max_turns, d.roots), ("opus", "sonnet", 40, ("C:\\Projects",)))
+        self.assertIn("coder", config._KNOWN_TABLES)
+        self.write_config("[coder]\n")
+        self.assertEqual(self.load_quietly().coder, config.CoderConfig())
+
+    def test_a_whole_table(self) -> None:
+        self.write_config("[coder]\nmodel = \"Sonnet\"\nsub_model = \"haiku\"\nmax_turns = 25\n"
+                          "roots = ['D:\\Code', \"C:/Work\", \"D:\\\\Code\"]\n")
+        d = self.load_quietly().coder
+        self.assertEqual(d, config.CoderConfig(model="sonnet", sub_model="haiku", max_turns=25,
+                                               roots=("D:\\Code", "C:/Work")))
+
+    def test_bad_values_fall_back_with_a_warning(self) -> None:
+        self.write_config("[coder]\nmodel = \"gpt\"\nsub_model = 3\nmax_turns = \"many\"\nroots = 7\nspeed = 1\n")
+        d = self.load_warning("coder.model", "coder.sub_model", "coder.max_turns", "coder.roots",
+                              "unknown setting coder.speed").coder
+        self.assertEqual(d, config.CoderConfig())
+
+    def test_the_turn_cap_is_kept_inside_its_range(self) -> None:
+        self.write_config("[coder]\nmax_turns = 1000\n")
+        self.assertEqual(self.load_warning("coder.max_turns").coder.max_turns, 200)
+        self.write_config("[coder]\nmax_turns = 1\n")
+        self.assertEqual(self.load_warning("coder.max_turns").coder.max_turns, 5)
+
+    def test_no_roots_means_the_default_not_nowhere(self) -> None:
+        self.write_config("[coder]\nroots = []\n")
+        self.assertEqual(self.load_warning("coder.roots").coder.roots, config.DEFAULT_CODER_ROOTS)
+
+    def test_the_repos_own_config_toml_holds_the_defaults(self) -> None:
+        loaded = load_config(Path(__file__).resolve().parent.parent, environ=self.environ)
+        self.assertEqual(loaded.coder, config.CoderConfig())
+
+    def test_its_models_are_the_ones_the_coder_can_run(self) -> None:
+        from briefing_reader.coder import argv as coder_argv
+
+        self.assertEqual(config.CODER_MODELS, coder_argv.MODELS)
 
 
 if __name__ == "__main__":

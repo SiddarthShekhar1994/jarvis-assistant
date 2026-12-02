@@ -51,6 +51,7 @@ REFUSE_DEFAULT = "That is the repo's main branch. Jarvis never pushes it."
 REFUSE_MISSING = "That branch is not in the project any more."
 REFUSE_NO_COMMITS = "There are no commits on the branch yet, so there is nothing to open."
 REFUSE_GIT = "Git could not read the project just now."
+REFUSE_TOO_MANY = "There are too many commits on the branch for Jarvis to check them all."
 
 # What a hit says, in plain words (the kind is the fixed word; nothing of the text itself).
 KIND_WORDS = {
@@ -335,6 +336,21 @@ def _fill(plan: PrPlan, title: str, summary: str) -> None:
         hits.extend(scan_diff(diff.stdout, plan.owner_emails))
     else:
         plan.refusal = REFUSE_GIT              # a scan that did not run is not a clean scan
+    # Each commit's own added lines too: a secret added in one commit and removed in the next is no longer in the net
+    # diff, but it is in the history the push would send.
+    if plan.commit_count > MAX_COMMITS:
+        plan.refusal = REFUSE_TOO_MANY         # the history scan reads this many commits: more is not a scanned push
+    history = run_git(folder, "log", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0",
+                      "--format=", f"--max-count={MAX_COMMITS}", f"{base_sha}..{head}", "--", extra=quiet, check=False,
+                      timeout=180.0)
+    if history.returncode == 0:
+        seen = {(hit.file, hit.line, hit.kind) for hit in hits}
+        for hit in scan_diff(history.stdout, plan.owner_emails):
+            if (hit.file, hit.line, hit.kind) not in seen:
+                seen.add((hit.file, hit.line, hit.kind))
+                hits.append(hit)
+    else:
+        plan.refusal = REFUSE_GIT
     plan.hits = hits[:MAX_HITS]
     if plan.remote_display == NO_REMOTE and not plan.refusal:
         plan.refusal = NO_REMOTE

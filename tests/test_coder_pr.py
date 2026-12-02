@@ -190,6 +190,30 @@ class PrTests(unittest.TestCase):
         self.work({"old.txt": f"{text}\nkeep\nnew line\n"})
         self.assertTrue(self.plan().ok)
 
+    def test_a_secret_added_then_removed_inside_the_branch_still_blocks(self) -> None:
+        text = fake_secrets()["github_token"]
+        self.work({"conf.txt": f"first\n{text}\n"})
+        (self.repo / "conf.txt").write_text("first\n")
+        sh(self.repo, "add", "-A")
+        sh(self.repo, "commit", "-qm", "Take it out again")
+        plan = self.plan()
+        self.assertEqual(plan.commit_count, 2)
+        self.assertEqual([(hit.file, hit.line, hit.kind) for hit in plan.hits], [("conf.txt", 2, "github_token")])
+        self.assertFalse(plan.ok)
+        self.assertIn("conf.txt", plan.blocked)
+        self.assertNotIn(text, repr(plan) + plan.blocked + repr(plan.hits))
+        self.assertFalse(pr.open_pr(plan, runner=self.no_gh).ok)
+        self.assertEqual(self.remote_refs(), [])
+
+    def test_a_clean_history_of_two_commits_has_no_hit(self) -> None:
+        self.work({"a.txt": "one\n"})
+        (self.repo / "b.txt").write_text("two\n")
+        sh(self.repo, "add", "-A")
+        sh(self.repo, "commit", "-qm", "More")
+        plan = self.plan()
+        self.assertTrue(plan.ok, plan.blocked)
+        self.assertEqual(plan.commit_count, 2)
+
     def test_a_plus_plus_line_is_still_an_added_line(self) -> None:
         text = fake_secrets()["github_token"]
         self.work({"x.txt": f"a\n++ {text}\n"})
