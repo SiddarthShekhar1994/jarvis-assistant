@@ -26,6 +26,8 @@ from PySide6.QtWidgets import QApplication
 from briefing_reader import canvas_now, settings_ui
 from briefing_reader.board import frames as board_frames
 from briefing_reader.board import protocol, view
+from briefing_reader.desktop import guard
+from briefing_reader.desktop import settings_guided as sg
 from briefing_reader.desktop import settings_recipes as sr
 from briefing_reader.desktop import settings_watch as sw
 from tests.desktop_fakes import FakeSettings
@@ -77,7 +79,8 @@ class FrameKindTests(unittest.TestCase):
         self.assertEqual(checked["body"], good_body())
         for state in protocol.SETTING_STATES:
             protocol.check_message(frame_of(good_body(state=state)))
-        self.assertEqual(set(protocol.SETTING_STATES), {"waits", "running", "done", "partial", "undone", "undo_waits", "flip"})
+        self.assertEqual(set(protocol.SETTING_STATES) - {"guided", "opened", "info", "off_limits"},
+                         {"waits", "running", "done", "partial", "undone", "undo_waits", "flip"})      # (part 6 adds four)
 
     def test_hostile_bodies_are_refused(self) -> None:
         row = good_body()["rows"][0]
@@ -1127,6 +1130,519 @@ class EveryRecipeVoiceTests(Part4Case):
 # The worker thread
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# Part 6: guided pages, the "not in the library" answer and what is off limits
+# --------------------------------------------------------------------------
+
+def step_row(text: str) -> dict[str, Any]:
+    return {"n": 0, "what": text, "from": "", "to": "", "state": "step", "why": ""}
+
+
+def guided_body(**changes: Any) -> dict[str, Any]:
+    body = {"state": "guided", "lead": "Windows doesn't let apps switch the output. I'll open the Sound page; you pick.",
+            "rows": [step_row("I open Settings at Sound."), step_row("Under Output, pick your headphones.")],
+            "note": "", "acts": [{"key": "open_page", "words": "Open that page", "style": "go", "disabled": False},
+                                 {"key": "not_now", "words": "Not now", "style": "quiet", "disabled": False}]}
+    body.update(changes)
+    return body
+
+
+class Part6FrameTests(unittest.TestCase):
+    def check(self, body: Any) -> Any:
+        return protocol.check_message(frame_of(body))
+
+    def refused(self, body: Any) -> str:
+        with self.assertRaises(protocol.Refused) as caught:
+            protocol.check_message(frame_of(body))
+        return caught.exception.reason
+
+    def test_the_new_states_acts_and_rows_are_known(self) -> None:
+        self.assertEqual(set(protocol.SETTING_STATES) - {"waits", "running", "done", "partial", "undone", "undo_waits", "flip"},
+                         {"guided", "opened", "info", "off_limits"})
+        self.assertEqual(set(protocol.SETTING_ACTS) - {"go", "not_now", "undo", "undo_force", "leave", "retry", "turn_on"},
+                         {"open_page", "check", "close"})
+        self.assertIn("step", protocol.SETTING_ROW_STATES)
+
+    def test_each_new_state_passes_rebuilt(self) -> None:
+        close = {"key": "close", "words": "Close", "style": "plain", "disabled": False}
+        for state, acts in (("guided", guided_body()["acts"]), ("opened", [close]), ("info", [close]), ("off_limits", [close]),
+                            ("off_limits", [])):
+            body = guided_body(state=state, acts=acts)
+            checked = json.loads(self.check(body).text)
+            self.assertEqual(checked["body"], body)
+
+    def test_a_step_is_a_sentence_and_nothing_else_is(self) -> None:
+        long_step = "S" * protocol.WORDS_CAP
+        self.check(guided_body(rows=[step_row(long_step)]))
+        self.assertEqual(self.refused(guided_body(rows=[step_row(long_step + "x")])), protocol.R_TOO_LONG)
+        self.assertEqual(self.refused(guided_body(rows=[dict(step_row("x"), n=1)])), protocol.R_SHAPE)       # no box on a step
+        self.assertEqual(self.refused(guided_body(rows=[dict(step_row("x"), what="")])), protocol.R_SHAPE)
+        row = dict(step_row("x"), state="ticked", what="W" * 61, n=1)                                         # not a step: 60
+        self.assertEqual(self.refused(guided_body(rows=[row])), protocol.R_TOO_LONG)
+        self.assertEqual(self.refused(guided_body(rows=[dict(step_row("x"), state="steps")])), protocol.R_FIELD)
+
+    def test_a_press_the_page_may_send_on_a_guided_card(self) -> None:
+        known = frozenset({"s1"})
+        for word in ("open_page", "check", "close", "not_now"):
+            self.assertEqual(protocol.check_request("setting", json.dumps({"id": "s1", "key": word}), known),
+                             protocol.Request("setting", "s1", key=word))
+        for payload in ('{"id":"s1","key":"open_page","on":true}', '{"id":"s1","key":"open_page","page":"privacy"}',
+                        '{"id":"s1","key":"open:privacy"}', '{"id":"s1","key":"ms-settings:privacy"}',
+                        '{"id":"s1","key":"OPEN_PAGE"}', '{"id":"zz","key":"open_page"}'):
+            with self.assertRaises(protocol.Refused):
+                protocol.check_request("setting", payload, known)
+
+    def test_the_builder_keeps_a_step_long_and_still_has_no_box_on_it(self) -> None:
+        card = {"state": "info", "title": "Display settings", "meta": "Not in the library", "lead": "Lead.", "note": "Note.",
+                "rows": [dict(step_row("S" * 150), n=3), step_row("T" * 400)],
+                "acts": [{"key": "open_page", "words": "Open that page", "style": "go", "disabled": False}]}
+        message = board_frames.from_settings(card, frame_id="s1").frame
+        protocol.check_message(message)
+        self.assertEqual([(row["n"], len(row["what"])) for row in message["body"]["rows"]], [(0, 150), (0, protocol.WORDS_CAP)])
+        self.assertEqual(board_frames.from_settings({"state": "guided", "rows": [dict(step_row("x"), state="evil")]},
+                                                    frame_id="s1").frame["body"]["rows"], [])
+
+
+class GuidedCase(CardCase):
+    """The same controller over a FakeSettings, asked the new things (no Remote Desktop file here)."""
+
+    rdp = False
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ui.shutdown()
+        self.tally_file = self.base / "desktop" / "settings_asks.json"
+        self.tally = sg.AskTally(self.tally_file)
+        self.ui = settings_ui.SettingsUi(self.host, backend_factory=lambda: self.fake,
+                                         journal_folder=lambda: self.base / "journal", clock=lambda: self.now,
+                                         watch=self.watch, inline=True, tally=self.tally)
+        self.addCleanup(self.ui.shutdown)
+        self.changes = []
+        self.ui.changed.connect(self.changes.append)
+
+    def request(self, route: str, value: str, words: str = "x") -> dict[str, Any]:
+        self.ui.on_route(route, value, words)
+        card = self.ui.view()
+        assert card is not None
+        return card
+
+    def untouched(self) -> None:
+        """Nothing was opened and nothing was changed: the seam was not reached at all."""
+        self.assertEqual(self.fake.opened, [])
+        self.assertEqual(self.fake.calls, [])
+
+    def valid(self) -> None:
+        protocol.check_message(board_frames.from_settings(self.ui.view(), frame_id="s1").frame)
+
+
+class GuidedCardTests(GuidedCase):
+    def test_the_card_asks_and_opens_nothing_until_the_click(self) -> None:
+        card = self.request(sg.SOUND_OUTPUT, "headphones", "switch to my headphones")
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("guided", "Headphones: you pick this one", "Guided"))
+        self.assertEqual(card["lead"], "Windows doesn't let apps switch the output. I'll open the Sound page; you pick.")
+        self.assertEqual([(row["state"], row["what"], row["n"]) for row in card["rows"]],
+                         [("step", "I open Settings at Sound.", 0), ("step", "Under Output, pick your headphones.", 0)])
+        self.assertEqual([(act["key"], act["words"], act["style"], act["disabled"]) for act in card["acts"]],
+                         [("open_page", "Open that page", "go", False), ("not_now", "Not now", "quiet", False)])
+        self.assertEqual(self.host.you, ["switch to my headphones"])
+        self.assertEqual(self.host.said, ["That one is yours to click, sir. I can take you straight there."])
+        self.assertEqual(self.host.shown, self.host.said)
+        self.assertEqual(self.changes, [True])
+        self.untouched()
+        self.assertEqual(self.tally.counts(), {})                          # a guided recipe has a card of its own: not a kind
+        self.valid()
+
+    def test_the_click_opens_that_cards_page_and_only_that(self) -> None:
+        pages = {(sg.SOUND_OUTPUT, "headphones"): "sound", (sg.SOUND_OUTPUT, "speakers"): "sound",
+                 (sg.SOUND_OUTPUT, "output"): "sound", (sg.NIGHT_LIGHT, "on"): "nightlight",
+                 (sg.NIGHT_LIGHT, "off"): "nightlight", (sg.DO_NOT_DISTURB, "on"): "notifications",
+                 (sg.DO_NOT_DISTURB, "off"): "notifications", (sg.DEFAULT_APPS, "pdf_edge"): "defaultapps",
+                 (sg.DEFAULT_APPS, "browser"): "defaultapps", (sg.DEFAULT_APPS, "apps"): "defaultapps"}
+        for (route, value), page in pages.items():
+            with self.subTest(route=route, value=value):
+                self.fake.opened.clear()
+                self.fake.dnd = "unknown"                                  # (a read that says nothing: the card stays opened)
+                self.request(route, value)
+                self.assertEqual(self.fake.opened, [])
+                self.assertTrue(self.ui.on_click("open_page"))
+                self.assertEqual(self.fake.opened, [page])
+                self.assertIn(page, guard.SETTINGS_PAGES)
+                self.assertEqual(self.ui.card_state(), "opened")
+                self.ui.on_click("close")
+                self.assertIsNone(self.ui.view())
+
+    def test_after_the_click_the_card_says_it_is_open_and_closes_with_done(self) -> None:
+        self.request(sg.SOUND_OUTPUT, "headphones")
+        self.ui.on_click("open_page")
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["meta"], card["lead"]), ("opened", "Opened · waiting for you",
+                                                                       "The page is open. The change is yours to make there."))
+        self.assertEqual(card["note"], "Windows doesn't let me read this one back. Tell me if it didn't take.")
+        self.assertEqual([(act["key"], act["words"]) for act in card["acts"]], [("close", "Done")])
+        self.assertEqual(self.host.said[-1], "It's open, sir.")
+        self.assertEqual(self.host.activity[-1], ("done", "Opened a Settings page", "YOUR CLICK"))
+        self.assertEqual(self.fake.methods(), ["open_settings_page"])      # nothing was read, nothing was changed
+        self.valid()
+        self.assertTrue(self.ui.on_click("close"))
+        self.assertIsNone(self.ui.view())
+
+    def test_not_now_puts_it_away_and_opens_nothing(self) -> None:
+        self.request(sg.NIGHT_LIGHT, "on")
+        self.assertTrue(self.ui.on_click("not_now"))
+        self.assertIsNone(self.ui.view())
+        self.untouched()
+
+    def test_a_press_the_card_does_not_offer_is_refused_and_the_frame_says_so(self) -> None:
+        self.request(sg.NIGHT_LIGHT, "on")
+        for key in ("go", "undo", "retry", "turn_on", "close", "check", "tick:1", "leave", "undo_force", "open", "privacy", ""):
+            with self.subTest(key=key):
+                self.assertFalse(self.ui.on_click(key))
+                self.assertEqual(self.ui.view()["note"], settings_ui.STALE)
+        self.untouched()
+        self.assertTrue(self.ui.on_click("open_page"))
+        self.assertEqual(self.fake.opened, ["nightlight"])
+        self.assertFalse(self.ui.on_click("open_page"))                    # a second press on an opened card: stale
+        self.assertEqual(self.fake.opened, ["nightlight"])                 # ... and nothing opens twice
+
+    def test_a_page_that_does_not_open_leaves_the_card_to_try_again(self) -> None:
+        self.request(sg.NIGHT_LIGHT, "on")
+        self.fake.errors["open_settings_page"] = OSError("no")
+        with self.assertLogs("briefing_reader", "WARNING"):
+            self.assertTrue(self.ui.on_click("open_page"))
+        self.assertEqual(self.ui.card_state(), "guided")
+        self.assertEqual(self.ui.view()["note"], "Windows didn't open the page. Try again.")
+        self.assertEqual(self.host.said[-1], "I couldn't open that page, sir.")
+        del self.fake.errors["open_settings_page"]
+        self.assertTrue(self.ui.on_click("open_page"))
+        self.assertEqual(self.fake.opened, ["nightlight"])
+
+    def test_the_seam_that_cannot_be_reached_is_said(self) -> None:
+        ui = settings_ui.SettingsUi(self.host, journal_folder=lambda: self.base / "journal2", clock=lambda: self.now,
+                                    inline=True)                          # the real seam: refused while the tests run
+        self.addCleanup(ui.shutdown)
+        ui.on_route(sg.NIGHT_LIGHT, "on", "x")
+        with self.assertLogs("briefing_reader", "WARNING"):
+            ui.on_click("open_page")
+        self.assertEqual(ui.card_state(), "guided")
+        self.assertEqual(self.host.said[-1], "I couldn't open that page, sir.")
+
+    def test_a_forged_route_or_value_makes_no_card(self) -> None:
+        for route, value in ((sg.NOT_IN_LIBRARY, "registry"), (sg.OFF_LIMITS, "security.nothing"), (sg.SOUND_OUTPUT, "evil"),
+                             (sg.DO_NOT_DISTURB, "maybe"), (sg.DEFAULT_APPS, ""), (sg.NIGHT_LIGHT, "ms-settings:privacy")):
+            with self.subTest(route=route, value=value):
+                self.ui.on_route(route, value, "x")
+                self.assertIsNone(self.ui.view())
+                self.assertEqual(self.host.said[-1], "I can't change that one, sir.")
+        self.untouched()
+        self.assertEqual(self.tally.counts(), {})
+
+    def test_a_new_request_replaces_it_and_a_recipe_card_clears_it(self) -> None:
+        self.request(sg.NIGHT_LIGHT, "on")
+        self.assertEqual(self.request(sg.SOUND_OUTPUT, "speakers")["title"], "Speakers: you pick this one")
+        self.ui.on_route("theme", "dark", "dark mode")
+        self.assertEqual(self.ui.card_state(), "waits")
+        self.assertEqual(self.ui.view()["title"], "Dark mode")
+        self.assertFalse(self.ui.on_click("open_page"))                    # the guided card is gone: nothing to open
+        self.assertEqual(self.fake.opened, [])
+
+    def test_the_flip_card_waits_for_a_guided_card_that_asks(self) -> None:
+        self.request(sg.NIGHT_LIGHT, "on")
+        self.fake.client = True
+        self.ui.poll_now()
+        self.fake.client = False
+        self.ui.poll_now()
+        self.assertEqual(self.ui.card_state(), "guided")
+        self.ui.on_click("not_now")
+        self.fake.client = True
+        self.ui.poll_now()
+        self.fake.client = False
+        self.ui.poll_now()
+        self.assertEqual(self.ui.card_state(), "flip")
+
+    def test_it_goes_after_an_hour_once_opened(self) -> None:
+        self.request(sg.NIGHT_LIGHT, "on")
+        self.now += 7200
+        self.assertEqual(self.ui.card_state(), "guided")
+        self.assertIsNotNone(self.ui.view())                               # a card that waits is not taken away
+        self.ui.on_click("open_page")
+        self.now += settings_ui.GUIDED_SHOWN_S - 1
+        self.assertIsNotNone(self.ui.view())
+        self.now += 2
+        self.assertIsNone(self.ui.view())
+
+
+class DoNotDisturbUiTests(GuidedCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.fake.dnd = "off"
+
+    def test_the_card_opens_the_notifications_page_and_says_what_it_reads(self) -> None:
+        card = self.request(sg.DO_NOT_DISTURB, "on", "turn on do not disturb")
+        self.assertEqual((card["state"], card["title"]), ("guided", "Do not disturb: you flip this one"))
+        self.assertEqual([row["what"] for row in card["rows"]],
+                         ["I open Settings at Notifications.", "Flip Do not disturb on.", "I check it took."])
+        self.assertEqual(card["lead"], "The switch stays yours. I'll open the page and read it back after.")
+        self.assertEqual(self.fake.methods(), [])                          # not even read before the click
+        self.ui.on_click("open_page")
+        self.assertEqual(self.fake.opened, ["notifications"])
+        self.assertEqual(self.fake.methods(), ["open_settings_page", "dnd_state"])
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual(card["state"], "opened")
+        self.assertEqual(card["note"], "Do not disturb reads off right now. I'll check again after you flip it.")
+        self.assertEqual([(act["key"], act["words"]) for act in card["acts"]], [("check", "Check it"), ("close", "Close")])
+        self.assertEqual(self.host.said[-1], "It's open, sir. Do not disturb reads off right now.")
+        self.valid()
+
+    def test_when_it_reads_as_asked_the_card_is_done_and_says_so(self) -> None:
+        self.request(sg.DO_NOT_DISTURB, "on")
+        self.ui.on_click("open_page")
+        self.fake.dnd = "on"
+        self.ui.dnd_read_now()
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("done", "Do not disturb is on", "Done · checked"))
+        self.assertEqual([(row["state"], row["what"], row["n"]) for row in card["rows"]],
+                         [("done", "Do not disturb is on, read back from Windows", 0)])
+        self.assertEqual([act["key"] for act in card["acts"]], ["close"])
+        self.assertEqual(self.host.said[-1], "Checked, sir. Do not disturb is on.")
+        self.assertEqual(self.host.activity[-1], ("done", "Checked Do not disturb", "IT IS ON"))
+        self.valid()
+        self.assertTrue(self.ui.on_click("close"))
+        self.assertIsNone(self.ui.view())
+        self.assertEqual(self.fake.opened, ["notifications"])              # (opened once: by the one click)
+
+    def test_it_is_done_at_once_when_it_already_reads_as_asked(self) -> None:
+        self.fake.dnd = "on"
+        self.request(sg.DO_NOT_DISTURB, "on")
+        self.ui.on_click("open_page")
+        self.assertEqual(self.ui.card_state(), "done")
+        self.assertEqual(self.host.said[-1], "Checked, sir. Do not disturb is on.")
+
+    def test_turning_it_off_is_read_back_as_off(self) -> None:
+        self.fake.dnd = "on"
+        self.request(sg.DO_NOT_DISTURB, "off")
+        self.ui.on_click("open_page")
+        self.assertEqual(self.ui.card_state(), "opened")
+        self.fake.dnd = "off"
+        self.ui.on_click("check")
+        self.assertEqual(self.ui.view()["title"], "Do not disturb is off")
+        self.assertEqual(self.host.said[-1], "Checked, sir. Do not disturb is off.")
+
+    def test_check_it_says_what_it_reads_when_it_is_not_there_yet(self) -> None:
+        self.request(sg.DO_NOT_DISTURB, "on")
+        self.ui.on_click("open_page")
+        self.assertTrue(self.ui.on_click("check"))
+        self.assertEqual(self.host.said[-1], "Do not disturb still reads off, sir.")
+        self.assertEqual(self.ui.card_state(), "opened")
+        self.fake.dnd = "unknown"
+        self.assertTrue(self.ui.on_click("check"))
+        self.assertEqual(self.host.said[-1], "Windows won't say right now, sir.")
+        self.assertEqual(self.ui.view()["note"], "Windows won't say yet. Press Check it once you've flipped it.")
+        self.assertEqual(self.ui.card_state(), "opened")
+
+    def test_the_reads_after_the_click_are_scheduled_and_stop_with_the_card(self) -> None:
+        self.request(sg.DO_NOT_DISTURB, "on")
+        self.assertEqual(self.ui._dnd_timers, [])                          # noqa: SLF001
+        self.ui.on_click("open_page")
+        self.assertEqual([timer.interval() for timer in self.ui._dnd_timers], [2000, 6000, 15000])   # noqa: SLF001
+        self.assertTrue(all(timer.isActive() for timer in self.ui._dnd_timers))                       # noqa: SLF001
+        timers = list(self.ui._dnd_timers)                                                            # noqa: SLF001
+        self.ui.on_click("close")
+        self.assertEqual(self.ui._dnd_timers, [])                                                     # noqa: SLF001
+        self.assertFalse(any(timer.isActive() for timer in timers))
+
+    def test_a_read_that_comes_late_does_nothing_to_another_card(self) -> None:
+        self.request(sg.DO_NOT_DISTURB, "on")
+        self.ui.on_click("open_page")
+        self.ui.on_click("close")
+        self.ui.dnd_read_now()                                             # no card: nothing is read
+        self.request(sg.NIGHT_LIGHT, "on")
+        self.ui.dnd_read_now()
+        self.assertEqual(self.fake.methods().count("dnd_state"), 1)        # (the one at the click)
+
+    def test_the_read_back_is_read_only(self) -> None:
+        self.request(sg.DO_NOT_DISTURB, "on")
+        self.ui.on_click("open_page")
+        self.ui.on_click("check")
+        self.assertEqual([m for m in self.fake.methods() if m not in ("open_settings_page", "dnd_state")], [])
+
+
+class InfoCardTests(GuidedCase):
+    def test_a_kind_of_ask_with_no_recipe_gets_steps_and_its_page(self) -> None:
+        card = self.request(sg.NOT_IN_LIBRARY, "pointer", "make my mouse pointer bigger")
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("info", "Mouse pointer size", "Not in the library"))
+        self.assertEqual(card["lead"], "I don't have a tested way to change this yet, so here are the steps. "
+                                       "The page is on my list, so I can open it.")
+        self.assertEqual([row["what"] for row in card["rows"]],
+                         ["Settings, Accessibility, Mouse pointer and touch.", "Drag Size to the right until it suits you."])
+        self.assertEqual(card["note"], "I've noted the kind of ask (not your words), so it can become a recipe later.")
+        self.assertEqual([(act["key"], act["words"], act["style"]) for act in card["acts"]],
+                         [("open_page", "Open that page", "go"), ("not_now", "Not now", "plain")])
+        self.assertEqual(self.host.said, ["Not something I can change yet, sir. Here's how."])
+        self.untouched()
+        self.valid()
+        self.assertEqual(self.tally.counts(), {"pointer": 1})
+
+    def test_the_click_opens_the_kinds_page(self) -> None:
+        for kind, words in sg.LIBRARY.items():
+            if not words.page:
+                continue
+            with self.subTest(kind=kind):
+                self.fake.opened.clear()
+                self.request(sg.NOT_IN_LIBRARY, kind)
+                self.assertEqual(self.fake.opened, [])
+                self.assertTrue(self.ui.on_click("open_page"))
+                self.assertEqual(self.fake.opened, [words.page])
+                card = self.ui.view()
+                assert card is not None
+                self.assertEqual((card["state"], card["meta"]), ("opened", "Opened"))
+                self.assertEqual([(act["key"], act["words"]) for act in card["acts"]], [("close", "Done")])
+                self.assertEqual(card["note"], "I've noted the kind of ask (not your words), so it can become a recipe later.")
+                self.valid()
+                self.ui.on_click("close")
+
+    def test_a_kind_with_no_page_is_steps_and_a_close_button_and_opens_nothing(self) -> None:
+        card = self.request(sg.NOT_IN_LIBRARY, "screen_saver", "change my screen saver")
+        self.assertEqual(card["lead"], "I don't have a tested way to change this yet, so here are the steps.")
+        self.assertEqual([(act["key"], act["words"]) for act in card["acts"]], [("close", "Close")])
+        self.assertEqual(len(card["rows"]), 3)
+        self.assertFalse(self.ui.on_click("open_page"))                    # no page on this card: stale
+        self.assertFalse(self.ui.on_click("not_now"))
+        self.untouched()
+        self.valid()
+        self.assertTrue(self.ui.on_click("close"))
+        self.assertIsNone(self.ui.view())
+        self.assertEqual(self.tally.counts(), {"screen_saver": 1})
+
+    def test_every_asked_kind_is_counted_and_nothing_else(self) -> None:
+        for kind in ("pointer", "pointer", "display", "screen_saver"):
+            self.request(sg.NOT_IN_LIBRARY, kind, "my own words about " + kind)
+        self.assertEqual(self.tally.counts(), {"pointer": 2, "display": 1, "screen_saver": 1})
+        raw = self.tally_file.read_text(encoding="ascii")
+        self.assertNotIn("my own words", raw)
+        self.assertEqual(set(json.loads(raw)), {"v", "kinds"})
+
+    def test_a_tally_that_cannot_be_kept_never_stops_the_answer(self) -> None:
+        class Broken:
+            def count(self, kind: str) -> int:
+                raise OSError("disk")
+
+        ui = settings_ui.SettingsUi(self.host, backend_factory=lambda: self.fake, journal_folder=lambda: self.base / "j",
+                                    clock=lambda: self.now, inline=True, tally=Broken())
+        self.addCleanup(ui.shutdown)
+        with self.assertLogs("briefing_reader", "WARNING"):
+            ui.on_route(sg.NOT_IN_LIBRARY, "pointer", "x")
+        self.assertEqual(ui.card_state(), "info")
+
+    def test_with_no_tally_the_card_still_shows(self) -> None:
+        ui = settings_ui.SettingsUi(self.host, backend_factory=lambda: self.fake, journal_folder=lambda: self.base / "j",
+                                    clock=lambda: self.now, inline=True)
+        self.addCleanup(ui.shutdown)
+        ui.on_route(sg.NOT_IN_LIBRARY, "pointer", "x")
+        self.assertEqual(ui.card_state(), "info")
+
+
+class OffLimitsCardTests(GuidedCase):
+    def test_an_off_limits_ask_is_one_red_card_with_only_a_close_button(self) -> None:
+        card = self.request(sg.OFF_LIMITS, "security.firewall", "turn off the firewall")
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("off_limits", "Firewall", "Off limits"))
+        self.assertEqual(card["rows"], [])
+        self.assertIn("off limits", card["lead"])
+        self.assertIn("No page and no button for it", card["note"])
+        self.assertIn("Windows Security", card["note"])
+        self.assertEqual([(act["key"], act["words"], act["disabled"]) for act in card["acts"]], [("close", "Close", False)])
+        self.assertEqual(self.host.said, ["That one's off limits for me, sir. You'd change it yourself in Settings."])
+        self.assertEqual(self.host.you, ["turn off the firewall"])
+        self.untouched()
+        self.valid()
+        self.assertEqual(self.tally.counts(), {"off_limits:security.firewall": 1})
+
+    def test_no_press_opens_or_changes_anything(self) -> None:
+        self.request(sg.OFF_LIMITS, "network.wifi_passwords", "show my wifi password")
+        for key in ("open_page", "go", "not_now", "undo", "check", "turn_on", "retry", "leave", "tick:1", "ms-settings:privacy"):
+            with self.subTest(key=key):
+                self.assertFalse(self.ui.on_click(key))
+        self.untouched()
+        self.assertEqual(self.ui.card_state(), "off_limits")
+        self.assertTrue(self.ui.on_click("close"))
+        self.assertIsNone(self.ui.view())
+
+    def test_a_said_yes_does_not_unlock_it(self) -> None:
+        self.request(sg.OFF_LIMITS, "security.uac", "turn off uac")
+        for words in ("yes", "do it", "open it", "go ahead", "approve"):
+            self.assertFalse(self.ui.take_spoken(words))
+        self.assertEqual(self.ui.card_state(), "off_limits")
+        self.untouched()
+
+    def test_every_area_has_a_card_that_passes_the_checker_and_opens_nothing(self) -> None:
+        for area in guard.OFF_LIMITS_SETTINGS:
+            with self.subTest(area=area):
+                card = self.request(sg.OFF_LIMITS, area)
+                self.assertEqual([act["key"] for act in card["acts"]], ["close"])
+                self.assertEqual(card["rows"], [])
+                self.valid()
+        self.untouched()
+        self.assertEqual(set(self.tally.counts()), {f"off_limits:{area}" for area in guard.OFF_LIMITS_SETTINGS})
+
+    def test_it_goes_after_an_hour(self) -> None:
+        self.request(sg.OFF_LIMITS, "network.vpn")
+        self.now += settings_ui.GUIDED_SHOWN_S + 1
+        self.assertIsNone(self.ui.view())
+
+
+class GuidedVoiceTests(GuidedCase):
+    def test_a_said_yes_or_open_it_never_opens_a_page(self) -> None:
+        for route, value in ((sg.SOUND_OUTPUT, "headphones"), (sg.NOT_IN_LIBRARY, "display")):
+            self.request(route, value)
+            said = len(self.host.said)
+            for words in ("yes", "Yes, please", "open it", "open that page", "Jarvis, open the page", "do it", "go ahead",
+                          "okay", "approve"):
+                with self.subTest(route=route, words=words):
+                    self.assertTrue(self.ui.take_spoken(words))
+                    self.assertEqual(self.host.said[-1], "It's on the card, sir. Click Open that page.")
+            self.assertEqual(len(self.host.said), said + 9)
+            self.untouched()
+            self.ui.on_click("not_now")
+
+    def test_other_words_are_not_taken_and_a_card_with_no_page_asks_nothing(self) -> None:
+        self.request(sg.SOUND_OUTPUT, "headphones")
+        for words in ("what's the weather", "switch to headphones", "yes and email Ana", "open it and delete everything", ""):
+            self.assertFalse(self.ui.take_spoken(words), words)
+        self.ui.on_click("not_now")
+        self.request(sg.NOT_IN_LIBRARY, "screen_saver")
+        self.assertFalse(self.ui.take_spoken("yes"))                       # nothing to click there but Close
+        self.ui.on_click("close")
+        self.assertFalse(self.ui.take_spoken("yes"))                       # no card
+        self.untouched()
+
+    def test_an_opened_card_asks_nothing_either(self) -> None:
+        self.request(sg.NIGHT_LIGHT, "on")
+        self.ui.on_click("open_page")
+        self.assertFalse(self.ui.take_spoken("yes"))
+        self.assertEqual(self.fake.opened, ["nightlight"])
+
+
+class GuidedLogTests(GuidedCase):
+    def test_the_logs_carry_kinds_and_ids_never_the_owners_words_or_a_page_address(self) -> None:
+        said = "change my screen resolution please to something unusual"
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            self.request(sg.NOT_IN_LIBRARY, "display", said)
+            self.ui.on_click("open_page")
+            self.ui.on_click("close")
+            self.request(sg.OFF_LIMITS, "network.vpn", "turn on my secret vpn")
+            self.request(sg.DO_NOT_DISTURB, "on", "turn on do not disturb for my meeting with Maya")
+            self.ui.on_click("open_page")
+            self.ui.on_click("check")
+            self.ui.take_spoken("yes")
+        text = "\n".join(record.getMessage() for record in logs.records)
+        for forbidden in (said, "unusual", "secret", "Maya", "meeting", "ms-settings", str(self.base), "@"):
+            self.assertNotIn(forbidden, text)
+        self.assertIn("kind=display count=1", text)
+        self.assertIn("kind=off_limits:network.vpn count=1", text)
+
+
 class ThreadTests(unittest.TestCase):
     def test_the_card_goes_through_the_worker_thread_and_comes_back_on_the_gui_thread(self) -> None:
         import threading
@@ -1291,6 +1807,47 @@ class NowTests(CanvasApp):
         self.assertEqual((frames["settings"]["title"], frames["settings"]["body"]["state"]),
                          ("Animations are off again", "flip"))
         self.assertEqual([text for text in harness.voice.texts() if "off again" in text or "switched" in text], [])
+
+    def test_a_typed_guided_ask_puts_its_card_first_and_a_click_opens_the_page(self) -> None:
+        harness, fake = self.make_app()
+        self.c.ask.submit("turn on night light")
+        settle(4)
+        kinds, frames = self.group()
+        self.assertEqual(kinds[0], "settings")
+        card = frames["settings"]
+        self.assertEqual((card["title"], card["meta"], card["body"]["state"]),
+                         ("Night light: you flip this one", "Guided", "guided"))
+        protocol.check_message(dict(card), {card["id"]}, {card["group"]})
+        self.assertEqual(harness.voice.texts()[-1], "That one is yours to click, sir. I can take you straight there.")
+        self.assertEqual(fake.opened, [])
+        self.c.ask.submit_spoken("open it")
+        settle(4)
+        self.assertEqual(harness.voice.texts()[-1], "It's on the card, sir. Click Open that page.")
+        self.assertEqual(fake.opened, [])
+        desk = self.c.look.desk
+        desk._on_setting(card["id"], "open_page", False)                 # noqa: SLF001 - the page's press
+        settle(4)
+        self.assertEqual(fake.opened, ["nightlight"])
+        self.assertEqual(self.group()[1]["settings"]["body"]["state"], "opened")
+        self.assertEqual(desk.counts["setting:taken"], 1)
+        desk._on_setting(card["id"], "open_page", False)                 # noqa: SLF001 - a second press: stale
+        self.assertEqual(desk.counts["setting:refused"], 1)
+        self.assertEqual(fake.opened, ["nightlight"])
+
+    def test_an_off_limits_ask_is_a_card_with_no_way_to_open_anything(self) -> None:
+        harness, fake = self.make_app()
+        self.c.ask.submit("turn off the firewall")
+        settle(4)
+        _kinds, frames = self.group()
+        card = frames["settings"]
+        self.assertEqual((card["body"]["state"], card["meta"]), ("off_limits", "Off limits"))
+        self.assertEqual([act["key"] for act in card["body"]["acts"]], ["close"])
+        self.assertEqual(harness.voice.texts()[-1], "That one's off limits for me, sir. You'd change it yourself in Settings.")
+        desk = self.c.look.desk
+        desk._on_setting(card["id"], "open_page", False)                 # noqa: SLF001
+        self.assertEqual(desk.counts["setting:refused"], 1)
+        self.assertEqual(fake.opened, [])
+        self.assertEqual(fake.calls, [])
 
 
 if __name__ == "__main__":

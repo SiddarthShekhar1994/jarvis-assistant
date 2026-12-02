@@ -25,6 +25,7 @@ from unittest import mock
 
 from briefing_reader.desktop import backend as dbk
 from briefing_reader.desktop import guard
+from briefing_reader.desktop import settings_guided as sg
 from briefing_reader.desktop import settings_journal as sj
 from briefing_reader.desktop import settings_recipes as sr
 from briefing_reader.desktop import settings_watch as sw
@@ -40,6 +41,7 @@ _CALLS: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {
     "file_ext_hidden": ((), {}), "set_file_ext_hidden": ((0,), {}), "hidden_items": ((), {}),
     "set_hidden_items": ((1,), {}), "awake_until": ((), {}), "hold_awake": ((2_000_000_000,), {}),
     "release_awake": ((), {}), "notify_shell_change": ((), {}),
+    "open_settings_page": (("sound",), {}), "dnd_state": ((), {}),
 }
 _HELPERS = ("_spi_function", "_spi_bool", "_spi_set_bool", "_animation_info", "_registry_read", "_registry_write",
             "_broadcast", "_documents_folder", "_scan_rdp", "_read_small", "_atomic_write", "_kernel32", "_power_hold",
@@ -193,6 +195,12 @@ class RealSettingsGuardTests(unittest.TestCase):
     def test_notify_shell_change_raises_under_the_guard(self) -> None:
         self.call_refused("notify_shell_change")
 
+    def test_open_settings_page_raises_under_the_guard(self) -> None:
+        self.call_refused("open_settings_page")
+
+    def test_dnd_state_raises_under_the_guard(self) -> None:
+        self.call_refused("dnd_state")
+
 
 class RealSettingsArgumentTests(unittest.TestCase):
     """With the test guard switched off - and every OS entry point booby-trapped - each real method still refuses what it
@@ -260,6 +268,64 @@ class RealSettingsArgumentTests(unittest.TestCase):
                         self.settings.read_file(path)                         # type: ignore[arg-type]
                     with self.assertRaises(ValueError):
                         self.settings.write_file(path, b"x")                  # type: ignore[arg-type]
+
+
+class RealOpenPageTests(unittest.TestCase):
+    """The one real way a Settings page is opened (part 6): with the test guard switched off - and the shell call
+    replaced by one that only records - it takes an id of guard.SETTINGS_PAGES and nothing else, and what it passes on is
+    that id's address."""
+
+    def setUp(self) -> None:
+        self.opened: list[str] = []
+        for patch in (mock.patch.dict(os.environ, {dbk.TEST_GUARD_ENV: ""}),
+                      mock.patch.object(dbk, "_shell_open", self.opened.append)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.settings = object.__new__(sr.Win32Settings)
+
+    def test_a_listed_id_opens_its_own_address_only(self) -> None:
+        for page, uri in guard.SETTINGS_PAGES.items():
+            self.settings.open_settings_page(page)
+            self.assertEqual(self.opened[-1], uri)
+        self.assertEqual(len(self.opened), len(guard.SETTINGS_PAGES))
+
+    def test_anything_else_is_refused_before_the_shell(self) -> None:
+        for bad in ("", "Sound", "ms-settings:sound", "ms-settings:privacy", "privacy-camera", "windowsdefender",
+                    "network-wifi", "signinoptions", "windowsupdate", "sound ", "sound/../privacy", None, 7, ["sound"]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.settings.open_settings_page(bad)                              # type: ignore[arg-type]
+        self.assertEqual(self.opened, [])
+
+    def test_an_id_that_says_an_off_limits_area_is_refused_even_if_it_were_listed(self) -> None:
+        listed = {**guard.SETTINGS_PAGES, "privacycamera": "ms-settings:privacy-webcam"}
+        with mock.patch.object(guard, "SETTINGS_PAGES", listed), self.assertRaises(ValueError):
+            self.settings.open_settings_page("privacycamera")
+        self.assertEqual(self.opened, [])
+
+    def test_the_control_opens_the_listed_ids_only_and_never_reaches_the_seam_for_the_rest(self) -> None:
+        fake = FakeSettings()
+        control = sr.SettingsControl(lambda: fake, "journal")
+        control.open_page("sound")
+        self.assertEqual(fake.opened, ["sound"])
+        for bad in ("privacy", "ms-settings:sound", "", None, 3):
+            with self.subTest(bad=bad), self.assertLogs("briefing_reader.desktop.settings_recipes", "WARNING"),                     self.assertRaises(ValueError):
+                control.open_page(bad)                                             # type: ignore[arg-type]
+        self.assertEqual(fake.opened, ["sound"])
+        self.assertEqual(fake.methods(), ["open_settings_page"])                   # the refused ones never got there
+
+    def test_the_read_back_is_one_of_three_words_and_never_raises(self) -> None:
+        fake = FakeSettings()
+        control = sr.SettingsControl(lambda: fake, "journal")
+        for given, expected in (("on", "on"), ("off", "off"), ("unknown", "unknown"), ("maybe", "unknown")):
+            fake.dnd = given
+            self.assertEqual(control.read_dnd(), expected)
+        fake.errors["dnd_state"] = OSError("no")
+        self.assertEqual(control.read_dnd(), "unknown")
+        gone = sr.SettingsControl(lambda: (_ for _ in ()).throw(OSError("none")), "journal")
+        with self.assertLogs("briefing_reader.desktop.settings_recipes", "WARNING"):
+            self.assertEqual(gone.read_dnd(), "unknown")
+            with self.assertRaises(sr.SettingsUnavailable):
+                gone.open_page("sound")
 
 
 class RegistryPlacesTests(unittest.TestCase):
@@ -463,7 +529,7 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(sr.POWER_REASON, "Jarvis: the owner asked to keep the PC awake")
 
     def test_the_settings_modules_do_not_import_validate(self) -> None:
-        for module in (sr, sj, sw):
+        for module in (sr, sj, sw, sg):
             tree = ast.parse(self.source(module))
             imported = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)} | {
                 alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}

@@ -17715,12 +17715,13 @@ class AppController(QObject):
         every 30 s only when they can be reached."""
         from . import settings_ui
         from .desktop import backend as desktop_backend
-        from .desktop import settings_watch
+        from .desktop import settings_guided, settings_watch
 
         poll = self._settings_backend is not None or not desktop_backend.real_backend_blocked()
         controller = settings_ui.SettingsUi(
             self, backend_factory=self._settings_backend, journal_folder=self._settings_folder,
             watch=settings_watch.AnimationWatch(settings_watch.counts_path(self.config.data_dir)),
+            tally=settings_guided.AskTally(settings_guided.tally_path(self.config.data_dir)),   # kinds of ask, never words
             inline=PROD_INLINE, poll=poll and not PROD_INLINE, parent=self)
         if self.ask is not None:
             self.ask.settingRequested.connect(controller.on_route)

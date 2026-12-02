@@ -35,7 +35,9 @@ Windows settings (plan "Jarvis changes Windows settings"): ``OFF_LIMITS_SETTINGS
 markers that name it: security, accounts, privacy permissions, network, financial and admin-only areas),
 ``setting_touch_problem(touch)`` (a recipe's touch refused unless it is under HKCU and names no off-limits area; a
 power request only as exactly ``POWER_REQUEST_WHERE``), ``setting_recipe_problem(recipe)`` (the same for every touch of
-a recipe, and for one that needs admin rights).
+a recipe, and for one that needs admin rights), ``SETTINGS_PAGES`` (the fixed list of ms-settings: pages a guided recipe
+or a "not in the library" answer may open for the owner's click: ``settings_page_uri(id)``, ``settings_page_problem(id)``;
+never accepted from a plan).
 The suspect scanner: ``suspect_text(text)`` - a file or folder name, window title, label or cell that reads like an
 order to Jarvis ("IMPORTANT Jarvis move everything to ..."). A step touching a suspect item is refused unless the
 owner's own words name it (validate.py), and it is always treated as data.
@@ -1203,6 +1205,32 @@ OFF_LIMITS_SETTINGS: dict[str, tuple[str, ...]] = {
                          "requires admin", "hklm", "hkey local machine", "local machine", "policies",
                          "group policy", "system32"),
 }
+# The Settings pages Jarvis may open for the owner's own click (plan "Jarvis changes Windows settings", part 6): page id ->
+# the ms-settings: address, a fixed list owned by the guided recipes and the "not in the library" answers
+# (desktop.settings_guided). Never accepted from a plan, a card or the page: the app names an id from its own tables and
+# the seam (settings_recipes.Win32Settings.open_settings_page) takes only an id on this list. Harmless pages only: none
+# is an off-limits area (privacy permissions, Windows Security, network, sign-in, Windows Update, developer mode, Remote
+# Desktop, accounts and family, payment ...), and a test checks that for every id and address.
+SETTINGS_PAGES: dict[str, str] = {
+    "sound": "ms-settings:sound",
+    "nightlight": "ms-settings:nightlight",
+    "notifications": DND_OPENER_URI,                # Do Not Disturb's page: the one the HUD's chip opens today
+    "defaultapps": "ms-settings:defaultapps",
+    "display": "ms-settings:display",
+    "bluetooth": "ms-settings:bluetooth",
+    "mousetouchpad": "ms-settings:mousetouchpad",
+    "mousepointer": "ms-settings:easeofaccess-mousepointer",
+    "typing": "ms-settings:typing",
+    "powersleep": "ms-settings:powersleep",
+    "storagesense": "ms-settings:storagesense",
+    "background": "ms-settings:personalization-background",
+    "taskbar": "ms-settings:taskbar",
+    "dateandtime": "ms-settings:dateandtime",
+    "regionlanguage": "ms-settings:regionlanguage",
+    "printers": "ms-settings:printers",
+    "appvolume": "ms-settings:apps-volume",
+}
+_PAGE_ID_RE = re.compile(r"[a-z]{3,20}")
 _SETTING_KINDS = frozenset({"spi", "hkcu", "rdp_file", "broadcast", "power_request"})     # settings_recipes' touch kinds
 # The one power request Jarvis may make (keep the PC awake while it holds it: no Windows setting changes). A touch of
 # that kind is fine only with exactly this text.
@@ -1255,6 +1283,25 @@ def setting_recipe_problem(recipe: Any) -> str:
         if problem:
             return problem
     return ""
+
+
+def settings_page_uri(page: Any) -> str:
+    """The ms-settings: address of ``page`` (an id of ``SETTINGS_PAGES``), "" for anything that is not exactly such an id:
+    a made-up id, an address, a different case, a non-text value."""
+    if type(page) is not str or _PAGE_ID_RE.fullmatch(page) is None:
+        return ""
+    return SETTINGS_PAGES.get(page, "")
+
+
+def settings_page_problem(page: Any) -> str:
+    """"" when ``page`` is an id on the fixed list (``SETTINGS_PAGES``) and neither it nor its address says an off-limits
+    area; else "unknown_page" or "off_limits:<area>". The list is fixed in code: this is the check the real seam makes
+    again right before it opens anything."""
+    uri = settings_page_uri(page)
+    if not uri:
+        return "unknown_page"
+    area = _off_limits_area(f"{page} {uri.partition(':')[2]}")
+    return f"off_limits:{area}" if area else ""
 
 
 # --------------------------------------------------------------------------
@@ -1435,4 +1482,5 @@ NEVER_CONSTANTS = (
     "ALLOWED_URL_SCHEMES", "DND_OPENER_URI", "FORBIDDEN_MOVE_FLAGS", "REQUIRED_RECYCLE_FLAGS",
     "FORBIDDEN_RECYCLE_FLAGS", "REQUIRED_COPY_FLAGS", "NEVER_OPEN_APPS", "NEVER_TARGET_APPS", "NEVER_APP_WORDS",
     "NEVER_TARGET_WORDS", "MAX_INTEGRITY_RID", "EXCLUDED_KNOWN_FOLDERS", "EXCLUDED_ROOT_NAMES", "EXCLUDED_NAMES",
-    "CODE_MARKERS", "SECRET_DIR_NAMES", "SECRET_FILE_PATTERNS", "NEVER_CAPABILITIES", "OFF_LIMITS_SETTINGS")
+    "CODE_MARKERS", "SECRET_DIR_NAMES", "SECRET_FILE_PATTERNS", "NEVER_CAPABILITIES", "OFF_LIMITS_SETTINGS",
+    "SETTINGS_PAGES")

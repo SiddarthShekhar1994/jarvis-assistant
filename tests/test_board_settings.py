@@ -124,6 +124,80 @@ class SettingsCardPageTests(unittest.TestCase):
                                                                        "f-body st-body st-flip"))
         self.assertEqual([act["text"] for act in flip["acts"]], ["Turn back on", "Not now"])
 
+    def test_a_guided_card_asks_amber_with_numbered_steps_and_a_press_only_asks(self) -> None:
+        report = self.report()
+        self.assertEqual(report["guided_protocol"], "guided")
+        self.assertEqual(report["guided_frame_class"], "frame waits needs")        # it asks for the owner's click: amber
+        look = report["guided_look"]
+        self.assertEqual((look["title"], look["meta"], look["body"]), ("Headphones: you pick this one", "Guided",
+                                                                      "f-body st-body st-guided"))
+        self.assertIn("I'll open the Sound page", look["lead"])
+        self.assertEqual([(act["text"], act["disabled"]) for act in look["acts"]],
+                         [("Open that page", False), ("Not now", False)])
+        self.assertEqual(look["cut"], 0)
+        steps = report["guided_rows"]
+        self.assertEqual([(row["cls"], row["what"], row["tag"], row["role"]) for row in steps],
+                         [("st-row step", "I open Settings at Sound.", "SPAN", "img"),
+                          ("st-row step", "Under Output, pick your headphones.", "SPAN", "img")])
+        self.assertEqual([row["label"] for row in steps], ["Step 1", "Step 2"])        # the page's own count: no box to press
+        self.assertEqual(report["asked_open_page"], [["st1", "open_page", False]])
+        self.assertEqual(report["opened_by_the_page"], [])                              # the page opened nothing itself
+
+    def test_the_opened_card_the_no_recipe_card_and_the_off_limits_card(self) -> None:
+        report = self.report()
+        opened = report["opened_look"]
+        self.assertEqual((opened["meta"], opened["body"], [act["text"] for act in opened["acts"]]),
+                         ("Opened · waiting for you", "f-body st-body st-opened", ["Done"]))
+        self.assertEqual(report["opened_frame_class"], "frame")                          # not amber any more
+        info = report["info_look"]
+        self.assertEqual((info["title"], info["meta"], info["body"]), ("Mouse pointer size", "Not in the library",
+                                                                      "f-body st-body st-info"))
+        self.assertEqual([(act["text"], act["disabled"]) for act in info["acts"]],
+                         [("Open that page", False), ("Not now", False)])
+        self.assertIn("not your words", info["note"])
+        self.assertEqual([row["what"] for row in report["info_rows"]],
+                         ["Settings, Accessibility, Mouse pointer and touch.", "Drag Size to the right until it suits you."])
+        self.assertEqual(report["info_frame_class"], "frame")
+        limit = report["limit_look"]
+        self.assertEqual((limit["title"], limit["meta"], limit["body"]), ("Firewall", "Off limits", "f-body st-body st-off_limits"))
+        self.assertEqual([act["text"] for act in limit["acts"]], ["Close"])               # the one button
+        self.assertEqual(report["limit_rows"], [])
+        self.assertIn("off limits", limit["lead"])
+        self.assertEqual(report["limit_frame_class"], "frame")
+        self.assertRegex(report["limit_red"], r"^true rgba?\(2\d\d, 1?\d{1,2}, \d{1,2}")      # red all through (no transition on the title)
+        self.assertEqual(report["asked_close"], [["st1", "close", False]])
+        for look in (opened, info, limit, report["guided_look"]):
+            self.assertLessEqual(look["cut"], 0)
+
+    def test_lively_motion_plays_on_every_kind_of_settings_card(self) -> None:
+        motion = self.report()["motion"]
+
+        def names(key: str) -> set[str]:
+            return {item["name"] for item in motion[key] if item["name"]}
+
+        self.assertLessEqual({"st-in", "st-up", "st-sheen"}, names("arrive"))            # out of a blur, the rows one by one
+        self.assertLessEqual({"st-scan", "st-sheen", "breathe"}, names("steady_waits"))  # scan, shine, the glow
+        breathing = {item["duration"] for item in motion["steady_waits"] if item["name"] == "breathe"}
+        self.assertEqual(breathing, {1700})                                              # amber and quick while it waits
+        self.assertLessEqual({"st-pop", "st-flash", "st-blink", "st-nudge"}, names("running"))
+        self.assertEqual({item["duration"] for item in motion["done_steady"] if item["name"] == "breathe"}, {3000})  # green
+        self.assertEqual({item["duration"] for item in motion["limit_steady"] if item["name"] == "breathe"}, {1800})  # red
+        self.assertIn("st-shake", names("limit_arrive"))                                 # the red card shakes once
+        self.assertNotIn("st-shake", names("arrive"))
+        self.assertNotIn("st-shake", names("limit_steady"))
+        for key in ("arrive", "steady_waits", "running", "done_steady", "limit_steady"):
+            for item in motion[key]:                                                     # only opacity and transform move
+                self.assertNotIn(item["name"], {"", "relayout"}, item)
+        self.assertGreaterEqual(motion["running_views"], 2)
+
+    def test_motion_off_leaves_nothing_running_on_a_settings_card(self) -> None:
+        motion = self.report()["motion"]
+        self.assertIn("motion-off", motion["off_root"].split())
+        self.assertEqual(set(motion["off_cards"]), {"waits", "done", "guided", "opened", "info", "off_limits"})
+        for name, card in motion["off_cards"].items():
+            self.assertTrue(card["found"], name)                       # (the card is on the page, so "none" is not "no card")
+            self.assertEqual((card["running"], card["infinite"], card["count"]), ([], [], 0), name)
+
     def test_hostile_words_stay_text(self) -> None:
         markup = self.report()["no_markup"]
         self.assertEqual(markup["pwned"], "undefined")
@@ -135,8 +209,8 @@ class SettingsCardPageTests(unittest.TestCase):
 
     def test_the_page_refuses_what_the_protocol_refuses(self) -> None:
         report = self.report()
-        self.assertEqual(report["page_refuses"], [False] * 12)
-        self.assertEqual(report["protocol_refuses"], [True] * 12)
+        self.assertEqual(report["page_refuses"], [False] * 15)
+        self.assertEqual(report["protocol_refuses"], [True] * 15)
         self.assertEqual(report["bad_frames"], 0)
 
 

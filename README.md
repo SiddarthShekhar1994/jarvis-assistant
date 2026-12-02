@@ -2832,6 +2832,27 @@ is held. Asking again replaces the end time. Only the recipes in this list exist
 permissions, network, payments and anything that needs admin rights are never changed. Registry changes are
 under your own user only (`HKCU`).
 
+**Settings Jarvis can't flip himself.** Some settings have no safe way for a program to change them, and some
+have no recipe yet. For those he answers with plain, numbered steps and, when the page is on a fixed list he
+ships with, one **Open that page** button. Nothing opens until you click it (a said "yes" or "open it" only gets
+"It's on the card"), and what a click opens is his own table's page, never a page a model or a card names. They
+change nothing, so there is no journal row and no Undo.
+
+| Say | The card |
+| --- | --- |
+| "switch to my headphones", "change sound output" | Opens the Sound page; you pick the output |
+| "turn on night light", "night light off" | Opens the Night light page; you flip it (nothing is read back) |
+| "turn on do not disturb", "do not disturb off" | Opens the Notifications page; you flip it, and Jarvis reads Do Not Disturb back at once, 2, 6 and 15 seconds later and on **Check it**, and says what it reads |
+| "open PDFs in Edge", "change my default browser" | Opens Default apps and says which file type to pick |
+| "change my screen resolution", "turn on Bluetooth", "how do I change my wallpaper", "open Bluetooth settings", "make my mouse pointer bigger" ... | **Not in the library**: the steps, and **Open that page** for a kind that has one (display, Bluetooth, mouse, pointer size, keyboard, power and sleep, storage, wallpaper, taskbar, date and time, language, printers, app volume, sound; the screen saver is steps only) |
+| "turn off the firewall", "show my Wi-Fi password", "change my PIN", "turn off the camera" ... | **Off limits**: a red card with one line and a **Close** button. No page, nothing opened, and asking again does not unlock it |
+
+The phrases are whole-sentence matches ("turn on Bluetooth and email Sam" is a normal Ask). Jarvis keeps a count of
+the **kinds** of ask that had no recipe (and "off_limits:<area>" for the refused ones) in
+`desktop\settings_asks.json` in the data folder, so you can see which recipe to add next: the kind's name and a number,
+never your words. The fixed list of pages is `SETTINGS_PAGES` in `desktop\guard.py`; none is a security, account,
+privacy, network, payment or admin page, and a test checks that.
+
 ### Jarvis on your desktop (the HUD)
 
 Jarvis can work on your desktop. He **opens** the files, apps, folders and web

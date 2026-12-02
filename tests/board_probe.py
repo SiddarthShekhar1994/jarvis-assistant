@@ -149,7 +149,9 @@ Cases:
                hit area of 32 px or more) and buttons; a real click on a box posts "setting" (tick:<n>, on) and one on
                a button posts its key; the card's states (waits, running, done, partial, Undo that asks, the quiet
                flip) as the app builds them; hostile words stay text; bodies the page and the protocol refuse; the
-               keyboard stays on its box when the app's frame rebuilds the card; stills (built-<state>.png) when
+               keyboard stays on its box when the app's frame rebuilds the card; part 6: a guided card (amber, its
+               steps numbered, "Open that page" posts "open_page"), the opened card, the card of a kind of ask with
+               no recipe and the red off-limits card with its one Close; stills (built-<state>.png) when
                JARVIS_PROBE_STILLS names a folder
     canvas_now  the resting group "Now" (its group message "rest") with 3, 4 and 5 frames at 1120x700, 1389x868 and
                1920x1080: the layout in numbers and the group's rows (each row's frames, their lines, widths, heights,
@@ -6388,6 +6390,47 @@ def settings_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle
     pump(0.3)
     report["asked_turn_on"] = [list(item) for item in asked[before:]]
 
+    # 8b. part 6: a guided page, a kind of ask with no recipe, what is off limits (their rows are numbered steps)
+    ui.shutdown()
+    ui = settings_ui.SettingsUi(Host(), backend_factory=lambda: fake, journal_folder=lambda: base / "journal3",
+                                watch=settings_watch.AnimationWatch(base / "flips3.json"), inline=True)
+    fake.dnd = "unknown"
+    ui.on_route("sound_output", "headphones", "")
+    show("guided", 1.5)
+    report["guided_look"] = look()
+    report["guided_rows"] = rows()
+    report["guided_frame_class"] = main_world(board, "document.querySelector('#board .frame').className")
+    report["guided_protocol"] = json.loads(protocol.check_message(frames.from_settings(ui.view(), frame_id="st1").frame).text)["body"]["state"]
+    before = len(asked)
+    click("#board .st-act.go")
+    pump(0.3)
+    report["asked_open_page"] = [list(item) for item in asked[before:]]
+    report["opened_by_the_page"] = list(fake.opened)                  # a press only asks: the app opens (nothing yet)
+    ui.on_click("open_page")                                          # what the app does with that press
+    show("opened", 1.2)
+    report["opened_look"] = look()
+    report["opened_frame_class"] = main_world(board, "document.querySelector('#board .frame').className")
+    ui.on_click("close")
+    ui.on_route("not_in_library", "pointer", "")
+    show("info", 1.5)
+    report["info_look"] = look()
+    report["info_rows"] = rows()
+    report["info_frame_class"] = main_world(board, "document.querySelector('#board .frame').className")
+    ui.on_click("not_now")
+    ui.on_route("off_limits", "security.firewall", "")
+    show("off_limits", 1.8)
+    report["limit_look"] = look()
+    report["limit_rows"] = rows()
+    report["limit_frame_class"] = main_world(board, "document.querySelector('#board .frame').className")
+    report["limit_red"] = main_world(board, "(function () { var f = document.querySelector('#board .frame'); return "
+                                             "f.matches(':has(> .f-body.st-off_limits)') + ' ' + "
+                                             "getComputedStyle(f.querySelector('.f-title')).color; })()")
+    before = len(asked)
+    click("#board .st-act")
+    pump(0.3)
+    report["asked_close"] = [list(item) for item in asked[before:]]
+    ui.on_click("close")
+
     # 9. hostile words stay text; no attribute holds a word of the data
     hostile = {"state": "waits", "title": "Turn <b>animations</b> back on", "meta": "Waits for your OK",
                "lead": "<img src=x onerror=window.pwned=41> lead",
@@ -6425,6 +6468,9 @@ def settings_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle
         dict(base_frame, body=dict(good, acts=[act, act])),
         dict(base_frame, body=dict(good, acts=[dict(act, disabled="no")])),
         dict(base_frame, body=dict(good, rows=[dict(row, onclick="x")])),
+        dict(base_frame, body=dict(good, state="guided", rows=[dict(row, state="step", n=1)])),          # a step has no box
+        dict(base_frame, body=dict(good, acts=[dict(act, key="ms-settings:privacy")])),                  # never an address
+        dict(base_frame, body=dict(good, state="off_limits2")),
     ]
     report["page_refuses"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in bad]
     refused = []
@@ -6438,6 +6484,121 @@ def settings_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle
     report["bad_frames"] = main_world(board, "document.querySelectorAll('#title-bad').length")
     counts = board.counts()
     report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
+
+    # 8c. part 6, stage B: the motion of every settings card (arrival, the steady look, a row finishing), and motion off
+    # leaving nothing running on any of them
+    def anims(frame_id: str) -> list[dict[str, Any]]:
+        return json.loads(main_world(board, """JSON.stringify((function () {
+          var t = document.querySelector('#title-%s');
+          if (!t) { return null; }
+          return t.closest('.frame').getAnimations({subtree: true}).map(function (a) {
+            var timing = a.effect.getComputedTiming();
+            return {name: a.animationName || '', kind: a.constructor.name, state: a.playState, pseudo: a.effect.pseudoElement || '',
+                    on: a.effect.target.className || a.effect.target.tagName, infinite: timing.iterations === Infinity,
+                    duration: timing.duration};
+          });
+        })())""" % frame_id))
+
+    def names(found: list[dict[str, Any]], state: str = "") -> list[str]:
+        return sorted({item["name"] for item in found if item["name"] and (not state or item["state"] == state)})
+
+    def fresh(name: str) -> Any:
+        nonlocal ui
+        ui.shutdown()
+        ui = settings_ui.SettingsUi(Host(), backend_factory=lambda: fake, journal_folder=lambda: base / f"journal-{name}",
+                                    watch=settings_watch.AnimationWatch(base / f"flips-{name}.json"), inline=True)
+        return ui
+
+    def sequence(label: str, count: int, gap: float = 0.1) -> None:
+        if stills:
+            Path(stills).mkdir(parents=True, exist_ok=True)
+            for number in range(count):
+                pump(gap)
+                host.grab().save(str(Path(stills) / f"seq-{label}-{number:02d}.png"))
+        else:
+            pump(gap * count)
+
+    motion: dict[str, Any] = {}
+    board.set_motion("lively")
+    fake.client = fake.minmax = False
+    fake.visual_fx = 2
+    fake.dnd = "unknown"
+    fresh("m1").on_route("animations", "on", "")
+    _canvas2_put(board, [dict(frames.from_settings(ui.view(), frame_id="sm1").frame)], group="gm0")
+    pump(0.3)
+    motion["arrive"] = anims("sm1")                       # mid arrival: the slide out of a blur, the rows one after another
+    sequence("appear", 8, 0.1)
+    pump(1.6)
+    motion["steady_waits"] = anims("sm1")                 # waits for the OK: the scan, the quick amber glow, the sheen
+    motion["btn_text"] = main_world(board, "document.querySelector('#title-sm1').closest('.frame').querySelector('.st-act.go').textContent")
+    seen_views: list[dict[str, Any]] = []
+    fake.before_call = lambda method, _argument: seen_views.append(ui.view()) if method.startswith("set_") else None
+    ui.on_click("go")
+    fake.before_call = None
+    run_views = [view for view in seen_views if view and view["state"] == "running"]
+    motion["running_views"] = len(run_views)
+    for view in run_views:                                # a row finishing: the tick pops, the value flashes, "Checking" blinks
+        board.apply(dict(frames.from_settings(view, frame_id="sm1").frame, group="gm0"))
+        sequence("row", 3, 0.12)
+    motion["running"] = anims("sm1")
+    board.apply(dict(frames.from_settings(ui.view(), frame_id="sm1").frame, group="gm0"))
+    pump(0.5)
+    motion["done"] = anims("sm1")                         # done: green, the scan, the pop
+    pump(1.2)
+    motion["done_steady"] = anims("sm1")
+    fake.client = fake.minmax = False
+    fake.visual_fx = 2
+    fresh("m2").on_route("off_limits", "security.firewall", "")
+    board.apply({"type": "group", "id": "gm1", "time": "9:42 AM", "topic": "Settings", "frames": [], "older": False})
+    board.apply(dict(frames.from_settings(ui.view(), frame_id="sm2").frame, group="gm1"))
+    board.apply({"type": "group", "id": "gm1", "time": "9:42 AM", "topic": "Settings", "frames": ["sm2"], "older": False})
+    pump(0.75)
+    motion["limit_arrive"] = anims("sm2")                 # the red card shakes once on appearing
+    pump(1.5)
+    motion["limit_steady"] = anims("sm2")
+    still("motion-limit")
+
+    # motion off: every state's card, nothing running on it at all
+    board.set_motion("off")
+    pump(0.3)
+    off_cards: dict[str, dict[str, Any]] = {}
+    fake.client = fake.minmax = False
+    fake.visual_fx = 2
+
+    def off(name: str, view: dict[str, Any]) -> None:
+        frame_id, group = "so1", "go1"                    # one frame whose card changes state, as the app does (the board holds 8)
+        if not off_cards:
+            board.apply({"type": "group", "id": group, "time": "9:43 AM", "topic": "Settings", "frames": [], "older": False})
+        board.apply(dict(frames.from_settings(view, frame_id=frame_id).frame, group=group))
+        if not off_cards:
+            board.apply({"type": "group", "id": group, "time": "9:43 AM", "topic": "Settings", "frames": [frame_id], "older": False})
+        pump(0.7)
+        found = anims(frame_id)
+        off_cards[name] = {"found": found is not None, "state": view["state"],
+                           "running": [item for item in (found or []) if item["state"] != "finished"],
+                           "infinite": [item for item in (found or []) if item["infinite"]],
+                           "count": len(found or [])}
+
+    fresh("o1").on_route("animations", "on", "")
+    off("waits", ui.view())
+    ui.on_click("go")
+    off("done", ui.view())
+    fresh("o2").on_route("sound_output", "headphones", "")
+    off("guided", ui.view())
+    ui.on_click("open_page")
+    off("opened", ui.view())
+    fresh("o3").on_route("not_in_library", "pointer", "")
+    off("info", ui.view())
+    fresh("o4").on_route("off_limits", "security.firewall", "")
+    off("off_limits", ui.view())
+    motion["off_cards"] = off_cards
+    motion["off_root"] = main_world(board, "document.documentElement.className")
+    if stills:                                            # the same cards at rest with motion off, for the owner's eye
+        still("motion-off")
+    board.set_motion("lively")
+    pump(0.2)
+    report["motion"] = motion
+
     ui.shutdown()
     settle_end(report, board)
     tmp.cleanup()

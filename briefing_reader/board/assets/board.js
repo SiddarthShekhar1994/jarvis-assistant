@@ -101,13 +101,16 @@
   // box, what it is now and would become, buttons. The page's own words say the state of a row; a press asks the app
   // ("setting"): it never changes a setting itself.
   var SETTING = {words: 60, act: 40, acts: 3, n: 99};
-  var SETTING_STATES = ['waits', 'running', 'done', 'partial', 'undone', 'undo_waits', 'flip'];
-  var SETTING_ROW_STATES = ['ticked', 'unticked', 'already', 'checking', 'done', 'failed', 'back'];
+  // Part 6: guided (a page the owner opens by clicking), opened, info (a kind of ask with no recipe: steps, maybe a page) and
+  // off_limits (red, only Close); a "step" row is a numbered line of plain words (the box shows its number, never a tick).
+  var SETTING_STATES = ['waits', 'running', 'done', 'partial', 'undone', 'undo_waits', 'flip', 'guided', 'opened', 'info',
+                        'off_limits'];
+  var SETTING_ROW_STATES = ['ticked', 'unticked', 'already', 'checking', 'done', 'failed', 'back', 'step'];
   var SETTING_STYLES = ['go', 'quiet', 'plain'];
-  var SETTING_ACTS = ['go', 'not_now', 'undo', 'undo_force', 'leave', 'retry', 'turn_on'];
-  var SETTING_ASKS = {waits: true, running: true, undo_waits: true, flip: true};   // amber: it asks, or it is being made
+  var SETTING_ACTS = ['go', 'not_now', 'undo', 'undo_force', 'leave', 'retry', 'turn_on', 'open_page', 'check', 'close'];
+  var SETTING_ASKS = {waits: true, running: true, undo_waits: true, flip: true, guided: true};   // amber: it asks, or it is being made
   var SETTING_ROW_WORDS = {ticked: 'Will change', unticked: 'Left as it is', already: 'Already fine',
-                           checking: 'Checking', done: 'Done', failed: "Didn't stick", back: 'Put back'};
+                           checking: 'Checking', done: 'Done', failed: "Didn't stick", back: 'Put back', step: 'Step'};
   var SETTING_STATE_LINE = {checking: 'Checking', failed: "Didn't stick"};
   var MATHS_OPS = Object.create(null);         // an op and how many arguments it takes (never a prototype's key)
   [['+', 2, 8], ['-', 1, 2], ['*', 2, 8], ['/', 2, 2], ['=', 2, 4], ['frac', 2, 2], ['pow', 2, 2], ['root', 1, 2],
@@ -955,7 +958,8 @@
         || !list(data.acts, SETTING.acts)
         || !data.rows.every(function (row) {
           return exactKeys(row, ['n', 'what', 'from', 'to', 'state', 'why']) && whole(row.n, 0, SETTING.n)
-            && words(row.what, SETTING.words) && row.what !== '' && words(row.from, SETTING.words)
+            && words(row.what, row.state === 'step' ? CAPS.status_text : SETTING.words) && row.what !== ''
+            && words(row.from, SETTING.words)
             && words(row.to, SETTING.words) && SETTING_ROW_STATES.indexOf(row.state) >= 0
             && words(row.why, CAPS.status_text) && (row.n === 0 || row.state === 'ticked' || row.state === 'unticked');
         })
@@ -976,6 +980,7 @@
     if (data.lead) {
       main.appendChild(make('p', 'st-lead', data.lead));
     }
+    var stepNo = 0;
     data.rows.forEach(function (row) {
       settingSeq += 1;
       var line = make('div', 'st-row ' + row.state);
@@ -983,6 +988,16 @@
       what.id = 'st-t-' + settingSeq;
       var press = row.n > 0;
       var box = make(press ? 'button' : 'span', 'st-box');
+      if (row.state === 'step') {              // a numbered line: the page's own count, never a word of the data
+        stepNo += 1;
+        box.classList.add('st-num');
+        box.textContent = String(stepNo);
+        box.setAttribute('role', 'img');
+        box.setAttribute('aria-label', SETTING_ROW_WORDS.step + ' ' + stepNo);
+        line.append(box, what);
+        main.appendChild(line);
+        return;
+      }
       box.appendChild(glyph('check', 'st-tick'));
       if (row.state === 'failed') {
         box.appendChild(glyph('close', 'st-cross'));

@@ -1081,7 +1081,7 @@ def from_settings(view: Any, *, frame_id: str) -> Built:
     for row in list(view.get("rows") or ())[:protocol.ROWS_CAP]:
         if not isinstance(row, Mapping) or row.get("state") not in protocol.SETTING_ROW_STATES:
             continue
-        what = clean(row.get("what"), protocol.SETTING_WORDS_CAP)
+        what = clean(row.get("what"), protocol.WORDS_CAP if row["state"] == "step" else protocol.SETTING_WORDS_CAP)
         number = row.get("n")
         if not isinstance(number, int) or isinstance(number, bool) or not 0 <= number <= protocol.SETTING_N_MAX                 or number in numbers or row["state"] not in ("ticked", "unticked"):
             number = 0
