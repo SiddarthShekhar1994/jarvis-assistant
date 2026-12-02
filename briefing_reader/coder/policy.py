@@ -54,7 +54,7 @@ SECRET_NAMES = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "
                 ".npmrc", ".pypirc", ".netrc", ".git-credentials", "google_client_secret*.json", "accounts.json")
 # Inside the folder but never written without a card: git's own folder, Claude Code's settings and instructions,
 # MCP servers, the editor's settings.
-PROTECTED_PARTS = frozenset({".git", ".claude"})
+PROTECTED_PARTS = frozenset({".git", ".claude", ".husky", ".githooks"})
 PROTECTED_FILES = frozenset({".mcp.json", "claude.md", "claude.local.md", "agents.md", ".gitattributes"})
 PROTECTED_PATHS = (".vscode/settings.json", ".vscode/tasks.json", ".vscode/launch.json")
 
