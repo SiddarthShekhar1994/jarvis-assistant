@@ -791,8 +791,11 @@ class DeskController(QObject):
         it only when that card can take it now. Counted by word only; nothing of the card's words is kept."""
         message = self.feed.frame_message(frame_id) or {}
         handler = getattr(self.host, "on_setting", None)
-        taken = message.get("kind") == "settings" and callable(handler) and bool(handler(key, bool(on)))
+        mine = message.get("kind") == "settings"
+        taken = mine and callable(handler) and bool(handler(key, bool(on)))
         self.counts["setting:taken" if taken else "setting:refused"] += 1
+        if not taken:                            # (one line by kind: where a press that did nothing stopped)
+            logger.info("Board: a settings press was not taken (%s)", "app" if mine else "not_settings")
 
     def _on_code(self, frame_id: str, key: str, ask: str) -> None:
         """A press on the CODE screen (board.protocol's "code" request: the frame is one the app sent, the key a word of

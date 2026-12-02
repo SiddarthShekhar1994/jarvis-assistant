@@ -1630,7 +1630,9 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
    in mono, the page's own state line, a reason when it did not stick - then a note and buttons. The frame itself is
    amber (the page's waits class) while it asks or runs, the canvas's cyan when done. Every duration is multiplied by
    --k, so motion "off" changes states with no movement. The buttons never go under the frame's cut edge. ---- */
-:root.canvas #board .frame > .f-body.st-body, :root.canvas .big-card > .f-body.st-body { display: flex; flex-direction: column; }
+/* (never on a tile or a closed row: those show only their own row, so a card folded into a tile is its title and its
+   one fact - never its buttons over its title) */
+:root.canvas #board .frame:not(.sat):not(.closed) > .f-body.st-body, :root.canvas .big-card > .f-body.st-body { display: flex; flex-direction: column; }
 :root.canvas .st-main { flex: 0 1 auto; min-height: 0; overflow: hidden; }
 :root.canvas #board .frame.cut > .f-body.st-body { -webkit-mask-image: none; mask-image: none; }
 :root.canvas .big-card .st-main { overflow: visible; }

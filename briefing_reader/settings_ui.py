@@ -733,6 +733,7 @@ class SettingsUi(QObject):
         state = self._state
         if not state or state == RUNNING:                 # no card, or it is being made: the press does nothing
             self._count("click:ignored")
+            logger.info("Settings: a click came with no card (%s)", "running" if state else "none")
             return False
         taken = self._take(state, key, bool(on))
         self._count("click:taken" if taken else "click:stale")

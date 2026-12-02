@@ -207,6 +207,23 @@ class SettingsCardPageTests(unittest.TestCase):
         self.assertEqual(markup["lead"], "<img src=x onerror=window.pwned=41> lead")
         self.assertEqual(markup["bold"], ["<img src=x onerror=window.pwned=43>"])
 
+    def test_a_card_in_a_tile_shows_only_its_title_and_fact_and_its_buttons_work_once_it_opens(self) -> None:
+        report = self.report()
+        samples = report["tile_samples"]
+        self.assertTrue(all(samples), samples)
+        folded = [sample for sample in samples if sample["sat"]]
+        self.assertTrue(folded, samples)                              # it lands in a tile at the restored window's size
+        for sample in folded:                                         # never its buttons over its title
+            self.assertEqual((sample["body_shown"], sample["acts_shown"], sample["head_shown"], sample["row_shown"]),
+                             (False, False, False, True), sample)
+            self.assertEqual((sample["title"], sample["fact"]), ("Light mode", "Waits for your OK"), sample)
+        frame, row = folded[-1]["frame"], folded[-1]["row"]                # drawn in: the row fills the tile, not under it
+        self.assertTrue(frame[1] <= row[1] + 1 and row[1] + row[3] <= frame[1] + frame[3] + 1, folded[-1])
+        grown = report["tile_grown"]
+        self.assertEqual((grown["sat"], grown["head_shown"], grown["body_shown"], grown["acts_shown"]),
+                         (False, True, True, True))
+        self.assertEqual(report["tile_grown_asked"], [["sx1", "not_now", False]])
+
     def test_the_page_refuses_what_the_protocol_refuses(self) -> None:
         report = self.report()
         self.assertEqual(report["page_refuses"], [False] * 15)

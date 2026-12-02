@@ -1852,6 +1852,77 @@ class NowTests(CanvasApp):
         self.assertEqual(fake.calls, [])
 
 
+class RestoredNowTests(CanvasApp):
+    """A light-mode card that waited when Jarvis closed comes back at the next start (settings_ui.restore runs before
+    the board is up, as the app's start does) and both its buttons act on it through the page's press path."""
+
+    group = NowTests.group
+
+    def start_with_kept_card(self) -> tuple[Any, FakeSettings]:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        kept = self.base / "journal" / "settings" / settings_ui.CARD_FILE
+        kept.parent.mkdir(parents=True)
+        kept.write_text(json.dumps({"kind": "waits", "recipe": "theme", "value": "light", "ticks": [1, 2]}) + "\n",
+                        encoding="utf-8")
+        fake = FakeSettings(self.base, visual_fx=2, apps_light=0, system_light=0)
+        harness = self.make(resting=True, lines=CARDS, settings_backend=lambda: fake,
+                            settings_folder=lambda: self.base / "journal")
+        self.c.settings_ui.restore()
+        self.assertEqual(self.c.settings_ui.card_state(), "waits")
+        self.started()
+        settle(4)
+        return harness, fake
+
+    def restored_card(self) -> dict[str, Any]:
+        kinds, frames = self.group()
+        self.assertEqual(kinds[0], "settings")
+        card = frames["settings"]
+        self.assertEqual((card["title"], card["body"]["state"], [act["key"] for act in card["body"]["acts"]]),
+                         ("Light mode", "waits", ["go", "not_now"]))
+        return card
+
+    def test_not_now_puts_the_restored_card_away(self) -> None:
+        _harness, fake = self.start_with_kept_card()
+        card = self.restored_card()
+        desk = self.c.look.desk
+        desk._on_setting(card["id"], "not_now", False)                   # noqa: SLF001 - the page's press
+        self.canvas().now.refresh()
+        settle(4)
+        self.assertEqual(desk.counts["setting:taken"], 1)
+        self.assertEqual(self.c.settings_ui.card_state(), "")
+        self.assertNotIn("settings", self.group()[0])
+        self.assertEqual((fake.apps_light, fake.system_light), (0, 0))  # nothing changed
+        self.assertFalse((self.base / "journal" / "settings" / settings_ui.CARD_FILE).exists())
+
+    def test_make_these_changes_carries_out_the_restored_card(self) -> None:
+        _harness, fake = self.start_with_kept_card()
+        card = self.restored_card()
+        self.assertEqual((fake.apps_light, fake.system_light), (0, 0))  # brought back, never carried out by itself
+        desk = self.c.look.desk
+        desk._on_setting(card["id"], "go", False)                        # noqa: SLF001 - the page's press
+        settle(4)
+        self.assertEqual(desk.counts["setting:taken"], 1)
+        self.assertEqual((fake.apps_light, fake.system_light), (1, 1))
+        self.assertEqual(self.group()[1]["settings"]["body"]["state"], "done")
+
+    def test_a_press_the_app_does_not_take_is_logged_by_kind(self) -> None:
+        _harness, _fake = self.start_with_kept_card()
+        card = self.restored_card()
+        desk = self.c.look.desk
+        with self.assertLogs("briefing_reader", level="INFO") as logs:
+            desk._on_setting(card["id"], "not_now", False)               # noqa: SLF001
+            desk._on_setting(card["id"], "not_now", False)               # noqa: SLF001 - its frame has gone
+            self.assertFalse(self.c.on_setting("go", False))             # a press that reaches the app with no card
+            desk._on_setting("nothing-1", "go", False)                   # noqa: SLF001 - not a settings frame
+        text = "\n".join(logs.output)
+        self.assertIn("Settings: the card was put away (not_now)", text)
+        self.assertIn("Settings: a click came with no card (none)", text)
+        self.assertEqual(text.count("Board: a settings press was not taken (not_settings)"), 2)
+        self.assertNotIn("Light", text)
+
+
 # --------------------------------------------------------------------------
 # Part 5: startup apps, clear temp files, brightness
 # --------------------------------------------------------------------------
