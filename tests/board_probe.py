@@ -6484,6 +6484,121 @@ def settings_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle
     report["bad_frames"] = main_world(board, "document.querySelectorAll('#title-bad').length")
     counts = board.counts()
     report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
+
+    # 8c. part 6, stage B: the motion of every settings card (arrival, the steady look, a row finishing), and motion off
+    # leaving nothing running on any of them
+    def anims(frame_id: str) -> list[dict[str, Any]]:
+        return json.loads(main_world(board, """JSON.stringify((function () {
+          var t = document.querySelector('#title-%s');
+          if (!t) { return null; }
+          return t.closest('.frame').getAnimations({subtree: true}).map(function (a) {
+            var timing = a.effect.getComputedTiming();
+            return {name: a.animationName || '', kind: a.constructor.name, state: a.playState, pseudo: a.effect.pseudoElement || '',
+                    on: a.effect.target.className || a.effect.target.tagName, infinite: timing.iterations === Infinity,
+                    duration: timing.duration};
+          });
+        })())""" % frame_id))
+
+    def names(found: list[dict[str, Any]], state: str = "") -> list[str]:
+        return sorted({item["name"] for item in found if item["name"] and (not state or item["state"] == state)})
+
+    def fresh(name: str) -> Any:
+        nonlocal ui
+        ui.shutdown()
+        ui = settings_ui.SettingsUi(Host(), backend_factory=lambda: fake, journal_folder=lambda: base / f"journal-{name}",
+                                    watch=settings_watch.AnimationWatch(base / f"flips-{name}.json"), inline=True)
+        return ui
+
+    def sequence(label: str, count: int, gap: float = 0.1) -> None:
+        if stills:
+            Path(stills).mkdir(parents=True, exist_ok=True)
+            for number in range(count):
+                pump(gap)
+                host.grab().save(str(Path(stills) / f"seq-{label}-{number:02d}.png"))
+        else:
+            pump(gap * count)
+
+    motion: dict[str, Any] = {}
+    board.set_motion("lively")
+    fake.client = fake.minmax = False
+    fake.visual_fx = 2
+    fake.dnd = "unknown"
+    fresh("m1").on_route("animations", "on", "")
+    _canvas2_put(board, [dict(frames.from_settings(ui.view(), frame_id="sm1").frame)], group="gm0")
+    pump(0.3)
+    motion["arrive"] = anims("sm1")                       # mid arrival: the slide out of a blur, the rows one after another
+    sequence("appear", 8, 0.1)
+    pump(1.6)
+    motion["steady_waits"] = anims("sm1")                 # waits for the OK: the scan, the quick amber glow, the sheen
+    motion["btn_text"] = main_world(board, "document.querySelector('#title-sm1').closest('.frame').querySelector('.st-act.go').textContent")
+    seen_views: list[dict[str, Any]] = []
+    fake.before_call = lambda method, _argument: seen_views.append(ui.view()) if method.startswith("set_") else None
+    ui.on_click("go")
+    fake.before_call = None
+    run_views = [view for view in seen_views if view and view["state"] == "running"]
+    motion["running_views"] = len(run_views)
+    for view in run_views:                                # a row finishing: the tick pops, the value flashes, "Checking" blinks
+        board.apply(dict(frames.from_settings(view, frame_id="sm1").frame, group="gm0"))
+        sequence("row", 3, 0.12)
+    motion["running"] = anims("sm1")
+    board.apply(dict(frames.from_settings(ui.view(), frame_id="sm1").frame, group="gm0"))
+    pump(0.5)
+    motion["done"] = anims("sm1")                         # done: green, the scan, the pop
+    pump(1.2)
+    motion["done_steady"] = anims("sm1")
+    fake.client = fake.minmax = False
+    fake.visual_fx = 2
+    fresh("m2").on_route("off_limits", "security.firewall", "")
+    board.apply({"type": "group", "id": "gm1", "time": "9:42 AM", "topic": "Settings", "frames": [], "older": False})
+    board.apply(dict(frames.from_settings(ui.view(), frame_id="sm2").frame, group="gm1"))
+    board.apply({"type": "group", "id": "gm1", "time": "9:42 AM", "topic": "Settings", "frames": ["sm2"], "older": False})
+    pump(0.75)
+    motion["limit_arrive"] = anims("sm2")                 # the red card shakes once on appearing
+    pump(1.5)
+    motion["limit_steady"] = anims("sm2")
+    still("motion-limit")
+
+    # motion off: every state's card, nothing running on it at all
+    board.set_motion("off")
+    pump(0.3)
+    off_cards: dict[str, dict[str, Any]] = {}
+    fake.client = fake.minmax = False
+    fake.visual_fx = 2
+
+    def off(name: str, view: dict[str, Any]) -> None:
+        frame_id, group = "so1", "go1"                    # one frame whose card changes state, as the app does (the board holds 8)
+        if not off_cards:
+            board.apply({"type": "group", "id": group, "time": "9:43 AM", "topic": "Settings", "frames": [], "older": False})
+        board.apply(dict(frames.from_settings(view, frame_id=frame_id).frame, group=group))
+        if not off_cards:
+            board.apply({"type": "group", "id": group, "time": "9:43 AM", "topic": "Settings", "frames": [frame_id], "older": False})
+        pump(0.7)
+        found = anims(frame_id)
+        off_cards[name] = {"found": found is not None, "state": view["state"],
+                           "running": [item for item in (found or []) if item["state"] != "finished"],
+                           "infinite": [item for item in (found or []) if item["infinite"]],
+                           "count": len(found or [])}
+
+    fresh("o1").on_route("animations", "on", "")
+    off("waits", ui.view())
+    ui.on_click("go")
+    off("done", ui.view())
+    fresh("o2").on_route("sound_output", "headphones", "")
+    off("guided", ui.view())
+    ui.on_click("open_page")
+    off("opened", ui.view())
+    fresh("o3").on_route("not_in_library", "pointer", "")
+    off("info", ui.view())
+    fresh("o4").on_route("off_limits", "security.firewall", "")
+    off("off_limits", ui.view())
+    motion["off_cards"] = off_cards
+    motion["off_root"] = main_world(board, "document.documentElement.className")
+    if stills:                                            # the same cards at rest with motion off, for the owner's eye
+        still("motion-off")
+    board.set_motion("lively")
+    pump(0.2)
+    report["motion"] = motion
+
     ui.shutdown()
     settle_end(report, board)
     tmp.cleanup()

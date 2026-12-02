@@ -1740,3 +1740,97 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
   border-color: var(--alert-line); background: var(--alert-wash); color: var(--alert-tx2);
 }
 :root.canvas .st-off_limits .f-act.st-act:hover { border-color: #fff; color: #fff; }
+
+/* ---- part 6, stage B: the motion of every settings card (the owner-approved motion pass 2, as this page animates).
+   Rules kept: transform and opacity only (a shadow is painted once and never animated: the glow breathes by opacity of
+   the frame's own ::before layer), every duration times --k, and motion "off" or a hidden page runs nothing at all
+   (the animations below sit behind :not(.motion-off):not(.page-hidden); the entrance and the shake play with the frame's
+   boot, lively only: calm keeps its plain fade). Resting colours need no motion: done is green, off limits is red.
+   - arrival: the card slides up out of a blur; the red card shakes once (the frame's own `translate`, so the place
+     the page gave it, a transform, is never touched); the rows come in one after another;
+   - while shown: a faint scan line sweeps down the card; the glow breathes - cyan, amber and quicker while it waits for
+     the owner (guided, waits, undo), green when done, red when off limits;
+   - a row finishing: the tick pops and the new value flashes; "Checking" blinks; the from -> to arrow nudges;
+   - the main button: a shine sweeps across it, and every button lifts under the pointer. ---- */
+:root.canvas .f-body.st-body { position: relative; }
+:root.canvas .frame:has(> .f-body:is(.st-done, .st-undone)):not(.waits)::before {
+  box-shadow: 0 0 14px color-mix(in srgb, var(--ok) 28%, transparent), inset 0 0 22px color-mix(in srgb, var(--ok) 6%, transparent);
+}
+:root.canvas .frame:has(> .f-body.st-off_limits)::before {
+  box-shadow: 0 0 14px color-mix(in srgb, var(--alert) 26%, transparent), inset 0 0 22px color-mix(in srgb, var(--alert) 7%, transparent);
+}
+:root.canvas.motion-lively #board .frame.boot > .f-head:has(~ .f-body.st-body),
+:root.canvas.motion-lively #board .frame.boot > .f-body.st-body {
+  animation: st-in calc(520ms * var(--k)) var(--ease-out) calc(var(--d, 0ms) + 240ms * var(--k)) both;
+}
+@keyframes st-in { from { opacity: 0; transform: translateY(14px) scale(.985); filter: blur(4px); } 55% { filter: blur(0); } }
+:root.canvas.motion-lively #board .frame.boot:has(> .f-body.st-off_limits) {
+  animation:
+    boot-ground calc(240ms * var(--k)) var(--ease-out) calc(var(--d, 0ms) + 200ms * var(--k)) both,
+    boot-edge calc(160ms * var(--k)) linear calc(var(--d, 0ms) + 400ms * var(--k)) both,
+    st-shake calc(450ms * var(--k)) ease-out calc(var(--d, 0ms) + 760ms * var(--k)) both;
+}
+@keyframes st-shake {
+  20% { translate: -6px 0; } 40% { translate: 5px 0; } 60% { translate: -3px 0; } 80% { translate: 2px 0; }
+}
+:root.canvas.motion-lively #board .frame.boot > .f-body.st-body .st-row {
+  animation: st-up calc(380ms * var(--k)) var(--ease-out) calc(var(--d, 0ms) + (360ms + var(--si, 0) * 90ms) * var(--k)) both;
+}
+@keyframes st-up { from { opacity: 0; transform: translateY(8px); } }
+:root.canvas .st-row:nth-of-type(2) { --si: 1; } :root.canvas .st-row:nth-of-type(3) { --si: 2; }
+:root.canvas .st-row:nth-of-type(4) { --si: 3; } :root.canvas .st-row:nth-of-type(5) { --si: 4; }
+:root.canvas .st-row:nth-of-type(6) { --si: 5; } :root.canvas .st-row:nth-of-type(n+7) { --si: 6; }
+
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame:not(.sat):not(.closed):not(.boot) > .f-body.st-body::after {
+  content: ""; position: absolute; left: 0; right: 0; top: 0; height: 38%; pointer-events: none;
+  background: linear-gradient(180deg, transparent, rgba(var(--g-hi), .05) 70%, rgba(var(--g-hi), .13));
+  animation: st-scan calc(4200ms * var(--k)) linear infinite;
+}
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame.waits:not(.sat):not(.closed):not(.boot) > .f-body.st-body::after {
+  background: linear-gradient(180deg, transparent, rgba(var(--ga), .05) 70%, rgba(var(--ga), .14));
+}
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame:not(.waits):not(.sat):not(.closed):not(.boot) > .f-body:is(.st-done, .st-undone)::after {
+  background: linear-gradient(180deg, transparent, color-mix(in srgb, var(--ok) 5%, transparent) 70%, color-mix(in srgb, var(--ok) 12%, transparent));
+}
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame:not(.sat):not(.closed):not(.boot) > .f-body.st-off_limits::after {
+  background: linear-gradient(180deg, transparent, color-mix(in srgb, var(--alert) 6%, transparent) 70%, color-mix(in srgb, var(--alert) 14%, transparent));
+}
+@keyframes st-scan {
+  0% { transform: translateY(0); opacity: 0; } 10%, 85% { opacity: 1; } 100% { transform: translateY(163%); opacity: 0; }
+}
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame:has(> .f-body.st-body):not(.waits):not(.sat):not(.closed):not(.boot):not(.big-card)::before {
+  animation: breathe calc(3400ms * var(--k)) ease-in-out infinite alternate;
+}
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame:has(> .f-body.st-body:is(.st-done, .st-undone)):not(.waits):not(.sat):not(.closed):not(.boot):not(.big-card)::before {
+  animation-duration: calc(3000ms * var(--k));
+}
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame:has(> .f-body.st-off_limits):not(.waits):not(.sat):not(.closed):not(.boot):not(.big-card)::before {
+  animation-duration: calc(1800ms * var(--k));
+}
+:root.canvas:not(.motion-off):not(.page-hidden) #board .frame.waits:has(> .f-body.st-body):not(.sat):not(.closed):not(.boot):not(.big-card)::before {
+  animation-duration: calc(1700ms * var(--k));            /* waiting for the OK: faster than the 3.5 s of the other frames that wait */
+}
+
+:root.canvas:not(.motion-off) .st-row.done .st-box { animation: st-pop calc(450ms * var(--k)) var(--ease-out) both; }
+@keyframes st-pop { 0% { transform: scale(.3); } 60% { transform: scale(1.3); } 100% { transform: scale(1); } }
+:root.canvas:not(.motion-off) .st-row.done :is(.st-to, .st-state) { animation: st-flash calc(800ms * var(--k)) ease-out both; }
+@keyframes st-flash { 0% { color: #fff; text-shadow: 0 0 12px currentColor; } 100% { text-shadow: none; } }
+:root.canvas:not(.motion-off):not(.page-hidden) .st-row.checking .st-state { animation: st-blink calc(700ms * var(--k)) ease-in-out infinite; }
+@keyframes st-blink { 50% { opacity: .3; } }
+:root.canvas:not(.motion-off):not(.page-hidden) .st-row:is(.ticked, .unticked, .checking) .st-arrow {
+  display: inline-block; animation: st-nudge calc(1400ms * var(--k)) ease-in-out infinite;
+}
+@keyframes st-nudge { 50% { transform: translateX(3px); } }
+
+:root.canvas:not(.motion-off) .f-act.st-act {
+  transition: border-color calc(120ms * var(--k)), background-color calc(120ms * var(--k)), transform calc(140ms * var(--k)) var(--ease-out);
+}
+:root.canvas:not(.motion-off) .f-act.st-act:not([disabled]):hover { transform: translateY(-2px); }
+:root.canvas:not(.motion-off) .f-act.st-act:not([disabled]):active { transform: translateY(1px); }
+:root.canvas:not(.motion-off):not(.page-hidden) .f-act.st-act.go { position: relative; overflow: hidden; }
+:root.canvas:not(.motion-off):not(.page-hidden) .f-act.st-act.go::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 40%; pointer-events: none;
+  background: linear-gradient(100deg, transparent, rgba(255, 255, 255, .55), transparent);
+  animation: st-sheen calc(2800ms * var(--k)) ease-in-out calc(1000ms * var(--k)) infinite;
+}
+@keyframes st-sheen { 0% { transform: translateX(-150%); } 55%, 100% { transform: translateX(330%); } }

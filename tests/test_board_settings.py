@@ -169,6 +169,35 @@ class SettingsCardPageTests(unittest.TestCase):
         for look in (opened, info, limit, report["guided_look"]):
             self.assertLessEqual(look["cut"], 0)
 
+    def test_lively_motion_plays_on_every_kind_of_settings_card(self) -> None:
+        motion = self.report()["motion"]
+
+        def names(key: str) -> set[str]:
+            return {item["name"] for item in motion[key] if item["name"]}
+
+        self.assertLessEqual({"st-in", "st-up", "st-sheen"}, names("arrive"))            # out of a blur, the rows one by one
+        self.assertLessEqual({"st-scan", "st-sheen", "breathe"}, names("steady_waits"))  # scan, shine, the glow
+        breathing = {item["duration"] for item in motion["steady_waits"] if item["name"] == "breathe"}
+        self.assertEqual(breathing, {1700})                                              # amber and quick while it waits
+        self.assertLessEqual({"st-pop", "st-flash", "st-blink", "st-nudge"}, names("running"))
+        self.assertEqual({item["duration"] for item in motion["done_steady"] if item["name"] == "breathe"}, {3000})  # green
+        self.assertEqual({item["duration"] for item in motion["limit_steady"] if item["name"] == "breathe"}, {1800})  # red
+        self.assertIn("st-shake", names("limit_arrive"))                                 # the red card shakes once
+        self.assertNotIn("st-shake", names("arrive"))
+        self.assertNotIn("st-shake", names("limit_steady"))
+        for key in ("arrive", "steady_waits", "running", "done_steady", "limit_steady"):
+            for item in motion[key]:                                                     # only opacity and transform move
+                self.assertNotIn(item["name"], {"", "relayout"}, item)
+        self.assertGreaterEqual(motion["running_views"], 2)
+
+    def test_motion_off_leaves_nothing_running_on_a_settings_card(self) -> None:
+        motion = self.report()["motion"]
+        self.assertIn("motion-off", motion["off_root"].split())
+        self.assertEqual(set(motion["off_cards"]), {"waits", "done", "guided", "opened", "info", "off_limits"})
+        for name, card in motion["off_cards"].items():
+            self.assertTrue(card["found"], name)                       # (the card is on the page, so "none" is not "no card")
+            self.assertEqual((card["running"], card["infinite"], card["count"]), ([], [], 0), name)
+
     def test_hostile_words_stay_text(self) -> None:
         markup = self.report()["no_markup"]
         self.assertEqual(markup["pwned"], "undefined")
