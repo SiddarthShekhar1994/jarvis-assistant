@@ -6953,6 +6953,8 @@
   // tick marks, its labels; the orb is drawn a little smaller on this screen so the ring and the labels fit between the columns.
   var CODE_RIG = {ring: 178, label: 44, tickFrom: 12, tick: 4, tickLong: 10, sweep: 28, orbScale: 0.584, pickScale: 0.68, gap: 4};
   var CODE_ORB_MS = 520, CODE_TYPE_MS = 28, CODE_HOLD_MS = 3000, CODE_SHOCK_MS = 1100, CODE_SHOCKS = 6;
+  var CODE_GUARD_MS = 700;                     // a card that has just come keeps its buttons off this long (a fixed 700 ms, not
+                                               // x --k, motion off too): a card must not be answered by a click aimed at the last
   var CODE_WORDS = {
     screen: 'Code', where: 'Code // ', active: 'Code // Active', now: 'Now', log: 'What Claude Code did',
     latest: 'Latest change', steps: ['Read', 'Plan', 'Change', 'Test', 'Check'],
@@ -6964,7 +6966,7 @@
             failed: 'Didn’t finish'},
     file: [' file', ' files'], ask: [' ask', ' asks'], turns: 'Turns ', of: ' / ',
     changed: 'Changed', newFile: 'New file', slash: ' / ', noChange: 'Nothing changed yet.',
-    needs: 'Needs your OK // ', wants: 'Claude Code wants to ', claudeSays: 'Claude Code says', changes: 'Changes',
+    needs: 'Needs your OK // ', another: 'Another request · ', wants: 'Claude Code wants to ', claudeSays: 'Claude Code says', changes: 'Changes',
     noVoice: 'Voice can’t approve. Click to decide.', timeout: 'No answer in 10 minutes counts as Deny.',
     stamps: {allow: 'Allowed once', deny: 'Denied', stop: 'Stopping the job'},
     kinds: {push: 'Jarvis only pushes through “Open a PR…” once the job is done.'},
@@ -6987,6 +6989,7 @@
                     error: 'Claude Code stopped before it finished. Nothing is pushed.'}},
     branch: ['On a new branch, ', '. Nothing pushed. Undo goes back to the checkpoint from before the job.'],
     noGit: 'This folder has no git, so Undo isn’t possible. Nothing pushed.',
+    unchanged: ' Nothing was changed, so you’re back on your own branch.',
     kept: ['Kept on ', '.'],
     testsWords: {ok: 'tests pass', bad: 'tests failed'}
   };
@@ -7313,7 +7316,7 @@
     p.card = {};                               // the pick cards' buttons (rebuilt with the candidates)
     return {id: id, el: el, p: p, data: null, shown: null, held: null, holdTimer: 0, typeTimer: 0, tickTimer: 0,
             base: 0, at: 0, ring: null, logSig: '', now: '', fileSig: '', diffSig: '', pickSig: '', tips: 0,
-            counted: false, shocks: 0, beamTo: []};
+            counted: false, shocks: 0, beamTo: [], guardUntil: 0, guardTimer: 0, another: false};
   }
 
   function codePress(key, event) {             // a real click or key only; the app decides (it may refuse a stale one)
@@ -7322,6 +7325,9 @@
       return;
     }
     var payload = {id: cd.id, key: key};
+    if (codeGuarded(cd) && (key === 'allow' || key === 'deny' || key === 'stop')) {
+      return;                                  // a card that has only just come: this press was aimed at the last one
+    }
     if (key === 'allow' || key === 'deny') {
       if (!data.ask) {
         return;
@@ -7330,6 +7336,10 @@
     }
     post('code', payload);
     holdCode(cd, key);
+  }
+
+  function codeGuarded(cd) {                   // a card's first CODE_GUARD_MS: its Allow, Deny and Stop are off
+    return !!cd.data && cd.data.state === 'waits' && performance.now() < cd.guardUntil;
   }
 
   function holdCode(cd, key) {                 // the press stands until the app's frame answers (or CODE_HOLD_MS)
@@ -7377,7 +7387,7 @@
       }
       var node = p.btn[act.key];
       var holding = cd.held !== null && (host === p.askActs || act.key === cd.held);
-      node.disabled = act.disabled || holding;
+      node.disabled = act.disabled || holding || (host === p.askActs && codeGuarded(cd));
       node.classList.toggle('held', holding && act.key === cd.held);
       mine.get(host).push(node);
       keys.push(act.key);
@@ -7598,7 +7608,7 @@
   function setAsk(cd, ask, same) {
     var p = cd.p;
     var pr = ask.kind === 'pr';                // Jarvis's own "Open a PR…" confirm card: Jarvis asks, not Claude Code
-    setText(p.askHead, CODE_WORDS.needs + (pr ? CODE_WORDS.pr.head
+    setText(p.askHead, CODE_WORDS.needs + (cd.another ? CODE_WORDS.another : '') + (pr ? CODE_WORDS.pr.head
       : ask.what + (ask.agent === 'lead' ? '' : CODE_WORDS.after + ask.agent)));
     setText(p.askTitle, pr ? ask.what : CODE_WORDS.wants + lowerFirst(ask.what));
     p.btn.allow.textContent = pr ? CODE_WORDS.pr.allow : CODE_WORDS.acts.allow;
@@ -7628,6 +7638,9 @@
       lead = CODE_WORDS.lead[state][data.reason || (state === 'capped' ? 'turns' : 'error')];
     } else {
       lead = CODE_WORDS.lead[state];
+    }
+    if (state !== 'done' && lead && end.git && !end.branch) {     // (git and no branch: nothing changed, the owner is back
+      lead += CODE_WORDS.unchanged;                               // on their own branch; the app sends it so)
     }
     setText(p.endHead, state === 'done' ? CODE_WORDS.doneIn + minutes(data.seconds)
       : CODE_WORDS.ends[state] + CODE_WORDS.after + minutes(data.seconds));
@@ -7705,6 +7718,20 @@
       cd.held = null;
       clearTimeout(cd.holdTimer);
       p.askPanel.classList.remove('answered');
+    }
+    if (data.ask && !same) {                    // a card that has just come (a new id): its buttons stay off for a moment, so
+      cd.another = fresh;                       // a click aimed at the last card cannot answer it; one that replaced a card
+      cd.guardUntil = performance.now() + CODE_GUARD_MS;     // at once says it is another request
+      clearTimeout(cd.guardTimer);
+      cd.guardTimer = setTimeout(function () {
+        if (codeScreen === cd && cd.data) {
+          syncCodeActs(cd, cd.data);
+        }
+      }, CODE_GUARD_MS + 20);
+    } else if (!data.ask) {
+      cd.another = false;
+      cd.guardUntil = 0;
+      clearTimeout(cd.guardTimer);
     }
     cd.data = data;
     cd.base = data.seconds;
@@ -7970,6 +7997,7 @@
     clearInterval(cd.typeTimer);
     clearInterval(cd.tickTimer);
     clearTimeout(cd.holdTimer);
+    clearTimeout(cd.guardTimer);
     codeScreen = null;
     cd.el.remove();
     document.documentElement.classList.remove('code-on');

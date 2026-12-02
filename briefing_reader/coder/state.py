@@ -63,6 +63,9 @@ class LogRow:
     agent: str = AGENT_LEAD   # lead / coder / checker
     tone: str = ""            # "" / "ask" / "bad" / "good"
 
+    def __repr__(self) -> str:   # the verb, the agent and the tone only: never the text (a path, a command, Claude's words)
+        return f"LogRow({self.verb}, {self.agent}, {self.tone or '-'})"
+
 
 @dataclass
 class FileChange:
@@ -70,6 +73,9 @@ class FileChange:
     added: int = 0
     removed: int = 0
     new: bool = False
+
+    def __repr__(self) -> str:   # counts only: never the path
+        return f"FileChange(+{self.added} -{self.removed}, new={self.new})"
 
 
 @dataclass
@@ -82,6 +88,9 @@ class AskCard:
     reason: str = ""          # Claude's own words, labelled as Claude's on the card
     agent: str = AGENT_LEAD
     outcome: str = ""         # "" while it waits; allowed / denied / timed_out / stopped
+
+    def __repr__(self) -> str:   # the id and the kind only: never the command, the path or Claude's words
+        return f"AskCard({self.ask_id}, {self.kind}, {self.agent}, {self.outcome or 'open'})"
 
 
 @dataclass
@@ -120,6 +129,7 @@ class JobState:
     end_reason: str = ""      # a fixed word: done, max_turns, wall_cap, stopped, init:<code>, exit, ...
     git: bool = False
     branch: str = ""
+    reverted: bool = False    # a git job that changed no file: the owner was put back on their own branch (no Undo needed)
     started_at: float = 0.0
     ended_at: float = 0.0
     folder: str = ""

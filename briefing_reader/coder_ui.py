@@ -133,14 +133,30 @@ def is_yes_or_no(text: str) -> bool:
     return bool(_YES_NO.fullmatch(" ".join(str(text or "").split())))
 
 
+def editor_argv(code: str, path: str) -> list[str] | None:
+    """The argv that opens ``path`` in the editor found at ``code``; None when there is no safe one. A folder's name goes in
+    as ONE argument and never through a shell: a .cmd or .bat is run by cmd.exe, which would read an ``&`` in the name as a
+    second command, so for VS Code's ``bin\\code.cmd`` the ``Code.exe`` beside its folder is started instead (none: None, and
+    the folder opens in Explorer)."""
+    if not code:
+        return None
+    if code.lower().endswith((".cmd", ".bat")):
+        home = Path(code).resolve().parent.parent
+        for name in ("Code.exe", "Code - Insiders.exe"):
+            if (home / name).is_file():
+                return [str(home / name), path]
+        return None
+    return [code, path]
+
+
 class SystemOpener:
     """Opens the project folder (VS Code when it is installed, else Explorer) and a pull request's page (github.com only)."""
 
     def folder(self, path: str) -> bool:
-        code = shutil.which("code")
-        if code:
+        argv = editor_argv(shutil.which("code") or "", path)
+        if argv:
             try:
-                subprocess.Popen([code, path], creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)  # noqa: S603
+                subprocess.Popen(argv, creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)  # noqa: S603
                 return True
             except OSError as exc:
                 logger.info("Coder UI: VS Code did not open (%s)", type(exc).__name__)
@@ -211,6 +227,8 @@ class CoderUi(QObject):
         self._pr_number = 0
         self._pr_result: Any = None
         self._undone: tuple[int, int, int] | None = None   # (restored, removed, kept) of the Undo of this job
+        self._undoing = False                              # an Undo is running (a second press is ignored)
+        self._planning = False                             # the PR's plan is being made (a second press is ignored)
         self._remote: bool | None = None
         self._ended_handled = False
         self._narrator = cspeech.Narrator()
@@ -372,6 +390,9 @@ class CoderUi(QObject):
                 {"key": "close", "disabled": False}]
         elif end is not None and self._pr_result is not None:
             end["summary"] = cframes.clean(self._pr_words(self._pr_result), protocol.TEXT_CAP)
+        for act in body["acts"]:                      # a button whose work is running shows off (a second press does nothing)
+            if (act["key"] == "undo" and self._undoing) or (act["key"] == "open_pr" and self._planning):
+                act["disabled"] = True
         return message
 
     @staticmethod
@@ -589,6 +610,7 @@ class CoderUi(QObject):
             return
         self._job, self._git, self._visible = job, git, True
         self._pr, self._pr_result, self._undone = None, None, None
+        self._undoing = self._planning = False
         self._remote, self._ended_handled = None, False
         self._narrator = cspeech.Narrator()
         self._count("started")
@@ -769,19 +791,24 @@ class CoderUi(QObject):
 
     def _undo(self, state: cstate.JobState) -> bool:
         git = self._git
-        if git is None or not state.git or self._undone is not None or state.status == cstate.SCRAPPED:
-            return False
+        if (git is None or not state.git or self._undone is not None or state.status == cstate.SCRAPPED
+                or state.reverted or self._undoing):
+            return False                               # (an Undo already running: a second press moves nothing again)
+        self._undoing = True
         self._op += 1
         op = self._op
+        self._push()                                   # (the button shows off while it runs)
 
         def work() -> Any:
             return git.undo()
 
         def done(result: Any) -> None:
+            self._undoing = False
             if op != self._op:
                 return
             if isinstance(result, BaseException):
                 logger.info("Coder UI: Undo failed (%s)", type(result).__name__)
+                self._push()
                 self._tell(UNDO_FAILED, tone=hud.TONE_WARN)
                 return
             self._undone = (int(result.restored), int(result.removed), len(result.kept))
@@ -800,15 +827,18 @@ class CoderUi(QObject):
         if result is not None and getattr(result, "url", "") and (result.ok or result.pushed):
             self._opener.url(result.url)
             return True
-        if state.status != cstate.DONE or not state.git or self._remote is False or self._git is None:
-            return False
+        if (state.status != cstate.DONE or not state.git or self._remote is False or self._git is None
+                or self._planning):
+            return False                               # (the plan is being made already: a second press asks nothing)
         git, folder = self._git, Path(state.folder)
         base = str(git.meta.get("from_branch", ""))
         title = state.summary_title or state.title
         summary = state.summary
         branch = state.branch
+        self._planning = True
         self._op += 1
         op = self._op
+        self._push()                                   # (the button shows off while the plan is made)
 
         def work() -> Any:
             emails: tuple[str, ...] = ()
@@ -820,10 +850,12 @@ class CoderUi(QObject):
             return self._pr_module.plan_pr(folder, branch, base, title, summary, emails)
 
         def done(plan: Any) -> None:
+            self._planning = False
             if op != self._op or self._closed:
                 return
             if isinstance(plan, BaseException):
                 logger.info("Coder UI: the PR plan failed (%s)", type(plan).__name__)
+                self._push()
                 self._tell(PR_FAILED, tone=hud.TONE_WARN)
                 return
             self._pr_number += 1

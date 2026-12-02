@@ -21,6 +21,7 @@ from unittest import mock
 
 from briefing_reader.ask import cli
 from briefing_reader.coder import argv as coder_argv
+from briefing_reader.coder import frames
 from briefing_reader.coder import git as cgit
 from briefing_reader.coder import policy
 from briefing_reader.coder import runner as crun
@@ -646,6 +647,94 @@ class GitJobTests(JobCase):
             state = self.finish(self.make({}, git=True))
         self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "git:unmerged"))
         self.assertEqual(self.runner.argvs, [])
+
+    # ---- a job that changed no file leaves the owner on their own branch ------------------------------------------------
+
+    def head(self) -> str:
+        return sh(self.folder, "symbolic-ref", "--short", "HEAD")
+
+    def acts(self, state: cstate.JobState) -> list[str]:
+        return [act["key"] for act in frames.from_job(state, now=0.0, remote=True).frame["body"]["acts"]]
+
+    def test_a_stopped_job_that_changed_nothing_puts_the_owner_back_on_their_branch(self) -> None:
+        job = self.make({"end": "hang"}, git=True)
+        job.start()
+        self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+        self.assertEqual(self.head(), "jarvis/add-sub-abc123")            # while it works the job is on its own branch
+        self.assertTrue(job.stop())
+        self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.assertEqual((state.status, state.reverted), (cstate.STOPPED, True))
+        self.assertEqual((self.head(), sh(self.folder, "status", "--porcelain")), ("main", ""))
+        self.assertEqual(self.acts(state), ["close"])                      # nothing to undo
+        self.assertEqual(frames.from_job(state, now=0.0).frame["body"]["end"]["branch"], "")
+        self.assertTrue(state.log[-1].text.startswith("Nothing was changed"))
+        self.assertEqual(sh(self.folder, "rev-parse", "jarvis/add-sub-abc123"), sh(self.folder, "rev-parse", "main"))
+
+    def test_a_capped_or_failed_job_that_changed_nothing_does_too(self) -> None:
+        for end, status in (("max_turns", cstate.CAPPED), ("error", cstate.FAILED), ("eof", cstate.FAILED)):
+            with self.subTest(end=end):
+                if self.has_branch():                                      # (the last round's, kept as it always is)
+                    sh(self.folder, "branch", "-D", "jarvis/add-sub-abc123")
+                state = self.finish(self.make({"end": end, "steps": [{"say": "Working on it."}]}, git=True))
+                self.assertEqual((state.status, state.reverted), (status, True))
+                self.assertEqual(self.head(), "main")
+                self.assertEqual(self.acts(state), ["close"])
+
+    def has_branch(self) -> bool:
+        return bool(sh(self.folder, "branch", "--list", "jarvis/add-sub-abc123"))
+
+    def test_a_job_that_cannot_start_after_its_branch_was_made_leaves_the_owner_on_their_branch(self) -> None:
+        with mock.patch.object(crun.coder_argv, "build_coder_argv", side_effect=ValueError("no")):
+            state = self.finish(self.make({}, git=True))
+        self.assertEqual((state.status, state.end_reason, state.reverted), (cstate.FAILED, "argv", True))
+        self.assertEqual(self.runner.argvs, [])
+        self.assertEqual((self.head(), sh(self.folder, "status", "--porcelain")), ("main", ""))
+
+    def test_a_job_that_changed_files_stays_on_its_branch_with_undo(self) -> None:
+        job = self.make({"steps": [*UndoTests.EDITS], "end": "hang"}, git=True)
+        job.start()
+        self.until(lambda: (self.folder / "pkg" / "new.py").is_file(), "the edits")
+        self.assertTrue(job.stop())
+        self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.assertEqual((state.status, state.reverted), (cstate.STOPPED, False))
+        self.assertEqual(self.head(), "jarvis/add-sub-abc123")
+        self.assertEqual(self.acts(state), ["see_changes", "undo", "close"])
+
+    def test_a_change_made_without_an_edit_still_keeps_the_branch_and_offers_undo(self) -> None:
+        job = self.make({"end": "hang"}, git=True)
+        job.start()
+        self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+        (self.folder / "made-by-a-command.txt").write_text("x\n")          # (an allowed command, not an Edit or Write)
+        self.assertTrue(job.stop())
+        self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.assertEqual((state.status, state.reverted, list(state.files)), (cstate.STOPPED, False, []))
+        self.assertEqual(self.head(), "jarvis/add-sub-abc123")
+        self.assertIn("undo", self.acts(state))
+
+    def test_backtracking_the_only_change_puts_the_owner_back_too(self) -> None:
+        job = self.make({"steps": [UndoTests.EDITS[0]], "end": "hang"}, git=True)
+        job.start()
+        self.until(lambda: "a - b" in (self.folder / "app.py").read_text(), "the edit")
+        self.assertTrue(job.backtrack())
+        state = job.snapshot()
+        self.assertEqual((state.status, state.reverted), (cstate.BACKTRACKED, True))
+        self.assertEqual((self.head(), (self.folder / "app.py").read_text()), ("main", APP))
+
+
+class ReprTests(unittest.TestCase):
+    def test_the_job_s_own_pieces_show_no_path_command_or_words_in_their_repr(self) -> None:
+        card = cstate.AskCard("j1-1", "Run SECRETWHAT", "SECRETCMD --now", "changes SECRETPATH", policy.K_COMMAND,
+                              reason="SECRETSAID")
+        snap = crun._Snap(3, "C:/SECRETPATH/place.py", True)
+        pending = crun._Pending(card)
+        for text in (repr(snap), repr(pending), repr([snap, pending]), str(snap)):
+            self.assertNotIn("SECRET", text)
+            self.assertNotIn("place.py", text)
+        self.assertEqual(repr(snap), "_Snap(n=3, existed=True)")
+        self.assertTrue(repr(pending).startswith("_Pending("))
 
 
 if __name__ == "__main__":

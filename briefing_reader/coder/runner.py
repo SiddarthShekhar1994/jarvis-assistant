@@ -21,6 +21,9 @@ after every change of the state, on whatever thread changed it and never under a
 
 The end (one of DONE / FAILED / STOPPED / CAPPED / SCRAPPED / BACKTRACKED) is decided by whoever asks first and carried out
 by the job's own thread: the process killed, the endpoint closed, then the commit (done) or the restore (scrap, backtrack).
+A git job that ends any other way (stopped, backtracked, capped, failed - also one that failed to start after the branch
+was made) with no file changed is put back on the owner's own branch at once (``state.reverted``); with a change it stays
+on its branch and the end card offers Undo.
 
 Logs: the job's id, phases, decision kinds, counts, durations and fixed reason words only; never a path, a command, the
 task or Claude's words.
@@ -95,8 +98,8 @@ def job_dir_for(data_dir: Path | str, job_id: str) -> Path:
 class _Pending:
     """An ASK card on its way: shown when it is first in the queue; its answer, or its end, wakes its thread."""
 
-    card: cstate.AskCard
-    event: threading.Event = field(default_factory=threading.Event)
+    card: cstate.AskCard = field(repr=False)
+    event: threading.Event = field(default_factory=threading.Event, repr=False)
     outcome: str = ""                  # allowed / denied / timed_out / stopped / ended
     shown_at: float | None = None
 
@@ -104,7 +107,7 @@ class _Pending:
 @dataclass(frozen=True)
 class _Snap:
     n: int
-    path: str
+    path: str = field(repr=False)      # never shown in a repr
     existed: bool
 
 
@@ -538,6 +541,8 @@ class CoderJob:
             self._scrap()
         elif restore == "backtrack":
             self._back_one()
+        if status != cstate.DONE and restore != "scrap":
+            self._leave_branch()
         try:
             (self._job_dir / MCP_FILE).unlink()
         except OSError:
@@ -562,6 +567,26 @@ class CoderJob:
             logger.warning("Coder %s: the commit failed (%s)", self.job_id, exc.code)
             with self._lock:
                 self.state.add_log("NOTE", "Jarvis could not save a commit; the files are changed.", tone="bad")
+
+    def _leave_branch(self) -> None:
+        """A git job that ended (stopped, backtracked, capped or failed, also before it began) with no file changed: the
+        owner goes back to their own branch at once. Undo does it with git's own plumbing and there is nothing to lose,
+        since nothing changed. With a change, the branch stays and the end card offers "Undo the changes"."""
+        git = self._git
+        if git is None or not git.ready:
+            return
+        try:
+            if git.changed():
+                return
+            git.undo()
+        except (GitError, OSError) as exc:
+            logger.warning("Coder %s: the owner's branch could not be put back (%s)", self.job_id,
+                           exc.code if isinstance(exc, GitError) else type(exc).__name__)
+            return
+        with self._lock:
+            self.state.reverted = True
+            self.state.add_log("NOTE", "Nothing was changed, so you are back on your own branch.")
+        logger.info("Coder %s: nothing changed, the owner's branch is back", self.job_id)
 
     def _scrap(self) -> None:
         """The work kept on the job's branch, then every change undone. The folder itself stays."""

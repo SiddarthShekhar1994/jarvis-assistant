@@ -36,6 +36,7 @@ ASK = {"id": "ask1", "what": "Install a package", "detail": "npm install --save-
        "changes": "One package from npm, one line in package.json. Undo removes it.",
        "reason": "The new test needs it to click the switch.", "kind": "install", "agent": "coder"}
 MODEL = "Opus leads \u00b7 Sonnet codes"
+GUARDED = 0.95        # seconds to wait for a new card's buttons: the page keeps them off for a fixed 700 ms
 
 
 def body(state: str, **over: Any) -> dict[str, Any]:
@@ -229,7 +230,7 @@ def code_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end
         other = body("working") if code_body["state"] != "working" else body("waits")
         board.apply(frame(other))
         pump(0.15)
-        show(code_body, 0.3)
+        show(code_body, GUARDED if code_body["state"] == "waits" else 0.3)    # (a card's buttons are off for 700 ms)
 
     def motion_look() -> dict[str, Any]:
         return json.loads(main_world(board, HIDDEN_OR_MOVING))
@@ -276,6 +277,10 @@ def code_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end
     orb("needs")
     report["waits"] = show(body("waits"), 0.3)
     report["waits_glitch"] = motion_look()["moving"]
+    del asked[:]
+    click("#code .cd-btn.allow")                              # a click on the card 0.3 s after it came: the buttons are off
+    pump(0.1)
+    report["guard_first_press"] = [list(item) for item in asked]
     pump(1.5)
     report["waits_after"] = look()
     settled()
@@ -285,6 +290,7 @@ def code_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end
     pr_ask = dict(ASK, id="pr1", what="Push the branch and open a pull request", reason="", kind="pr", agent="lead",
                   detail="github.com/example/planner-app · jarvis/dark-mode → main",
                   changes="styles/theme.css, App.tsx and 2 more")
+    show(body("working"), 0.3)                                # (the job came back to work first: not a card on a card)
     show(body("waits", ask=pr_ask, acts=[{"key": "allow", "disabled": False}, {"key": "deny", "disabled": False}]),
          0.6)
     report["pr_card"] = page(
@@ -315,6 +321,16 @@ def code_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end
             still(f"step{2 if name == 'working' else 3}-motion-off")
     report["off_root"] = main_world(board, "document.documentElement.className")
 
+    # 5a. a new card's buttons are off for a fixed 700 ms with motion off too, and a click inside it asks nothing
+    orb("needs")
+    report["guard_off_early"] = show(body("waits"), 0.25)["ask"]["acts"]
+    del asked[:]
+    click("#code .cd-btn.allow")
+    pump(0.1)
+    report["guard_off_press"] = [list(item) for item in asked]
+    pump(GUARDED - 0.35)
+    report["guard_off_late"] = look()["ask"]["acts"]
+
     # 5b. other window sizes: the columns stay out of the ring, everything stays in the window, buttons are 44 px tall
     report["sizes"] = {}
     for size in ((1920, 1080), (1280, 720), (1100, 700)):
@@ -343,7 +359,10 @@ def code_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end
     # 6. the five endings (plain words, the right buttons)
     report["ends"] = {}
     for name, code_body in (
-            ("stopped", ended("stopped")), ("scrapped", ended("scrapped", files=[], files_total=0)),
+            ("stopped", ended("stopped")),
+            ("stopped_unchanged", ended("stopped", files=[], files_total=0, end={"branch": ""},
+                                        acts=[{"key": "close", "disabled": False}])),
+            ("scrapped", ended("scrapped", files=[], files_total=0)),
             ("backtracked", ended("backtracked")),
             ("capped_turns", ended("capped", reason="turns", turns=60)),
             ("capped_time", ended("capped", reason="time", seconds=1800)),
@@ -365,7 +384,7 @@ def code_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end
 
     # 7. presses: a real click posts the right request and the page changes nothing itself
     orb("needs")
-    show(body("waits"), 0.6)
+    show(body("waits"), GUARDED)                              # (a new card: its buttons come on after 700 ms)
     del asked[:]
     click("#code .cd-btn.allow")
     pump(0.3)
@@ -414,7 +433,16 @@ def code_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end
     # a new card (another id) is answered under its own id
     card = body("waits")
     card["ask"] = dict(ASK, id="ask2", what="Run a command", kind="command", detail="python -m pytest -q")
-    show(card, 0.6)
+    show(body("waits"), GUARDED)                              # (ask1 shown, its buttons on)
+    report["guard_first_head"] = look()["ask"]["head"]
+    show(card, 0.2)                                           # ask2 replaces it at once, under the owner's click
+    report["guard_new"] = look()["ask"]
+    del asked[:]
+    click("#code .cd-btn.allow")
+    pump(0.1)
+    report["guard_new_press"] = [list(item) for item in asked]    # inside the 700 ms: nothing is asked
+    pump(GUARDED - 0.3)
+    report["guard_new_late"] = look()["ask"]
     del asked[:]
     click("#code .cd-btn.allow")
     pump(0.3)

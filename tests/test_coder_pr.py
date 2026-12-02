@@ -25,6 +25,18 @@ def sh(folder: Path, *args: str) -> str:
     return done.stdout.decode().strip()
 
 
+def rmtree_force(path: Path) -> None:
+    """Remove a folder with git's read-only object files in it (a push makes them in the bare repo)."""
+    def fix(func: object, target: str, _error: BaseException) -> None:
+        try:
+            os.chmod(target, 0o700)
+            func(target)  # type: ignore[operator]
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onexc=fix)
+
+
 def fake_secrets() -> dict[str, str]:
     """One fake value per kind, built here so the repo holds no literal key."""
     return {
@@ -53,10 +65,11 @@ class PrTests(unittest.TestCase):
         sh(self.repo, "commit", "-qm", "start")
         sh(self.repo, "remote", "add", "origin", GITHUB_URL)
         sh(self.repo, "config", f"url.{self.bare.as_posix()}.insteadOf", GITHUB_URL)
+        sh(self.repo, "push", "-q", "origin", "main")          # GitHub has main, and so does origin/main here (as after a fetch)
         self.branch = "jarvis/dark-mode-abc123"
 
     def tearDown(self) -> None:
-        shutil.rmtree(self.root, ignore_errors=True)
+        rmtree_force(self.root)
 
     def work(self, files: dict[str, str] | None = None, branch: str | None = None) -> str:
         """The job's branch with one commit of ``files`` on it."""
@@ -78,7 +91,7 @@ class PrTests(unittest.TestCase):
 
     def remote_refs(self) -> list[str]:
         out = sh(self.bare, "for-each-ref", "--format=%(refname)")
-        return out.splitlines() if out else []
+        return [ref for ref in out.splitlines() if ref != "refs/heads/main"] if out else []     # (main was there at the start)
 
     # ---- the plan ---------------------------------------------------------------------------------------------------
 
@@ -148,6 +161,57 @@ class PrTests(unittest.TestCase):
         self.assertEqual(plan.refusal, pr.REFUSE_NO_COMMITS)
         self.assertFalse(plan.ok)
 
+    def test_commits_of_the_local_base_that_were_never_pushed_are_listed_and_scanned(self) -> None:
+        text = fake_secrets()["github_token"]
+        (self.repo / "base.txt").write_text(f"{text}\n")
+        sh(self.repo, "add", "-A")
+        sh(self.repo, "commit", "-qm", "Only here, never pushed")      # on main, and the job's branch starts from it
+        self.work()
+        plan = self.plan()
+        # The push sends everything GitHub lacks: both commits, so the card lists and scans both.
+        self.assertEqual([subject for _, subject in plan.commits], ["Add dark mode", "Only here, never pushed"])
+        self.assertEqual(plan.commit_count, 2)
+        self.assertIn(("A", "base.txt"), plan.files)
+        self.assertEqual([(hit.file, hit.line, hit.kind) for hit in plan.hits], [("base.txt", 1, "github_token")])
+        self.assertFalse(plan.ok)
+        self.assertFalse(pr.open_pr(plan, runner=self.no_gh, which=lambda name: None).ok)
+        self.assertEqual(self.remote_refs(), [])
+        # once GitHub has that commit it is no longer part of this push
+        sh(self.repo, "push", "-q", "origin", "main")
+        plan = self.plan()
+        self.assertEqual((plan.commit_count, plan.hits), (1, []))
+
+    def test_without_a_copy_of_the_base_from_github_nothing_is_offered(self) -> None:
+        self.work()
+        sh(self.repo, "update-ref", "-d", "refs/remotes/origin/main")
+        plan = self.plan()
+        self.assertEqual(plan.refusal, "Jarvis can't see main on GitHub from here, so it can't tell what a push would "
+                                       "send. Fetch main first.")
+        self.assertFalse(plan.ok)
+        result = pr.open_pr(plan, runner=self.no_gh, which=lambda name: None)
+        self.assertEqual((result.ok, result.reason), (False, plan.refusal))
+        self.assertEqual(self.remote_refs(), [])
+
+    def test_the_copy_of_the_base_moving_after_the_card_is_drawn_stops_the_push(self) -> None:
+        self.work()
+        plan = self.plan()
+        self.assertTrue(plan.ok, plan.blocked)
+        sh(self.repo, "update-ref", "refs/remotes/origin/main", sh(self.repo, "rev-parse", self.branch))   # a fetch happened
+        result = pr.open_pr(plan, runner=self.no_gh, which=lambda name: None)
+        self.assertEqual((result.ok, result.reason), (False, pr.REFUSE_BASE_MOVED))
+        self.assertEqual(self.remote_refs(), [])
+
+    def test_the_pieces_of_a_plan_show_no_file_url_or_reason_in_their_repr(self) -> None:
+        hit = pr.SecretHit("secret-place/key.pem", 7, "private_key")
+        done = pr.PrResult(False, url="https://github.com/example/demo/pull/9", kind="pr", reason="SECRETREASON")
+        for text in (repr(hit), repr(done), repr([hit, done]), str(hit), str(done)):
+            self.assertNotIn("secret-place", text)
+            self.assertNotIn("key.pem", text)
+            self.assertNotIn("github.com", text)
+            self.assertNotIn("SECRETREASON", text)
+        self.assertEqual(repr(hit), "SecretHit(line=7, kind='private_key')")
+        self.assertEqual((done.url, done.reason), ("https://github.com/example/demo/pull/9", "SECRETREASON"))
+
     # ---- the secret scan --------------------------------------------------------------------------------------------
 
     def test_each_secret_kind_is_a_hit_with_file_and_line(self) -> None:
@@ -187,6 +251,7 @@ class PrTests(unittest.TestCase):
         (self.repo / "old.txt").write_text(f"{text}\nkeep\n")
         sh(self.repo, "add", "-A")
         sh(self.repo, "commit", "-qm", "old")
+        sh(self.repo, "push", "-q", "origin", "main")           # (the old line is on GitHub already)
         self.work({"old.txt": f"{text}\nkeep\nnew line\n"})
         self.assertTrue(self.plan().ok)
 
@@ -213,6 +278,35 @@ class PrTests(unittest.TestCase):
         plan = self.plan()
         self.assertTrue(plan.ok, plan.blocked)
         self.assertEqual(plan.commit_count, 2)
+
+    def test_a_secret_far_along_a_long_line_is_found(self) -> None:
+        text = fake_secrets()["aws_key"]
+        self.work({"min.js": "x" * 30000 + " " + text + "\n", "wide.txt": " " * 19990 + text + " tail\n",
+                   "far.txt": " " * 90000 + text + "\n"})
+        plan = self.plan()
+        self.assertEqual({(hit.file, hit.line, hit.kind) for hit in plan.hits},
+                         {("min.js", 1, "aws_key"), ("wide.txt", 1, "aws_key"), ("far.txt", 1, "aws_key")})
+        self.assertFalse(plan.ok)
+        # the chunks overlap, so a secret on the join of two is whole in one of them
+        for pad in range(19900, 20000, 7):
+            self.assertEqual(pr._line_kinds(" " * pad + text, ()), ["aws_key"], pad)
+        # the owner's email is found anywhere in a long line too
+        self.assertEqual(pr._line_kinds("y" * 50000 + OWNER_EMAIL, (OWNER_EMAIL,)), ["owner_email"])
+        self.assertEqual(pr._line_kinds("y" * 50000, (OWNER_EMAIL,)), [])
+
+    def test_a_line_too_long_to_check_blocks_with_plain_words(self) -> None:
+        with mock.patch.object(pr, "_TOO_LONG", 60000):
+            self.assertEqual(pr._line_kinds("a" * 60001, ()), ["too_long"])
+            self.assertEqual(pr._line_kinds("a" * 60000, ()), [])
+            self.work({"data/big.txt": "fine\n" + "a" * 60001 + "\n"})
+            plan = self.plan()
+        self.assertEqual([(hit.file, hit.line, hit.kind) for hit in plan.hits], [("data/big.txt", 2, "too_long")])
+        self.assertFalse(plan.ok)
+        self.assertEqual(plan.hits[0].words(), "A line in data/big.txt is too long to check")
+        self.assertIn("A line in data/big.txt is too long to check", plan.blocked)
+        self.assertNotIn("Possible secrets", plan.blocked)
+        self.assertFalse(pr.open_pr(plan, runner=self.no_gh).ok)
+        self.assertEqual(self.remote_refs(), [])
 
     def test_a_plus_plus_line_is_still_an_added_line(self) -> None:
         text = fake_secrets()["github_token"]
@@ -313,7 +407,7 @@ class PrTests(unittest.TestCase):
     def test_push_failure_is_plain_words_without_the_url(self) -> None:
         self.work()
         plan = self.plan()
-        shutil.rmtree(self.bare)
+        rmtree_force(self.bare)                                  # (the pushed objects are read-only)
         result = pr.open_pr(plan, runner=self.no_gh, which=lambda name: None)
         self.assertEqual((result.ok, result.pushed, result.url), (False, False, ""))
         self.assertIn("Nothing", result.reason)

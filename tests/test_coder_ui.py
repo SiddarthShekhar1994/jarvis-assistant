@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 from PySide6.QtWidgets import QApplication
 
@@ -523,6 +524,59 @@ class JobTests(CoderCase):
         self.assertEqual(git.undone, 1)
         self.assertIn("Undone", self.host.said[-1])
 
+    def test_a_second_press_of_undo_while_it_runs_does_nothing_and_the_button_shows_off(self) -> None:
+        job = self.start_job()
+        job.finish_done()
+        seen: dict[str, Any] = {}
+        ui = self.ui
+
+        class Slow(FakeGit):
+            def undo(self) -> cgit.UndoResult:
+                seen["buttons"] = {act["key"]: act["disabled"] for act in ui.view()["body"]["acts"]}
+                seen["again"] = ui.on_code("code", "undo")             # the double click: a second press while it runs
+                seen["again_again"] = ui.on_code("code", "undo")
+                return super().undo()
+
+        git = Slow()
+        self.ui._git = git
+        self.assertTrue(self.ui.on_code("code", "undo"))
+        self.assertEqual(git.undone, 1)                                 # one run, one move of HEAD and the index
+        self.assertEqual((seen["again"], seen["again_again"]), (False, False))
+        self.assertTrue(seen["buttons"]["undo"])                        # off while it runs
+        self.assertIn("Undone. 2 files put back", self.board.body["end"]["summary"])   # (not "0 files put back")
+        self.assertFalse(self.ui.on_code("code", "undo"))
+        self.assertEqual(git.undone, 1)
+
+    def test_a_failed_undo_can_be_pressed_again(self) -> None:
+        job = self.start_job()
+        job.finish_done()
+        runs: list[int] = []
+
+        class Flaky(FakeGit):
+            def undo(self) -> cgit.UndoResult:
+                runs.append(1)
+                if len(runs) == 1:
+                    raise cgit.GitError("git_reset")
+                return super().undo()
+
+        self.ui._git = Flaky()
+        self.assertTrue(self.ui.on_code("code", "undo"))
+        self.assertFalse(next(act for act in self.board.body["acts"] if act["key"] == "undo")["disabled"])
+        self.assertTrue(self.ui.on_code("code", "undo"))
+        self.assertEqual(len(runs), 2)
+
+    def test_a_job_that_changed_nothing_was_put_back_and_has_no_undo(self) -> None:
+        job = self.start_job()
+        job.state.reverted = True
+        job.stop("stopped")
+        self.assertEqual(self.board.body["state"], "stopped")
+        self.assertEqual(self.keys(), ["close"])
+        self.assertEqual((self.board.body["end"]["git"], self.board.body["end"]["branch"]), (True, ""))
+        git = FakeGit()
+        self.ui._git = git
+        self.assertFalse(self.ui.on_code("code", "undo"))                 # a stale press: nothing moves
+        self.assertEqual(git.undone, 0)
+
     def test_a_failed_undo_is_a_plain_line_and_changes_nothing_on_the_screen(self) -> None:
         job = self.start_job()
         job.finish_done()
@@ -674,6 +728,41 @@ class PrTests(CoderCase):
         self.assertEqual(self.host.reading.looks, [orb.NEEDS])
         self.assertIn("ready to check", self.host.said[-1])
 
+    def test_a_second_press_of_open_a_pr_while_the_plan_is_made_does_nothing(self) -> None:
+        self.done_job()
+        seen: dict[str, Any] = {}
+        real = self.pr.plan_pr
+        ui = self.ui
+
+        def slow(folder: Any, branch: str, base: str, title: str, summary: str, owner_emails: Any = ()) -> cpr.PrPlan:
+            seen["button"] = {act["key"]: act["disabled"] for act in ui.view()["body"]["acts"]}["open_pr"]
+            seen["again"] = ui.on_code("code", "open_pr")
+            return real(folder, branch, base, title, summary, owner_emails)
+
+        self.pr.plan_pr = slow                                            # type: ignore[method-assign]
+        self.open_card()
+        self.assertEqual(len(self.pr.planned), 1)                         # one plan, one card
+        self.assertEqual((seen["again"], seen["button"]), (False, True))
+        self.assertEqual(self.board.body["ask"]["id"], "pr1")
+
+    def test_a_second_press_of_push_and_open_the_pr_does_nothing_while_it_runs(self) -> None:
+        self.done_job()
+        card = self.open_card()
+        seen: dict[str, Any] = {}
+        real = self.pr.open_pr
+        ui = self.ui
+
+        def slow(plan: cpr.PrPlan, runner: Any = None, which: Any = None) -> cpr.PrResult:
+            seen["acts"] = {act["key"]: act["disabled"] for act in ui.view()["body"]["acts"]}
+            seen["again"] = ui.on_code("code", "allow", card["id"])
+            return real(plan, runner, which)
+
+        self.pr.open_pr = slow                                            # type: ignore[method-assign]
+        self.assertTrue(self.ui.on_code("code", "allow", card["id"]))
+        self.assertEqual(len(self.pr.opened), 1)                          # pushed once
+        self.assertEqual(seen["again"], False)
+        self.assertEqual(seen["acts"], {"allow": True, "deny": True})
+
     def test_only_the_click_on_that_card_pushes_and_the_result_has_the_address(self) -> None:
         self.done_job()
         card = self.open_card()
@@ -759,6 +848,52 @@ class PrTests(CoderCase):
         opener = coder_ui.SystemOpener()
         self.assertFalse(opener.url("https://evil.example/github.com/x"))
         self.assertFalse(opener.url("file:///C:/Windows"))
+
+
+class OpenerTests(unittest.TestCase):
+    """The folder opener never hands a folder's name to cmd.exe (a ``&`` in it would start a second command)."""
+
+    def setUp(self) -> None:
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix="coder-open-")))
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+        self.code_home = self.base / "Microsoft VS Code"
+        (self.code_home / "bin").mkdir(parents=True)
+        self.cmd = self.code_home / "bin" / "code.cmd"
+        self.cmd.write_text("@echo off\r\n")
+        self.folder = self.base / "calc & notepad"                      # the name that would run a second command
+        self.folder.mkdir()
+
+    def open(self, which: str) -> tuple[bool, list[list[str]], list[str]]:
+        started: list[list[str]] = []
+        shown: list[str] = []
+        with mock.patch.object(coder_ui.shutil, "which", return_value=which), \
+                mock.patch.object(coder_ui.subprocess, "Popen", side_effect=lambda argv, **kw: started.append(list(argv))), \
+                mock.patch.object(coder_ui.QDesktopServices, "openUrl", side_effect=lambda url: shown.append(url.toLocalFile()) or True):
+            taken = coder_ui.SystemOpener().folder(str(self.folder))
+        return taken, started, shown
+
+    def test_code_cmd_is_never_started_through_the_shell(self) -> None:
+        (self.code_home / "Code.exe").write_bytes(b"")
+        taken, started, shown = self.open(str(self.cmd))
+        self.assertTrue(taken)
+        self.assertEqual(started, [[str(self.code_home / "Code.exe"), str(self.folder)]])   # one argument: the whole name
+        self.assertEqual(shown, [])
+        for argv in started:
+            self.assertFalse(argv[0].lower().endswith((".cmd", ".bat")))
+
+    def test_with_no_exe_beside_it_the_folder_opens_in_explorer(self) -> None:
+        for name in ("code.cmd", "code.bat"):
+            taken, started, shown = self.open(str(self.code_home / "bin" / name))
+            self.assertTrue(taken)
+            self.assertEqual(started, [])                                # nothing was started
+            self.assertEqual([os.path.normcase(path) for path in shown], [os.path.normcase(str(self.folder))])
+
+    def test_a_real_exe_or_no_editor(self) -> None:
+        exe = str(self.code_home / "Code.exe")
+        self.assertEqual(coder_ui.editor_argv(exe, str(self.folder)), [exe, str(self.folder)])
+        self.assertIsNone(coder_ui.editor_argv("", str(self.folder)))
+        taken, started, shown = self.open("")
+        self.assertEqual((started, len(shown)), ([], 1))
 
 
 class WiringTests(unittest.TestCase):

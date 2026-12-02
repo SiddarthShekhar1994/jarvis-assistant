@@ -236,6 +236,24 @@ class FromJobTests(unittest.TestCase):
         bare.files = OrderedDict()
         self.assertEqual([a["key"] for a in self.build(bare)["acts"]], ["close"])
 
+    def test_a_git_job_always_offers_undo_unless_it_changed_nothing_and_was_put_back(self) -> None:
+        for status in (state.STOPPED, state.BACKTRACKED, state.CAPPED, state.FAILED):
+            # files changed by a command (no Edit or Write in the list): git still has the changes, so Undo is there
+            quiet = job(status, files=OrderedDict())
+            self.assertEqual([a["key"] for a in self.build(quiet)["acts"]], ["undo", "close"], status)
+            changed = self.build(job(status))
+            self.assertEqual([a["key"] for a in changed["acts"]], ["see_changes", "undo", "close"], status)
+            # nothing changed: the runner put the owner back on their own branch, so there is nothing to undo
+            back = job(status, files=OrderedDict(), reverted=True)
+            made = self.build(back)
+            self.assertEqual([a["key"] for a in made["acts"]], ["close"], status)
+            self.assertEqual((made["end"]["branch"], made["end"]["git"]), ("", True), status)
+        # no git: no Undo whatever happened
+        bare = job(state.STOPPED, git=False, branch="")
+        self.assertEqual([a["key"] for a in self.build(bare)["acts"]], ["see_changes", "close"])
+        # a done job keeps its Undo and its branch
+        self.assertEqual(self.build(job(state.DONE))["end"]["branch"], "jarvis/dark-mode")
+
     def test_the_agents_in_the_header_and_the_log(self) -> None:
         self.assertEqual(frames.model_words("claude-opus-4-5"), "Opus leads \u00b7 Sonnet codes")
         self.assertEqual(frames.model_words("claude-opus-4-5", "claude-sonnet-4-5"), "Opus leads \u00b7 Sonnet codes")

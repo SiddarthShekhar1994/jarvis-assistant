@@ -244,9 +244,13 @@ def _end(job: Any, state: str) -> dict[str, Any] | None:
     kind = "" if not ran and verdict is None else ("ok" if verdict else "bad")
     if kind == "bad" and not ran:
         failed = 0                                  # a run that said "failed" with no count: no numbers, only the verdict
+    # A git job that changed nothing was put back on the owner's own branch (state.reverted): its branch is not shown, and
+    # git with no branch is how the page knows to say "Nothing was changed" (a job with git always has a branch otherwise).
+    reverted = getattr(job, "reverted", False) is True
     return {"title": clean(getattr(job, "summary_title", ""), protocol.TITLE_CAP),
             "summary": clean(getattr(job, "summary", ""), protocol.TEXT_CAP), "tests": kind, "ran": ran,
-            "passed": passed, "failed": failed, "branch": clean(getattr(job, "branch", ""), protocol.CODE_PATH_CAP),
+            "passed": passed, "failed": failed,
+            "branch": "" if reverted else clean(getattr(job, "branch", ""), protocol.CODE_PATH_CAP),
             "git": getattr(job, "git", False) is True}
 
 
@@ -271,8 +275,8 @@ def _acts(job: Any, state: str, remote: bool | None) -> list[dict[str, Any]]:
         keys = []
         if changed:
             keys.append("see_changes")
-            if git:
-                keys.append("undo")
+        if git and getattr(job, "reverted", False) is not True:
+            keys.append("undo")                     # (a job that changed nothing was put back already: nothing to undo)
         keys.append("close")
     return [{"key": key, "disabled": key == "no_remote"} for key in keys]
 

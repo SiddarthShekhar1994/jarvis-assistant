@@ -140,6 +140,27 @@ class CodePageTests(unittest.TestCase):
         self.assertEqual(look["model"], "Opus leads \u00b7 Sonnet codes")
         self.assertIn("cd-glitch", " ".join(report["waits_glitch"]))         # it glitches in (lively)
 
+    def test_a_card_that_has_just_come_keeps_its_buttons_off_for_700_ms(self) -> None:
+        report = self.report()
+        off = lambda acts: [act["disabled"] for act in acts]                       # noqa: E731
+        # the first card of a job: off while it is new, on after, and a click inside the 700 ms asks nothing
+        self.assertEqual(off(report["waits"]["ask"]["acts"]), [True, True, True])
+        self.assertEqual(report["guard_first_press"], [])
+        self.assertEqual(off(report["waits_after"]["ask"]["acts"]), [False, False, False])
+        self.assertEqual(report["guard_first_head"], "Needs your OK // Install a package · coder")
+        # a card that replaces another at once says so in its head, and is guarded the same
+        new = report["guard_new"]
+        self.assertEqual(new["head"], "Needs your OK // Another request · Run a command · coder")
+        self.assertEqual(off(new["acts"]), [True, True, True])
+        self.assertEqual(report["guard_new_press"], [])
+        self.assertEqual(off(report["guard_new_late"]["acts"]), [False, False, False])
+        self.assertTrue(report["guard_new_late"]["head"].startswith("Needs your OK // Another request"))
+        self.assertEqual(report["press_allow_second"], [["code", "allow", "ask2"]])   # (after the 700 ms it answers)
+        # a fixed 700 ms: motion off does not shorten it
+        self.assertEqual(off(report["guard_off_early"]), [True, True, True])
+        self.assertEqual(report["guard_off_press"], [])
+        self.assertEqual(off(report["guard_off_late"]), [False, False, False])
+
     def test_the_open_a_pr_card_is_jarvis_s_own_with_push_and_cancel(self) -> None:
         card = self.report()["pr_card"]
         self.assertEqual(card["head"], "Needs your OK // Open a PR")
@@ -173,6 +194,11 @@ class CodePageTests(unittest.TestCase):
         self.assertEqual(words["stopped"], ("Stopped", "Stopped. Nothing is pushed.", ["see_changes", "undo", "close"]))
         self.assertEqual(words["scrapped"],
                          ("Scrapped", "Scrapped. Every change was put back. Nothing is pushed.", ["see_changes", "close"]))
+        # a git job that changed nothing was put back on the owner's own branch: git with no branch says so
+        self.assertEqual(words["stopped_unchanged"],
+                         ("Stopped", "Stopped. Nothing is pushed. Nothing was changed, so you’re back on your own branch.",
+                          ["close"]))
+        self.assertEqual(ends["stopped_unchanged"]["end"]["note"], "")
         self.assertEqual(words["backtracked"][0], "Backed up one change")
         self.assertEqual(words["capped_turns"][1], "It reached the turn limit and stopped. Nothing is pushed.")
         self.assertEqual(words["capped_time"][1], "It reached the time limit and stopped. Nothing is pushed.")
@@ -335,6 +361,13 @@ class CodePageParityTests(unittest.TestCase):
                              ("CODE_REASONS", protocol.CODE_REASONS), ("CODE_TESTS", protocol.CODE_TESTS),
                              ("CODE_ACTS", protocol.CODE_ACTS)):
             self.assertEqual(self.js_list(name), list(values), name)
+
+    def test_the_guard_is_a_fixed_700_ms_that_never_follows_motion(self) -> None:
+        self.assertIn("var CODE_GUARD_MS = 700;", self.js)
+        guard = self.js[self.js.index("function codeGuarded"):self.js.index("function holdCode")]
+        self.assertIn("performance.now() < cd.guardUntil", guard)
+        self.assertEqual(re.findall(r"\bK\b", guard), [])                       # (not times --k)
+        self.assertIn("another: 'Another request", self.js)
 
     def test_the_page_s_caps_are_pythons(self) -> None:
         found = re.search(r"var CODE_CAPS = \{([^}]*)\}", self.js).group(1)

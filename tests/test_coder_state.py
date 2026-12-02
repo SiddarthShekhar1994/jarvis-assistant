@@ -269,6 +269,23 @@ class DecisionTests(unittest.TestCase):
         self.assertNotIn("sub function", repr(state))
         self.assertEqual(repr(state), "JobState(j1, starting, change, 1 files)")
 
+    def test_the_pieces_of_a_job_show_no_words_in_their_repr(self) -> None:
+        card = cstate.AskCard("j1-1", "Install SECRETWHAT", "npm install SECRETCMD", "writes SECRETPATH", policy.K_INSTALL,
+                              reason="SECRETSAID", agent="coder")
+        row = cstate.LogRow("EDIT", "SECRETPATH/file.py", "coder")
+        change = cstate.FileChange("SECRETPATH/file.py", 4, 2, True)
+        for text in (repr(card), repr(row), repr(change), repr([card, row, change]), str(card), str(row), str(change)):
+            self.assertNotIn("SECRET", text)
+            self.assertNotIn("npm", text)
+            self.assertNotIn("file.py", text)
+        self.assertEqual(repr(card), f"AskCard(j1-1, {policy.K_INSTALL}, coder, open)")
+        self.assertEqual(repr(row), "LogRow(EDIT, coder, -)")
+        self.assertEqual(repr(change), "FileChange(+4 -2, new=True)")
+        state = job()
+        state.open_ask(card)
+        state.add_log("RUN", "SECRETCMD --flag")
+        self.assertNotIn("SECRET", repr(state))
+
     def test_finish_stamps_the_end(self) -> None:
         state = job()
         state.open_ask(cstate.AskCard("a", "x", "y", "z", policy.K_COMMAND))

@@ -3,9 +3,11 @@ Qt-free, no UI. Nothing leaves the PC here until ``open_pr`` is called, and the 
 on "Push and open the PR".
 
     plan_pr(folder, branch, base, title, summary, owner_emails) -> PrPlan
-        read-only: the GitHub remote (credentials never shown), the commits and files of base..branch, a drafted
-        title and body, the secret scan, and a plain-words ``refusal`` when it must not go (not a jarvis/ branch, the
-        default or base branch, no commits, no GitHub remote). ``plan.ok`` is true only with no refusal and no hit.
+        read-only: the GitHub remote (credentials never shown), the commits and files of origin/<base>..branch (what the
+        push would send: the remote's own copy of the base, not a local base that may hold unpushed commits; no copy of
+        it here: "Fetch <base> first"), a drafted title and body, the secret scan, and a plain-words ``refusal`` when it
+        must not go (not a jarvis/ branch, the default or base branch, no commits, no GitHub remote). ``plan.ok`` is
+        true only with no refusal and no hit.
     open_pr(plan, runner=None, which=shutil.which) -> PrResult
         ``git push -u origin refs/heads/<branch>:refs/heads/<branch>`` (explicit refspec, never forced) and then
         ``gh pr create``; with no gh on PATH, the compare-page URL for the UI to open. Everything is checked again
@@ -42,7 +44,9 @@ GH_TIMEOUT_S = 90.0
 MAX_HITS = 200
 MAX_COMMITS = 100
 MAX_BODY_FILES = 50
-_MAX_LINE = 20000
+_MAX_LINE = 20000                  # one chunk of a line the patterns read
+_OVERLAP = 4000                    # a chunk starts this far before the end of the last (a secret on the join is whole in one)
+_TOO_LONG = 5_000_000              # a line longer than this is not checked: it blocks the push, with its own words
 
 REFUSE_BRANCH = "Jarvis only opens a PR from its own jarvis/ branch."
 REFUSE_NO_BASE = "There is no branch for the PR to go into."
@@ -52,6 +56,8 @@ REFUSE_MISSING = "That branch is not in the project any more."
 REFUSE_NO_COMMITS = "There are no commits on the branch yet, so there is nothing to open."
 REFUSE_GIT = "Git could not read the project just now."
 REFUSE_TOO_MANY = "There are too many commits on the branch for Jarvis to check them all."
+REFUSE_FETCH = "Jarvis can't see {base} on GitHub from here, so it can't tell what a push would send. Fetch {base} first."
+REFUSE_BASE_MOVED = "GitHub's copy of the base branch changed since the card was drawn. Look at it again."
 
 # What a hit says, in plain words (the kind is the fixed word; nothing of the text itself).
 KIND_WORDS = {
@@ -85,12 +91,15 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 @dataclass(frozen=True)
 class SecretHit:
-    """Where something looks like a secret. Never the matched text. ``line`` is 0 for a file name."""
-    file: str
+    """Where something looks like a secret. Never the matched text. ``line`` is 0 for a file name. The repr holds the line
+    and the kind only (a file's name is the owner's own)."""
+    file: str = field(repr=False)
     line: int
     kind: str
 
     def words(self) -> str:
+        if self.kind == "too_long":
+            return f"A line in {self.file} is too long to check"
         what = KIND_WORDS.get(self.kind, "a possible secret")
         return f"{self.file}: {what}" if not self.line else f"{self.file}, line {self.line}: {what}"
 
@@ -110,6 +119,7 @@ class PrPlan:
     hits: list[SecretHit] = field(default_factory=list)
     refusal: str = ""
     head: str = ""                           # the branch tip the card was drawn for
+    base_sha: str = ""                       # what the commits were counted from: origin/<base> (the local base with no remote)
     owner_emails: tuple[str, ...] = field(default=(), repr=False)
 
     def __repr__(self) -> str:
@@ -128,6 +138,8 @@ class PrPlan:
         if self.hits:
             first = self.hits[0].words()
             more = f" (and {len(self.hits) - 1} more)" if len(self.hits) > 1 else ""
+            if all(hit.kind == "too_long" for hit in self.hits):
+                return f"Nothing can be pushed until it is checked. {first}{more}"
             return f"Possible secrets found, so nothing can be pushed. {first}{more}"
         return ""
 
@@ -135,9 +147,9 @@ class PrPlan:
 @dataclass(frozen=True)
 class PrResult:
     ok: bool
-    url: str = ""                  # the PR's page, or (kind "compare") GitHub's compare page for the UI to open
+    url: str = field(default="", repr=False)       # the PR's page, or (kind "compare") GitHub's compare page for the UI to open
     kind: str = ""                 # "pr", "compare" or ""
-    reason: str = ""               # plain words when not ok
+    reason: str = field(default="", repr=False)    # plain words when not ok
     pushed: bool = False           # the branch is on GitHub (even when the PR itself could not be opened)
 
 
@@ -188,9 +200,19 @@ def _remote_url(folder: Path) -> str:
 # --------------------------------------------------------------------------
 
 def _line_kinds(text: str, emails: Sequence[str]) -> list[str]:
-    if len(text) > _MAX_LINE:
-        text = text[:_MAX_LINE]
-    kinds = [kind for kind, pattern in _PATTERNS if pattern.search(text)]
+    """What looks like a secret in ONE line, all of it: a long line is read in overlapping chunks (the patterns can
+    backtrack, so each stays short), and a line past _TOO_LONG is a hit of its own ("too_long": too long to check)."""
+    if len(text) > _TOO_LONG:
+        return ["too_long"]
+    found: set[str] = set()
+    start = 0
+    while True:
+        chunk = text[start:start + _MAX_LINE]
+        found.update(kind for kind, pattern in _PATTERNS if pattern.search(chunk))
+        if start + _MAX_LINE >= len(text):
+            break
+        start += _MAX_LINE - _OVERLAP
+    kinds = [kind for kind, _pattern in _PATTERNS if kind in found]
     lowered = text.casefold()
     if any(email in lowered for email in emails):
         kinds.append("owner_email")
@@ -302,11 +324,23 @@ def _fill(plan: PrPlan, title: str, summary: str) -> None:
         plan.refusal = REFUSE_DEFAULT
         return
     head = _verify(folder, f"refs/heads/{branch}")
-    base_sha = _verify(folder, f"refs/heads/{base}")
-    if not head or not base_sha:
+    if not head:
         plan.refusal = REFUSE_MISSING
         return
-    plan.head = head
+    # The push sends every commit the remote lacks, so the card lists and scans what the remote lacks: the branch against
+    # GitHub's own copy of the base (origin/<base>), not against the local base, which can hold commits never pushed.
+    # With no copy of it here, nothing is offered ("Fetch <base> first"): the commits that would go up are not known.
+    if plan.remote_display == NO_REMOTE:
+        base_sha = _verify(folder, f"refs/heads/{base}")          # (no push can happen: the card says why at the end)
+        if not base_sha:
+            plan.refusal = REFUSE_MISSING
+            return
+    else:
+        base_sha = _verify(folder, f"refs/remotes/origin/{base}")
+        if not base_sha:
+            plan.refusal = REFUSE_FETCH.format(base=base)
+            return
+    plan.head, plan.base_sha = head, base_sha
     code, merge_base = _git_text(folder, "merge-base", base_sha, head)
     start = merge_base if code == 0 and merge_base else base_sha
     code, log = _git_text(folder, "log", "--no-decorate", f"--max-count={MAX_COMMITS}", "--format=%h%x1f%s%x1e",
@@ -420,6 +454,10 @@ def open_pr(plan: PrPlan, runner: Runner | None = None,
                                                                     "drawn. Look at it again.")
         if _verify(folder, f"refs/heads/{branch}") != plan.head:
             return PrResult(False, reason="The branch changed since the card was drawn. Look at it again.")
+        # What the card counted from is still what the push would be measured against.
+        base_ref = f"refs/remotes/origin/{base}" if plan.remote_display != NO_REMOTE else f"refs/heads/{base}"
+        if not plan.base_sha or _verify(folder, base_ref) != plan.base_sha:
+            return PrResult(False, reason=REFUSE_BASE_MOVED)
     except GitError:
         return PrResult(False, reason=REFUSE_GIT)
     text_hits = (scan_text("title", plan.title, plan.owner_emails) + scan_text("description", plan.body, plan.owner_emails))
