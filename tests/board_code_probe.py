@@ -281,6 +281,17 @@ def code_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end
     settled()
     still("step3")
 
+    # 3b. Jarvis's own "Open a PR…" confirm card: its own words (not Claude Code's), no 10-minute line, no Stop
+    pr_ask = dict(ASK, id="pr1", what="Push the branch and open a pull request", reason="", kind="pr", agent="lead",
+                  detail="github.com/example/planner-app · jarvis/dark-mode → main",
+                  changes="styles/theme.css, App.tsx and 2 more")
+    show(body("waits", ask=pr_ask, acts=[{"key": "allow", "disabled": False}, {"key": "deny", "disabled": False}]),
+         0.6)
+    report["pr_card"] = page(
+        "var a = document.querySelector('#code .cd-ask'); return {head: a.querySelector('.cd-hd-t').textContent,"
+        " title: a.querySelector('.cd-ah').textContent, timeout: a.querySelector('.cd-timeout').hidden,"
+        " acts: Array.prototype.map.call(a.querySelectorAll('.cd-acts button'), function (b) { return b.textContent; })};")
+
     # 4. done (lively): the numbers count up
     orb("idle")
     report["done"] = show(body("done"), 0.35)

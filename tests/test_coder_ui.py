@@ -638,7 +638,7 @@ class VoiceTests(CoderCase):
         job = self.start_job()
         job.finish_done()
         self.ui.on_code("code", "open_pr")
-        self.assertEqual(self.board.body["ask"]["kind"], "push")
+        self.assertEqual(self.board.body["ask"]["kind"], "pr")
         for words in ("yes", "push it", "approve", "go ahead"):
             self.assertTrue(self.ui.take_spoken(words))
             self.assertIn("Click Allow on the card", self.host.shown[-1])
@@ -662,7 +662,7 @@ class PrTests(CoderCase):
         card = self.open_card()
         self.assertEqual(self.pr.planned, [("jarvis/dark-mode-abc123", "main", (OWNER,))])
         self.assertEqual(self.pr.opened, [])
-        self.assertEqual((self.board.body["state"], card["kind"], card["what"]), ("waits", "push",
+        self.assertEqual((self.board.body["state"], card["kind"], card["what"]), ("waits", "pr",
                                                                                      "Push the branch and open a pull request"))
         self.assertIn("github.com/example/demo", card["detail"])
         self.assertIn("jarvis/dark-mode-abc123 → main", card["detail"])

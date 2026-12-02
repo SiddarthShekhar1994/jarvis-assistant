@@ -6943,7 +6943,7 @@
   var CODE_AGENTS = ['lead', 'coder', 'checker', 'helper'];
   var CODE_TONES = ['', 'ask', 'bad', 'good'];
   var CODE_TAG_TONES = ['', 'ok', 'warn'];
-  var CODE_ASK_KINDS = ['install', 'network', 'push', 'delete', 'outside', 'protected', 'command', 'secret', 'unknown'];
+  var CODE_ASK_KINDS = ['install', 'network', 'push', 'delete', 'outside', 'protected', 'command', 'secret', 'unknown', 'pr'];
   var CODE_REASONS = ['', 'turns', 'time', 'start', 'error'];
   var CODE_TESTS = ['', 'ok', 'bad'];
   var CODE_ACTS = ['allow', 'deny', 'stop', 'open_project', 'see_changes', 'open_pr', 'no_remote', 'undo', 'close', 'cancel'];
@@ -6968,6 +6968,8 @@
     noVoice: 'Voice can’t approve. Click to decide.', timeout: 'No answer in 10 minutes counts as Deny.',
     stamps: {allow: 'Allowed once', deny: 'Denied', stop: 'Stopping the job'},
     kinds: {push: 'Jarvis only pushes through “Open a PR…” once the job is done.'},
+    pr: {head: 'Open a PR', allow: 'Push and open the PR', deny: 'Cancel',
+         stamps: {allow: 'Pushing', deny: 'Cancelled'}},
     acts: {allow: 'Allow once', deny: 'Deny', stop: 'Stop the job', open_project: 'Open the project',
            see_changes: 'See what changed', open_pr: 'Open a PR…', no_remote: 'No GitHub remote',
            undo: 'Undo the changes', close: 'Close', cancel: 'Never mind', pick: 'Use this one'},
@@ -7336,7 +7338,8 @@
     clearTimeout(cd.holdTimer);
     var asking = key === 'allow' || key === 'deny' || (key === 'stop' && cd.data.state === 'waits');
     if (asking && CODE_WORDS.stamps[key]) {
-      p.stamp.textContent = CODE_WORDS.stamps[key];
+      var prCard = cd.data.ask && cd.data.ask.kind === 'pr';
+      p.stamp.textContent = prCard && CODE_WORDS.pr.stamps[key] ? CODE_WORDS.pr.stamps[key] : CODE_WORDS.stamps[key];
       p.askPanel.classList.toggle('deny', key !== 'allow');
       p.askPanel.classList.add('answered');
     }
@@ -7594,8 +7597,13 @@
 
   function setAsk(cd, ask, same) {
     var p = cd.p;
-    setText(p.askHead, CODE_WORDS.needs + ask.what + (ask.agent === 'lead' ? '' : CODE_WORDS.after + ask.agent));
-    setText(p.askTitle, CODE_WORDS.wants + lowerFirst(ask.what));
+    var pr = ask.kind === 'pr';                // Jarvis's own "Open a PR…" confirm card: Jarvis asks, not Claude Code
+    setText(p.askHead, CODE_WORDS.needs + (pr ? CODE_WORDS.pr.head
+      : ask.what + (ask.agent === 'lead' ? '' : CODE_WORDS.after + ask.agent)));
+    setText(p.askTitle, pr ? ask.what : CODE_WORDS.wants + lowerFirst(ask.what));
+    p.btn.allow.textContent = pr ? CODE_WORDS.pr.allow : CODE_WORDS.acts.allow;
+    p.btn.deny.textContent = pr ? CODE_WORDS.pr.deny : CODE_WORDS.acts.deny;
+    p.timeout.hidden = pr;                     // the confirm card never times out (nothing waits on it)
     setText(p.cmdText, ask.detail);
     p.cmd.hidden = !ask.detail;
     setText(p.whyText, ask.reason);

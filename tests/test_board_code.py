@@ -140,6 +140,13 @@ class CodePageTests(unittest.TestCase):
         self.assertEqual(look["model"], "Opus leads \u00b7 Sonnet codes")
         self.assertIn("cd-glitch", " ".join(report["waits_glitch"]))         # it glitches in (lively)
 
+    def test_the_open_a_pr_card_is_jarvis_s_own_with_push_and_cancel(self) -> None:
+        card = self.report()["pr_card"]
+        self.assertEqual(card["head"], "Needs your OK // Open a PR")
+        self.assertEqual(card["title"], "Push the branch and open a pull request")
+        self.assertEqual(card["acts"], ["Push and open the PR", "Cancel"])
+        self.assertTrue(card["timeout"])                                     # no "10 minutes" line on it
+
     def test_the_done_card_counts_up_and_offers_the_four_buttons(self) -> None:
         report = self.report()
         look = report["done_after"]

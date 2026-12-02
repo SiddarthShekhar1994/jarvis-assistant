@@ -407,7 +407,7 @@ class CoderUi(QObject):
         body["reason"] = ""
         body["ask"] = {"id": card.card_id, "what": clean(PR_TITLE, protocol.TITLE_CAP),
                        "detail": clean(" · ".join(part for part in facts if part), protocol.CODE_DETAIL_CAP),
-                       "changes": clean(blocked or shown, protocol.WORDS_CAP), "reason": "", "kind": "push",
+                       "changes": clean(blocked or shown, protocol.WORDS_CAP), "reason": "", "kind": "pr",
                        "agent": "lead"}
         body["acts"] = [{"key": "allow", "disabled": bool(blocked) or card.running},
                         {"key": "deny", "disabled": card.running}]
