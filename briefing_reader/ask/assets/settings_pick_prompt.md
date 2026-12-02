@@ -14,7 +14,7 @@ RECIPES (Jarvis can change these after the owner's click):
 - file_extensions: show or hide file types/extensions on file names. value: "show" or "hide".
 - hidden_files: show or hide hidden files. value: "show" or "hide".
 - keep_awake: keep the PC from going to sleep for some hours, or let it sleep again. value: "1" to "12" (hours; "2" when no
-  number is given) or "off" (let it sleep).
+  number is given) or "off" (let it sleep). A number of hours outside 1 to 12: pick "none".
 - startup_apps: apps that start with Windows (see and switch them off). value: "list".
 - clear_temp: clear old temporary files to free space. value: "clear".
 - brightness: the screen's brightness. value: "up", "down", or "10" ... "100" in steps of 10 when a level is named

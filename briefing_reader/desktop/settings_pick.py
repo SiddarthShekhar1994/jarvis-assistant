@@ -63,7 +63,9 @@ _ASKING = re.compile(
 _OTHER_WORK = re.compile(
     r"\b(remind\w*|calendar|meetings?|events?|e-?mails?|mails?|inbox|messages?|texts?|send|reply|schedule|book|"
     r"todo|to-do|notes?|code|repo|pull request|search|google|look up|research|news|weather|spotify|play|songs?|"
-    r"music|videos?|youtube|open|draft|agent|rule|radar|briefing)\b", re.I)
+    r"music|videos?|youtube|open|draft|agent|rule|radar|briefing|remember\w*|forget|delete|erase|remove|move|copy|"
+    r"rename|zip|recycle|invoices?|name|tomorrow|tonight|later|every|daily|weekly|at \d|in \d+ (?:minutes?|hours?))\b",
+    re.I)
 
 
 def sounds_like_setting(text: Any) -> bool:

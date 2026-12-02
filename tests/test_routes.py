@@ -29,6 +29,7 @@ from briefing_reader.ask.routes import (
     RouteFlags,
     route,
 )
+from briefing_reader.desktop import settings_pick
 
 ON = RouteFlags(memory=True)
 
@@ -271,13 +272,16 @@ class SettingRouteTests(unittest.TestCase):
                     self.assertEqual((found.kind, found.payload, found.part), (ROUTE_SETTING, recipe, value))
 
     def test_the_part_4_near_misses_are_not_taken(self) -> None:
-        for text in ("dark", "what's dark mode", "keep the pc awake for 20 hours", "keep the pc awake for 0 hours",
-                     "dark mode is nice", "show file extensions and delete my files", "turn on the dark",
-                     "stop the pc", "keep awake"):
+        for text in ("dark", "what's dark mode", "dark mode is nice", "show file extensions and delete my files",
+                     "turn on the dark", "stop the pc"):
             with self.subTest(text=text):
                 self.assertNotEqual(route(text, RouteFlags(desktop=True)).kind, ROUTE_SETTING)
                 self.assertNotEqual(route(text, RouteFlags()).kind, ROUTE_SETTING)
-        self.assertEqual(route("keep the pc awake for 20 hours", RouteFlags()).kind, ROUTE_NONE)     # an ordinary Ask
+        # No recipe phrasing, but a settings ask: Claude only picks a recipe id (settings_pick; 20 hours -> "none").
+        for text in ("keep the pc awake for 20 hours", "keep the pc awake for 0 hours", "keep awake"):
+            with self.subTest(text=text):
+                found = route(text, RouteFlags())
+                self.assertEqual((found.kind, found.payload, found.part), (ROUTE_SETTING, settings_pick.PICK, ""))
 
     def test_the_part_4_words_do_not_steal_another_shortcut(self) -> None:
         self.assertEqual(route("capture: dark mode", RouteFlags()).kind, "capture")
@@ -292,11 +296,13 @@ class SettingRouteTests(unittest.TestCase):
         self.assertEqual(route("fix the animations", RouteFlags(desktop=True)).kind, ROUTE_SETTING)   # before the desktop's
 
     def test_other_sentences_are_not_taken(self) -> None:
-        for text in ("turn the volume up", "open my animations folder", "turn animations off", "animations", "turn animations "
+        for text in ("turn the volume up", "open my animations folder", "animations", "turn animations "
                      "back on and email Ana", "what are animation effects?", "remember that I turn animations back on"):
             with self.subTest(text=text):
                 self.assertNotEqual(route(text, RouteFlags(desktop=True)).kind, ROUTE_SETTING)
                 self.assertNotEqual(route(text, RouteFlags()).kind, ROUTE_SETTING)
+        found = route("turn animations off", RouteFlags())         # no recipe turns them off: the picker says "none"
+        self.assertEqual((found.kind, found.payload), (ROUTE_SETTING, settings_pick.PICK))
         self.assertEqual(route("turn the volume up", RouteFlags(desktop=True)).kind, ROUTE_DESKTOP)   # still the desktop's
         self.assertEqual(route("open my animations folder", RouteFlags(desktop=True)).kind, ROUTE_DESKTOP)
         self.assertEqual(route("open my animations folder", RouteFlags()).kind, ROUTE_NONE)
