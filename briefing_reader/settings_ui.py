@@ -570,7 +570,8 @@ class SettingsUi(QObject):
         return self._frame(UNDONE, "Put back", meta, rows)
 
     def _flip_meta(self) -> str:
-        return f"{ordinal(max(self._flips, 1))} time this week"
+        flips = max(self._flips, 1)              # (the last 7 days: settings_watch.WINDOW_S)
+        return "Off again once this week" if flips == 1 else f"Off again {flips} times this week"
 
     # ---- the owner's words ------------------------------------------------------------------------------------------
 

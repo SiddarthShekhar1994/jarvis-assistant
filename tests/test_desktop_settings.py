@@ -872,14 +872,12 @@ class WatchTests(unittest.TestCase):
         self.assertFalse(self.watch.observe(False, START + 45))
         self.assertEqual(self.watch.flips, 1)
 
-    def test_the_count_is_kept_as_counts_only_and_survives_a_restart(self) -> None:
+    def test_the_count_is_kept_as_moments_only_and_survives_a_restart(self) -> None:
         self.watch.observe(True, START)
         self.watch.observe(False, START + 30)
         saved = json.loads(self.file.read_text(encoding="ascii"))
-        self.assertEqual(set(saved), {"flips", "last", "week"})
-        self.assertEqual(saved["week"], sw.iso_week(START))
-        self.assertRegex(saved["week"], r"^\d{4}-W\d{2}$")
-        self.assertEqual(saved["flips"], 1)
+        self.assertEqual(set(saved), {"times", "last"})
+        self.assertEqual(saved["times"], [int(START + 30)])
         self.assertRegex(saved["last"], r"^\d{4}-\d{2}-\d{2}$")
         self.assertEqual(self.file.read_text(encoding="ascii").count("\n"), 1)
         again = sw.AnimationWatch(self.file, clock=lambda: START + 50)
@@ -893,62 +891,66 @@ class WatchTests(unittest.TestCase):
 
     def test_a_damaged_counts_file_starts_again_from_zero(self) -> None:
         self.file.parent.mkdir(parents=True)
-        for text in ("", "not json", "[]", '{"flips":-4,"last":"2026-02-30"}', '{"flips":"7"}', '{"flips":true}'):
+        for text in ("", "not json", "[]", '{"flips":-4,"last":"2026-02-30"}', '{"flips":"7"}', '{"flips":true}',
+                     '{"times":"7"}', '{"times":[true,"1",-5,1.5,null]}'):
             with self.subTest(text=text):
                 self.file.write_text(text, encoding="ascii")
-                self.assertEqual(sw.AnimationWatch(self.file).flips, 0)
-        self.file.write_text('{"flips":3,"last":"2026-02-03"}', encoding="ascii")
-        loaded = sw.AnimationWatch(self.file, clock=lambda: datetime(2026, 2, 5, 9, 0).timestamp())
-        self.assertEqual((loaded.flips, loaded.last_flip), (3, "2026-02-03"))
-        for week in ("2026-W99", "2026-06", "x", 7, "2026-W6", ""):                  # a damaged week is ignored, not trusted
-            with self.subTest(week=week):
-                self.file.write_text(json.dumps({"flips": 3, "last": "", "week": week}), encoding="ascii")
-                self.assertEqual(sw.AnimationWatch(self.file).flips, 0)
+                self.assertEqual(sw.AnimationWatch(self.file, clock=lambda: START).flips, 0)
+        self.file.write_text(json.dumps({"times": [int(START) - 60, "x", int(START) - 30], "last": "2026-02-30"}),
+                             encoding="ascii")
+        loaded = sw.AnimationWatch(self.file, clock=lambda: START)                    # the good moments are kept
+        self.assertEqual((loaded.flips, loaded.last_flip), (2, ""))
 
-    def test_the_count_is_per_local_iso_week_and_a_new_monday_starts_at_one(self) -> None:
-        sunday = datetime(2026, 2, 8, 23, 50).timestamp()                            # ISO week 2026-W06 (Monday start)
-        monday = datetime(2026, 2, 9, 0, 10).timestamp()                             # 2026-W07
-        self.assertEqual((sw.iso_week(sunday), sw.iso_week(monday)), ("2026-W06", "2026-W07"))
-        self.assertEqual(sw.iso_week(datetime(2026, 12, 31, 12).timestamp()), "2026-W53")     # the ISO year, not the calendar's
-        self.assertEqual(sw.iso_week(datetime(2027, 1, 1, 12).timestamp()), "2026-W53")
-        now = [sunday - 600]
+    def test_the_count_is_the_last_seven_days_on_both_sides_of_the_line(self) -> None:
+        self.assertEqual(sw.WINDOW_S, 7 * 24 * 3600)
+        day = 24 * 3600
+        now = [START]
         watch = sw.AnimationWatch(self.file, clock=lambda: now[0])
-        watch.observe(True, sunday - 600)
-        self.assertTrue(watch.observe(False, sunday - 500))
-        watch.observe(True, sunday - 400)
+        for moment in (START - 8 * day, START - 7 * day - 60, START - 7 * day + 60, START - 3 * day, START - 60):
+            watch.observe(True, moment - 1)
+            self.assertTrue(watch.observe(False, moment))
+        self.assertEqual(watch.flips, 3)                  # 6 days 23:59 ago, 3 days ago and a minute ago; not 7 days 1 min
+        now[0] = START + 120                              # two minutes on, the one just inside the line has gone too
+        self.assertEqual(watch.flips, 2)
+        now[0] = START + 4 * day                          # 3 days ago is now 7 days ago
+        self.assertEqual(watch.flips, 1)
+        now[0] = START + 7 * day                          # nothing left within the last 7 days
+        self.assertEqual(watch.flips, 0)
+        watch.observe(True, now[0])
+        self.assertTrue(watch.observe(False, now[0] + 1))
+        self.assertEqual(watch.flips, 1)
+        self.assertEqual(json.loads(self.file.read_text(encoding="ascii"))["times"], [int(now[0] + 1)])   # old ones dropped
+        self.assertEqual(sw.AnimationWatch(self.file, clock=lambda: now[0] + 8 * day).flips, 0)
+
+    def test_a_week_boundary_does_not_reset_the_count(self) -> None:
+        sunday = datetime(2026, 2, 8, 23, 50).timestamp()                            # ISO week 2026-W06
+        monday = datetime(2026, 2, 9, 0, 10).timestamp()                             # 2026-W07
+        now = [sunday]
+        watch = sw.AnimationWatch(self.file, clock=lambda: now[0])
+        watch.observe(True, sunday - 60)
         self.assertTrue(watch.observe(False, sunday))
-        self.assertEqual((watch.flips, watch.week), (2, "2026-W06"))
         watch.observe(True, sunday + 60)
         now[0] = monday
-        self.assertTrue(watch.observe(False, monday))                                # the next flip is the new week's first
-        self.assertEqual((watch.flips, watch.week), (1, "2026-W07"))
-        self.assertEqual(json.loads(self.file.read_text(encoding="ascii"))["week"], "2026-W07")
-        watch.observe(True, monday + 30)
-        self.assertTrue(watch.observe(False, monday + 60))
-        self.assertEqual(watch.flips, 2)
+        self.assertTrue(watch.observe(False, monday))
+        self.assertEqual(watch.flips, 2)                                             # Sunday's still counts on Monday
 
-    def test_a_file_from_an_earlier_week_reads_as_none_this_week(self) -> None:
-        sunday = datetime(2026, 2, 8, 23, 50).timestamp()
-        monday = datetime(2026, 2, 9, 0, 10).timestamp()
+    def test_an_old_file_is_migrated_to_its_last_date(self) -> None:
         self.file.parent.mkdir(parents=True)
-        self.file.write_text(json.dumps({"flips": 4, "last": "2026-02-08", "week": "2026-W06"}), encoding="ascii")
-        self.assertEqual(sw.AnimationWatch(self.file, clock=lambda: sunday).flips, 4)         # same week: kept
-        later = sw.AnimationWatch(self.file, clock=lambda: monday)
-        self.assertEqual((later.flips, later.last_flip), (0, "2026-02-08"))                  # a new week: none yet
-
-    def test_an_old_file_is_migrated_by_the_week_of_its_last_flip(self) -> None:
-        self.file.parent.mkdir(parents=True)
-        self.file.write_text('{"flips":5,"last":"2026-02-04"}', encoding="ascii")            # a Wednesday: 2026-W06
-        same = sw.AnimationWatch(self.file, clock=lambda: datetime(2026, 2, 6, 8, 0).timestamp())
-        self.assertEqual((same.flips, same.week), (5, "2026-W06"))
-        other = sw.AnimationWatch(self.file, clock=lambda: datetime(2026, 2, 10, 8, 0).timestamp())
-        self.assertEqual((other.flips, other.week), (0, "2026-W07"))
+        for text in ('{"flips":5,"last":"2026-02-04"}', '{"flips":5,"last":"2026-02-04","week":"2026-W06"}'):
+            with self.subTest(text=text):
+                self.file.write_text(text, encoding="ascii")
+                same = sw.AnimationWatch(self.file, clock=lambda: datetime(2026, 2, 10, 8, 0).timestamp())
+                self.assertEqual((same.flips, same.last_flip), (5, "2026-02-04"))   # 6 days on: still counted
+                other = sw.AnimationWatch(self.file, clock=lambda: datetime(2026, 2, 11, 13, 0).timestamp())
+                self.assertEqual((other.flips, other.last_flip), (0, "2026-02-04"))  # 7 days and an hour on: gone
         self.file.write_text('{"flips":5,"last":""}', encoding="ascii")                      # no date: nothing to place it by
         self.assertEqual(sw.AnimationWatch(self.file, clock=lambda: START).flips, 0)
-        other.observe(True, datetime(2026, 2, 10, 9, 0).timestamp())
-        self.assertTrue(other.observe(False, datetime(2026, 2, 10, 9, 1).timestamp()))
+        self.file.write_text('{"flips":5,"last":"2026-02-04"}', encoding="ascii")
+        other = sw.AnimationWatch(self.file, clock=lambda: datetime(2026, 2, 11, 13, 0).timestamp())
+        other.observe(True, datetime(2026, 2, 11, 13, 0).timestamp())
+        self.assertTrue(other.observe(False, datetime(2026, 2, 11, 13, 1).timestamp()))
         self.assertEqual(json.loads(self.file.read_text(encoding="ascii")),
-                         {"flips": 1, "last": "2026-02-10", "week": "2026-W07"})
+                         {"times": [int(datetime(2026, 2, 11, 13, 1).timestamp())], "last": "2026-02-11"})
 
     def test_the_apps_counts_path(self) -> None:
         self.assertEqual(sw.counts_path("D"), Path("D") / "desktop" / "animation_flips.json")

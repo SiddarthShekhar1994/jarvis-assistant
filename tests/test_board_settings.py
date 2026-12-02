@@ -120,7 +120,7 @@ class SettingsCardPageTests(unittest.TestCase):
         self.assertEqual({row["cls"] for row in report["undone_rows"]}, {"st-row back"})
         self.assertEqual(report["flip_state"], "flip")
         flip = report["flip_look"]
-        self.assertEqual((flip["title"], flip["meta"], flip["body"]), ("Animations are off again", "1st time this week",
+        self.assertEqual((flip["title"], flip["meta"], flip["body"]), ("Animations are off again", "Off again once this week",
                                                                        "f-body st-body st-flip"))
         self.assertEqual([act["text"] for act in flip["acts"]], ["Turn back on", "Not now"])
 

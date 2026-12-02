@@ -631,7 +631,7 @@ class WatchTests(CardCase):
         self.fake.client = False
         self.ui.poll_now()
         card = self.ui.view()
-        self.assertEqual((card["state"], card["title"], card["meta"]), ("flip", "Animations are off again", "1st time this week"))
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("flip", "Animations are off again", "Off again once this week"))
         self.assertEqual(card["lead"], "Windows switched them off, likely after a Remote Desktop session. Nothing changes "
                                        "until you say so.")
         self.assertEqual([(act["key"], act["words"], act["style"]) for act in card["acts"]],
@@ -645,7 +645,19 @@ class WatchTests(CardCase):
         self.flip()
         self.assertEqual(self.ui.on_click("not_now"), True)
         self.flip()
-        self.assertEqual(self.ui.view()["meta"], "2nd time this week")
+        self.assertEqual(self.ui.view()["meta"], "Off again 2 times this week")
+        self.assertEqual(self.watch.flips, 2)
+
+    def test_the_count_on_the_card_is_the_last_seven_days(self) -> None:
+        self.now = START - 8 * 24 * 3600                                # a flip 8 days ago: not this week's
+        self.flip()
+        self.assertEqual(self.ui.on_click("not_now"), True)
+        self.now = START - 6 * 24 * 3600                                # and one 6 days ago: this week's
+        self.flip()
+        self.assertEqual(self.ui.on_click("not_now"), True)
+        self.now = START
+        self.flip()
+        self.assertEqual(self.ui.view()["meta"], "Off again 2 times this week")
         self.assertEqual(self.watch.flips, 2)
 
     def test_turn_back_on_makes_the_full_card_without_a_word(self) -> None:
