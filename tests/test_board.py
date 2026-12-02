@@ -225,11 +225,12 @@ class RequestTests(unittest.TestCase):
         # back, taken only for a frame that offers it (RetryRequestTests below). The briefing rundown added briefing on
         # purpose (tests/test_board_briefing.py checks its fields, its fixed words and hostile shapes); the to-do tick added
         # todo on purpose (tests/test_todo_tick.py checks its fields and hostile shapes); the settings card added
-        # setting on purpose (tests/test_settings_ui.py checks its fields and hostile shapes).
+        # setting on purpose (tests/test_settings_ui.py checks its fields and hostile shapes); the CODE screen added
+        # code on purpose (tests/test_coder_frames.py checks its fields, its ask ids and hostile shapes).
         self.assertEqual(protocol.REQUEST_KINDS, ("ready", "layout", "focus", "open", "close", "pin", "bring_back",
                                                   "go_approvals", "clear", "restore", "show_new", "reading",
                                                   "focus_out", "landed", "big", "go", "chrome", "hold", "retry",
-                                                  "briefing", "todo", "setting"))
+                                                  "briefing", "todo", "setting", "code"))
         with self.assertRaises(protocol.Refused):
             protocol.check_request("retry", '{"id":"f1"}', self.known)     # f1 offers no Try again
         for kind in ("focus", "open", "close", "bring_back", "go_approvals"):

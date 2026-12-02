@@ -3181,6 +3181,9 @@
   var HANDLERS = Object.create(null);
 
   HANDLERS.frame = function (message) {
+    if (message && message.kind === 'code') {
+      return codeFrame(message);               // the CODE screen: a layer of its own, never a frame on the board
+    }
     if (!validFrame(message)) {
       return drop('shape');
     }
@@ -3269,6 +3272,10 @@
   HANDLERS.remove = function (message) {
     if (!onlyKeys(message, ['type', 'id']) || typeof message.id !== 'string' || !ID.test(message.id)) {
       return drop('shape');
+    }
+    if (codeScreen && codeScreen.id === message.id) {
+      removeCode();
+      return true;
     }
     var rec = frames.get(message.id);
     if (rec) {
@@ -4052,7 +4059,7 @@
   var ORB_FORMS = ['rings', 'badge', 'corner'];
   var CANVAS_TONES = ['holo', 'amber', 'steel'];
   var CANVAS_BUTTONS = ['history', 'board', 'briefing', 'approvals', 'followups', 'meetings', 'agents', 'documents',
-                        'live', 'memory', 'settings', 'desktop', 'minimize', 'maximize', 'close', 'mute', 'day', 'now',
+                        'code', 'live', 'memory', 'settings', 'desktop', 'minimize', 'maximize', 'close', 'mute', 'day', 'now',
                         'mic_settings'];
   var CANVAS_CAPS = {clock: 40, word: 40, hold: 24, rec: 40, wake: 32, approvals: 999, level: 100, mic: 60,
                      side: 4000};
@@ -4073,7 +4080,7 @@
   var CANVAS_WORDS = {
     name: 'JARVIS', wordmark: 'J.A.R.V.I.S.', history: 'History', clear: 'Clear view', board: 'Show board',
     briefing: 'Briefing', approvals: 'Approvals', followups: 'Follow-ups', meetings: 'Meetings', agents: 'Agents',
-    documents: 'Documents', live: 'Live', memory: 'Memory', settings: 'Settings', desktop: 'Desktop', mute: 'Mute', unmute: 'Unmute',
+    documents: 'Documents', code: 'Code', live: 'Live', memory: 'Memory', settings: 'Settings', desktop: 'Desktop', mute: 'Mute', unmute: 'Unmute',
     undo: 'Undo', stop: 'Stop', level: 'Lvl ', db: ' dB', micIdle: 'Mic idle',
     orb: 'Jarvis', minimize: 'Minimise the window', maximize: 'Maximise or restore the window',
     // part 5B: the window's close quits Jarvis - said where it is pressed (minimise keeps "Hey Jarvis" listening)
@@ -4087,16 +4094,16 @@
   // Part 3: the top right row is ONE line at every width (it never wraps into the frames, and the frames' area never
   // moves when a button comes or goes). While it would not fit, these fold under More, the least used first; Approvals
   // and the window's own buttons never fold. TOP_ROW is the row's order (More's list keeps it).
-  var TOP_FOLD = ['memory', 'live', 'meetings', 'followups', 'agents', 'documents', 'history', 'settings', 'briefing',
+  var TOP_FOLD = ['memory', 'live', 'meetings', 'followups', 'agents', 'code', 'documents', 'history', 'settings', 'briefing',
                   'desktop',
                   'pinned', 'tidy', 'now', 'board', 'clear'];
   var TOP_ROW = ['history', 'now', 'tidy', 'clear', 'pinned', 'board', 'briefing', 'approvals', 'followups', 'meetings',
-                 'agents', 'documents', 'live', 'memory', 'settings', 'desktop'];
+                 'agents', 'documents', 'code', 'live', 'memory', 'settings', 'desktop'];
   var BOARD_TOP = 64;                          // the frames' area starts here, whatever the row holds
   var TL_ROOM = 402, TL_ROOM_NARROW = 312;     // the top left corner's room (from the window's left edge) ...
   var STATE_ROOM = 112, ROW_GAP = 24;          // ... with this for its state word, and this between the corners
   // The screens' buttons, left to right (the mock's order; the others take their place only while they can work).
-  var SCREEN_BUTTONS = ['briefing', 'approvals', 'followups', 'meetings', 'agents', 'documents', 'live', 'memory',
+  var SCREEN_BUTTONS = ['briefing', 'approvals', 'followups', 'meetings', 'agents', 'documents', 'code', 'live', 'memory',
                         'settings'];
   var canvas = null;                           // the canvas's elements and state, made at the first orb / canvas message
   var deskOn = false;                          // the board is on the canvas (desk: enter) or away (leave, folded)
@@ -4214,7 +4221,11 @@
 
   function orbPlace(form) {
     var places = orbPlaces();
-    return form === 'corner' ? places.corner : places.centre;
+    if (form === 'corner') {
+      return places.corner;
+    }
+    // (the CODE screen draws the orb smaller, so its step ring and labels fit between the columns: eased, codeOrbNow)
+    return codeOrbNow < 1 ? {x: 0, y: 0, s: codeOrbNow} : places.centre;
   }
 
   function boxAround(points, fit) {            // the canvas's own box in the page: around every place the orb is drawn at
@@ -4511,11 +4522,12 @@
         placeCanvas();
       }
     }
+    stepCodeOrb(now);
   }
 
   function orbBusy(now) {                      // something of it is lively: every frame is drawn (a move between
     var o = ORB;                               // forms, listening, thinking, speaking); at rest every other frame is
-    return !!o.trip || (!o.muted && (o.state === 'thinking' || o.state === 'listening' || o.state === 'speaking'))
+    return !!o.trip || !!codeEase || (!o.muted && (o.state === 'thinking' || o.state === 'listening' || o.state === 'speaking'))
       || Math.abs(o.flat - o.flatTo) > 0.002 || Math.abs(o.flatV) > 0.01
       || Math.abs(o.shut - o.shutTo) > 0.002 || Math.abs(o.shutV) > 0.01
       || Math.abs(o.leanXV) > 0.5 || Math.abs(o.leanYV) > 0.5
@@ -6914,6 +6926,1105 @@
     };
   }
 
+  // ---- the CODE screen (coder part 4; PLAN-coder sections 2, 3, 5 and 6; the owner-approved mock B2) --------------------
+  // One frame kind, "code", is a whole screen: the canvas's own orb (a little smaller) with the step ring round it, the
+  // job's task, "Now" and log panels on the left, the latest change and the newest files on beams on the right, and - on
+  // the right too - the amber card that asks, or the end card once the job ended; before the job, the project picker. The
+  // page keeps no frame of it on the board (the board's frames are out of sight meanwhile) and says every label itself;
+  // a press asks the app ("code": the frame, a word of CODE_ACTS or "pick:<key>", and with allow or deny the id of the
+  // card answered) and changes nothing here until the app's next frame. Only a real click or key presses: a script's
+  // click (event.isTrusted false) is dropped, and voice never has a button. Everything is made with createElement and set
+  // with textContent. Motion is the settings card's house: transform and opacity, x --k, nothing infinite on a hidden page,
+  // and with motion off every state rests in its final look with nothing hidden or moving (board.css, "the CODE screen").
+  var CODE_STATES = ['pick', 'working', 'waits', 'done', 'stopped', 'scrapped', 'backtracked', 'capped', 'failed'];
+  var CODE_ENDED = ['done', 'stopped', 'scrapped', 'backtracked', 'capped', 'failed'];
+  var CODE_RING = ['', 'done', 'live', 'wait'];
+  var CODE_VERBS = ['READ', 'SEARCH', 'EDIT', 'WRITE', 'RUN', 'HAND', 'ASK', 'DENIED', 'REFUSED', 'NOTE'];
+  var CODE_AGENTS = ['lead', 'coder', 'checker', 'helper'];
+  var CODE_TONES = ['', 'ask', 'bad', 'good'];
+  var CODE_TAG_TONES = ['', 'ok', 'warn'];
+  var CODE_ASK_KINDS = ['install', 'network', 'push', 'delete', 'outside', 'protected', 'command', 'secret', 'unknown'];
+  var CODE_REASONS = ['', 'turns', 'time', 'start', 'error'];
+  var CODE_TESTS = ['', 'ok', 'bad'];
+  var CODE_ACTS = ['allow', 'deny', 'stop', 'open_project', 'see_changes', 'open_pr', 'no_remote', 'undo', 'close', 'cancel'];
+  var CODE_CAPS = {line: 160, now: 90, path: 80, files: 8, diff: 8, log: 8, cands: 4, tags: 4, detail: 300, reason: 200,
+                   count: 99999, turns: 999, seconds: 86400, blocks: 30, steps: 5, acts: 4, words: 160};
+  // The picture of the screen (B2's, in px at 1440 x 900 and scaled by the orb's own fit): the ring round the orb, its
+  // tick marks, its labels; the orb is drawn a little smaller on this screen so the ring and the labels fit between the columns.
+  var CODE_RIG = {ring: 178, label: 44, tickFrom: 12, tick: 4, tickLong: 10, sweep: 28, orbScale: 0.584, pickScale: 0.68, gap: 4};
+  var CODE_ORB_MS = 520, CODE_TYPE_MS = 28, CODE_HOLD_MS = 3000, CODE_SHOCK_MS = 1100, CODE_SHOCKS = 6;
+  var CODE_WORDS = {
+    screen: 'Code', where: 'Code // ', active: 'Code // Active', now: 'Now', log: 'What Claude Code did',
+    latest: 'Latest change', steps: ['Read', 'Plan', 'Change', 'Test', 'Check'],
+    model: {opus: 'Opus', sonnet: 'Sonnet'},
+    states: {pick: 'New job', working: 'Working', waits: 'Needs your OK', done: 'Done', stopped: 'Stopped',
+             scrapped: 'Scrapped', backtracked: 'Backed up', capped: 'At its limit', failed: 'Didn’t finish'},
+    lines: {pick: '', working: 'Claude Code working', waits: 'Paused for your OK', done: 'Done', stopped: 'Stopped',
+            scrapped: 'Scrapped', backtracked: 'Backed up one change', capped: 'Stopped at its limit',
+            failed: 'Didn’t finish'},
+    file: [' file', ' files'], ask: [' ask', ' asks'], turns: 'Turns ', of: ' / ',
+    changed: 'Changed', newFile: 'New file', slash: ' / ', noChange: 'Nothing changed yet.',
+    needs: 'Needs your OK // ', wants: 'Claude Code wants to ', claudeSays: 'Claude Code says', changes: 'Changes',
+    noVoice: 'Voice can’t approve. Click to decide.', timeout: 'No answer in 10 minutes counts as Deny.',
+    stamps: {allow: 'Allowed once', deny: 'Denied', stop: 'Stopping the job'},
+    kinds: {push: 'Jarvis only pushes through “Open a PR…” once the job is done.'},
+    acts: {allow: 'Allow once', deny: 'Deny', stop: 'Stop the job', open_project: 'Open the project',
+           see_changes: 'See what changed', open_pr: 'Open a PR…', no_remote: 'No GitHub remote',
+           undo: 'Undo the changes', close: 'Close', cancel: 'Never mind', pick: 'Use this one'},
+    actLabels: {open_pr: 'Open a pull request', no_remote: 'No GitHub remote, so no pull request'},
+    best: 'Best match', also: 'Also found', heard: 'You said',
+    tests: 'Tests', changedFacts: 'Changed', noTests: 'None run', filesWord: [' file', ' files'], isNew: 'New',
+    doneIn: 'Done in ', minutes: 'm ', seconds: 's', after: ' · ',
+    ends: {done: 'Done', stopped: 'Stopped', scrapped: 'Scrapped', backtracked: 'Backed up one change',
+           capped: 'Stopped at its limit', failed: 'Didn’t finish'},
+    lead: {stopped: 'Stopped. Nothing is pushed.', scrapped: 'Scrapped. Every change was put back. Nothing is pushed.',
+           backtracked: 'Went back one change. The earlier work is kept. Nothing is pushed.',
+           capped: {turns: 'It reached the turn limit and stopped. Nothing is pushed.',
+                    time: 'It reached the time limit and stopped. Nothing is pushed.'},
+           failed: {start: 'Claude Code didn’t start the way Jarvis expects, so nothing ran.',
+                    error: 'Claude Code stopped before it finished. Nothing is pushed.'}},
+    branch: ['On a new branch, ', '. Nothing pushed. Undo goes back to the checkpoint from before the job.'],
+    noGit: 'This folder has no git, so Undo isn’t possible. Nothing pushed.',
+    kept: ['Kept on ', '.'],
+    testsWords: {ok: 'tests pass', bad: 'tests failed'}
+  };
+  var codeScreen = null;                       // {id, el, p: its parts, data, ...}; null: the board, as before
+  var codeOrbNow = 1, codeOrbTo = 1, codeEase = null;      // the orb's size on this screen: its scale (1: whole), eased
+
+  function codeCands(items) {
+    var seen = {};
+    return some(items, CODE_CAPS.cands) && items.every(function (item) {
+      var fine = exactKeys(item, ['key', 'name', 'where', 'tags', 'best']) && typeof item.key === 'string'
+        && ID.test(item.key) && !seen[item.key] && words(item.name, CAPS.title) && item.name !== ''
+        && words(item.where, CODE_CAPS.path) && list(item.tags, CODE_CAPS.tags) && typeof item.best === 'boolean'
+        && item.tags.every(function (tag) {
+          return exactKeys(tag, ['words', 'tone']) && words(tag.words, CAPS.meta) && tag.words !== ''
+            && CODE_TAG_TONES.indexOf(tag.tone) >= 0;
+        });
+      seen[item.key] = true;
+      return fine;
+    }) && items.filter(function (item) { return item.best; }).length <= 1;
+  }
+
+  function checkCode(d) {                      // the body as board.protocol._code_body checks it; false: not shown
+    var keys = ['state', 'title', 'project', 'model', 'ring', 'blocks', 'seconds', 'turns', 'max_turns', 'asks',
+                'files_total', 'now', 'log', 'files', 'diff', 'ask', 'end', 'pick', 'reason', 'acts'];
+    if (!exactKeys(d, keys) || CODE_STATES.indexOf(d.state) < 0 || !words(d.title, CAPS.title)
+        || !words(d.project, CAPS.meta) || !words(d.model, CAPS.meta) || !list(d.ring, CODE_CAPS.steps)
+        || d.ring.length !== CODE_CAPS.steps
+        || !d.ring.every(function (step) { return CODE_RING.indexOf(step) >= 0; })
+        || !whole(d.blocks, 0, CODE_CAPS.blocks) || !whole(d.seconds, 0, CODE_CAPS.seconds)
+        || !whole(d.turns, 0, CODE_CAPS.turns) || !whole(d.max_turns, 0, CODE_CAPS.turns)
+        || !whole(d.asks, 0, CODE_CAPS.count) || !whole(d.files_total, 0, CODE_CAPS.count)
+        || !words(d.now, CODE_CAPS.now) || CODE_REASONS.indexOf(d.reason) < 0 || !list(d.log, CODE_CAPS.log)
+        || !list(d.files, CODE_CAPS.files) || !list(d.acts, CODE_CAPS.acts)) {
+      return false;
+    }
+    var ask = d.ask, end = d.end, pick = d.pick;
+    if ((ask === null) !== (d.state !== 'waits') || (pick === null) !== (d.state !== 'pick')
+        || (end === null) !== (CODE_ENDED.indexOf(d.state) < 0)) {
+      return false;
+    }
+    var diff = d.diff;
+    var acts = {};
+    return d.log.every(function (row) {
+      return exactKeys(row, ['verb', 'text', 'agent', 'tone']) && CODE_VERBS.indexOf(row.verb) >= 0
+        && words(row.text, CODE_CAPS.line) && CODE_AGENTS.indexOf(row.agent) >= 0 && CODE_TONES.indexOf(row.tone) >= 0;
+    }) && d.files.every(function (file) {
+      return exactKeys(file, ['name', 'added', 'removed', 'new']) && words(file.name, CODE_CAPS.path) && file.name !== ''
+        && whole(file.added, 0, CODE_CAPS.count) && whole(file.removed, 0, CODE_CAPS.count)
+        && typeof file.new === 'boolean';
+    }) && exactKeys(diff, ['file', 'lines']) && words(diff.file, CODE_CAPS.path) && list(diff.lines, CODE_CAPS.diff)
+      && diff.lines.every(function (line) {
+        return exactKeys(line, ['sign', 'text']) && (line.sign === '+' || line.sign === '-')
+          && words(line.text, CODE_CAPS.line);
+      }) && d.acts.every(function (act) {
+        var fine = exactKeys(act, ['key', 'disabled']) && CODE_ACTS.indexOf(act.key) >= 0 && !acts[act.key]
+          && typeof act.disabled === 'boolean';
+        acts[act.key] = true;
+        return fine;
+      }) && (ask === null || (exactKeys(ask, ['id', 'what', 'detail', 'changes', 'reason', 'kind', 'agent'])
+        && typeof ask.id === 'string' && ID.test(ask.id) && words(ask.what, CAPS.title) && ask.what !== ''
+        && words(ask.detail, CODE_CAPS.detail) && words(ask.changes, CODE_CAPS.words)
+        && words(ask.reason, CODE_CAPS.reason) && CODE_ASK_KINDS.indexOf(ask.kind) >= 0
+        && CODE_AGENTS.indexOf(ask.agent) >= 0))
+      && (end === null || (exactKeys(end, ['title', 'summary', 'tests', 'ran', 'passed', 'failed', 'branch', 'git'])
+        && words(end.title, CAPS.title) && words(end.summary, CAPS.text) && CODE_TESTS.indexOf(end.tests) >= 0
+        && whole(end.ran, 0, CODE_CAPS.count) && whole(end.passed, 0, end.ran) && whole(end.failed, 0, end.ran)
+        && !(end.tests === '' && end.ran > 0) && words(end.branch, CODE_CAPS.path) && typeof end.git === 'boolean'))
+      && (pick === null || (exactKeys(pick, ['question', 'heard', 'candidates']) && words(pick.question, CAPS.title)
+        && words(pick.heard, CODE_CAPS.words) && codeCands(pick.candidates)));
+  }
+
+  KINDS.code = function (body, frame) {       // (the screen is drawn by codeFrame, a layer of its own: a "code" frame is
+    if (!checkCode(frame.body)) {              // never a card on the board - this only keeps the board's kinds list whole)
+      throw new TypeError('code');
+    }
+  };
+
+  function lowerFirst(text) {
+    return text.charAt(0).toLowerCase() + text.slice(1);
+  }
+
+  function countOf(count, forms) {
+    return count + (count === 1 ? forms[0] : forms[1]);
+  }
+
+  function minutes(seconds) {
+    var total = Math.max(0, Math.floor(seconds));
+    return Math.floor(total / 60) + CODE_WORDS.minutes + (total % 60) + CODE_WORDS.seconds;
+  }
+
+  function ext(name) {                         // a file's kind chip: its extension, 4 letters at most
+    var dot = name.lastIndexOf('.');
+    var found = dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : '';
+    return /^[a-z0-9]{1,4}$/.test(found) ? found : 'file';
+  }
+
+  function svgNode(tag, cls) {
+    var node = document.createElementNS(SVG, tag);
+    if (cls) {
+      node.setAttribute('class', cls);
+    }
+    return node;
+  }
+
+  function codePanel(cls, head) {              // a panel: the mock's block - its scan lines, a head, the words under it
+    var el = make('section', 'cd-fr ' + cls);
+    var scan = make('div', 'cd-scan');
+    scan.setAttribute('aria-hidden', 'true');
+    el.appendChild(scan);
+    var hd = make('div', 'cd-hd');
+    var title = make('span', 'c-mono cd-hd-t', head);
+    hd.appendChild(title);
+    el.appendChild(hd);
+    return {el: el, hd: hd, title: title};
+  }
+
+  function makeCode(id) {
+    var el = make('div', 'cd');
+    el.id = 'code';
+    el.setAttribute('role', 'region');
+    el.setAttribute('aria-label', CODE_WORDS.screen);
+    var p = {};
+    // the header band: where, the five steps' bars, the turns, the clock and Stop
+    p.strip = make('div', 'cd-strip');
+    p.where = make('span', 'c-mono cd-where');
+    p.whereHead = make('span', '', '');
+    p.whereProject = make('span', 'cd-project');
+    p.whereState = make('em', '');
+    p.where.setAttribute('aria-live', 'polite');
+    p.where.append(p.whereHead, p.whereProject, document.createTextNode(' // '), p.whereState);
+    p.segs = make('div', 'cd-segs');
+    p.segs.setAttribute('aria-hidden', 'true');
+    p.seg = [];
+    CODE_WORDS.steps.forEach(function (name) {
+      var seg = make('div', 'cd-seg');
+      var bar = make('span', 'cd-p');
+      bar.appendChild(make('i'));
+      seg.append(make('span', 'cd-t', name), bar);
+      p.segs.appendChild(seg);
+      p.seg.push(seg);
+    });
+    p.run = make('span', 'c-mono cd-run');
+    p.clock = make('span', 'cd-clock');
+    p.strip.append(p.where, p.segs, p.run, p.clock);
+    // the ring, the beams and the shockwaves
+    p.rig = svgNode('svg', 'cd-rig');
+    p.rig.setAttribute('aria-hidden', 'true');
+    p.rig.setAttribute('focusable', 'false');
+    p.rigRing = svgNode('g', 'cd-rb');
+    p.ticks = [];
+    for (var t = 0; t < 60; t += 1) {
+      var tick = svgNode('line', 'cd-tick');
+      p.ticks.push(tick);
+      p.rigRing.appendChild(tick);
+    }
+    p.sweep = svgNode('path', 'cd-sweep');
+    p.rigRing.appendChild(p.sweep);
+    p.tracks = [];
+    p.glows = [];
+    p.arcs = [];
+    p.labels = [];
+    CODE_WORDS.steps.forEach(function (name) {
+      var track = svgNode('path', 'cd-trk'), arc = svgNode('path', 'cd-arc'), label = svgNode('text', '');
+      var glow = svgNode('path', 'cd-glow');
+      arc.setAttribute('pathLength', '100');
+      glow.setAttribute('pathLength', '100');
+      label.textContent = name;
+      p.rigRing.append(track, glow, arc, label);
+      p.glows.push(glow);
+      p.tracks.push(track);
+      p.arcs.push(arc);
+      p.labels.push(label);
+    });
+    p.rig.appendChild(p.rigRing);
+    p.beams = [];
+    p.pulses = [];
+    for (var b = 0; b < 8; b += 1) {           // three files, the card, four projects
+      var beam = svgNode('line', 'cd-beam'), pulse = svgNode('circle', 'cd-pulse');
+      beam.setAttribute('pathLength', '100');
+      pulse.setAttribute('r', '3.2');
+      p.rig.append(beam, pulse);
+      p.beams.push(beam);
+      p.pulses.push(pulse);
+    }
+    p.fx = make('div', 'cd-fx');
+    p.fx.setAttribute('aria-hidden', 'true');
+    // before the job: which project
+    p.pick = make('div', 'cd-pick');
+    p.pickQ = make('h2', 'cd-q');
+    p.pickYou = make('p', 'cd-you');
+    var wave = make('span', 'cd-wv');
+    wave.setAttribute('aria-hidden', 'true');
+    for (var w = 0; w < 4; w += 1) {
+      wave.appendChild(make('i'));
+    }
+    p.pickHeard = make('span', 'cd-heard');
+    p.pickYou.append(wave, p.pickHeard);
+    p.pickCards = make('div', 'cd-cards');
+    p.pickBack = make('div', 'cd-pickbar');
+    p.pick.append(p.pickQ, p.pickYou, p.pickCards, p.pickBack);
+    // the left column: the task, Now, what Claude Code did
+    p.left = make('div', 'cd-col cd-left');
+    var task = codePanel('cd-task', CODE_WORDS.active);
+    p.task = task.el;
+    p.model = make('span', 'c-mono cd-model');
+    task.hd.appendChild(p.model);
+    p.taskTitle = make('h2', 'cd-h');
+    p.titleProject = make('span', '');
+    p.stat = make('div', 'cd-stat');
+    p.stat.setAttribute('role', 'status');
+    p.blocks = make('div', 'cd-blocks');
+    p.blocks.setAttribute('aria-hidden', 'true');
+    p.block = [];
+    for (var k = 0; k < CODE_CAPS.blocks; k += 1) {
+      var block = make('i');
+      p.blocks.appendChild(block);
+      p.block.push(block);
+    }
+    var foot = make('div', 'cd-tf');
+    p.counts = make('span', 'c-mono');
+    p.clock2 = make('span', 'cd-clock');
+    foot.append(p.counts, p.clock2);
+    task.el.append(p.taskTitle, p.stat, p.blocks, foot);
+    var now = codePanel('cd-now', CODE_WORDS.now);
+    p.nowPanel = now.el;
+    p.now = make('p', 'cd-nowt');
+    now.el.appendChild(p.now);
+    var log = codePanel('cd-log', CODE_WORDS.log);
+    p.logPanel = log.el;
+    p.log = make('div', 'cd-lines');
+    log.el.appendChild(p.log);
+    p.left.append(task.el, now.el, log.el);
+    // the right column: the latest change, the newest files, the card, the end card
+    p.right = make('div', 'cd-col cd-right');
+    var diff = codePanel('cd-diff', CODE_WORDS.latest);
+    p.diffPanel = diff.el;
+    p.diffFile = make('span', 'c-mono cd-dfile');
+    diff.hd.appendChild(p.diffFile);
+    p.diff = make('div', 'cd-code');
+    p.diffNone = make('p', 'cd-none', CODE_WORDS.noChange);
+    diff.el.append(p.diff, p.diffNone);
+    p.chips = make('div', 'cd-chips');
+    p.chip = [];
+    for (var c = 0; c < 3; c += 1) {
+      var chip = make('div', 'cd-chip');
+      var top = make('div', 'cd-chip-a'), bottom = make('div', 'cd-chip-b');
+      var name = make('span', 'cd-fn'), counts = make('span', ''), added = make('span', 'cd-add'), removed = make('span', 'cd-del');
+      counts.append(added, removed);
+      var what = make('span', 'cd-st'), kind = make('span', 'cd-st');
+      top.append(name, counts);
+      bottom.append(what, kind);
+      chip.append(top, bottom, make('span', 'cd-bar'));
+      p.chips.appendChild(chip);
+      p.chip.push({el: chip, name: name, added: added, removed: removed, what: what, kind: kind, key: ''});
+    }
+    p.right.append(diff.el, p.chips);
+    // the amber card
+    var ask = codePanel('cd-ask', '');
+    p.askPanel = ask.el;
+    p.askPanel.setAttribute('role', 'alertdialog');
+    p.askHead = ask.title;
+    p.askModel = make('span', 'c-mono cd-model');
+    ask.hd.appendChild(p.askModel);
+    p.stamp = make('span', 'cd-stamp');
+    p.stamp.setAttribute('aria-hidden', 'true');
+    p.askTitle = make('h2', 'cd-h cd-ah');
+    p.askTitle.id = 'cd-ask-title';
+    p.askPanel.setAttribute('aria-labelledby', p.askTitle.id);
+    p.cmd = make('div', 'cd-cmd');
+    p.cmdText = make('span', 'cd-cmdt');
+    p.cmd.appendChild(p.cmdText);
+    p.why = make('div', 'cd-why');
+    p.whyLabel = make('span', 'c-mono', CODE_WORDS.claudeSays);
+    p.whyText = make('p', 'cd-claude');
+    p.changesLabel = make('span', 'c-mono', CODE_WORDS.changes);
+    p.changesText = make('p', '');
+    p.why.append(p.whyLabel, p.whyText, p.changesLabel, p.changesText);
+    p.kindNote = make('p', 'cd-kindnote');
+    p.askActs = make('div', 'cd-acts');
+    p.noVoice = make('p', 'cd-novoice', CODE_WORDS.noVoice);
+    p.timeout = make('p', 'cd-timeout', CODE_WORDS.timeout);
+    ask.el.append(p.stamp, p.askTitle, p.cmd, p.why, p.kindNote, p.askActs, p.noVoice, p.timeout);
+    // the end card
+    var end = codePanel('cd-end', '');
+    p.endPanel = end.el;
+    p.endPanel.setAttribute('aria-live', 'polite');
+    p.endHead = end.title;
+    p.endModel = make('span', 'c-mono cd-model');
+    end.hd.appendChild(p.endModel);
+    p.endTitle = make('h2', 'cd-h cd-eh');
+    p.sum = make('p', 'cd-sum');
+    p.facts = make('div', 'cd-facts');
+    var tests = make('div', 'cd-fact'), changed = make('div', 'cd-fact');
+    p.factTests = tests;
+    p.factTestsV = make('div', 'cd-v');
+    p.nTests = make('span', '');
+    p.nRan = make('span', '');
+    p.testsSlash = make('span', 'cd-vs', CODE_WORDS.slash);
+    p.testsNone = make('span', 'cd-vn', CODE_WORDS.noTests);
+    p.factTestsV.append(p.nTests, p.testsSlash, p.nRan, p.testsNone);
+    tests.append(make('span', 'c-mono', CODE_WORDS.tests), p.factTestsV);
+    var changedV = make('div', 'cd-v');
+    p.nFiles = make('span', '');
+    p.filesWord = make('span', 'cd-vs');
+    changedV.append(p.nFiles, p.filesWord);
+    changed.append(make('span', 'c-mono', CODE_WORDS.changedFacts), changedV);
+    p.facts.append(tests, changed);
+    p.flist = make('ul', 'cd-flist');
+    p.undoNote = make('p', 'cd-undonote');
+    p.endActs = make('div', 'cd-acts cd-donebtns');
+    end.el.append(p.endTitle, p.sum, p.facts, p.flist, p.undoNote, p.endActs);
+    p.right.append(ask.el, end.el);
+    el.append(p.strip, p.rig, p.fx, p.pick, p.left, p.right);
+    // every button, once (kept between frames: the keyboard stays on the one it has), put where its state wants it
+    p.btn = {};
+    CODE_ACTS.forEach(function (key) {
+      var node = button('cd-btn ' + key, '', function (event) { codePress(key, event); });
+      node.textContent = CODE_WORDS.acts[key];
+      if (CODE_WORDS.actLabels[key]) {
+        node.setAttribute('aria-label', CODE_WORDS.actLabels[key]);
+      }
+      p.btn[key] = node;
+    });
+    p.card = {};                               // the pick cards' buttons (rebuilt with the candidates)
+    return {id: id, el: el, p: p, data: null, shown: null, held: null, holdTimer: 0, typeTimer: 0, tickTimer: 0,
+            base: 0, at: 0, ring: null, logSig: '', now: '', fileSig: '', diffSig: '', pickSig: '', tips: 0,
+            counted: false, shocks: 0, beamTo: []};
+  }
+
+  function codePress(key, event) {             // a real click or key only; the app decides (it may refuse a stale one)
+    var cd = codeScreen, data = cd && cd.data;
+    if (!cd || !data || (event && event.isTrusted === false)) {
+      return;
+    }
+    var payload = {id: cd.id, key: key};
+    if (key === 'allow' || key === 'deny') {
+      if (!data.ask) {
+        return;
+      }
+      payload.ask = data.ask.id;               // the card answered: a press on one that is gone does nothing
+    }
+    post('code', payload);
+    holdCode(cd, key);
+  }
+
+  function holdCode(cd, key) {                 // the press stands until the app's frame answers (or CODE_HOLD_MS)
+    var p = cd.p;
+    cd.held = key;
+    clearTimeout(cd.holdTimer);
+    var asking = key === 'allow' || key === 'deny' || (key === 'stop' && cd.data.state === 'waits');
+    if (asking && CODE_WORDS.stamps[key]) {
+      p.stamp.textContent = CODE_WORDS.stamps[key];
+      p.askPanel.classList.toggle('deny', key !== 'allow');
+      p.askPanel.classList.add('answered');
+    }
+    cd.holdTimer = setTimeout(function () {
+      cd.held = null;
+      p.askPanel.classList.remove('answered');
+      if (cd.data) {
+        syncCodeActs(cd, cd.data);
+      }
+    }, CODE_HOLD_MS);
+    syncCodeActs(cd, cd.data);
+  }
+
+  function codeActHost(cd, key, data) {        // where a button goes in this state (null: not drawn)
+    var p = cd.p, state = data.state;
+    if (state === 'waits') {
+      return key === 'allow' || key === 'deny' || key === 'stop' ? p.askActs : null;
+    }
+    if (state === 'pick') {
+      return key === 'cancel' ? p.pickBack : null;
+    }
+    if (state === 'working') {
+      return key === 'stop' ? p.strip : null;
+    }
+    return CODE_ENDED.indexOf(state) >= 0 ? p.endActs : null;
+  }
+
+  function syncCodeActs(cd, data) {            // each button in the place its state gives it (and in the app's order)
+    var p = cd.p, mine = new Map(), keys = [];
+    [p.askActs, p.endActs, p.pickBack, p.strip].forEach(function (host) { mine.set(host, []); });
+    data.acts.forEach(function (act) {
+      var host = codeActHost(cd, act.key, data);
+      if (!host) {
+        return;
+      }
+      var node = p.btn[act.key];
+      var holding = cd.held !== null && (host === p.askActs || act.key === cd.held);
+      node.disabled = act.disabled || holding;
+      node.classList.toggle('held', holding && act.key === cd.held);
+      mine.get(host).push(node);
+      keys.push(act.key);
+    });
+    mine.forEach(function (nodes, host) {
+      if (host === p.strip) {                  // the strip has other children: only Stop is ours
+        if (nodes[0] && nodes[0].parentNode !== host) {
+          host.appendChild(nodes[0]);
+        }
+        return;
+      }
+      placeIn(host, nodes);
+    });
+    CODE_ACTS.forEach(function (key) {         // a button this state does not draw leaves its place
+      if (keys.indexOf(key) < 0 && p.btn[key].parentNode) {
+        p.btn[key].remove();
+      }
+    });
+  }
+
+  // ---- what the frame says, in place ------------------------------------------------------------------------------
+
+  function setText(node, text) {
+    if (node.textContent !== text) {
+      node.textContent = text;
+    }
+  }
+
+  function typeNow(cd, text) {                 // the lead's words typed in (lively and calm); off: whole at once
+    var node = cd.p.now;
+    clearInterval(cd.typeTimer);
+    if (K === 0 || document.hidden || !text) {
+      setText(node, text);
+      return;
+    }
+    var at = 0;
+    node.textContent = '';
+    cd.typeTimer = setInterval(function () {
+      at += 1;
+      node.textContent = text.slice(0, at);
+      if (at >= text.length) {
+        clearInterval(cd.typeTimer);
+      }
+    }, CODE_TYPE_MS * K);
+  }
+
+  function codeShock(cd, kind, times) {        // a ring leaves the orb when a step ends (not while motion is off)
+    if (K === 0 || document.hidden) {
+      return;
+    }
+    for (var index = 0; index < times; index += 1) {
+      setTimeout(function () {
+        if (!codeScreen || codeScreen !== cd || cd.shocks >= CODE_SHOCKS || K === 0) {
+          return;
+        }
+        cd.shocks += 1;
+        var ring = make('div', 'cd-shock' + (kind ? ' ' + kind : ''));
+        var places = orbPlaces();
+        var rect = cd.el.getBoundingClientRect();
+        var size = 260 * places.fit;
+        ring.style.width = ring.style.height = size + 'px';
+        ring.style.left = (places.rest.x - rect.left - size / 2) + 'px';
+        ring.style.top = (places.rest.y - rect.top - size / 2) + 'px';
+        cd.p.fx.appendChild(ring);
+        setTimeout(function () {
+          cd.shocks -= 1;
+          ring.remove();
+        }, CODE_SHOCK_MS * K + 100);
+      }, index * 220 * K);
+    }
+  }
+
+  function setLog(cd, rows) {
+    var p = cd.p, sig = JSON.stringify(rows);
+    if (sig === cd.logSig) {
+      return;
+    }
+    var before = {};
+    (cd.logRows || []).forEach(function (row) {
+      var key = row.verb + '|' + row.agent + '|' + row.text;
+      before[key] = (before[key] || 0) + 1;
+    });
+    cd.logRows = rows;
+    cd.logSig = sig;
+    var fresh = 0;
+    var nodes = rows.map(function (row) {
+      var key = row.verb + '|' + row.agent + '|' + row.text;
+      var line = make('div', 'cd-row' + (row.tone ? ' ' + row.tone : ''));
+      if (before[key]) {
+        before[key] -= 1;
+      } else {
+        line.classList.add('new');
+        line.style.setProperty('--si', String(fresh));
+        fresh += 1;
+      }
+      line.append(make('b', '', row.verb), make('span', 'cd-rt', row.text));
+      if (row.agent !== 'lead') {
+        line.appendChild(make('i', 'cd-who', row.agent));
+      }
+      return line;
+    });
+    p.log.replaceChildren.apply(p.log, nodes);
+    p.log.scrollTop = p.log.scrollHeight;      // (a short panel keeps the newest rows in sight)
+  }
+
+  function setDiff(cd, diff) {
+    var p = cd.p, sig = JSON.stringify(diff);
+    if (sig === cd.diffSig) {
+      return;
+    }
+    cd.diffSig = sig;
+    setText(p.diffFile, diff.file);
+    var lines = diff.lines.map(function (line, index) {
+      var row = make('div', line.sign === '+' ? 'a' : 'r');
+      row.style.setProperty('--ci', String(index));
+      row.append(make('span', 'n', line.sign), document.createTextNode(line.text));
+      return row;
+    });
+    p.diff.replaceChildren.apply(p.diff, lines);
+    p.diffNone.hidden = lines.length > 0;
+    p.diffFile.hidden = lines.length === 0;
+  }
+
+  function setChips(cd, data) {                // the newest three files; the newest is the one the beam goes to
+    var p = cd.p, files = data.files.slice(-3);
+    var working = data.state === 'working' || data.state === 'waits';
+    p.chips.hidden = !working || files.length === 0;        // (the end card lists the files itself)
+    p.chip.forEach(function (chip, index) {
+      var file = files[index];
+      var was = chip.key;
+      chip.key = file ? file.name : '';
+      chip.el.classList.toggle('in', !!file && data.state !== 'pick' && CODE_ENDED.indexOf(data.state) < 0);
+      chip.el.classList.toggle('cur', !!file && working && index === files.length - 1 && data.state === 'working');
+      if (!file) {
+        return;
+      }
+      setText(chip.name, file.name);
+      setText(chip.added, '+' + file.added);
+      setText(chip.removed, file.removed ? MINUS + file.removed : '');
+      setText(chip.what, file.new ? CODE_WORDS.newFile : CODE_WORDS.changed);
+      setText(chip.kind, ext(file.name));
+      if (chip.key !== was && was !== '' && K > 0) {
+        chip.el.classList.remove('hit');
+        void chip.el.offsetWidth;
+        chip.el.classList.add('hit');
+      } else if (was === '' && K > 0) {
+        chip.el.classList.remove('hit');
+        void chip.el.offsetWidth;
+        chip.el.classList.add('hit');
+      }
+    });
+  }
+
+  function setRing(cd, ring, state) {
+    var p = cd.p, before = cd.ring;
+    ring.forEach(function (step, index) {
+      var live = step === 'live' || step === 'wait';
+      p.arcs[index].setAttribute('class', 'cd-arc' + (step ? ' ' + step : ''));
+      p.glows[index].setAttribute('class', 'cd-glow' + (step ? ' ' + step : ''));
+      p.labels[index].setAttribute('class', step ? 'on' + (step === 'wait' ? ' wait' : '') : '');
+      p.seg[index].className = 'cd-seg' + (step ? ' ' + step : '');
+      p.seg[index].classList.toggle('now', live);
+    });
+    if (before) {
+      var finished = ring.some(function (step, index) { return step === 'done' && before[index] !== 'done'; });
+      if (state === 'done' && cd.state !== 'done') {
+        codeShock(cd, 'ok', 3);
+      } else if (finished && state !== 'done') {
+        codeShock(cd, '', 1);
+      }
+    }
+    cd.ring = ring.slice();
+  }
+
+  function setPick(cd, pick) {
+    var p = cd.p, sig = JSON.stringify(pick);
+    if (sig === cd.pickSig) {
+      return;
+    }
+    cd.pickSig = sig;
+    setText(p.pickQ, pick.question);
+    setText(p.pickHeard, pick.heard ? '“' + pick.heard + '”' : '');
+    p.pickYou.hidden = !pick.heard;
+    var cards = pick.candidates.map(function (item) {
+      var el = make('div', 'cd-cand' + (item.best ? ' best' : ''));
+      var name = make('b', 'cd-cn', item.name);
+      name.id = 'cd-c-' + item.key;
+      el.setAttribute('role', 'group');
+      el.setAttribute('aria-labelledby', name.id);
+      var tags = make('div', 'cd-tags');
+      item.tags.forEach(function (tag) {
+        tags.appendChild(make('span', 'cd-tag' + (tag.tone ? ' ' + tag.tone : ''), tag.words));
+      });
+      var use = button('cd-btn pick' + (item.best ? ' on' : ''), '', function (event) { codePickPress(item.key, event); });
+      use.textContent = CODE_WORDS.acts.pick;
+      use.setAttribute('aria-describedby', name.id);
+      el.append(make('span', 'c-mono cd-kick', item.best ? CODE_WORDS.best : CODE_WORDS.also), name,
+                make('span', 'cd-path', item.where), tags, use);
+      return el;
+    });
+    p.pickCards.replaceChildren.apply(p.pickCards, cards);
+    p.pickCards.setAttribute('data-count', String(cards.length));
+  }
+
+  function codePickPress(key, event) {
+    var cd = codeScreen;
+    if (!cd || !cd.data || cd.data.state !== 'pick' || (event && event.isTrusted === false)) {
+      return;
+    }
+    post('code', {id: cd.id, key: 'pick:' + key});
+    Array.prototype.forEach.call(cd.p.pickCards.querySelectorAll('button'), function (node) { node.disabled = true; });
+    clearTimeout(cd.holdTimer);
+    cd.holdTimer = setTimeout(function () {    // the app did not take it: the cards work again
+      Array.prototype.forEach.call(cd.p.pickCards.querySelectorAll('button'), function (node) { node.disabled = false; });
+    }, CODE_HOLD_MS);
+  }
+
+  function setAsk(cd, ask, same) {
+    var p = cd.p;
+    setText(p.askHead, CODE_WORDS.needs + ask.what + (ask.agent === 'lead' ? '' : CODE_WORDS.after + ask.agent));
+    setText(p.askTitle, CODE_WORDS.wants + lowerFirst(ask.what));
+    setText(p.cmdText, ask.detail);
+    p.cmd.hidden = !ask.detail;
+    setText(p.whyText, ask.reason);
+    p.whyLabel.hidden = p.whyText.hidden = !ask.reason;
+    setText(p.changesText, ask.changes);
+    p.changesLabel.hidden = p.changesText.hidden = !ask.changes;
+    p.why.hidden = !ask.reason && !ask.changes;
+    setText(p.kindNote, CODE_WORDS.kinds[ask.kind] || '');
+    p.kindNote.hidden = !CODE_WORDS.kinds[ask.kind];
+    p.askPanel.classList.toggle('push', ask.kind === 'push');
+    if (!same) {
+      p.askPanel.classList.remove('answered');
+    }
+  }
+
+  function setEnd(cd, data) {
+    var p = cd.p, end = data.end, state = data.state;
+    var lead;
+    if (state === 'done') {
+      lead = end.summary;
+    } else if (state === 'capped' || state === 'failed') {
+      lead = CODE_WORDS.lead[state][data.reason || (state === 'capped' ? 'turns' : 'error')];
+    } else {
+      lead = CODE_WORDS.lead[state];
+    }
+    setText(p.endHead, state === 'done' ? CODE_WORDS.doneIn + minutes(data.seconds)
+      : CODE_WORDS.ends[state] + CODE_WORDS.after + minutes(data.seconds));
+    setText(p.endTitle, state === 'done' ? (end.title || data.title) : CODE_WORDS.ends[state]);
+    setText(p.sum, lead);
+    p.sum.hidden = !lead;
+    var ok = end.tests === 'ok', bad = end.tests === 'bad';
+    p.factTests.className = 'cd-fact' + (ok ? ' ok' : (bad ? ' bad' : ''));
+    p.testsNone.hidden = end.ran > 0;
+    p.nTests.hidden = p.testsSlash.hidden = p.nRan.hidden = end.ran === 0;
+    if (!cd.counted || cd.endSig !== JSON.stringify([end.passed, end.ran, data.files_total, state])) {
+      cd.endSig = JSON.stringify([end.passed, end.ran, data.files_total, state]);
+      cd.counted = true;
+      setText(p.nTests, String(end.passed));
+      setText(p.nRan, String(end.ran));
+      setText(p.nFiles, String(data.files_total));
+      if (state === 'done') {
+        countCode(cd, p.nTests, end.passed, 1100);
+        countCode(cd, p.nFiles, data.files_total, 700);
+      }
+    }
+    setText(p.filesWord, ' ' + (data.files_total === 1 ? CODE_WORDS.filesWord[0] : CODE_WORDS.filesWord[1]).trim());
+    var rows = data.files.map(function (file, index) {
+      var item = make('li', 'in');
+      item.style.setProperty('--i', String(index));
+      var name = make('span', 'cd-fn', file.name);
+      if (file.new) {
+        name.appendChild(make('span', 'cd-new', CODE_WORDS.isNew));
+      }
+      item.append(make('span', 'cd-fi', ext(file.name)), name, make('span', 'cd-add', '+' + file.added),
+                  make('span', 'cd-del', file.removed ? MINUS + file.removed : ''));
+      return item;
+    });
+    p.flist.replaceChildren.apply(p.flist, rows);
+    p.flist.hidden = !rows.length;
+    var undoable = data.files_total > 0 && state !== 'scrapped';     // (nothing to undo: no changes, or put back already)
+    var note = !undoable ? '' : (end.git ? (end.branch ? CODE_WORDS.branch[0] + end.branch + CODE_WORDS.branch[1] : '')
+                                          : CODE_WORDS.noGit);
+    setText(p.undoNote, note);
+    p.undoNote.hidden = !note;
+    p.endPanel.classList.toggle('ok', state === 'done' && end.tests !== 'bad');
+    p.endPanel.classList.toggle('bad', state === 'failed');
+  }
+
+  function countCode(cd, node, to, ms) {       // numbers count up on the done card (calm: as lively; off: whole at once)
+    if (K === 0 || document.hidden || to === 0) {
+      return;
+    }
+    var began = performance.now();
+    (function step(now) {
+      if (!node.isConnected || codeScreen !== cd) {
+        return;
+      }
+      var at = Math.min(1, (now - began) / (ms * K));
+      node.textContent = String(Math.round(to * easeOutCubic(at)));
+      if (at < 1) {
+        requestAnimationFrame(step);
+      }
+    })(began);
+  }
+
+  function setTime(cd) {                       // the clock runs on from the app's seconds (working and waiting)
+    var data = cd.data, p = cd.p;
+    var running = data.state === 'working' || data.state === 'waits';
+    var seconds = data.seconds + (running ? Math.floor((performance.now() - cd.at) / 1000) : 0);
+    setText(p.clock, clockWords(seconds));
+    setText(p.clock2, clockWords(seconds));
+  }
+
+  function fillCode(cd, data) {
+    var p = cd.p, was = cd.data, state = data.state;
+    var same = !!was && !!was.ask && !!data.ask && was.ask.id === data.ask.id;
+    var fresh = !!was && !!was.ask && !!data.ask && was.ask.id !== data.ask.id;   // a new card: no stale hold
+    if (was && (was.state !== state || fresh)) {
+      cd.held = null;
+      clearTimeout(cd.holdTimer);
+      p.askPanel.classList.remove('answered');
+    }
+    cd.data = data;
+    cd.base = data.seconds;
+    cd.at = performance.now();
+    var ended = CODE_ENDED.indexOf(state) >= 0;
+    cd.el.className = 'cd s-' + state + (data.end && data.end.tests === 'bad' ? ' tests-bad' : '')
+      + (cd.el.classList.contains('entering') ? ' entering' : '');
+    // the header band
+    setText(p.whereHead, CODE_WORDS.where);
+    setText(p.whereProject, data.project.toUpperCase());
+    setText(p.whereState, CODE_WORDS.states[state]);
+    setText(p.run, data.turns || data.max_turns
+      ? CODE_WORDS.turns + data.turns + (data.max_turns ? CODE_WORDS.of + data.max_turns : '') : '');
+    p.run.hidden = !(data.turns || data.max_turns);
+    // the task
+    setText(p.model, data.model);
+    setText(p.askModel, data.model);
+    setText(p.endModel, data.model);
+    p.taskTitle.replaceChildren(document.createTextNode(data.title), p.titleProject);
+    setText(p.titleProject, data.project);
+    var line = CODE_WORDS.lines[state];
+    if (state === 'done' && data.end && CODE_WORDS.testsWords[data.end.tests]) {
+      line += ' · ' + CODE_WORDS.testsWords[data.end.tests];
+    }
+    setText(p.stat, line);
+    p.block.forEach(function (block, index) {
+      block.classList.toggle('f', index < data.blocks);
+    });
+    setText(p.counts, countOf(data.files_total, CODE_WORDS.file) + CODE_WORDS.slash + countOf(data.asks, CODE_WORDS.ask));
+    setTime(cd);
+    // now, the log, the latest change, the files
+    var nowText = data.now;
+    if (nowText !== cd.now) {
+      cd.now = nowText;
+      typeNow(cd, nowText);
+    }
+    setLog(cd, data.log);
+    setDiff(cd, data.diff);
+    setChips(cd, data);
+    setRing(cd, data.ring, state);
+    // the card, the end card, the question
+    if (data.ask) {
+      setAsk(cd, data.ask, same);
+    }
+    if (ended) {
+      setEnd(cd, data);
+    }
+    if (data.pick) {
+      setPick(cd, data.pick);
+    }
+    var asked = !!data.ask;
+    if (asked && !(was && was.ask)) {
+      codeShock(cd, 'am', 2);
+    }
+    p.askPanel.hidden = !asked;
+    p.endPanel.hidden = !ended;
+    cd.state = state;
+    setCodeOrb(state === 'pick' ? CODE_RIG.pickScale : CODE_RIG.orbScale);
+    syncCodeActs(cd, data);
+    codeEnter(cd, state, asked, ended);
+    clearInterval(cd.tickTimer);
+    if (state === 'working' || state === 'waits') {
+      cd.tickTimer = setInterval(function () { setTime(cd); }, 1000);
+    }
+    placeCode();
+  }
+
+  function codeEnter(cd, state, asked, ended) { // the panels that open now boot in; the rest are as they were
+    var p = cd.p;
+    var open = {task: state !== 'pick', nowPanel: state !== 'pick', logPanel: state !== 'pick',
+                diffPanel: state === 'working' || state === 'waits', askPanel: asked, endPanel: ended};
+    cd.opened = cd.opened || {};
+    Object.keys(open).forEach(function (name) {
+      var node = p[name], on = open[name];
+      node.classList.toggle('open', on);
+      if (on && !cd.opened[name] && K > 0) {
+        node.classList.remove('boot');
+        void node.offsetWidth;
+        node.classList.add('boot');
+        setTimeout(function () { node.classList.remove('boot'); }, 1300 * K);
+      }
+      cd.opened[name] = on;
+    });
+    p.pick.classList.toggle('open', state === 'pick');
+    p.pickQ.hidden = state !== 'pick';
+    p.strip.classList.toggle('open', state !== 'pick');
+    cd.p.rigRing.classList.toggle('open', state !== 'pick');
+    p.left.classList.toggle('cd-dim', asked);
+    p.diffPanel.classList.toggle('cd-dim', asked);
+    p.chips.classList.toggle('cd-dim', asked);
+  }
+
+  // ---- where everything is (the ring and the beams follow the orb; they are placed again on each resize) ------------
+
+  function placeCode() {
+    var cd = codeScreen;
+    if (!cd || !canvas || !cd.data) {
+      return;
+    }
+    var p = cd.p, box = cd.el.getBoundingClientRect();
+    if (box.width < 2) {
+      return;
+    }
+    var places = orbPlaces(), fit = places.fit;
+    var cx = places.rest.x - box.left, cy = places.rest.y - box.top;
+    var R = CODE_RIG.ring * fit, LAB = CODE_RIG.label * fit;
+    cd.el.style.setProperty('--cd-ring', (R + LAB).toFixed(1) + 'px');     // (the columns keep out of the ring's labels)
+    p.rig.setAttribute('width', String(Math.round(box.width)));
+    p.rig.setAttribute('height', String(Math.round(box.height)));
+    p.rig.setAttribute('viewBox', '0 0 ' + Math.round(box.width) + ' ' + Math.round(box.height));
+    p.rigRing.style.setProperty('--cx', cx.toFixed(1) + 'px');
+    p.rigRing.style.setProperty('--cy', cy.toFixed(1) + 'px');
+    var at = function (radius, degrees) {
+      var rad = degrees * Math.PI / 180;
+      return [cx + radius * Math.cos(rad), cy + radius * Math.sin(rad)];
+    };
+    p.ticks.forEach(function (tick, index) {
+      var angle = index * 6;
+      var from = at(R + CODE_RIG.tickFrom * fit, angle);
+      var to = at(R + (index % 5 ? CODE_RIG.tickFrom + CODE_RIG.tick : CODE_RIG.tickFrom + CODE_RIG.tickLong) * fit, angle);
+      tick.setAttribute('x1', from[0].toFixed(1));
+      tick.setAttribute('y1', from[1].toFixed(1));
+      tick.setAttribute('x2', to[0].toFixed(1));
+      tick.setAttribute('y2', to[1].toFixed(1));
+    });
+    var s0 = at(R + CODE_RIG.sweep * fit, -90), s1 = at(R + CODE_RIG.sweep * fit, -10);
+    p.sweep.setAttribute('d', 'M' + s0[0].toFixed(1) + ' ' + s0[1].toFixed(1) + ' A' + (R + CODE_RIG.sweep * fit).toFixed(1)
+      + ' ' + (R + CODE_RIG.sweep * fit).toFixed(1) + ' 0 0 1 ' + s1[0].toFixed(1) + ' ' + s1[1].toFixed(1));
+    p.sweep.style.transformOrigin = cx.toFixed(1) + 'px ' + cy.toFixed(1) + 'px';
+    for (var i = 0; i < CODE_WORDS.steps.length; i += 1) {
+      var a0 = -90 + i * 72 + CODE_RIG.gap, a1 = -90 + (i + 1) * 72 - CODE_RIG.gap;
+      var from0 = at(R, a0), to0 = at(R, a1), mid = at(R + LAB, (a0 + a1) / 2);
+      var d = 'M' + from0[0].toFixed(1) + ' ' + from0[1].toFixed(1) + ' A' + R.toFixed(1) + ' ' + R.toFixed(1) + ' 0 0 1 '
+        + to0[0].toFixed(1) + ' ' + to0[1].toFixed(1);
+      p.tracks[i].setAttribute('d', d);
+      p.arcs[i].setAttribute('d', d);
+      p.glows[i].setAttribute('d', d);
+      p.labels[i].setAttribute('x', mid[0].toFixed(1));
+      p.labels[i].setAttribute('y', (mid[1] + 3).toFixed(1));
+      p.labels[i].setAttribute('text-anchor', 'middle');
+    }
+    // the beams: from the orb's middle to where each is going
+    var targets = [], state = cd.data.state;
+    var rel = function (node, side) {
+      var r = node.getBoundingClientRect();
+      return [(side === 'right' ? r.right : r.left) - box.left, r.top + r.height / 2 - box.top];
+    };
+    p.chip.forEach(function (chip, index) {
+      var on = chip.el.classList.contains('cur');
+      targets[index] = on ? rel(chip.el, 'left') : null;
+    });
+    targets[3] = state === 'waits' && !p.askPanel.hidden ? rel(p.askPanel, 'left') : null;
+    var cards = Array.prototype.slice.call(p.pickCards.children);
+    for (var c = 0; c < 4; c += 1) {
+      var card = state === 'pick' ? cards[c] : null;
+      if (!card) {
+        targets[4 + c] = null;
+        continue;
+      }
+      var cardBox = card.getBoundingClientRect();
+      var left = cardBox.left + cardBox.width / 2 < places.rest.x;
+      targets[4 + c] = [(left ? cardBox.right : cardBox.left) - box.left, cardBox.top + cardBox.height / 2 - box.top];
+    }
+    targets.forEach(function (target, index) {
+      var beam = p.beams[index], pulse = p.pulses[index];
+      var on = !!target, amber = index === 3;
+      beam.classList.toggle('on', on);
+      beam.classList.toggle('am', amber);
+      pulse.classList.toggle('on', on);
+      pulse.classList.toggle('am', amber);
+      if (on) {
+        beam.setAttribute('x1', cx.toFixed(1));
+        beam.setAttribute('y1', cy.toFixed(1));
+        beam.setAttribute('x2', target[0].toFixed(1));
+        beam.setAttribute('y2', target[1].toFixed(1));
+        pulse.setAttribute('cx', cx.toFixed(1));
+        pulse.setAttribute('cy', cy.toFixed(1));
+        pulse.style.setProperty('--dx', (target[0] - cx).toFixed(1) + 'px');
+        pulse.style.setProperty('--dy', (target[1] - cy).toFixed(1) + 'px');
+      }
+    });
+  }
+
+  function codeShown() {
+    return !!codeScreen && !!codeScreen.data;
+  }
+
+  function setCodeOrb(scale) {                 // the orb is smaller while this screen shows (eased): its scale, 1 at rest
+    if (codeEase && codeEase.to === scale) {
+      return;                                  // (already on its way)
+    }
+    codeOrbTo = scale;
+    if (!canvas || !ORB || codeOrbNow === codeOrbTo) {
+      return;
+    }
+    if (K === 0 || document.hidden) {
+      codeOrbNow = codeOrbTo;
+      codeEase = null;
+      placeCanvas();
+      return;
+    }
+    codeEase = {from: codeOrbNow, to: codeOrbTo, began: performance.now(), ms: CODE_ORB_MS * K};
+    placeCanvas();
+    if (!ORB.trip) {                           // (its canvas is as large as the orb at full size, while it eases)
+      var places = orbPlaces();
+      setOrbBox(boxAround([{x: places.rest.x + ORB.x, y: places.rest.y + ORB.y, s: 1}], ORB.fit));
+    }
+    wake();
+  }
+
+  function stepCodeOrb(now) {                  // (in the orb's own frame) the size moves along its ease
+    var o = ORB;
+    if (!codeEase) {
+      return;
+    }
+    var own = clamp((now - codeEase.began) / codeEase.ms, 0, 1);
+    codeOrbNow = codeEase.from + (codeEase.to - codeEase.from) * easeOutCubic(own);
+    if (!o.trip) {
+      o.s = orbPlace(o.form).s;
+    }
+    if (own >= 1) {
+      codeOrbNow = codeEase.to;
+      codeEase = null;
+      placeCanvas();
+    }
+    placeCode();
+  }
+
+  function codeFrame(message) {                // a "code" frame: this screen (made at the first one), in place after
+    if (!onlyKeys(message, FRAME_FIELDS) || typeof message.id !== 'string' || !ID.test(message.id)
+        || !words(message.title, CAPS.title) || !words(message.meta, CAPS.meta)
+        || !words(message.status_text, CAPS.status_text) || !words(message.status_meta, CAPS.status_meta)
+        || !words(message.waits, CAPS.waits) || STATUSES.indexOf(message.status) < 0
+        || typeof message.changed !== 'boolean' || typeof message.pinned !== 'boolean'
+        || typeof message.closed !== 'boolean' || message.group !== undefined || message.fact !== undefined
+        || (message.retry !== undefined && message.retry !== false) || !checkCode(message.body)) {
+      return drop('shape');
+    }
+    if (codeScreen && codeScreen.id !== message.id) {
+      return drop('shape');                    // one screen at a time: its id stays
+    }
+    var c = makeCanvas();
+    var fresh = !codeScreen;
+    if (fresh) {
+      codeScreen = makeCode(message.id);
+      c.el.appendChild(codeScreen.el);
+      document.documentElement.classList.add('code-on');
+    }
+    fillCode(codeScreen, message.body);
+    if (fresh) {
+      codeScreen.el.classList.add('entering');
+      setTimeout(function () { if (codeScreen) { codeScreen.el.classList.remove('entering'); } }, 900 * K + 60);
+      placeCode();
+    }
+    return true;
+  }
+
+  function removeCode() {                      // the app took the screen away: the board and the orb as they were
+    var cd = codeScreen;
+    if (!cd) {
+      return;
+    }
+    clearInterval(cd.typeTimer);
+    clearInterval(cd.tickTimer);
+    clearTimeout(cd.holdTimer);
+    codeScreen = null;
+    cd.el.remove();
+    document.documentElement.classList.remove('code-on');
+    setCodeOrb(1);
+    schedulePack('full');
+  }
+
+  function codeLook() {                        // the screen as it is now, in numbers and words (the probes' own word on it)
+    var cd = codeScreen;
+    if (!cd) {
+      return null;
+    }
+    var p = cd.p, box = function (node) {
+      var r = node.getBoundingClientRect();
+      return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)];
+    };
+    var shown = function (node) { return !node.hidden && node.getClientRects().length > 0; };
+    var places = orbPlaces();
+    return {
+      state: cd.data ? cd.data.state : '', id: cd.id, orb: [Math.round(places.rest.x), Math.round(places.rest.y)],
+      orb_scale: Math.round(orbPlace(ORB.form).s * 1000) / 1000, fit: Math.round(places.fit * 1000) / 1000,
+      where: p.where.textContent, run: p.run.textContent, clock: p.clock.textContent, stat: p.stat.textContent,
+      title: p.taskTitle.textContent, model: p.model.textContent, counts: p.counts.textContent, now: p.now.textContent,
+      blocks: p.block.filter(function (node) { return node.classList.contains('f'); }).length,
+      ring: p.arcs.map(function (node) { return node.getAttribute('class').replace('cd-arc', '').trim(); }),
+      labels: p.labels.map(function (node) { return node.textContent; }),
+      log: Array.prototype.map.call(p.log.children, function (row) { return row.textContent; }),
+      log_classes: Array.prototype.map.call(p.log.children, function (row) { return row.className; }),
+      diff_file: p.diffFile.textContent,
+      diff: Array.prototype.map.call(p.diff.children, function (row) { return [row.className, row.textContent]; }),
+      chips: p.chip.map(function (chip) {
+        return {on: chip.el.classList.contains('in'), cur: chip.el.classList.contains('cur'), name: chip.name.textContent,
+                add: chip.added.textContent, del: chip.removed.textContent, what: chip.what.textContent,
+                kind: chip.kind.textContent, box: box(chip.el)};
+      }),
+      beams: p.beams.map(function (beam) { return beam.classList.contains('on') ? beam.getAttribute('class') : ''; }),
+      ask: shown(p.askPanel) ? {head: p.askHead.textContent, title: p.askTitle.textContent, cmd: p.cmdText.textContent,
+        why: p.whyText.textContent, why_shown: !p.whyText.hidden, changes: p.changesText.textContent,
+        note: p.kindNote.textContent, cls: p.askPanel.className, box: box(p.askPanel),
+        acts: Array.prototype.map.call(p.askActs.children, function (node) {
+          return {key: node.className.split(' ')[1], text: node.textContent, disabled: node.disabled, box: box(node)};
+        }), novoice: p.noVoice.textContent, stamp: p.stamp.textContent} : null,
+      end: shown(p.endPanel) ? {head: p.endHead.textContent, title: p.endTitle.textContent, sum: p.sum.textContent,
+        tests: p.factTestsV.innerText, tests_cls: p.factTests.className, files: p.nFiles.textContent + p.filesWord.textContent,
+        rows: Array.prototype.map.call(p.flist.children, function (row) { return row.textContent; }),
+        note: p.undoNote.textContent, cls: p.endPanel.className, box: box(p.endPanel),
+        acts: Array.prototype.map.call(p.endActs.children, function (node) {
+          return {key: node.className.split(' ')[1], text: node.textContent, disabled: node.disabled, box: box(node)};
+        })} : null,
+      pick: shown(p.pick) && p.pick.classList.contains('open') ? {
+        question: p.pickQ.textContent, heard: p.pickHeard.textContent, heard_shown: !p.pickYou.hidden,
+        cards: Array.prototype.map.call(p.pickCards.children, function (card) {
+          return {cls: card.className, kick: card.children[0].textContent, name: card.children[1].textContent,
+                  path: card.children[2].textContent, tags: Array.prototype.map.call(card.children[3].children, function (tag) {
+                    return [tag.className, tag.textContent];
+                  }), button: card.children[4].textContent, box: box(card), button_box: box(card.children[4])};
+        }), back: Array.prototype.map.call(p.pickBack.children, function (node) { return node.textContent; })} : null,
+      stop: p.btn.stop.parentNode && shown(p.btn.stop) ? {where: p.btn.stop.parentNode.className, box: box(p.btn.stop)} : null,
+      panels: {task: box(p.task), now: box(p.nowPanel), log: box(p.logPanel), diff: box(p.diffPanel), strip: box(p.strip)},
+      shocks: p.fx.children.length, held: cd.held
+    };
+  }
+
   function apply(text) {
     try {
       if (typeof text !== 'string' || text.length > MESSAGE_CAP + PICTURE_CAP) {
@@ -6993,6 +8104,7 @@
     window.addEventListener('resize', function () {
       placeBig();                              // first: the board keeps its own box in a wide view (open big)
       placeCanvas();                           // the canvas: the orb's place and size, the board's top
+      placeCode();                             // the CODE screen: its ring and beams follow the orb
       var settling = document.hidden || performance.now() - lay.shownAt < SHOWN_QUIET_MS;
       lay.snap = lay.snap || settling;         // the page just came back: its frames take their places, they do not glide there
       schedulePack('full', settling ? SETTLE_MS : 0);    // ... and its frames packed for the new size
@@ -7024,6 +8136,9 @@
       },
       chrome: function () {                    // the window brief: the top band as the page reports it (null: none)
         return chromeLook();
+      },
+      code: function () {                      // the CODE screen as it is now, in numbers and words (null: not showing)
+        return codeLook();
       }
     }),
     writable: false, configurable: false, enumerable: false

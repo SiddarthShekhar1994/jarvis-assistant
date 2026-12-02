@@ -1834,3 +1834,382 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
   animation: st-sheen calc(2800ms * var(--k)) ease-in-out calc(1000ms * var(--k)) infinite;
 }
 @keyframes st-sheen { 0% { transform: translateX(-150%); } 55%, 100% { transform: translateX(330%); } }
+
+/* ---- the CODE screen (coder part 4: PLAN-coder, the owner-approved mock B2). One layer over the canvas, drawn by board.js
+   (codeFrame): the job's task, "Now" and log panels on the left, the latest change and the newest files on beams on the
+   right, the canvas's own orb (smaller) with the five-step ring round it - and the amber card that asks, the end card once
+   the job ended, the project picker before it. The board's own frames are out of sight meanwhile (code-on).
+   Motion is the settings card's house (st-scan, st-pop, st-flash, st-sheen; the rest its kin): every duration x --k, only
+   under :root.canvas:not(.motion-off), nothing endless on a hidden page (:not(.page-hidden)), nothing but transform and
+   opacity moving (colours change by transition only). Motion off: each state rests in its final look - nothing is left
+   hidden, nothing moves (the beams' running dots and the shock rings, which are only motion, are not drawn). ---- */
+:root.canvas.code-on body { visibility: hidden; }
+:root.canvas.code-on #canvas, :root.canvas.code-on #big { visibility: visible; }
+:root.canvas {
+  --cd-faint: #5F8791;                          /* an idle step's name: 5.4 : 1 on black */
+  --cd-track: #12303A;
+  --cd-done: #2B8DA0;
+  --cd-amber-ink: #C9A46A;                      /* the card's small words: 8 : 1 on its ground */
+  --cd-col: clamp(300px, 29.9vw, 430px);
+  --cd-col-r: clamp(320px, 32.1vw, 462px);
+  --cd-top: 116px;
+  --cd-bottom: 186px;
+}
+.cd { position: absolute; inset: 0; z-index: 1; pointer-events: none; color: var(--ink-2); font: 400 13px/19px var(--font-body); }
+.cd button { pointer-events: auto; }
+.cd [hidden] { display: none !important; }
+.cd .c-mono { color: var(--ink-4); }
+
+/* the header band: where, the five steps, the turns, the clock - and Stop while it works */
+.cd-strip {
+  position: absolute; left: var(--edge); right: var(--edge); top: 62px; height: 48px; display: none; align-items: center;
+  gap: 18px; padding: 0 2px; border-top: 1px solid var(--line-faint); border-bottom: 1px solid var(--line-faint);
+}
+.cd-strip.open { display: flex; }
+.cd .cd-where { flex: none; color: #fff; }
+.cd-where em { font-style: normal; color: var(--holo); }
+.cd-project { color: #fff; }
+.cd.s-waits .cd-where em { color: var(--amber); }
+.cd.s-done .cd-where em { color: var(--ok); }
+.cd.s-failed .cd-where em { color: var(--alert-tx); }
+.cd.s-stopped .cd-where em, .cd.s-scrapped .cd-where em, .cd.s-backtracked .cd-where em { color: var(--ink-3); }
+.cd.s-capped .cd-where em { color: var(--amber); }
+.cd-segs { flex: 1 1 auto; min-width: 120px; display: flex; gap: 6px; }
+.cd-seg { flex: 1; display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.cd-t { font: 500 9px/11px var(--font-mono); letter-spacing: .18em; text-transform: uppercase; color: var(--cd-faint); transition: color calc(300ms * var(--k)); }
+.cd-p { display: block; height: 4px; background: var(--cd-track); position: relative; overflow: hidden; }
+.cd-p i {
+  position: absolute; inset: 0; background: var(--holo); box-shadow: 0 0 8px rgba(var(--g), .9);
+  transform: scaleX(0); transform-origin: 0 50%; transition: transform calc(800ms * var(--k)) var(--ease-out);
+}
+.cd-seg.live .cd-t { color: var(--holo-hi); }
+.cd-seg.live .cd-p i { transform: scaleX(.55); }
+.cd-seg.done .cd-t { color: var(--ink-4); }
+.cd-seg.done .cd-p i { transform: none; background: var(--cd-done); box-shadow: none; }
+.cd-seg.wait .cd-t { color: var(--amber); }
+.cd-seg.wait .cd-p i { transform: scaleX(.55); background: var(--amber); box-shadow: 0 0 8px rgba(var(--ga), .9); }
+.cd-run { flex: none; }
+.cd-clock { flex: none; font: 500 11px/14px var(--font-mono); color: var(--holo-hi); letter-spacing: .1em; font-variant-numeric: tabular-nums; }
+
+/* the columns and their panels (the mock's block: a ground, scan lines, a glow, corner brackets) */
+.cd-col { position: absolute; top: var(--cd-top); bottom: var(--cd-bottom); display: flex; flex-direction: column; gap: 16px; min-height: 0; }
+.cd-left { left: var(--edge); width: min(var(--cd-col), calc(50vw - var(--cd-ring, 222px) - 36px)); }
+.cd-right { right: var(--edge); width: min(var(--cd-col-r), calc(50vw - var(--cd-ring, 222px) - 36px)); }
+.cd.s-pick .cd-col { display: none; }
+.cd-fr {
+  --cd-br: var(--holo-hi);
+  position: relative; display: none; flex-direction: column; min-width: 0; min-height: 0; padding: 16px 18px 14px;
+  transition: opacity calc(350ms * var(--k)) var(--ease-out);
+}
+.cd-fr.open { display: flex; }
+.cd-fr::before {
+  content: ""; position: absolute; inset: 0; background: var(--tile); border: 1px solid var(--line);
+  box-shadow: 0 0 14px rgba(var(--g), .24), inset 0 0 22px rgba(var(--g), .06);
+}
+.cd-fr::after {
+  content: ""; position: absolute; inset: -5px; pointer-events: none;
+  background:
+    linear-gradient(var(--cd-br), var(--cd-br)) 0 0/14px 1.5px no-repeat, linear-gradient(var(--cd-br), var(--cd-br)) 0 0/1.5px 14px no-repeat,
+    linear-gradient(var(--cd-br), var(--cd-br)) 100% 0/14px 1.5px no-repeat, linear-gradient(var(--cd-br), var(--cd-br)) 100% 0/1.5px 14px no-repeat,
+    linear-gradient(var(--cd-br), var(--cd-br)) 0 100%/14px 1.5px no-repeat, linear-gradient(var(--cd-br), var(--cd-br)) 0 100%/1.5px 14px no-repeat,
+    linear-gradient(var(--cd-br), var(--cd-br)) 100% 100%/14px 1.5px no-repeat, linear-gradient(var(--cd-br), var(--cd-br)) 100% 100%/1.5px 14px no-repeat;
+}
+.cd-fr > * { position: relative; }
+.cd-fr > .cd-scan { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.cd-scan::before { content: ""; position: absolute; inset: 0; background: repeating-linear-gradient(0deg, rgba(143, 235, 255, .035) 0 1px, transparent 1px 3px); }
+.cd-hd { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 12px; }
+.cd .cd-hd .cd-model, .cd .cd-dfile { color: var(--holo-hi); }
+.cd-dim { opacity: .38; }
+.cd-h {
+  margin: 6px 0 0; font: 600 clamp(26px, 2.8vw, 40px)/1.02 var(--font-display); letter-spacing: .01em; text-transform: uppercase;
+  color: #fff; overflow-wrap: anywhere; unicode-bidi: plaintext;
+}
+.cd-h span { display: block; color: var(--holo-hi); }
+
+.cd-task { flex: none; }
+.cd-stat { margin-top: 12px; font: 600 10px/12px var(--font-mono); letter-spacing: .2em; text-transform: uppercase; color: var(--holo-hi); }
+.cd-stat::before { content: ""; display: inline-block; width: 6px; height: 6px; background: var(--holo); box-shadow: 0 0 6px var(--holo); margin-right: 8px; vertical-align: 1px; }
+.cd.s-waits .cd-stat { color: var(--amber); }
+.cd.s-waits .cd-stat::before { background: var(--amber); box-shadow: 0 0 6px var(--amber); }
+.cd.s-done .cd-stat { color: var(--ok); }
+.cd.s-done .cd-stat::before { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+.cd.s-failed .cd-stat { color: var(--alert-tx); }
+.cd.s-failed .cd-stat::before { background: var(--alert); box-shadow: 0 0 6px var(--alert); }
+.cd.s-capped .cd-stat { color: var(--amber); }
+.cd.s-capped .cd-stat::before { background: var(--amber); box-shadow: 0 0 6px var(--amber); }
+.cd.s-stopped .cd-stat, .cd.s-scrapped .cd-stat, .cd.s-backtracked .cd-stat { color: var(--ink-3); }
+.cd.s-stopped .cd-stat::before, .cd.s-scrapped .cd-stat::before, .cd.s-backtracked .cd-stat::before { background: var(--ink-4); box-shadow: none; }
+.cd-blocks { display: flex; gap: 3px; margin-top: 14px; }
+.cd-blocks i { flex: 1; height: 10px; background: var(--cd-track); transition: background-color calc(250ms * var(--k)); }
+.cd-blocks i.f { background: var(--holo); box-shadow: 0 0 6px rgba(var(--g), .7); }
+.cd.s-waits .cd-blocks i.f { background: var(--amber); box-shadow: 0 0 6px rgba(var(--ga), .7); }
+.cd-tf { display: flex; justify-content: space-between; margin-top: 9px; }
+.cd-now { flex: 0 1 150px; min-height: 96px; overflow: hidden; }
+.cd-nowt {
+  margin: 10px 0 0; min-height: 28px; font: 400 clamp(16px, 1.4vw, 20px)/1.4 var(--font-body); color: #fff; text-wrap: balance;
+  overflow-wrap: anywhere; unicode-bidi: plaintext;
+}
+.cd-nowt::after { content: ""; display: inline-block; width: 9px; height: 20px; background: var(--holo); margin-left: 4px; vertical-align: -3px; }
+.cd.s-done .cd-nowt::after, .cd.s-stopped .cd-nowt::after, .cd.s-scrapped .cd-nowt::after, .cd.s-backtracked .cd-nowt::after,
+.cd.s-capped .cd-nowt::after, .cd.s-failed .cd-nowt::after { display: none; }
+.cd.s-waits .cd-nowt::after { background: var(--amber); }
+.cd-log { flex: 1 1 0; min-height: 0; overflow: hidden; }
+.cd-lines { flex: 1 1 0; min-height: 0; margin: 8px 0 0; overflow: hidden; font: 500 10.5px/16px var(--font-mono); color: var(--ink-4); }
+.cd-row { display: flex; align-items: baseline; white-space: nowrap; }
+.cd-rt { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cd-row b { flex: none; width: 64px; font-weight: 600; color: var(--holo-hi); }
+.cd-row.ask b { color: var(--amber); } .cd-row.ask { color: var(--cd-amber-ink); }
+.cd-row.bad b { color: var(--alert-tx); } .cd-row.good b { color: var(--ok); }
+.cd-who {
+  flex: none; font: 600 8.5px/12px var(--font-mono); font-style: normal; letter-spacing: .16em; text-transform: uppercase; margin-left: 8px;
+  padding: 0 4px; border: 1px solid var(--line); color: var(--holo-hi);
+}
+
+/* the right column: the latest change, the newest files (each on its beam), the card, the end card */
+.cd-diff { flex: 0 1 256px; min-height: 120px; }
+.cd-code { flex: 1 1 0; min-height: 0; margin-top: 8px; overflow: hidden; font: 500 11px/20px var(--font-mono); color: #9DB8BF; }
+.cd-code div { padding-left: 8px; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.cd-code .n { display: inline-block; width: 22px; color: inherit; }
+.cd-code .a { background: color-mix(in srgb, var(--ok) 9%, transparent); color: #C9FBE3; box-shadow: inset 2px 0 var(--ok); }
+.cd-code .r { background: color-mix(in srgb, var(--alert) 10%, transparent); color: #FFC4BB; box-shadow: inset 2px 0 var(--alert); }
+.cd-none { margin: 10px 0 0; font: 400 13px/19px var(--font-body); color: var(--ink-4); }
+.cd-chips { flex: none; display: flex; flex-direction: column; gap: 26px; margin-top: -2px; }
+.cd-chip { position: relative; display: none; padding: 11px 16px; transition: opacity calc(350ms * var(--k)) var(--ease-out); }
+.cd-chip.in { display: block; }
+.cd-chip::before {
+  content: ""; position: absolute; inset: 0; background: var(--tile); border: 1px solid rgba(143, 235, 255, .35);
+  box-shadow: 0 0 14px rgba(var(--g), .2); transition: border-color calc(300ms * var(--k));
+}
+.cd-chip > * { position: relative; }
+.cd-chip-a { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.cd-chip-b { display: flex; justify-content: space-between; margin-top: 5px; }
+.cd-fn { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 13px/16px var(--font-mono); color: #fff; unicode-bidi: plaintext; }
+.cd-add { font: 600 11px/14px var(--font-mono); color: var(--ok); }
+.cd-del { font: 600 11px/14px var(--font-mono); color: var(--alert-tx); margin-left: 8px; }
+.cd-st { font: 600 9px/11px var(--font-mono); letter-spacing: .18em; text-transform: uppercase; color: var(--ink-4); }
+.cd-chip.cur::before { border-color: var(--holo); box-shadow: 0 0 26px rgba(var(--g), .55); }
+.cd-chip.cur .cd-st { color: var(--holo-hi); }
+.cd-chip > .cd-bar { position: absolute; left: 0; bottom: 0; right: 0; height: 2px; background: var(--holo); box-shadow: 0 0 6px var(--holo); transform: scaleX(0); transform-origin: 0 50%; }
+.cd-chip.cur > .cd-bar { transform: none; }
+
+/* the amber card (it asks: nothing happens until the owner clicks) */
+.cd-ask { --cd-br: var(--amber); position: absolute; top: 34px; left: 0; right: 0; z-index: 3; background: #080604; }
+/* (opaque under its breathing amber tile: the panels it covers never read through the card) */
+.cd-ask::before { background: var(--tile-amber); border-color: rgba(var(--ga), .6); box-shadow: 0 0 30px rgba(var(--ga), .35), inset 0 0 30px rgba(var(--ga), .07); }
+.cd .cd-ask .cd-hd-t { color: var(--amber); }
+.cd .cd-ask .cd-model { color: var(--cd-amber-ink); }
+.cd-ah { font-size: clamp(20px, 1.7vw, 24px); line-height: 1.17; color: var(--amber-tx); }
+.cd-cmd {
+  margin-top: 14px; padding: 12px 14px; border: 1px solid rgba(var(--ga), .35); background: rgba(var(--ga), .05);
+  font: 600 12.5px/19px var(--font-mono); color: #FFE9C7; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 96px; overflow: hidden;
+  unicode-bidi: plaintext;
+}
+.cd-cmd::before { content: "> "; color: var(--amber); }
+.cd-why { display: grid; grid-template-columns: 110px 1fr; gap: 10px 18px; margin-top: 16px; }
+.cd .cd-why .c-mono { color: var(--cd-amber-ink); padding-top: 3px; }
+.cd-why p { margin: 0; font: 400 14px/21px var(--font-body); color: #EBDCC4; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.cd-kindnote { margin: 12px 0 0; font: 400 12.5px/18px var(--font-body); color: var(--amber-tx2); }
+.cd-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 20px; padding-top: 16px; }
+.cd-ask .cd-acts { border-top: 1px solid rgba(var(--ga), .2); }
+.cd-novoice { margin: 12px 0 0; font: 500 9.5px/12px var(--font-mono); letter-spacing: .16em; text-transform: uppercase; color: var(--cd-amber-ink); }
+.cd-timeout { margin: 6px 0 0; font: 400 12px/16px var(--font-body); color: var(--cd-amber-ink); }
+.cd-fr > .cd-stamp {
+  position: absolute; right: 24px; top: 18px; z-index: 2; opacity: 0; pointer-events: none; transform: rotate(-4deg) scale(1.4);
+  font: 600 12px/14px var(--font-mono); letter-spacing: .2em; text-transform: uppercase; color: var(--ok); border: 1.5px solid var(--ok);
+  padding: 6px 10px; background: var(--tile-amber); transition: opacity calc(250ms * var(--k)), transform calc(350ms * var(--k)) var(--ease-back);
+}
+.cd-ask.answered > .cd-stamp { opacity: 1; transform: rotate(-4deg); }
+.cd-ask.answered.deny > .cd-stamp { color: var(--amber); border-color: var(--amber); }
+
+/* the end card: the same column, once the job ended */
+.cd-end { flex: 1 1 auto; }
+.cd-end.ok { --cd-br: var(--ok); }
+.cd-end.ok::before { border-color: rgba(98, 230, 176, .5); box-shadow: 0 0 26px rgba(98, 230, 176, .22), inset 0 0 26px rgba(98, 230, 176, .05); }
+.cd .cd-end.ok .cd-hd-t { color: var(--ok); }
+.cd-end.bad { --cd-br: var(--alert); }
+.cd-end.bad::before { border-color: var(--alert-line); box-shadow: 0 0 22px color-mix(in srgb, var(--alert) 22%, transparent); }
+.cd .cd-end.bad .cd-hd-t { color: var(--alert-tx); }
+.cd-eh { font-size: clamp(26px, 2.8vw, 40px); }
+.cd-sum { margin: 12px 0 0; font: 400 15px/23px var(--font-body); color: var(--ink-2); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.cd-facts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 22px; }
+.cd-fact { border: 1px solid rgba(143, 235, 255, .2); padding: 12px 14px; background: rgba(var(--g), .03); }
+.cd-v { margin-top: 6px; font: 600 30px/32px var(--font-display); color: #fff; font-variant-numeric: tabular-nums; }
+.cd-vs { font-size: .75em; }
+.cd-vn { font: 600 15px/32px var(--font-body); color: var(--ink-3); }
+.cd-fact.ok { border-color: rgba(98, 230, 176, .45); background: rgba(98, 230, 176, .05); }
+.cd-fact.ok .cd-v { color: var(--ok); text-shadow: 0 0 14px rgba(98, 230, 176, .45); }
+.cd-fact.bad { border-color: var(--alert-line); background: color-mix(in srgb, var(--alert) 6%, transparent); }
+.cd-fact.bad .cd-v { color: var(--alert-tx); }
+.cd-flist { flex: 0 1 auto; min-height: 0; margin: 14px 0 0; padding: 0; list-style: none; overflow: hidden; }
+.cd-flist li { display: grid; grid-template-columns: 34px 1fr auto auto; gap: 12px; align-items: center; padding: 7px 0; border-top: 1px solid rgba(143, 235, 255, .1); }
+.cd-fi { text-align: center; padding: 2px 0; font: 600 8px/10px var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--ink-4); border: 1px solid rgba(143, 235, 255, .3); }
+.cd-flist .cd-fn { font-weight: 500; font-size: 12px; color: var(--ink-2); }
+.cd-flist .cd-del { min-width: 28px; margin-left: 0; text-align: right; }
+.cd-new { margin-left: 6px; padding: 1px 4px; font: 600 8px/10px var(--font-mono); letter-spacing: .14em; text-transform: uppercase; color: var(--holo-hi); border: 1px solid rgba(143, 235, 255, .4); }
+.cd-undonote { margin: 10px 0 0; font: 400 12px/18px var(--font-body); color: var(--ink-3); }
+.cd-donebtns { margin-top: auto; border-top: 1px solid var(--line-faint); }
+
+/* a job that finished but whose tests failed: amber, not green */
+.cd.s-done.tests-bad .cd-stat, .cd.s-done.tests-bad .cd-where em { color: var(--amber); }
+.cd.s-done.tests-bad .cd-stat::before { background: var(--amber); box-shadow: 0 0 6px var(--amber); }
+.cd.s-done.tests-bad .cd-arc.done { stroke: var(--cd-done); }
+.cd.s-done.tests-bad .cd-glow.done { stroke: var(--cd-done); }
+.cd.s-done.tests-bad .cd-rig text.on { fill: var(--holo-hi); }
+
+/* the buttons: 44 px tall, a step up under the pointer (motion on), a press on click, a visible ring for the keyboard */
+.cd-btn {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding: 0 18px;
+  font: 600 11px/14px var(--font-mono); letter-spacing: .16em; text-transform: uppercase; white-space: nowrap; color: #D8F3F8;
+  background: rgba(var(--g), .05); border: 1px solid rgba(var(--g-hi), .7); border-radius: 1px; box-shadow: 0 0 8px rgba(var(--g), .22);
+  transition: border-color calc(120ms * var(--k)), color calc(120ms * var(--k)), background-color calc(120ms * var(--k)), transform calc(140ms * var(--k)) var(--ease-out);
+}
+.cd-btn:hover:not([disabled]) { border-color: #fff; color: #fff; background: rgba(var(--g), .14); }
+.cd-btn:active:not([disabled]) { transform: translateY(1px); }
+.cd-btn:focus-visible, :root.keys .cd-btn:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
+.cd-btn[disabled] { cursor: default; opacity: .6; }
+.cd-btn.held { opacity: 1; }
+.cd-btn.open_project, .cd-btn.pick.on { background: var(--holo); border-color: var(--holo); color: #001318; }
+.cd-btn.open_project:hover:not([disabled]), .cd-btn.pick.on:hover:not([disabled]) { background: var(--holo-hi); border-color: var(--holo-hi); color: #001318; }
+.cd-btn.allow { background: var(--amber); border-color: var(--amber); color: #1a0f00; box-shadow: 0 0 16px rgba(var(--ga), .55); }
+.cd-btn.allow:hover:not([disabled]) { background: var(--amber-hi); border-color: var(--amber-hi); color: #1a0f00; }
+.cd-btn.deny, .cd-btn.undo { border-color: var(--amber); color: var(--amber-hi); background: rgba(var(--ga), .05); box-shadow: 0 0 8px rgba(var(--ga), .35); }
+.cd-btn.deny:hover:not([disabled]), .cd-btn.undo:hover:not([disabled]) { background: rgba(var(--ga), .16); border-color: var(--amber-tx); color: var(--amber-tx); }
+.cd-btn.stop, .cd-btn.close, .cd-btn.cancel { border-color: rgba(var(--g-hi), .34); box-shadow: none; color: var(--ink-3); background: transparent; }
+.cd-btn.stop:hover:not([disabled]), .cd-btn.close:hover:not([disabled]), .cd-btn.cancel:hover:not([disabled]) { color: #fff; }
+.cd-btn.no_remote { border-color: rgba(var(--g-hi), .24); box-shadow: none; color: var(--ink-3); background: transparent; }
+.cd-strip .cd-btn { min-height: 44px; padding: 0 14px; }
+
+/* before the job: which project (the question, what the owner said, the folders on either side of the orb) */
+.cd-pick { position: absolute; inset: 0; display: none; }
+.cd-pick.open { display: block; }
+.cd-q {
+  position: absolute; left: 28px; right: 28px; top: 112px; text-align: center; font: 600 clamp(28px, 3.05vw, 44px)/1.05 var(--font-display);
+  letter-spacing: .01em; text-transform: uppercase; color: #fff; overflow-wrap: anywhere;
+}
+.cd-you {
+  position: absolute; left: 50%; top: 190px; translate: -50% 0; display: flex; align-items: center; gap: 12px; max-width: calc(100% - 56px);
+  padding: 10px 16px; border: 1px solid var(--amber); background: var(--tile-amber); box-shadow: 0 0 18px rgba(var(--ga), .35);
+  font: 600 17px/22px var(--font-body); color: var(--amber-tx); overflow-wrap: anywhere; unicode-bidi: plaintext;
+}
+.cd-wv { flex: none; display: flex; gap: 2px; align-items: center; height: 18px; }
+.cd-wv i { display: block; width: 3px; height: 10px; background: var(--amber); }
+.cd-cards {
+  position: absolute; left: clamp(28px, 7.6vw, 110px); right: clamp(28px, 7.6vw, 110px); top: calc(47.8% - 215px); height: 430px;
+  display: grid; grid-template-columns: clamp(260px, 26.4vw, 380px) 1fr clamp(260px, 26.4vw, 380px); align-content: center; gap: 16px 0;
+}
+.cd-cand { position: relative; display: flex; flex-direction: column; align-items: flex-start; align-self: center; padding: 16px 18px; }
+.cd-cand:nth-child(odd) { grid-column: 1; }
+.cd-cand:nth-child(even) { grid-column: 3; }
+.cd-cand::before { content: ""; position: absolute; inset: 0; background: var(--tile); border: 1px solid rgba(143, 235, 255, .4); box-shadow: 0 0 18px rgba(var(--g), .25); }
+.cd-cand.best::before { border-color: var(--holo); box-shadow: 0 0 26px rgba(var(--g), .45); }
+.cd-cand > * { position: relative; }
+.cd .cd-kick { color: var(--ink-4); }
+.cd .cd-cand.best .cd-kick { color: var(--holo-hi); }
+.cd-cn { display: block; margin-top: 6px; font: 600 20px/24px var(--font-display); text-transform: uppercase; color: #fff; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.cd-path { font: 500 11px/16px var(--font-mono); color: var(--ink-4); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.cd-tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 14px; }
+.cd-tag { font: 600 9px/11px var(--font-mono); letter-spacing: .16em; text-transform: uppercase; padding: 3px 6px; border: 1px solid rgba(143, 235, 255, .4); color: var(--holo-hi); }
+.cd-tag.ok { border-color: rgba(98, 230, 176, .6); color: var(--ok); }
+.cd-tag.warn { border-color: rgba(var(--ga), .6); color: var(--amber-hi); }
+.cd-pickbar { position: absolute; left: 0; right: 0; bottom: calc(var(--cd-bottom) + 6px); display: flex; justify-content: center; gap: 10px; }
+
+/* the ring, the beams and the shock rings (an svg over the canvas, drawn by board.js round the orb) */
+.cd-rig { position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; }
+.cd-rb { display: none; }
+.cd-rb.open { display: inline; }
+.cd-trk { fill: none; stroke: var(--cd-track); stroke-width: 6; }
+.cd-arc { fill: none; stroke: var(--holo); stroke-width: 6; stroke-dasharray: 0 100; }
+.cd-arc.done { stroke: var(--cd-done); stroke-dasharray: 100 0; }
+.cd-arc.live { stroke-dasharray: 55 45; }
+.cd-arc.wait { stroke: var(--amber); stroke-dasharray: 55 45; }
+.cd-glow { fill: none; stroke: var(--holo); stroke-width: 14; stroke-dasharray: 0 100; opacity: 0; }
+.cd-glow.live { stroke-dasharray: 55 45; opacity: .2; }
+.cd-glow.wait { stroke: var(--amber); stroke-dasharray: 55 45; opacity: .26; }
+.cd.s-done .cd-arc.done { stroke: var(--ok); }
+.cd.s-done .cd-glow.done { stroke: var(--ok); stroke-dasharray: 100 0; opacity: .16; }
+.cd-tick { stroke: rgba(143, 235, 255, .35); stroke-width: 1; }
+.cd-sweep { fill: none; stroke: var(--holo-hi); stroke-width: 2; opacity: .55; }
+.cd-rig text { font: 500 9px var(--font-mono); letter-spacing: .18em; text-transform: uppercase; fill: var(--cd-faint); transition: fill calc(400ms * var(--k)); }
+.cd-rig text.on { fill: var(--holo-hi); }
+.cd-rig text.wait { fill: var(--amber); }
+.cd.s-done .cd-rig text.on { fill: var(--ok); }
+.cd-beam { stroke: var(--holo-hi); stroke-width: 1.2; opacity: 0; transition: opacity calc(400ms * var(--k)); }
+.cd-beam.on { opacity: .8; }
+.cd-beam.am { stroke: var(--amber); }
+.cd-pulse { fill: #fff; opacity: 0; }
+.cd-pulse.am { fill: var(--amber-tx); }
+.cd-fx { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.cd-shock {
+  position: absolute; border-radius: 50%; border: 2px solid var(--holo-hi); box-shadow: 0 0 18px var(--holo), inset 0 0 18px rgba(var(--g), .5);
+  pointer-events: none;
+}
+.cd-shock.am { border-color: var(--amber); box-shadow: 0 0 18px var(--amber); }
+.cd-shock.ok { border-color: var(--ok); box-shadow: 0 0 22px var(--ok), inset 0 0 18px rgba(98, 230, 176, .5); }
+:root.motion-off .cd-shock, :root.motion-off .cd-pulse { display: none; }
+
+/* ---- the CODE screen's motion (see the note above: transform and opacity, x --k, not under motion off) ---- */
+@keyframes cd-shock { from { transform: scale(.6); opacity: 1; } to { transform: scale(1.9); opacity: 0; } }
+@keyframes cd-boot { 0% { transform: scaleY(.03); opacity: .2; } 55% { transform: scaleY(1.02); opacity: 1; } 100% { transform: none; } }
+@keyframes cd-rise { from { opacity: 0; transform: translateY(8px); } }
+@keyframes cd-type { from { opacity: 0; transform: translateX(-8px); } }
+@keyframes cd-glitch {
+  0% { transform: translateX(-14px); opacity: .35; } 12% { transform: translateX(10px); opacity: 1; } 24% { transform: translateX(-6px); opacity: .5; }
+  36% { transform: translateX(4px); opacity: 1; } 48%, 100% { transform: none; opacity: 1; }
+}
+@keyframes cd-chip-in { from { opacity: 0; transform: translateX(-40px) scale(.96); } }
+@keyframes cd-hit { 0% { opacity: .35; } 100% { opacity: 1; } }
+@keyframes cd-fill { from { transform: scaleX(0); } }
+@keyframes cd-spin { to { transform: rotate(360deg); } }
+@keyframes cd-blink { 50% { opacity: .25; } }
+@keyframes cd-wave { 50% { transform: scaleY(1.6); } }
+@keyframes cd-run { 0% { transform: translate(0, 0); opacity: 0; } 10%, 90% { opacity: 1; } 100% { transform: translate(var(--dx, 0px), var(--dy, 0px)); opacity: 0; } }
+@keyframes cd-ring-in { from { opacity: 0; transform: scale(.94); } }
+@keyframes cd-in { from { opacity: 0; transform: translateY(14px) scale(.985); } }
+
+:root.canvas:not(.motion-off) .cd-shock { animation: cd-shock calc(1100ms * var(--k)) cubic-bezier(.1, .7, .3, 1) forwards; }
+:root.canvas:not(.motion-off) .cd-fr.boot::before { animation: cd-boot calc(600ms * var(--k)) var(--ease-out) both; }
+:root.canvas:not(.motion-off) .cd-fr.boot > :not(.cd-scan):not(.cd-stamp) { animation: cd-rise calc(450ms * var(--k)) var(--ease-out) calc(280ms * var(--k)) both; }
+:root.canvas:not(.motion-off) .cd-ask.boot { animation: cd-glitch calc(550ms * var(--k)) steps(1) both; }
+:root.canvas:not(.motion-off) .cd.entering .cd-col, :root.canvas:not(.motion-off) .cd.entering .cd-pick { animation: cd-in calc(520ms * var(--k)) var(--ease-out) both; }
+:root.canvas:not(.motion-off) .cd-rb.open { animation: cd-ring-in calc(800ms * var(--k)) var(--ease-out) both; transform-origin: var(--cx, 50%) var(--cy, 50%); }
+:root.canvas:not(.motion-off) .cd-row.new { animation: cd-rise calc(350ms * var(--k)) var(--ease-out) calc(var(--si, 0) * 150ms * var(--k)) both; }
+:root.canvas:not(.motion-off) .cd-code div { animation: cd-type calc(500ms * var(--k)) var(--ease-out) calc(var(--ci, 0) * 140ms * var(--k)) both; }
+:root.canvas:not(.motion-off) .cd-flist li { animation: cd-rise calc(400ms * var(--k)) var(--ease-out) calc((500ms + var(--i, 0) * 90ms) * var(--k)) both; }
+:root.canvas:not(.motion-off) .cd-chip.in { animation: cd-chip-in calc(600ms * var(--k)) var(--ease-back) both; }
+:root.canvas:not(.motion-off) .cd-chip.hit::before { animation: cd-hit calc(600ms * var(--k)) ease-out; }
+:root.canvas:not(.motion-off) .cd-chip.cur > .cd-bar { animation: cd-fill calc(2600ms * var(--k)) linear both; }
+:root.canvas:not(.motion-off) .cd-ask.answered > .cd-stamp { animation: st-pop calc(450ms * var(--k)) var(--ease-out) both; }
+:root.canvas:not(.motion-off) .cd-end.ok .cd-fact.ok .cd-v { animation: st-flash calc(800ms * var(--k)) ease-out calc(900ms * var(--k)) both; }
+:root.canvas:not(.motion-off) .cd-btn:not([disabled]):hover { transform: translateY(-2px); }
+:root.canvas:not(.motion-off) .cd-btn:not([disabled]):active { transform: translateY(1px); }
+
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-stat::before { animation: cd-blink calc(1200ms * var(--k)) steps(2) infinite; }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd.s-done .cd-stat::before, :root.canvas:not(.motion-off):not(.page-hidden) .cd.s-failed .cd-stat::before { animation: none; }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-nowt::after { animation: cd-blink calc(1000ms * var(--k)) steps(2) infinite; }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-wv i { animation: cd-wave calc(900ms * var(--k)) ease-in-out infinite; }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-wv i:nth-child(2) { animation-delay: calc(150ms * var(--k)); }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-wv i:nth-child(3) { animation-delay: calc(300ms * var(--k)); }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-wv i:nth-child(4) { animation-delay: calc(100ms * var(--k)); }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-sweep { animation: cd-spin calc(6000ms * var(--k)) linear infinite; }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-arc.live, :root.canvas:not(.motion-off):not(.page-hidden) .cd-glow.live { animation: breathe calc(2400ms * var(--k)) ease-in-out infinite alternate; }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-arc.wait, :root.canvas:not(.motion-off):not(.page-hidden) .cd-glow.wait { animation: breathe calc(1000ms * var(--k)) ease-in-out infinite alternate; }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-pulse.on { animation: cd-run calc(1400ms * var(--k)) linear infinite; }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-pulse.am.on { animation-duration: calc(1100ms * var(--k)); }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-diff.open:not(.boot) > .cd-scan::after,
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-end.open:not(.boot) > .cd-scan::after {
+  content: ""; position: absolute; left: 0; right: 0; top: 0; height: 38%; pointer-events: none;
+  background: linear-gradient(180deg, transparent, rgba(var(--g-hi), .05) 70%, rgba(var(--g-hi), .13));
+  animation: st-scan calc(4200ms * var(--k)) linear infinite;
+}
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-ask.open:not(.boot) > .cd-scan::after {
+  content: ""; position: absolute; left: 0; right: 0; top: 0; height: 38%; pointer-events: none;
+  background: linear-gradient(180deg, transparent, rgba(var(--ga), .05) 70%, rgba(var(--ga), .14));
+  animation: st-scan calc(4200ms * var(--k)) linear infinite;
+}
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-ask.open:not(.boot)::before { animation: breathe calc(1700ms * var(--k)) ease-in-out infinite alternate; }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-btn.allow, :root.canvas:not(.motion-off):not(.page-hidden) .cd-btn.open_project { position: relative; overflow: hidden; }
+:root.canvas:not(.motion-off):not(.page-hidden) .cd-btn.allow:not([disabled])::after, :root.canvas:not(.motion-off):not(.page-hidden) .cd-btn.open_project:not([disabled])::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 40%; pointer-events: none;
+  background: linear-gradient(100deg, transparent, rgba(255, 255, 255, .55), transparent);
+  animation: st-sheen calc(2800ms * var(--k)) ease-in-out calc(1000ms * var(--k)) infinite;
+}

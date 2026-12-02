@@ -1090,6 +1090,10 @@ def main(case: str) -> dict[str, Any]:
         report.update(todo_tick_case(make, wait_until, pump, main_world, settle_end))
     elif case == "settings":
         report.update(settings_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "code":
+        from tests.board_code_probe import code_case
+
+        report.update(code_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_layout":
         report.update(canvas_layout_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_ways":
