@@ -17724,6 +17724,11 @@ class AppController(QObject):
             watch=settings_watch.AnimationWatch(settings_watch.counts_path(self.config.data_dir)),
             tally=settings_guided.AskTally(settings_guided.tally_path(self.config.data_dir)),   # kinds of ask, never words
             inline=PROD_INLINE, poll=poll and not PROD_INLINE, persist=poll, parent=self)
+        if self.ask is not None and not desktop_backend.real_backend_blocked():
+            # a loosely worded ask ("my screen is too bright"): the owner's Claude Code picks a recipe id (never in tests)
+            from .desktop import settings_pick
+
+            controller.set_picker(settings_pick.SettingsPicker(self.config.ask, self.config.data_dir).pick)
         if self.ask is not None:
             self.ask.settingRequested.connect(controller.on_route)
             self.ask.set_settings_gate(controller.take_spoken)   # said "yes": it is on the card; voice never approves

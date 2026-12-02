@@ -204,6 +204,10 @@ def route(text: str, flags: RouteFlags) -> Route:
     match = _CODE_VERB_RE.fullmatch(text)
     if match:
         return _code_route(match.group("task"))
+    from ..desktop.settings_pick import PICK, sounds_like_setting
+
+    if sounds_like_setting(text):             # "my screen is too bright": Claude picks a recipe id; only a card follows
+        return Route(ROUTE_SETTING, PICK, "")
     if flags.desktop:
         from ..desktop.routes import desktop_request
 

@@ -29,6 +29,7 @@ from briefing_reader.board import frames as board_frames
 from briefing_reader.board import protocol, view
 from briefing_reader.desktop import guard
 from briefing_reader.desktop import settings_guided as sg
+from briefing_reader.desktop import settings_pick as sp
 from briefing_reader.desktop import settings_recipes as sr
 from briefing_reader.desktop import settings_startup, settings_temp
 from briefing_reader.desktop import settings_watch as sw
@@ -736,6 +737,67 @@ class Part4Case(CardCase):
     def sets(self) -> list[str]:
         return [method for method in self.fake.methods()
                 if method.startswith("set_") or method in ("write_file", "hold_awake", "release_awake")]
+
+
+class PickUiTests(Part4Case):
+    """A loosely worded ask (ask.routes sends settings_pick.PICK): the picker names a recipe and that card is shown;
+    nothing changes until the click."""
+
+    def picked(self, answer: Any) -> list[str]:
+        asked: list[str] = []
+
+        def picker(words: str) -> Any:
+            asked.append(words)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        self.ui.set_picker(picker)
+        self.ui.on_route(sp.PICK, "", "my screen is way too light")
+        return asked
+
+    def test_a_picked_recipe_shows_its_card_and_changes_nothing(self) -> None:
+        self.assertEqual(self.picked(("theme", "dark")), ["my screen is way too light"])
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"]), ("waits", "Dark mode"))
+        self.assertEqual(self.host.you, ["my screen is way too light"])
+        self.assertEqual(self.sets(), [])                               # only Make these changes changes anything
+        self.assertTrue(self.ui.on_click("go"))
+        self.assertEqual((self.fake.apps_light, self.fake.system_light), (0, 0))
+
+    def test_a_kind_with_steps_only_shows_the_not_in_library_card(self) -> None:
+        self.picked((sg.NOT_IN_LIBRARY, "display"))
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"]), ("info", "Display settings"))
+        self.assertEqual(self.sets(), [])
+
+    def test_a_guided_pick_shows_the_guided_card(self) -> None:
+        self.picked(("night_light", "on"))
+        self.assertEqual(self.ui.card_state(), "guided")
+
+    def test_nothing_that_fits_says_so_and_shows_no_card(self) -> None:
+        for answer in ((sp.NONE, ""), ("theme", "purple"), ("registry", "x"), (sg.OFF_LIMITS, "network.vpn"),
+                       RuntimeError("boom"), None, ("theme",)):
+            with self.subTest(answer=answer):
+                self.host.said.clear()
+                self.picked(answer)
+                self.assertIsNone(self.ui.view())
+                self.assertEqual(self.host.said, ["That one isn't in my settings library, sir."])
+        self.assertEqual(self.sets(), [])
+
+    def test_with_no_picker_it_says_so(self) -> None:
+        self.ui.on_route(sp.PICK, "", "my screen is way too light")
+        self.assertIsNone(self.ui.view())
+        self.assertEqual(self.host.said, ["That one isn't in my settings library, sir."])
+
+    def test_the_logs_never_hold_the_words_or_the_pick(self) -> None:
+        with self.assertLogs("briefing_reader", "INFO") as logs:
+            self.picked(("theme", "dark"))
+        text = " ".join(logs.output)
+        self.assertNotIn("too light", text)
+        self.assertNotIn("Dark", text)
 
 
 class DarkModeUiTests(Part4Case):

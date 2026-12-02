@@ -71,6 +71,7 @@ from . import hud
 from .desktop import guard
 from .desktop import settings_guided as sg
 from .desktop import settings_journal as sj
+from .desktop import settings_pick as sp
 from .desktop import settings_recipes as sr
 from .persona import with_address
 from .speech import KIND_RESULT
@@ -98,6 +99,7 @@ FLIP_LEAD = ("Windows switched them off, likely after a Remote Desktop session. 
 NOTE = ("Connecting from another PC? On that one: Remote Desktop Connection › Show Options › Experience "
         "› **LAN**, tick **Menu and window animation**, then Save.")
 DONE_NOTE = "I'll tell you if Windows switches them off again."
+NO_PICK_WORDS = "That one isn't in my settings library, {sir}."
 GENERIC_LEAD = "{count}, each with Undo."
 AWAKE_LEAD = "Jarvis holds the PC awake itself. No Windows setting changes."
 STARTUP_LEAD = "Tick the ones to switch. Only their on/off switch changes, each with Undo."
@@ -212,7 +214,9 @@ class SettingsUi(QObject):
     ``inline``: run the worker's calls on the GUI thread at once (tests); ``poll``: the 30 s watch runs once ``start()``
     is called (the app: only when the real settings can be reached); ``tally``: the settings_guided.AskTally that counts
     the kinds of ask with no recipe (None: none is kept); ``dnd_read_ms``: how long after the click Do Not Disturb is read
-    back again; ``persist``: keep the shown card on disk and bring it back after a restart."""
+    back again; ``persist``: keep the shown card on disk and bring it back after a restart; ``picker``: on the worker,
+    the (id, value) Claude picks from the library for a loosely worded ask (settings_pick; None: such an ask is told
+    Jarvis can't change that one)."""
 
     changed = Signal(bool)                   # the card changed (True: a new card, or the quiet one appearing)
 
@@ -220,7 +224,7 @@ class SettingsUi(QObject):
                  journal_folder: Callable[[], Any] | None = None, clock: Callable[[], float] = time.time,
                  watch: Any = None, inline: bool = False, poll: bool = False, tally: Any = None,
                  dnd_read_ms: tuple[int, ...] = DND_READ_MS, persist: bool = False,
-                 parent: QObject | None = None) -> None:
+                 picker: Callable[[str], Any] | None = None, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.host = host
         self._backend_factory = backend_factory
@@ -249,6 +253,7 @@ class SettingsUi(QObject):
         self._awake_end = 0                                # when the hold Jarvis made ends (epoch seconds; 0: none)
         self._ended = False                                # the done card of a hold that has ended
         self._tally = tally
+        self._picker = picker                              # a loosely worded ask: settings_pick.SettingsPicker.pick
         self._guided: _Guided | None = None                # the card of a guided page / no recipe / off limits (part 6)
         self._dnd_read_ms = tuple(int(ms) for ms in dnd_read_ms)
         self._dnd_timers: list[QTimer] = []
@@ -601,8 +606,51 @@ class SettingsUi(QObject):
             self._tell("I'm still changing settings, {sir}.", tone=hud.TONE_WARN)
             return
         self._count("route")
+        if recipe_id == sp.PICK:                           # "my screen is too bright": Claude picks; still only a card
+            self._pick(text)
+            return
         if recipe_id in sg.ROUTE_IDS:                      # part 6: steps, a page the owner opens, or "off limits"
             self._show_guided(recipe_id, value)
+            return
+        self._propose(recipe_id, value, speak=True)
+
+    def set_picker(self, picker: Callable[[str], Any] | None) -> None:
+        """The picker for loosely worded asks (tests pass a fake)."""
+        self._picker = picker
+
+    def _pick(self, text: str) -> None:
+        """A loosely worded ask: the picker (on the worker) names a recipe, a guided page or a kind with steps only, and
+        that card is shown exactly as for the strict routes; nothing is changed here."""
+        picker = self._picker
+        if picker is None or not text:
+            logger.info("Settings: a loosely worded ask was not picked (no picker)")
+            self._tell(NO_PICK_WORDS, tone=hud.TONE_WARN)
+            return
+        self._op += 1
+        op = self._op
+        self._count("pick")
+        self._submit(lambda: picker(text), lambda result: self._picked(op, result))
+
+    def _picked(self, op: int, result: Any) -> None:
+        if op != self._op or self._closed:
+            return
+        if self._state == RUNNING:
+            self._tell("I'm still changing settings, {sir}.", tone=hud.TONE_WARN)
+            return
+        if not (isinstance(result, tuple) and len(result) == 2 and all(isinstance(item, str) for item in result)):
+            logger.info("Settings: the picker gave nothing (%s)", type(result).__name__)
+            result = (sp.NONE, "")
+        recipe_id, value = result
+        if recipe_id == sp.NONE or recipe_id == sg.OFF_LIMITS:
+            self._count("pick:none")
+            self._tell(NO_PICK_WORDS, tone=hud.TONE_WARN)
+            return
+        if recipe_id in sg.ROUTE_IDS:
+            self._show_guided(recipe_id, value)
+            return
+        if recipe_id not in sr.RECIPE_VALUES or value not in sr.RECIPE_VALUES[recipe_id]:
+            self._count("pick:none")
+            self._tell(NO_PICK_WORDS, tone=hud.TONE_WARN)
             return
         self._propose(recipe_id, value, speak=True)
 

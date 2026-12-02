@@ -811,7 +811,9 @@ class AskController(QObject):
                 return
             if found.kind == ROUTE_SETTING:
                 # "turn animations back on": the app shows the recipe's card; only a click on it changes anything.
-                logger.info("Ask: a typed %s shortcut (no planner run)", found.kind)
+                # ("my screen is too bright": the payload is settings_pick.PICK - Claude only picks the recipe id.)
+                logger.info("Ask: a typed %s shortcut (%s)", found.kind,
+                            "a recipe pick" if found.payload == "pick" else "no planner run")
                 self.bar.take_request(text)
                 self.settingRequested.emit(found.payload, found.part, text)
                 return

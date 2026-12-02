@@ -2831,6 +2831,13 @@ counts, never a value, a path or a time.
 | "clear temp files", "clean up my temp files", "delete temp files", "free up space from temp files" | One row: "214 files, 1.3 GB, older than a week" in **your own** Temp folder (`<you>\AppData\Local\Temp`, checked after Windows resolves it; never `C:\Windows\Temp`, never another AppData folder). Make these changes moves those files, never more than the card showed, to the **Recycle Bin** (never a permanent delete; you empty the bin). A file in use stays and is counted ("12 were in use and stayed") | puts them back from the Recycle Bin (never over a file that is there now) |
 | "brightness up", "turn the brightness down", "make the screen brighter", "set brightness to 70" (10 to 100 in tens) | One row per monitor that answers DDC/CI ("Monitor 1", "Monitor 2": no device names): up or down is 20 percent, kept inside the monitor's own range; each is read back (a monitor may round a little). A monitor that doesn't answer is a row that says so and is never set; when none answers the card says so and offers **Open that page** (Display settings) | sets each monitor back to its old level |
 
+Loosely worded asks ("my screen is too bright", "make it stop going to sleep", "I can't see file types") that
+match none of the phrasings above go to your own Claude Code, which may only **pick** one id from this library
+(a recipe and one of its own values, a guided page, or a kind with steps only) or "none": no tools, nothing
+saved, its answer checked again against the tables. You then get exactly the card the phrasing above would
+give, and nothing changes until your click; with no fit Jarvis says "That one isn't in my settings library".
+Asks about mail, the calendar, reminders, notes, code, music or search never go there.
+
 A hold lasts only while Jarvis runs: closing Jarvis (or restarting the PC) ends it, and after a restart nothing
 is held. Asking again replaces the end time. Only the recipes in this list exist; security, accounts, privacy
 permissions, network, payments and anything that needs admin rights are never changed. Registry changes are
