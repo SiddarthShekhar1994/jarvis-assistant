@@ -27,6 +27,7 @@ from briefing_reader.desktop import backend as dbk
 from briefing_reader.desktop import guard
 from briefing_reader.desktop import settings_guided as sg
 from briefing_reader.desktop import settings_journal as sj
+from briefing_reader.desktop import settings_display, settings_startup, settings_temp
 from briefing_reader.desktop import settings_recipes as sr
 from briefing_reader.desktop import settings_watch as sw
 from tests.desktop_fakes import FakeSettings
@@ -42,6 +43,11 @@ _CALLS: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {
     "set_hidden_items": ((1,), {}), "awake_until": ((), {}), "hold_awake": ((2_000_000_000,), {}),
     "release_awake": ((), {}), "notify_shell_change": ((), {}),
     "open_settings_page": (("sound",), {}), "dnd_state": ((), {}),
+    # part 5
+    "startup_entries": ((), {}), "set_startup_flag": (("run", "Pretend App", b"\x03" + bytes(11)), {}),
+    "temp_scan": ((1_700_000_000.0,), {}), "recycle_temp_file": (("C:\\Pretend\\AppData\\Local\\Temp\\a.tmp",), {}),
+    "restore_temp_file": (("C:\\Pretend\\AppData\\Local\\Temp\\a.tmp", 10, 1.0, 2.0), {}),
+    "monitor_levels": ((), {}), "set_monitor_level": ((1, 50), {}),
 }
 _HELPERS = ("_spi_function", "_spi_bool", "_spi_set_bool", "_animation_info", "_registry_read", "_registry_write",
             "_broadcast", "_documents_folder", "_scan_rdp", "_read_small", "_atomic_write", "_kernel32", "_power_hold",
@@ -74,6 +80,11 @@ class _Trapped:
 
     def patches(self, helpers: tuple[str, ...] = _HELPERS) -> list[Any]:
         found = [mock.patch.object(sr, name, self.trap(name, getattr(sr, name))) for name in helpers]
+        if helpers:                                    # part 5's OS entry points (the startup list, the monitors, the Temp folder)
+            found += [mock.patch.object(module, name, self.trap(f"{module.__name__}.{name}", getattr(module, name)))
+                      for module, name in ((settings_startup, "read_entries"), (settings_startup, "write_flag"),
+                                           (settings_display, "read_levels"), (settings_display, "set_level"),
+                                           (settings_display, "_each_monitor"), (sr.Win32Settings, "_temp_cleaner"))]
         found += [mock.patch.object(ctypes, "WinDLL", self.trap("ctypes.WinDLL", ctypes.WinDLL)),
                   mock.patch.object(winreg, "OpenKey", self.trap("winreg.OpenKey", winreg.OpenKey)),
                   mock.patch.object(winreg, "CreateKeyEx", self.trap("winreg.CreateKeyEx", winreg.CreateKeyEx)),
@@ -201,6 +212,36 @@ class RealSettingsGuardTests(unittest.TestCase):
     def test_dnd_state_raises_under_the_guard(self) -> None:
         self.call_refused("dnd_state")
 
+    def test_startup_entries_raises_under_the_guard(self) -> None:
+        self.call_refused("startup_entries")
+
+    def test_set_startup_flag_raises_under_the_guard(self) -> None:
+        self.call_refused("set_startup_flag")
+
+    def test_temp_scan_raises_under_the_guard(self) -> None:
+        self.call_refused("temp_scan")
+
+    def test_recycle_temp_file_raises_under_the_guard(self) -> None:
+        self.call_refused("recycle_temp_file")
+
+    def test_restore_temp_file_raises_under_the_guard(self) -> None:
+        self.call_refused("restore_temp_file")
+
+    def test_monitor_levels_raises_under_the_guard(self) -> None:
+        self.call_refused("monitor_levels")
+
+    def test_set_monitor_level_raises_under_the_guard(self) -> None:
+        self.call_refused("set_monitor_level")
+
+    def test_the_part_five_modules_raise_under_the_guard_on_their_own(self) -> None:
+        """Their OS-side functions check the test guard themselves (not only the seam in front of them)."""
+        for label, call in (("read_entries", settings_startup.read_entries),
+                            ("write_flag", lambda: settings_startup.write_flag("run", "Pretend App", None)),
+                            ("read_levels", settings_display.read_levels),
+                            ("set_level", lambda: settings_display.set_level(1, 50))):
+            with self.subTest(function=label), self.assertRaises(dbk.RealBackendInTests):
+                call()
+
 
 class RealSettingsArgumentTests(unittest.TestCase):
     """With the test guard switched off - and every OS entry point booby-trapped - each real method still refuses what it
@@ -268,6 +309,34 @@ class RealSettingsArgumentTests(unittest.TestCase):
                         self.settings.read_file(path)                         # type: ignore[arg-type]
                     with self.assertRaises(ValueError):
                         self.settings.write_file(path, b"x")                  # type: ignore[arg-type]
+
+
+    def test_a_startup_flag_is_for_a_users_own_entry_with_real_bytes_only(self) -> None:
+        good = b"\x03" + bytes(11)
+        for origin, name, data in (("machine", "Pretend App", good), ("HKLM", "Pretend App", good), ("", "Pretend App", good),
+                                   (None, "Pretend App", good), ("run", "", good), ("run", None, good), ("run", 7, good),
+                                   ("run", "Pretend App", "text"), ("run", "Pretend App", b""), ("folder", "x.lnk", bytearray(b"x")),
+                                   ("run", "Pretend App", b"x" * (settings_startup.MAX_FLAG_BYTES + 1))):
+            with self.subTest(origin=origin, name=name, data=type(data).__name__), self.assertRaises(ValueError):
+                self.settings.set_startup_flag(origin, name, data)                    # type: ignore[arg-type]
+
+    def test_a_monitor_is_numbered_from_one_and_a_level_is_a_percent(self) -> None:
+        for number, percent in ((0, 50), (-1, 50), (settings_display.MAX_MONITORS + 1, 50), (True, 50), ("1", 50), (None, 50),
+                                (1.0, 50), (1, -1), (1, 101), (1, True), (1, "50"), (1, None), (1, 50.0)):
+            with self.subTest(number=number, percent=percent), self.assertRaises(ValueError):
+                self.settings.set_monitor_level(number, percent)                      # type: ignore[arg-type]
+
+    def test_the_temp_methods_take_plain_text_and_numbers_only(self) -> None:
+        for now in (True, False, "now", None, [1.0]):
+            with self.subTest(now=now), self.assertRaises(ValueError):
+                self.settings.temp_scan(now)                                          # type: ignore[arg-type]
+        for path in ("", None, 7, b"C:\\x", ["a"]):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.settings.recycle_temp_file(path)                                 # type: ignore[arg-type]
+        for args in (("", 1, 1.0, 2.0), (None, 1, 1.0, 2.0), ("C:\\x", -1, 1.0, 2.0), ("C:\\x", True, 1.0, 2.0),
+                     ("C:\\x", "1", 1.0, 2.0), ("C:\\x", 1, "1", 2.0), ("C:\\x", 1, 1.0, None), ("C:\\x", 1, True, 2.0)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.settings.restore_temp_file(*args)                                # type: ignore[arg-type]
 
 
 class RealOpenPageTests(unittest.TestCase):
@@ -528,8 +597,41 @@ class SourceTests(unittest.TestCase):
                                     r"PowerRequestExecutionRequired|powercfg|subprocess|os\.system")
         self.assertEqual(sr.POWER_REASON, "Jarvis: the owner asked to keep the PC awake")
 
+    def test_the_startup_module_reads_hklm_and_writes_hkcu_only(self) -> None:
+        """Part 5: the all-users startup list is READ (listed on the card, "Needs admin"), never opened for writing, and the
+        only registry value ever written is a flag of the two StartupApproved keys under HKCU."""
+        source = self.source(settings_startup)
+        self.assertEqual(sorted(set(re.findall(r"winreg\.(\w+)", source))),
+                         ["CreateKeyEx", "DeleteValue", "EnumValue", "HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE", "KEY_READ",
+                          "KEY_SET_VALUE", "OpenKey", "REG_BINARY", "REG_EXPAND_SZ", "REG_SZ", "SetValueEx"])
+        tree = ast.parse(source)
+        functions = {node.name: ast.get_source_segment(source, node) or "" for node in ast.walk(tree)
+                     if isinstance(node, ast.FunctionDef)}
+        self.assertEqual({name for name, text in functions.items() if "HKEY_LOCAL_MACHINE" in text}, {"read_entries"})
+        for name in ("write_flag", "_values"):
+            self.assertNotIn("LOCAL_MACHINE", functions[name])
+        self.assertNotIn("KEY_SET_VALUE", functions["read_entries"])
+        self.assertNotIn("KEY_SET_VALUE", functions["_values"])
+        self.assertEqual(source.count("KEY_SET_VALUE"), source.count("winreg.KEY_SET_VALUE"))
+        self.assertEqual(source.count("CreateKeyEx"), 1)                              # one place that can write at all
+        self.assertIn("HKEY_CURRENT_USER, APPROVED_KEYS[origin]", functions["write_flag"])
+        self.assertEqual(set(settings_startup.APPROVED_KEYS), {"run", "folder"})
+        for origin, where in (("run", guard.STARTUP_FLAGS_RUN_WHERE), ("folder", guard.STARTUP_FLAGS_FOLDER_WHERE)):
+            self.assertEqual("HKCU\\" + settings_startup.APPROVED_KEYS[origin], where)
+            self.assertEqual(guard.setting_touch_problem(Touch(sr.STARTUP_FLAG, where)), "")
+
+    def test_the_display_and_temp_modules_start_no_process_and_know_no_registry(self) -> None:
+        for module in (settings_display, settings_temp):
+            source = self.source(module)
+            with self.subTest(module=module.__name__):
+                self.assertNotRegex(source, r"winreg|subprocess|os\.system|shell=|powershell|DeleteFile|rmtree|os\.remove|"
+                                            r"os\.unlink|shutil|SHFileOperation")
+        self.assertEqual(sorted(set(re.findall(r"dxva2\.(\w+)", self.source(settings_display)))),
+                         ["DestroyPhysicalMonitors", "GetMonitorBrightness", "GetNumberOfPhysicalMonitorsFromHMONITOR",
+                          "GetPhysicalMonitorsFromHMONITOR", "SetMonitorBrightness"])
+
     def test_the_settings_modules_do_not_import_validate(self) -> None:
-        for module in (sr, sj, sw, sg):
+        for module in (sr, sj, sw, sg, settings_startup, settings_display, settings_temp):
             tree = ast.parse(self.source(module))
             imported = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)} | {
                 alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}

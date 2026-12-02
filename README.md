@@ -2826,11 +2826,29 @@ counts, never a value, a path or a time.
 | "show file extensions", "hide file extensions" | File name extensions in File Explorer (one row); open folder windows may need F5 | puts it back |
 | "show hidden files", "show hidden files and folders", "hide hidden files" | Hidden items in File Explorer (one row); open folder windows may need F5 | puts it back (the exact old setting) |
 | "keep the PC awake" (2 hours), "... for 3 hours" (1 to 12), "let the PC sleep again" | Jarvis holds the PC awake **himself**: no Windows setting is written. The card says the end time; at the end he lets go and the card turns quiet ("The PC can sleep again"; Activity gets one row) | **Let it sleep** lets go early |
+| "show my startup apps", "what starts with Windows" | The list of what starts when you sign in (your own Run entries and Startup-folder shortcuts; the all-users ones are shown too, marked "Needs admin: not offered", and never touched). Rows start **unticked**: tick the ones to flip, each shown from On to Off or Off to On | puts each switch back byte for byte |
+| "turn off Steam at startup", "stop Steam from starting with Windows", "don't start Steam with Windows" | The same card with that one app ticked (the name matched without regard to case; a name that matches nothing in the list gets a short card saying so, listing nothing else). Only the app's on/off switch (the one Task Manager and Settings use, per user) changes: the entry and its shortcut stay. It takes effect the next time you sign in | writes the old switch back, or removes the switch Jarvis made |
+| "clear temp files", "clean up my temp files", "delete temp files", "free up space from temp files" | One row: "214 files, 1.3 GB, older than a week" in **your own** Temp folder (`<you>\AppData\Local\Temp`, checked after Windows resolves it; never `C:\Windows\Temp`, never another AppData folder). Make these changes moves those files, never more than the card showed, to the **Recycle Bin** (never a permanent delete; you empty the bin). A file in use stays and is counted ("12 were in use and stayed") | puts them back from the Recycle Bin (never over a file that is there now) |
+| "brightness up", "turn the brightness down", "make the screen brighter", "set brightness to 70" (10 to 100 in tens) | One row per monitor that answers DDC/CI ("Monitor 1", "Monitor 2": no device names): up or down is 20 percent, kept inside the monitor's own range; each is read back (a monitor may round a little). A monitor that doesn't answer is a row that says so and is never set; when none answers the card says so and offers **Open that page** (Display settings) | sets each monitor back to its old level |
 
 A hold lasts only while Jarvis runs: closing Jarvis (or restarting the PC) ends it, and after a restart nothing
 is held. Asking again replaces the end time. Only the recipes in this list exist; security, accounts, privacy
 permissions, network, payments and anything that needs admin rights are never changed. Registry changes are
 under your own user only (`HKCU`).
+
+**What the three newer recipes may touch, and how.** *Startup apps* writes only the per-user
+`StartupApproved\Run` and `StartupApproved\StartupFolder` flag of an entry the list showed a moment before (off is
+`03 00 00 00` and the time, on is `02` and zeros; an entry with no flag counts as on, and Undo deletes a flag Jarvis
+created). The all-users list (`HKLM`) is only read, in one function, and a test reads the source to keep it that
+way. *Clear temp files* is the one narrow exception to "AppData is never a place": the rule (`user_temp_problem`,
+`under_user_temp` in `desktop\guard.py`) names exactly the signed-in user's `AppData\Local\Temp` and judges a path
+inside it by the names below it only (a `.git` or `node_modules` folder, a secret-looking name, a link, junction or
+cloud placeholder, a hidden system file and a name Windows would not take are all skipped). It looks at files at the
+top of Temp and in the folders below it down to three levels, oldest first, at most 500 files, 20,000 entries and
+8 seconds of looking and 90 seconds of moving; when a cap stopped it the card says "the first batch". Files go through
+the same Recycle Bin code the file recipes use, one at a time, and the list of what moved is kept next to the
+journal for Undo. *Brightness* talks to the monitor over DDC/CI (`dxva2`), never to a driver, and logs only counts.
+None of these ever logs an app name, a path or a monitor: logs hold ids, counts and bytes.
 
 **Settings Jarvis can't flip himself.** Some settings have no safe way for a program to change them, and some
 have no recipe yet. For those he answers with plain, numbered steps and, when the page is on a fixed list he

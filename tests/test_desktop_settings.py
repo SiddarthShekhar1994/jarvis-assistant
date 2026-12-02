@@ -80,13 +80,17 @@ class SettingsCase(unittest.TestCase):
 
 class RecipeTests(unittest.TestCase):
     def test_the_library(self) -> None:
-        self.assertEqual(set(sr.RECIPES), {sr.ANIMATIONS, sr.DARK_MODE, sr.FILE_EXTENSIONS, sr.HIDDEN_FILES, sr.KEEP_AWAKE})
+        self.assertEqual(set(sr.RECIPES), {sr.ANIMATIONS, sr.DARK_MODE, sr.FILE_EXTENSIONS, sr.HIDDEN_FILES, sr.KEEP_AWAKE,
+                                           sr.STARTUP_APPS, sr.CLEAR_TEMP, sr.BRIGHTNESS})
         self.assertEqual((sr.ANIMATIONS, sr.DARK_MODE, sr.FILE_EXTENSIONS, sr.HIDDEN_FILES, sr.KEEP_AWAKE),
                          ("animations", "theme", "file_extensions", "hidden_files", "keep_awake"))
+        self.assertEqual((sr.STARTUP_APPS, sr.CLEAR_TEMP, sr.BRIGHTNESS), ("startup_apps", "clear_temp", "brightness"))
         self.assertEqual(sr.RECIPE_VALUES, {
             "animations": ("on",), "theme": ("dark", "light"), "file_extensions": ("show", "hide"),
             "hidden_files": ("show", "hide"),
-            "keep_awake": ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "off")})
+            "keep_awake": ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "off"),
+            "startup_apps": ("list",), "clear_temp": ("clear",),
+            "brightness": ("up", "down", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100")})
         recipe = sr.RECIPES[sr.ANIMATIONS]
         self.assertEqual((recipe.title, recipe.needs_admin), ("Turn animations back on", False))
         self.assertTrue(recipe.risk_words and recipe.phrases)
@@ -985,7 +989,12 @@ class Part4LibraryTests(unittest.TestCase):
                                                    ("broadcast", "SHChangeNotify SHCNE_ASSOCCHANGED"),
                                                    ("broadcast", "WM_SETTINGCHANGE")])
         self.assertEqual(wheres[sr.KEEP_AWAKE], [("power_request", "PowerSetRequest SystemRequired")])
-        self.assertEqual(sr.TOUCH_KINDS, ("spi", "hkcu", "rdp_file", "broadcast", "power_request"))
+        self.assertEqual(wheres[sr.STARTUP_APPS], [("startup_flag", guard.STARTUP_FLAGS_RUN_WHERE),
+                                                   ("startup_flag", guard.STARTUP_FLAGS_FOLDER_WHERE)])
+        self.assertEqual(wheres[sr.CLEAR_TEMP], [("temp_files", guard.TEMP_FILES_WHERE)])
+        self.assertEqual(wheres[sr.BRIGHTNESS], [("monitor_brightness", guard.MONITOR_BRIGHTNESS_WHERE)])
+        self.assertEqual(sr.TOUCH_KINDS, ("spi", "hkcu", "rdp_file", "broadcast", "power_request", "startup_flag",
+                                          "temp_files", "monitor_brightness"))
         for recipe in sr.RECIPES.values():
             self.assertEqual(guard.setting_recipe_problem(recipe), "")
             self.assertFalse(recipe.needs_admin)

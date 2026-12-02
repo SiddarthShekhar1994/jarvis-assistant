@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 from PySide6.QtWidgets import QApplication
 
@@ -29,6 +30,7 @@ from briefing_reader.board import protocol, view
 from briefing_reader.desktop import guard
 from briefing_reader.desktop import settings_guided as sg
 from briefing_reader.desktop import settings_recipes as sr
+from briefing_reader.desktop import settings_startup, settings_temp
 from briefing_reader.desktop import settings_watch as sw
 from tests.desktop_fakes import FakeSettings
 from tests.test_canvas import CARDS, CanvasApp
@@ -1848,6 +1850,372 @@ class NowTests(CanvasApp):
         self.assertEqual(desk.counts["setting:refused"], 1)
         self.assertEqual(fake.opened, [])
         self.assertEqual(fake.calls, [])
+
+
+# --------------------------------------------------------------------------
+# Part 5: startup apps, clear temp files, brightness
+# --------------------------------------------------------------------------
+
+class Part5UiCase(CardCase):
+    """The same card over part 5's recipes: a pretend startup list, pretend monitors and pretend temp files."""
+
+    rdp = False
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.fake.clock = lambda: self.now
+        self.fake.add_startup("run", "Alpha Sync")
+        self.fake.add_startup("run", "Beta Helper", settings_startup.off_flag(START - 1000))
+        self.fake.add_startup("folder", "Gamma Notes.lnk", settings_startup.on_flag())
+        self.fake.add_startup("machine", "Delta Service")
+
+    def request(self, recipe: str, value: str, text: str = "") -> dict[str, Any] | None:
+        self.ui.on_route(recipe, value, text or f"{recipe} {value}")
+        return self.ui.view()
+
+    def sets(self) -> list[str]:
+        return [method for method in self.fake.methods() if method.startswith("set_") or method == "recycle_temp_file"]
+
+    def temp_files(self) -> list[str]:
+        return [self.fake.add_temp("a.tmp", size=10, age_days=10), self.fake.add_temp("sub\\b.tmp", size=20, age_days=12),
+                self.fake.add_temp("c.tmp", size=30, age_days=30)]
+
+    def said_nothing_private(self) -> None:
+        text = "\n".join(self.host.said + self.host.shown)
+        for word in ("Alpha", "Beta", "Gamma", "Delta", ".tmp", "AppData", "Monitor"):
+            self.assertNotIn(word, text)
+
+
+class StartupUiTests(Part5UiCase):
+    def test_the_list_card_starts_unticked_and_says_why_one_row_cannot_be_ticked(self) -> None:
+        card = self.request("startup_apps", "list", "show my startup apps")
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("waits", "Startup apps", "Waits for your OK"))
+        self.assertEqual(card["lead"], settings_ui.STARTUP_LEAD)
+        self.assertEqual([(row["n"], row["what"], row["from"], row["to"], row["state"], row["why"]) for row in card["rows"]],
+                         [(1, "Alpha Sync", "On", "Off", "unticked", ""), (2, "Gamma Notes", "On", "Off", "unticked", ""),
+                          (3, "Beta Helper", "Off", "On", "unticked", ""),
+                          (0, "Delta Service", "On", "", "unticked", "Needs admin: not offered")])
+        self.assertEqual([(act["key"], act["disabled"]) for act in card["acts"]], [("go", True), ("not_now", False)])
+        self.assertIn("Only the on/off switch changes", card["note"])
+        self.assertEqual(self.host.said, ["Here's what starts with Windows, sir. Tick the ones to switch; it's on the card."])
+        self.assertEqual(self.sets(), [])
+        self.said_nothing_private()
+        self.valid()
+
+    def test_nothing_is_changed_until_a_row_is_ticked_and_go_is_clicked(self) -> None:
+        self.request("startup_apps", "list")
+        self.assertTrue(self.ui.on_click("go"))                                  # taken, and says what is missing
+        self.assertEqual(self.ui.view()["note"], "Tick at least one row first.")
+        self.assertEqual(self.sets(), [])
+        self.assertFalse(self.ui.on_click("tick:4", True))                       # the all-users row has no box
+        self.assertTrue(self.ui.on_click("tick:1", True))
+        self.assertEqual([(act["key"], act["disabled"]) for act in self.ui.view()["acts"]][0], ("go", False))
+        self.ui.on_click("go")
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("done", "Startup apps changed", "Done · 1 of 1 checked"))
+        self.assertEqual([(row["n"], row["state"], row["why"]) for row in card["rows"]],
+                         [(0, "done", ""), (0, "unticked", "Left as it is"), (0, "unticked", "Left as it is"),
+                          (0, "unticked", "Needs admin: not offered")])
+        self.assertEqual(card["note"], "They take effect the next time you sign in.")
+        self.assertEqual(self.sets(), ["set_startup_flag"])
+        self.assertEqual(settings_startup.flag_state(self.fake.startup[0].flag), "off")
+        self.assertEqual(self.host.activity, [("done", "Changed Windows settings", "1 OF 1 · UNDO 7 DAYS")])
+        self.said_nothing_private()
+        self.valid()
+
+    def test_undo_puts_the_exact_flag_back(self) -> None:
+        self.request("startup_apps", "list")
+        for tick in ("tick:1", "tick:3"):
+            self.ui.on_click(tick, True)
+        self.ui.on_click("go")
+        self.assertEqual(self.ui.card_state(), "done")
+        self.assertTrue(self.ui.on_click("undo"))
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("undone", "Put back", "2 of 2"))
+        self.assertEqual([(row["state"], row["what"], row["from"], row["to"]) for row in card["rows"]],
+                         [("back", "Alpha Sync", "Off", "On"), ("back", "Beta Helper", "On", "Off")])
+        self.assertIsNone(self.fake.startup[0].flag)
+        self.assertEqual(self.fake.startup[1].flag, settings_startup.off_flag(START - 1000))
+        self.valid()
+
+    def test_one_app_by_name_is_ticked_and_ready(self) -> None:
+        card = self.request("startup_apps", "off:alpha sync", "turn off Alpha Sync at startup")
+        assert card is not None
+        self.assertEqual(card["lead"], "One change, each with Undo.")
+        self.assertEqual([(row["n"], row["state"]) for row in card["rows"]], [(1, "ticked")])
+        self.assertEqual(self.host.said, ["That startup app is one change, sir. On the card."])
+        self.said_nothing_private()
+        self.ui.on_click("go")
+        self.assertEqual(self.ui.view()["title"], "Turned off at startup")
+        self.assertEqual(self.host.said[-1], "Turned off at startup, sir. Checked.")
+        self.said_nothing_private()
+        self.valid()
+
+    def test_a_name_that_matches_nothing_is_an_info_card_with_one_close_button(self) -> None:
+        card = self.request("startup_apps", "off:zeta quasar", "turn off zeta quasar at startup")
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("info", "Turn off at startup", "Nothing to change"))
+        self.assertEqual(card["lead"], "I can't find zeta quasar in what starts with Windows.")
+        self.assertEqual([(act["key"], act["words"]) for act in card["acts"]], [("close", "Close")])
+        self.assertEqual(self.host.said, ["I can't find that in what starts with Windows, sir."])
+        self.valid()
+        self.assertFalse(self.ui.take_spoken("yes"))                             # nothing to approve: no gate
+        self.assertFalse(self.ui.on_click("go"))
+        self.assertTrue(self.ui.on_click("close"))
+        self.assertIsNone(self.ui.view())
+        self.assertEqual(self.sets(), [])
+
+    def test_an_all_users_app_is_said_to_need_admin_and_nothing_is_offered(self) -> None:
+        card = self.request("startup_apps", "off:delta service")
+        assert card is not None
+        self.assertEqual((card["state"], card["lead"]), ("info", "Delta Service: Needs admin: not offered."))
+        self.assertEqual([act["key"] for act in card["acts"]], ["close"])
+        self.assertEqual(self.host.said, ["I can't change that one, sir."])
+        self.assertEqual(self.sets(), [])
+
+    def test_an_app_that_is_already_off_is_a_line_and_no_card(self) -> None:
+        self.assertIsNone(self.request("startup_apps", "off:beta helper"))
+        self.assertEqual(self.host.said, ["It's already off at startup, sir."])
+
+    def test_a_flip_that_did_not_stick_says_so_and_can_be_tried_again(self) -> None:
+        self.request("startup_apps", "off:alpha sync")
+        self.fake.stuck.add("set_startup_flag")
+        self.ui.on_click("go")
+        card = self.ui.view()
+        self.assertEqual(card["state"], "partial")
+        self.assertEqual([(row["state"], row["why"]) for row in card["rows"]],
+                         [("failed", "Windows didn't keep the change. Try again.")])
+        self.assertIn("retry", [act["key"] for act in card["acts"]])
+        self.fake.stuck.clear()
+        self.ui.on_click("retry")
+        self.assertEqual(self.ui.card_state(), "done")
+
+    def test_an_app_gone_since_the_card_says_so(self) -> None:
+        self.request("startup_apps", "off:alpha sync")
+        del self.fake.startup[0]
+        self.ui.on_click("go")
+        self.assertEqual([row["why"] for row in self.ui.view()["rows"]], ["That app isn't in the startup list any more."])
+
+    def test_a_flag_the_owner_changed_since_is_asked_about_before_undo(self) -> None:
+        self.request("startup_apps", "off:alpha sync")
+        self.ui.on_click("go")
+        self.fake.startup[0] = settings_startup.StartupEntry("run", "Alpha Sync", settings_startup.off_flag(START + 99))
+        self.ui.on_click("undo")
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["title"]), ("undo_waits", "Undo: one changed since"))
+        self.assertEqual([(row["n"], row["state"], row["from"]) for row in card["rows"]],
+                         [(1, "unticked", "Now Off, put back to On?")])
+        self.ui.on_click("tick:1", True)
+        self.ui.on_click("undo_force")
+        self.assertEqual(self.ui.card_state(), "undone")
+        self.assertIsNone(self.fake.startup[0].flag)
+
+    def test_a_very_long_name_still_passes_the_frame_checker(self) -> None:
+        self.fake.add_startup("run", "Long " + "x" * 200)
+        self.request("startup_apps", "list")
+        self.valid()
+        built = board_frames.from_settings(self.ui.view(), frame_id="s1").frame
+        self.assertTrue(all(0 < len(row["what"]) <= protocol.SETTING_WORDS_CAP for row in built["body"]["rows"]))
+
+    def test_more_than_eight_say_so_in_the_note(self) -> None:
+        for number in range(8):
+            self.fake.add_startup("run", f"Filler {number}")
+        card = self.request("startup_apps", "list")
+        assert card is not None
+        self.assertEqual(len(card["rows"]), 8)
+        self.assertIn("Showing 8 of 12. Name one and I'll turn it off.", card["note"])
+        self.valid()
+
+    def test_voice_never_approves_it(self) -> None:
+        self.request("startup_apps", "list")
+        self.assertTrue(self.ui.take_spoken("yes"))
+        self.assertEqual(self.host.said[-1], "It's on the card, sir. Click Make these changes.")
+        self.assertEqual(self.sets(), [])
+
+    def test_the_logs_carry_no_app_name(self) -> None:
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            self.request("startup_apps", "list")
+            self.ui.on_click("tick:1", True)
+            self.ui.on_click("go")
+            self.ui.on_click("undo")
+            self.request("startup_apps", "off:zeta quasar")
+        text = "\n".join(record.getMessage() for record in logs.records).casefold()
+        for word in ("alpha", "beta", "gamma", "delta", "zeta", "quasar", "sync", "notes", ".lnk"):
+            self.assertNotIn(word, text)
+
+
+class TempUiTests(Part5UiCase):
+    def test_the_card_has_one_row_with_the_count_and_the_size(self) -> None:
+        self.temp_files()
+        self.fake.add_temp("new.tmp", size=5, age_days=1)
+        card = self.request("clear_temp", "clear", "clear temp files")
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("waits", "Clear temp files", "Waits for your OK"))
+        self.assertEqual([(row["n"], row["what"], row["from"], row["to"], row["state"]) for row in card["rows"]],
+                         [(1, "Temp files", "3 files, 60 bytes, older than a week", "In the Recycle Bin", "ticked")])
+        self.assertEqual(card["lead"], settings_ui.TEMP_LEAD)
+        self.assertIn("nothing is deleted for good", card["note"])
+        self.assertEqual(self.host.said, ["I found 3 old temp files, sir. They'd go to the Recycle Bin. It's on the card."])
+        self.assertEqual(self.sets(), [])
+        self.said_nothing_private()
+        self.valid()
+
+    def test_go_moves_them_and_undo_puts_them_back(self) -> None:
+        paths = self.temp_files()
+        self.request("clear_temp", "clear")
+        self.ui.on_click("go")
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["title"], card["meta"]),
+                         ("done", "Old temp files are in the Recycle Bin", "Done · 1 of 1 checked"))
+        self.assertEqual([(row["state"], row["why"]) for row in card["rows"]], [("done", "")])
+        self.assertEqual(card["note"], "Empty the Recycle Bin when you're sure.")
+        self.assertFalse(any(self.fake.disk.exists(path) for path in paths))
+        self.assertEqual(self.host.activity, [("done", "Changed Windows settings", "1 OF 1 · UNDO 7 DAYS")])
+        self.said_nothing_private()
+        self.valid()
+        self.ui.on_click("undo")
+        card = self.ui.view()
+        self.assertEqual([(row["state"], row["from"], row["to"], row["why"]) for row in card["rows"]],
+                         [("back", "In the Recycle Bin", "3 files, 60 bytes, older than a week",
+                           "Put back 3 of 3 from the Recycle Bin.")])
+        self.assertTrue(all(self.fake.disk.exists(path) for path in paths))
+        self.valid()
+
+    def test_a_file_in_use_stays_and_the_row_says_how_many(self) -> None:
+        paths = self.temp_files()
+        self.fake.in_use.add(paths[0])
+        self.request("clear_temp", "clear")
+        self.ui.on_click("go")
+        self.assertEqual([row["why"] for row in self.ui.view()["rows"]], ["1 was in use and stayed."])
+        self.valid()
+
+    def test_every_file_in_use_is_a_failed_row_that_can_be_tried_again(self) -> None:
+        paths = self.temp_files()
+        self.fake.in_use.update(paths)
+        self.request("clear_temp", "clear")
+        self.ui.on_click("go")
+        card = self.ui.view()
+        self.assertEqual(card["state"], "partial")
+        self.assertEqual([(row["state"], row["why"]) for row in card["rows"]],
+                         [("failed", "Every file was in use, so none moved. Try again later.")])
+        self.assertIn("retry", [act["key"] for act in card["acts"]])
+        self.fake.in_use.clear()
+        self.ui.on_click("retry")
+        self.assertEqual(self.ui.card_state(), "done")
+        self.assertFalse(any(self.fake.disk.exists(path) for path in paths))
+
+    def test_nothing_old_is_a_line_and_no_card(self) -> None:
+        self.fake.add_temp("new.tmp", age_days=1)
+        self.assertIsNone(self.request("clear_temp", "clear"))
+        self.assertEqual(self.host.said, ["There are no temp files older than a week, sir."])
+
+    def test_a_first_batch_is_said_on_the_card_and_when_done(self) -> None:
+        self.temp_files()
+        with mock.patch.object(settings_temp, "MAX_FILES", 2):
+            card = self.request("clear_temp", "clear")
+            assert card is not None
+            self.assertIn("That's the first 2 files. Ask again for more.", card["note"])
+            self.ui.on_click("go")
+        self.assertEqual(self.ui.view()["rows"][0]["why"], "That was the first batch; ask again for more.")
+
+    def test_voice_never_approves_it(self) -> None:
+        paths = self.temp_files()
+        self.request("clear_temp", "clear")
+        self.assertTrue(self.ui.take_spoken("yes"))
+        self.assertFalse(self.ui.take_spoken("clear temp files"))
+        self.assertTrue(self.ui.take_spoken("go ahead"))
+        self.assertEqual(self.sets(), [])
+        self.assertTrue(all(self.fake.disk.exists(path) for path in paths))
+
+    def test_the_logs_carry_no_name_or_path(self) -> None:
+        paths = self.temp_files()
+        self.fake.in_use.add(paths[1])
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            self.request("clear_temp", "clear")
+            self.ui.on_click("go")
+            self.ui.on_click("undo")
+        text = "\n".join(record.getMessage() for record in logs.records).casefold()
+        for word in ("a.tmp", "b.tmp", "c.tmp", "appdata", "owner", "temp\\", "users"):
+            self.assertNotIn(word, text)
+
+
+class BrightnessUiTests(Part5UiCase):
+    def test_the_card_has_a_row_per_monitor_and_says_the_silent_one_cannot_be_set(self) -> None:
+        card = self.request("brightness", "up", "turn the brightness up")
+        assert card is not None
+        self.assertEqual((card["state"], card["title"]), ("waits", "Brightness up"))
+        self.assertEqual([(row["n"], row["what"], row["from"], row["to"], row["state"], row["why"]) for row in card["rows"]],
+                         [(1, "Monitor 1", "60%", "80%", "ticked", ""),
+                          (0, "Monitor 2", "No answer", "", "unticked", "Your monitor doesn't take brightness commands")])
+        self.assertEqual(self.host.said, ["Brightness up is one change, sir. On the card."])
+        self.assertEqual(self.sets(), [])
+        self.valid()
+
+    def test_go_sets_it_and_undo_sets_it_back(self) -> None:
+        self.request("brightness", "70")
+        self.ui.on_click("go")
+        card = self.ui.view()
+        self.assertEqual((card["state"], card["title"]), ("done", "Brightness is 70%"))
+        self.assertEqual(self.fake.monitors, [70, None])
+        self.assertEqual([row["state"] for row in card["rows"]], ["done", "unticked"])
+        self.valid()
+        self.ui.on_click("undo")
+        self.assertEqual(self.fake.monitors, [60, None])
+        self.assertEqual([(row["state"], row["from"], row["to"]) for row in self.ui.view()["rows"]],
+                         [("back", "70%", "60%")])
+        self.valid()
+
+    def test_a_monitor_that_does_not_stick_says_so(self) -> None:
+        self.fake.stuck.add("set_monitor_level")
+        self.request("brightness", "down")
+        self.ui.on_click("go")
+        card = self.ui.view()
+        self.assertEqual(card["state"], "partial")
+        self.assertEqual(card["rows"][0]["why"], "Windows didn't keep the change. Try again.")
+
+    def test_no_monitor_that_answers_is_an_info_card_with_the_display_page_one_click_away(self) -> None:
+        self.fake.monitors = [None]
+        card = self.request("brightness", "up", "turn the brightness up")
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"]),
+                         ("info", "Brightness up", "Can't change it from here"))
+        self.assertEqual(card["lead"], settings_ui.INFO_DISPLAY_LEAD)
+        self.assertEqual([(row["state"], row["what"]) for row in card["rows"]],
+                         [("step", "Your monitor doesn't take brightness commands")])
+        self.assertEqual([(act["key"], act["words"]) for act in card["acts"]],
+                         [("open_page", "Open that page"), ("not_now", "Not now")])
+        self.assertEqual(self.host.said, ["I can't change that from here, sir."])
+        self.assertEqual(self.fake.opened, [])                                    # nothing opens until the click
+        self.assertTrue(self.ui.take_spoken("yes"))
+        self.assertEqual(self.host.said[-1], "It's on the card, sir. Click Open that page.")
+        self.assertEqual(self.fake.opened, [])
+        self.valid()
+        self.assertTrue(self.ui.on_click("open_page"))
+        self.assertEqual((self.fake.opened, self.ui.card_state()), (["display"], "opened"))
+        self.assertEqual(self.sets(), [])
+
+    def test_a_percent_the_library_does_not_have_makes_no_card(self) -> None:
+        self.ui.on_route("brightness", "75", "set brightness to 75")
+        self.assertIsNone(self.ui.view())
+        self.assertEqual(self.host.said, ["I can't change that one, sir."])
+        self.assertEqual(self.fake.methods(), [])
+
+    def test_all_three_recipes_pass_the_frame_checker_at_every_step(self) -> None:
+        self.temp_files()
+        for recipe, value in (("startup_apps", "list"), ("startup_apps", "off:alpha sync"), ("clear_temp", "clear"),
+                              ("brightness", "up")):
+            with self.subTest(recipe=recipe, value=value):
+                self.assertIsNotNone(self.request(recipe, value))
+                self.valid()
+                if self.ui.view()["rows"][0]["state"] == "unticked":
+                    self.ui.on_click("tick:1", True)
+                self.ui.on_click("go")
+                self.valid()
+                self.ui.on_click("undo")
+                self.valid()
+                self.ui._drop("test")                                                 # noqa: SLF001
+                self.fake.monitors = [60, None]
 
 
 if __name__ == "__main__":

@@ -88,6 +88,11 @@ NOTE = ("Connecting from another PC? On that one: Remote Desktop Connection › 
 DONE_NOTE = "I'll tell you if Windows switches them off again."
 GENERIC_LEAD = "{count}, each with Undo."
 AWAKE_LEAD = "Jarvis holds the PC awake itself. No Windows setting changes."
+STARTUP_LEAD = "Tick the ones to switch. Only their on/off switch changes, each with Undo."
+TEMP_LEAD = "Files older than a week in your own Temp folder go to the Recycle Bin, with Undo."
+INFO_STARTUP_META = "Nothing to change"
+INFO_DISPLAY_META = "Can't change it from here"
+INFO_DISPLAY_LEAD = "None of your monitors takes brightness commands from here. Windows' Display page may have a slider."
 AWAKE_ENDED_TITLE = "The PC can sleep again"
 AWAKE_ENDED_META = "Awake time is over"
 LET_SLEEP = "Let it sleep"
@@ -120,9 +125,17 @@ _WHY = {
     sr.GONE: "The file is gone.", sr.NO_BACKUP: "The kept copy is missing, so there is nothing to put back.",
     sr.UNAVAILABLE: "Jarvis couldn't reach the settings on this PC.", sr.INTERRUPTED: "It was interrupted.",
     sr.CHANGED: "It changed since the card was made, so it was left alone.",
+    sr.IN_USE: "Every file was in use, so none moved. Try again later.",
+    sr.NO_ANSWER: "Your monitor doesn't take brightness commands.",
+    sr.BIN_REFUSED: "The Recycle Bin wouldn't take them, so they stayed.",
 }
+_WHY_BY_KEY = {(sr.KEY_STARTUP, sr.GONE): "That app isn't in the startup list any more.",
+               (sr.KEY_TEMP, sr.GONE): "The folder isn't there.", (sr.KEY_TEMP, sr.CHANGED): "No old files are left to move.",
+               (sr.KEY_STARTUP, sr.CHANGED): "Its switch changed since the card was made, so it was left alone.",
+               (sr.KEY_TEMP, sr.OS_ERROR): "Some files wouldn't go. The rest are on the card.",
+               (sr.KEY_TEMP, sr.NO_BACKUP): "The list of what moved is missing, so there is nothing to put back."}
 _WHY_RDP_OPEN = "The file may be open in Remote Desktop, so it wasn't changed. Close it and try again."
-_RETRY_REASONS = (sr.DIDNT_STICK, sr.OS_ERROR, sr.NOT_SAVED, sr.UNAVAILABLE)
+_RETRY_REASONS = (sr.DIDNT_STICK, sr.OS_ERROR, sr.NOT_SAVED, sr.UNAVAILABLE, sr.IN_USE)
 
 
 def _word(number: int) -> str:
@@ -148,7 +161,8 @@ def _from_words(row: sr.SettingRow) -> str:
 def _why(end: sr.RowEnd) -> str:
     if end.key == sr.KEY_RDP and end.reason == sr.OS_ERROR:
         return _WHY_RDP_OPEN
-    return _WHY.get(end.reason, "It didn't work.")
+    words = _WHY_BY_KEY.get((end.key, end.reason)) or _WHY.get(end.reason, "It didn't work.")
+    return f"{words} {end.note}".strip() if end.note else words
 
 
 @dataclass
@@ -156,7 +170,8 @@ class _Guided:
     """The card of a guided page, a kind of ask with no recipe, or an off-limits area (part 6): its ``route`` (a
     settings_guided route id), ``value``, ``title``, ``lead``, the plain ``steps``, the ``page`` its button opens (an id of
     guard.SETTINGS_PAGES, "" none), whether Do Not Disturb is read back (``read_back``), a ``note`` and what the last
-    read-back said (``result``: "on", "off", "unknown", "" not read)."""
+    read-back said (``result``: "on", "off", "unknown", "" not read). Part 5 also makes an info card of its own (an app
+    that is not in the startup list, a monitor that takes no commands): its ``meta`` is the card's own words."""
 
     route: str
     value: str
@@ -167,6 +182,7 @@ class _Guided:
     read_back: bool = False
     note: str = ""
     result: str = ""
+    meta: str = ""
 
 
 class _Delivery(QObject):
@@ -359,6 +375,10 @@ class SettingsUi(QObject):
     def _lead(card: sr.SettingsCard, count: int) -> str:
         if card.recipe_id == sr.ANIMATIONS:
             return LEAD.format(count=_changes(count))
+        if card.recipe_id == sr.STARTUP_APPS:
+            return STARTUP_LEAD if card.untick else GENERIC_LEAD.format(count=_changes(count))
+        if card.recipe_id == sr.CLEAR_TEMP:
+            return TEMP_LEAD
         return AWAKE_LEAD if card.recipe_id == sr.KEEP_AWAKE else GENERIC_LEAD.format(count=_changes(count))
 
     @staticmethod
@@ -367,7 +387,8 @@ class SettingsUi(QObject):
         if card.recipe_id == sr.ANIMATIONS:
             return NOTE
         recipe = sr.RECIPES.get(card.recipe_id)
-        return recipe.risk_words if recipe is not None else ""
+        risk = recipe.risk_words if recipe is not None else ""
+        return f"{card.extra} {risk}".strip() if card.extra else risk
 
     @staticmethod
     def _done_note(card: sr.SettingsCard) -> str:
@@ -403,6 +424,8 @@ class SettingsUi(QObject):
         return {"n": n, "what": what, "from": before, "to": after, "state": state, "why": why}
 
     def _fine_row(self, row: sr.SettingRow) -> dict[str, Any]:
+        if row.problem:                                   # part 5: shown, never ticked, and the row says why
+            return self._row(0, row.label, _from_words(row), "", "unticked", row.problem)
         return self._row(0, row.label, f"{_from_words(row)} · already fine", "", "already")
 
     def _waits_view(self, card: sr.SettingsCard, title: str) -> dict[str, Any]:
@@ -427,7 +450,7 @@ class SettingsUi(QObject):
             if not row.changes:
                 rows.append(self._fine_row(row))
             elif end is not None and end.outcome == sr.DONE:
-                rows.append(self._row(0, row.label, _from_words(row), row.after_words, "done"))
+                rows.append(self._row(0, row.label, _from_words(row), row.after_words, "done", end.note))
             elif end is not None and end.outcome == sr.FAILED:
                 rows.append(self._row(0, row.label, _from_words(row), row.after_words, "failed", _why(end)))
             elif row.seq == current:
@@ -461,7 +484,7 @@ class SettingsUi(QObject):
         ticked = [row for row in card.changing() if row.seq in self._ticks]
         done = sum(1 for end in self._ends.values() if end.outcome == sr.DONE)
         failed = [end for end in self._ends.values() if end.outcome == sr.FAILED]
-        changing = len(card.changing())
+        changing = len(ticked) if card.untick else len(card.changing())        # (a list card: the ones the owner ticked)
         rows = self._change_rows(card, False)
         acts: list[dict[str, Any]] = []
         if done:
@@ -492,10 +515,11 @@ class SettingsUi(QObject):
                 continue
             if end.outcome == sr.UNDONE and end.reason == sr.ALREADY_BACK:
                 said = ("Already as it was · nothing to put back" if row.key in (sr.KEY_RDP, sr.KEY_AWAKE) else
+                        "Nothing left to put back" if row.key == sr.KEY_TEMP else
                         f"Already {row.before_words.lower()} (Windows did it) · nothing to put back")
-                rows.append(self._row(0, row.label, said, "", "already"))
+                rows.append(self._row(0, row.label, said, "", "already", end.note))
             elif end.outcome == sr.UNDONE:
-                rows.append(self._row(0, row.label, row.after_words, row.before_words, "back"))
+                rows.append(self._row(0, row.label, row.after_words, row.before_words, "back", end.note))
             elif end.outcome == sr.CHANGED and row.key == sr.KEY_RDP:
                 rows.append(self._row(0, row.label, "Saved again since, left as it is", "", "unticked"))
             elif end.outcome == sr.CHANGED:
@@ -590,7 +614,12 @@ class SettingsUi(QObject):
                 self._tell("I can't change that one, {sir}.", tone=hud.TONE_WARN)
             return
         changing = result.changing()
-        if not changing:
+        locked = (not changing and result.recipe_id == sr.STARTUP_APPS and bool(result.rows)
+                  and all(row.problem for row in result.rows))
+        if result.info or locked or (result.page and not changing):
+            self._show_info(result, speak)                  # part 5: nothing to change here; the card says why
+            return
+        if not changing and not (result.recipe_id == sr.STARTUP_APPS and result.untick and result.rows):
             if self._state == FLIP and result.recipe_id == sr.ANIMATIONS:
                 self._drop("already_on")
             if speak:
@@ -599,7 +628,7 @@ class SettingsUi(QObject):
             return
         self._stop_dnd_reads()
         self._state, self._card, self._guided = WAITS, result, None
-        self._ticks = {row.seq for row in changing}
+        self._ticks = set() if result.untick else {row.seq for row in changing}
         self._ends, self._undo_ends, self._undo_ticks = {}, {}, set()
         self._notice, self._finished_at, self._ended = "", 0.0, False
         self._count("card")
@@ -608,9 +637,41 @@ class SettingsUi(QObject):
         if speak:
             self._tell(self._proposal_line(result, len(changing)))
 
+    def _show_info(self, card: sr.SettingsCard, speak: bool) -> None:
+        """A part 5 card with nothing to change (an app that is not in the startup list, no monitor that answers): the
+        quiet info card - its words, one Close button, or the Display page's button when the card has a page. Nothing is
+        changed or opened here; an app's name is on the card only (never said, never logged)."""
+        page = card.page if not guard.settings_page_problem(card.page) else ""
+        title = sr.recipe_title(card.recipe_id, card.value)
+        if card.recipe_id == sr.BRIGHTNESS:
+            steps = tuple(row.problem for row in card.rows[:1])
+            guided = _Guided(card.recipe_id, card.value, title, INFO_DISPLAY_LEAD, steps, page, False, "", "",
+                             INFO_DISPLAY_META)
+        else:
+            lead = card.info or " ".join(f"{row.label}: {row.problem}." for row in card.rows[:3])
+            guided = _Guided(card.recipe_id, card.value, title, lead, (), page, False, "", "", INFO_STARTUP_META)
+        self._stop_dnd_reads()
+        self._state, self._card, self._guided = INFO, None, guided
+        self._ticks, self._ends, self._undo_ends, self._undo_ticks = set(), {}, {}, set()
+        self._notice, self._ended, self._finished_at = "", False, self._clock()
+        self._count("info")
+        logger.info("Settings: an info card shows (%s)", card.recipe_id)
+        self.changed.emit(True)
+        if speak:
+            self._tell("I can't change that from here, {sir}." if card.recipe_id == sr.BRIGHTNESS
+                       else "I can't find that in what starts with Windows, {sir}." if card.info
+                       else "I can't change that one, {sir}.", tone=hud.TONE_WARN)
+
     @staticmethod
     def _proposal_line(card: sr.SettingsCard, changing: int) -> str:
         """The one line Jarvis says when the card is made."""
+        if card.recipe_id == sr.STARTUP_APPS and card.untick:
+            return "Here's what starts with Windows, {sir}. Tick the ones to switch; it's on the card."
+        if card.recipe_id == sr.CLEAR_TEMP:
+            shown = sr.temp_state(card.rows[0].before) if card.rows else None
+            count = shown[0] if shown else changing
+            return (f"I found {count} old temp file{'' if count == 1 else 's'}, {{sir}}. They'd go to the Recycle Bin. "
+                    "It's on the card.")
         if card.recipe_id == sr.ANIMATIONS:
             return "Remote Desktop keeps switching them off, {sir}. " + _changes(changing) + ", on the card."
         if card.recipe_id == sr.KEEP_AWAKE:
@@ -769,7 +830,8 @@ class SettingsUi(QObject):
         if state == INFO:
             acts = [open_act, self._act("not_now", "Not now", "plain")] if guided.page else [
                 self._act("close", "Close", "plain")]
-            return self._frame(INFO, guided.title, "Not in the library", self._guided_steps(guided), lead=guided.lead,
+            return self._frame(INFO, guided.title, guided.meta or "Not in the library", self._guided_steps(guided),
+                               lead=guided.lead,
                                note=guided.note, acts=acts)
         if state == OFF_LIMITS:
             return self._frame(OFF_LIMITS, guided.title, "Off limits", [], lead=guided.lead, note=guided.note,
@@ -984,7 +1046,7 @@ class SettingsUi(QObject):
         self._finished_at = self._clock()
         logger.info("Settings: %s ended (%s, done=%d failed=%d)", card.run_id, self._state, done, failed)
         self._arm_after_change(card)
-        self._activity_done(card, done, failed, len(card.changing()))
+        self._activity_done(card, done, failed, len(self._ticks) if card.untick else len(card.changing()))
         self.changed.emit(False)
         self._tell_result(card, done, failed)
 

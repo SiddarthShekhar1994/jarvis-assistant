@@ -23,13 +23,18 @@ The journal holds values, a file's path and its old bytes - Undo needs them - so
 is never logged and never sent anywhere. Logs carry run ids, counts, states, reason codes and exception types only.
 ``purge`` removes the runs older than ``PURGE_DAYS`` (30) with their kept bytes.
 
+Part 5's clear temp files keeps a LIST instead of bytes: ``<run_id>-<seq>.temp.jsonl`` (``keep_list``: the path and size of
+each temp file the row moves - saved before the first one moves, then again with the ones that went - and ``read_list``),
+what its Undo restores from the Recycle Bin. Like the old bytes it is the owner's own local file, never logged.
+
 Public API
 ==========
-``SETTINGS_SUBFOLDER``, ``PURGE_DAYS``, ``BACKUP_SUFFIX``; the states (desktop.journal's) ``PLANNED``, ``DOING``,
+``SETTINGS_SUBFOLDER``, ``PURGE_DAYS``, ``BACKUP_SUFFIX``, ``LIST_SUFFIX``; the states (desktop.journal's) ``PLANNED``, ``DOING``,
 ``DONE``, ``FAILED``, ``SKIPPED``, ``UNDONE``, ``UNDO_REFUSED``; ``Record`` (``to_line()``, ``from_json(value)``),
 ``Item`` (``state``, ``reason_code``, ``first``, ``last``, ``done``, ``undoing``), ``items(records)``,
 ``JournalError``, ``SettingsJournal(journal_folder, run_id, clock=)`` (``append(record)``, ``read()``, ``records()``,
-``items()``, ``backup_name(seq)``, ``keep_bytes(seq, data)``, ``read_kept(seq)``), ``settings_folder(journal_folder)``,
+``items()``, ``backup_name(seq)``, ``keep_bytes(seq, data)``, ``read_kept(seq)``, ``list_name(seq)``, ``keep_list(seq,
+files)``, ``read_list(seq)``), ``settings_folder(journal_folder)``,
 ``default_folder()``, ``run_files(journal_folder)``, ``last_activity(path)``, ``purge(journal_folder, now=, days=)``.
 """
 
@@ -52,20 +57,22 @@ from .journal import (DOING, DONE, FAILED, PLANNED, SKIPPED, STATES, UNDO_REFUSE
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["BACKUP_SUFFIX", "DOING", "DONE", "FAILED", "PLANNED", "PURGE_DAYS", "SETTINGS_SUBFOLDER", "SKIPPED",
+__all__ = ["BACKUP_SUFFIX", "LIST_SUFFIX", "DOING", "DONE", "FAILED", "PLANNED", "PURGE_DAYS", "SETTINGS_SUBFOLDER", "SKIPPED",
            "UNDONE", "UNDO_REFUSED", "STATES", "Item", "JournalError", "Record", "SettingsJournal", "default_folder",
            "items", "last_activity", "purge", "run_files", "run_id_ok", "settings_folder"]
 
 SETTINGS_SUBFOLDER = "settings"
 JOURNAL_SUFFIX = ".jsonl"
 BACKUP_SUFFIX = ".rdp.bak"
+LIST_SUFFIX = ".temp.jsonl"          # part 5: the temp files a clear-temp run moved (their paths and sizes), for its Undo
+MAX_LISTED = 2000
 PURGE_DAYS = 30
 _DAY_S = 86_400
 _MAX_LINE = 1 << 20                  # a longer line is not a record
 _MAX_KEPT = 1 << 20                  # kept bytes (a .rdp file is a few hundred bytes)
 _TEXT_CAP = 400
 _SHA256_RE = re.compile(r"(?:[0-9a-f]{64})?")
-_BACKUP_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}-\d{1,4}\.rdp\.bak")
+_BACKUP_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}-\d{1,4}\.(?:rdp\.bak|temp\.jsonl)")
 _TEMP_SUFFIX = ".tmp"
 
 
@@ -264,7 +271,9 @@ class SettingsJournal:
     def keep_bytes(self, seq: int, data: bytes) -> str:
         """Keep ``data`` as row ``seq``'s old bytes (a temporary name, flushed to disk, then renamed into place); the
         name kept. JournalError when it cannot be saved: the file is then not touched."""
-        name = self.backup_name(seq)
+        return self._keep(self.backup_name(seq), data)
+
+    def _keep(self, name: str, data: bytes) -> str:
         if not isinstance(data, bytes) or len(data) > _MAX_KEPT:
             raise JournalError(0, "these bytes are not kept")
         temporary = self.folder / f"{name}.{secrets.token_hex(3)}{_TEMP_SUFFIX}"
@@ -291,6 +300,49 @@ class SettingsJournal:
             return (self.folder / self.backup_name(seq)).read_bytes()
         except (OSError, ValueError):
             return None
+
+    # ---- a clear-temp run's files (part 5) ----------------------------------------------------------
+
+    def list_name(self, seq: int) -> str:
+        """The kept list of row ``seq``'s moved files: ``<run_id>-<seq>.temp.jsonl`` in the same folder."""
+        if isinstance(seq, bool) or not isinstance(seq, int) or not 1 <= seq <= 9999:
+            raise ValueError("a row number is 1 to 9999")
+        return f"{self.run_id}-{seq}{LIST_SUFFIX}"
+
+    def keep_list(self, seq: int, files: Iterable[tuple[str, int]]) -> str:
+        """Keep the (path, size) of each file a clear-temp row moves (or is about to), one JSON line each, replacing any
+        earlier list of that row (a temporary name, flushed to disk, then renamed into place); the name kept.
+        JournalError when it cannot be saved: nothing is then moved."""
+        lines = []
+        for path, size in files:
+            if not isinstance(path, str) or isinstance(size, bool) or not isinstance(size, int):
+                raise JournalError(0, "this list is not kept")
+            lines.append(json.dumps({"p": path, "s": size}, ensure_ascii=True, separators=(",", ":")) + "\n")
+            if len(lines) > MAX_LISTED:
+                raise JournalError(0, "this list is too long to keep")
+        return self._keep(self.list_name(seq), "".join(lines).encode("ascii"))
+
+    def read_list(self, seq: int) -> list[tuple[str, int]] | None:
+        """Row ``seq``'s kept list of moved files as (path, size); None when there is none (or it can't be read). A
+        line that is not a path and a size is left out."""
+        try:
+            data = (self.folder / self.list_name(seq)).read_bytes()
+        except (OSError, ValueError):
+            return None
+        found: list[tuple[str, int]] = []
+        for line in data.split(b"\n"):
+            if not line.strip() or len(line) > _MAX_LINE:
+                continue
+            try:
+                value = json.loads(line.decode("ascii"))
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                continue
+            path, size = (value.get("p"), value.get("s")) if isinstance(value, dict) else (None, None)
+            if isinstance(path, str) and path and isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+                found.append((path, size))
+            if len(found) >= MAX_LISTED:
+                break
+        return found
 
 
 # --------------------------------------------------------------------------
@@ -337,9 +389,10 @@ def purge(journal_folder: str | Path, now: float | None = None, days: int = PURG
             run_id = path.name[:-len(JOURNAL_SUFFIX)]
             path.unlink()
             removed += 1
-            for kept in path.parent.glob(f"{run_id}-*{BACKUP_SUFFIX}"):
-                if _BACKUP_RE.fullmatch(kept.name):
-                    kept.unlink(missing_ok=True)
+            for suffix in (BACKUP_SUFFIX, LIST_SUFFIX):
+                for kept in path.parent.glob(f"{run_id}-*{suffix}"):
+                    if _BACKUP_RE.fullmatch(kept.name):
+                        kept.unlink(missing_ok=True)
         except OSError as exc:
             logger.info("Settings journal: an old run was not purged (%s %s)", type(exc).__name__,
                         getattr(exc, "winerror", "") or "")
