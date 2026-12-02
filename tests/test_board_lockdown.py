@@ -845,6 +845,8 @@ class LitTests(BoardProbeCase):
 
     def test_scrolling_hides_both_parts_and_they_come_back(self) -> None:
         report = self.lit()
+        self.assertTrue(report["scrolling_hid"])                       # waited for (never a fixed sample time)
+        self.assertTrue(report["scrolled_back"])
         self.assertEqual(report["scrolling_page"]["stub"]["visibility"], "hidden")
         self.assertFalse(report["scrolling_native"]["shown"])
         after, native = report["after_scroll_page"], report["after_scroll_native"]

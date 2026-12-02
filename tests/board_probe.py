@@ -1935,11 +1935,17 @@ def lit_case(wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> di
     report["amber_page"] = page()
     report["amber_native"] = native()
     # ---- the board scrolls: the stub hides (and the native part), then both are back -------------------------------
-    main_world(board, "document.getElementById('board').scrollTop = 60; 1")
-    pump(0.06)
+    # The hide lasts only SCROLL_END_MS (150 ms) after the last scroll event, so a fixed 60 ms sample missed it when
+    # the machine was busy (the module runs every probe side by side). The page keeps nudging the scroll while the
+    # probe waits for the native part to hide and reads both parts; then it lets go and they come back.
+    main_world(board, "var b = document.getElementById('board'), n = 0; b.scrollTop = 60;"
+                      " window.__nudge = setInterval(function () { n += 1; b.scrollTop = 60 + (n % 2); }, 20); 1")
+    report["scrolling_hid"] = wait_until(lambda: not reading.desk_page().cue_line.shown(), 10)
     report["scrolling_page"] = page()
     report["scrolling_native"] = native()
-    pump(0.6)
+    main_world(board, "clearInterval(window.__nudge); 1")
+    report["scrolled_back"] = wait_until(lambda: reading.desk_page().cue_line.shown(), 10)
+    pump(0.3)
     report["after_scroll_page"] = page()
     report["after_scroll_native"] = native()
     main_world(board, "document.getElementById('board').scrollTop = 0; 1")
