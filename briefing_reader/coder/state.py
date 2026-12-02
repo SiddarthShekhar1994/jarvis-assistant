@@ -38,7 +38,7 @@ AGENT_LEAD = "lead"
 _TEST_PATTERNS = (
     (re.compile(r"Tests:\s+(?:(\d+) failed,\s+)?(?:\d+ skipped,\s+)?(?:(\d+) passed,\s+)?(\d+) total"), "jest"),
     (re.compile(r"Tests\s+(?:(\d+) failed\s*\|\s*)?(\d+) passed\s*\((\d+)\)"), "vitest"),
-    (re.compile(r"=+ (?:(\d+) failed,? ?)?(?:(\d+) passed)?[^=\n]* in [\d.]+s"), "pytest"),
+    (re.compile(r"(?:^|=+ )(?:(\d+) failed,? ?)?(?:(\d+) passed)?[^=\n]* in [\d.]+s", re.MULTILINE), "pytest"),
     (re.compile(r"Ran (\d+) tests? in [\d.]+s\s+(OK|FAILED \((?:failures|errors)=(\d+)(?:, (?:errors|failures)=(\d+))?)"),
      "unittest"),
     (re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed"), "cargo"),
@@ -169,11 +169,14 @@ class JobState:
                 pass
         return text.replace("\\", "/").rsplit("/", 1)[-1] if os.path.isabs(text) else text.replace("\\", "/")
 
-    def _agent_of(self, event: Mapping[str, Any]) -> str:
-        parent = event.get("parent_tool_use_id")
-        if not parent:
+    def agent_for(self, parent_tool_use_id: Any) -> str:
+        """Who a step belongs to: the lead, or the subagent the Agent tool_use ``parent_tool_use_id`` started."""
+        if not parent_tool_use_id:
             return AGENT_LEAD
-        return self._tasks.get(str(parent), "helper")
+        return self._tasks.get(str(parent_tool_use_id), "helper")
+
+    def _agent_of(self, event: Mapping[str, Any]) -> str:
+        return self.agent_for(event.get("parent_tool_use_id"))
 
     # ---- events -----------------------------------------------------------------------------------------------------
 
@@ -394,9 +397,33 @@ def diff_lines(tool: str, given: Mapping[str, Any]) -> list[tuple[str, str]]:
     return lines
 
 
+_GO_TEST_RE = re.compile(r"^\s*--- (PASS|FAIL): ", re.MULTILINE)
+_GO_PACKAGE_RE = re.compile(r"^(ok|FAIL)\s+\S+\s+(?:[\d.]+s|\(cached\)|\[[^\]\n]*\])", re.MULTILINE)
+
+
+def _go_summary(text: str) -> tuple[int, tuple[int, int, int]] | None:
+    """go test has no summary line: count its "--- PASS/FAIL" lines (with -v, and every failure), else its per-package
+    "ok" / "FAIL" lines. Position: the last such line (the newest summary wins)."""
+    tests = list(_GO_TEST_RE.finditer(text))
+    packages = list(_GO_PACKAGE_RE.finditer(text))
+    if not packages and not tests:
+        return None
+    last = max([m.start() for m in tests + packages])
+    if tests and (not packages or any(m.group(1) == "PASS" for m in tests)):
+        failed = sum(1 for m in tests if m.group(1) == "FAIL")
+        return last, (len(tests), len(tests) - failed, failed)
+    failed = sum(1 for m in packages if m.group(1) == "FAIL") or sum(1 for m in tests if m.group(1) == "FAIL")
+    count = len(packages)
+    return last, (count, max(0, count - failed), failed)
+
+
 def parse_tests(text: str) -> tuple[int, int, int] | None:
-    """(ran, passed, failed) from a test runner's own summary line, or None when none is there."""
+    """(ran, passed, failed) from a test runner's own summary line (jest, vitest, pytest, unittest, cargo; go's
+    "--- PASS/FAIL" and "ok / FAIL <package>" lines), or None when none is there."""
     best: tuple[int, tuple[int, int, int]] | None = None
+    go = _go_summary(text or "")
+    if go is not None:
+        best = go
     for pattern, runner in _TEST_PATTERNS:
         for match in pattern.finditer(text or ""):
             groups = match.groups()
