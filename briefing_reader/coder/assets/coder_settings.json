@@ -1,0 +1,22 @@
+{
+  "disableAllHooks": true,
+  "disableClaudeAiConnectors": true,
+  "autoMemoryEnabled": false,
+  "permissions": {
+    "deny": [
+      "Read(**/.env)", "Read(**/.env.*)", "Read(**/*.env)",
+      "Read(**/*.pem)", "Read(**/*.key)", "Read(**/*.p12)", "Read(**/*.pfx)",
+      "Read(**/id_rsa*)", "Read(**/id_ed25519*)", "Read(**/id_ecdsa*)",
+      "Read(**/credentials)", "Read(**/credentials.*)", "Read(**/*credentials*.json)", "Read(**/secrets.*)", "Read(**/*secret*.json)",
+      "Read(**/*.secret)", "Read(**/*token*.json)",
+      "Read(**/.npmrc)", "Read(**/.pypirc)", "Read(**/.netrc)", "Read(**/.git-credentials)",
+      "Read(**/google_client_secret*.json)", "Read(**/accounts.json)",
+      "Edit(**/.env)", "Edit(**/.env.*)", "Edit(**/*.env)", "Edit(**/*.pem)", "Edit(**/*.key)",
+      "Edit(**/credentials)", "Edit(**/credentials.*)", "Edit(**/*credentials*.json)", "Edit(**/secrets.*)", "Edit(**/*secret*.json)",
+      "Edit(**/*.secret)", "Edit(**/*token*.json)",
+      "Edit(**/.npmrc)", "Edit(**/.pypirc)", "Edit(**/.netrc)", "Edit(**/.git-credentials)",
+      "Agent(claude)", "Agent(Explore)", "Agent(general-purpose)", "Agent(Plan)", "Agent(statusline-setup)",
+      "WebFetch", "WebSearch", "NotebookEdit", "PowerShell"
+    ]
+  }
+}
