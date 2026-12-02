@@ -148,6 +148,11 @@ def resolve_in(given: Any, folder: Path) -> Path | None:
         return None
     if text.startswith(("\\\\", "//")):          # UNC, \\?\ and \\.\ device paths: never
         return None
+    after_drive = text[len(PureWindowsPath(text).drive):]
+    if ":" in after_drive:                       # an NTFS stream ("x::$DATA", "x:hidden"): not a plain path
+        return None
+    if any(part not in (".", "..") and part != part.rstrip(" .") for part in re.split(r"[\\/]+", after_drive) if part):
+        return None                              # "name." / "name ": Windows drops the end and opens another name
     raw = Path(text)
     if not raw.is_absolute():
         if PureWindowsPath(text).drive or text.startswith(("\\", "/")):
@@ -160,7 +165,8 @@ def resolve_in(given: Any, folder: Path) -> Path | None:
 
 
 def is_secret(name: str) -> bool:
-    lowered = name.casefold()
+    # Windows opens ".env::$DATA" (a stream) and ".env. " (trailing dots and spaces dropped) as ".env": test that name
+    lowered = name.split(":", 1)[0].rstrip(" .").casefold() or name.casefold()
     return any(fnmatch.fnmatchcase(lowered, pattern.casefold()) for pattern in SECRET_NAMES)
 
 
@@ -289,7 +295,11 @@ def is_test_run(command: str, test: TestCommand | None) -> bool:
     character at all), with at most Claude's own "2>&1" and "| tail -N" at the end."""
     if test is None:
         return False
-    text = " ".join(str(command or "").split())
+    raw = str(command or "")
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        return False      # a newline (or any control character) separates commands in a shell: checked BEFORE the
+        #                   whitespace is folded below, which would turn "npm test<newline>git push" into plain words
+    text = " ".join(raw.split())
     match = _SAFE_SUFFIX_RE.search(text)
     core = text[:match.start()] if match else text
     if not core or any(char in _SHELL_META for char in core):
