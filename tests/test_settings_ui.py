@@ -631,7 +631,7 @@ class WatchTests(CardCase):
         self.fake.client = False
         self.ui.poll_now()
         card = self.ui.view()
-        self.assertEqual((card["state"], card["title"], card["meta"]), ("flip", "Animations are off again", "1st time"))
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("flip", "Animations are off again", "1st time this week"))
         self.assertEqual(card["lead"], "Windows switched them off, likely after a Remote Desktop session. Nothing changes "
                                        "until you say so.")
         self.assertEqual([(act["key"], act["words"], act["style"]) for act in card["acts"]],
@@ -645,7 +645,7 @@ class WatchTests(CardCase):
         self.flip()
         self.assertEqual(self.ui.on_click("not_now"), True)
         self.flip()
-        self.assertEqual(self.ui.view()["meta"], "2nd time")
+        self.assertEqual(self.ui.view()["meta"], "2nd time this week")
         self.assertEqual(self.watch.flips, 2)
 
     def test_turn_back_on_makes_the_full_card_without_a_word(self) -> None:
@@ -2216,6 +2216,308 @@ class BrightnessUiTests(Part5UiCase):
                 self.valid()
                 self.ui._drop("test")                                                 # noqa: SLF001
                 self.fake.monitors = [60, None]
+
+
+# --------------------------------------------------------------------------
+# Part 5, stage B: the card that was on screen comes back after a restart
+# --------------------------------------------------------------------------
+
+class RestartCase(Part5UiCase):
+    """Two SettingsUi over the same folders and the same pretend PC: the one that closes and the one that starts."""
+
+    def make_ui(self, **options: Any) -> settings_ui.SettingsUi:
+        ui = settings_ui.SettingsUi(self.host, backend_factory=lambda: self.fake,
+                                    journal_folder=lambda: self.base / "journal", clock=lambda: self.now,
+                                    watch=self.watch, inline=True, persist=True, **options)
+        self.addCleanup(ui.shutdown)
+        return ui
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ui.shutdown()
+        self.ui = self.make_ui()
+        self.file = self.base / "journal" / "settings" / settings_ui.CARD_FILE
+
+    def restart(self) -> settings_ui.SettingsUi:
+        """The app closes and starts again: a new controller, nothing in memory but the files."""
+        self.ui.shutdown()
+        self.host = StubHost()
+        self.ui = self.make_ui()
+        self.changes = []
+        self.ui.changed.connect(self.changes.append)
+        self.ui.restore()
+        return self.ui
+
+    def kept(self) -> dict[str, Any]:
+        return json.loads(self.file.read_text(encoding="utf-8"))
+
+
+class RestartWaitsTests(RestartCase):
+    def test_a_waiting_card_is_proposed_again_with_the_owners_ticks_and_nothing_is_changed(self) -> None:
+        self.request("animations", "on")
+        self.ui.on_click("tick:2", False)
+        self.assertEqual(self.kept(), {"kind": "waits", "recipe": "animations", "value": "on", "ticks": [1]})
+        old_run = self.ui._card.run_id                                             # noqa: SLF001
+        self.restart()
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("waits", "Turn animations back on", "Waits for your OK"))
+        self.assertEqual([(row["n"], row["state"]) for row in card["rows"]], [(1, "ticked"), (2, "unticked"), (0, "already")])
+        self.assertNotEqual(self.ui._card.run_id, old_run)                           # noqa: SLF001 - made fresh
+        self.assertEqual((self.host.said, self.host.shown, self.changes), ([], [], [True]))   # quiet, and Now brings it up
+        self.assertEqual(self.sets(), [])                                          # never carried out by itself
+        self.assertTrue(self.ui.take_spoken("yes"))                                # voice still never approves
+        self.assertEqual(self.sets(), [])
+        self.valid()
+
+    def test_the_pc_is_read_again_so_a_row_that_is_now_fine_drops_out_of_the_ticks(self) -> None:
+        self.request("animations", "on")
+        self.fake.client = True                                                    # fixed by hand while Jarvis was closed
+        self.restart()
+        self.assertEqual([(row["n"], row["state"]) for row in self.ui.view()["rows"]], [(0, "already"), (2, "ticked"), (0, "already")])
+
+    def test_when_everything_is_fine_by_then_nothing_comes_back_and_the_file_goes(self) -> None:
+        self.request("animations", "on")
+        self.fake.client = self.fake.minmax = True
+        self.restart()
+        self.assertIsNone(self.ui.view())
+        self.assertFalse(self.file.exists())
+        self.assertEqual(self.host.said, [])
+
+    def test_the_list_card_comes_back_unticked_or_as_ticked(self) -> None:
+        self.request("startup_apps", "list")
+        self.ui.on_click("tick:2", True)
+        self.restart()
+        self.assertEqual([(row["n"], row["state"]) for row in self.ui.view()["rows"]],
+                         [(1, "unticked"), (2, "ticked"), (3, "unticked"), (0, "unticked")])
+        self.assertEqual(self.ui.view()["acts"][0], {"key": "go", "words": "Make these changes", "style": "go", "disabled": False})
+
+    def test_what_is_kept_has_no_app_name_and_no_value_of_the_pc(self) -> None:
+        self.request("startup_apps", "off:alpha sync")
+        text = self.file.read_text(encoding="utf-8")
+        self.assertEqual(self.kept(), {"kind": "waits", "recipe": "startup_apps", "value": "off:alpha sync", "ticks": [1]})
+        self.assertNotIn("Alpha", text)                                            # (the owner's own words, in lower case)
+
+    def test_a_card_put_away_is_not_kept(self) -> None:
+        self.request("animations", "on")
+        self.assertTrue(self.file.exists())
+        self.ui.on_click("not_now")
+        self.assertFalse(self.file.exists())
+        self.restart()
+        self.assertIsNone(self.ui.view())
+
+    def test_a_keep_awake_card_that_waits_is_made_again_from_now(self) -> None:
+        self.request("keep_awake", "2")
+        self.now += 600
+        self.restart()
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["rows"][0]["to"]), ("waits", "Stays awake until " + local_clock(START + 600 + 7200)))
+        self.assertIsNone(self.fake.awake)
+
+
+class RestartDoneTests(RestartCase):
+    def test_a_done_card_comes_back_with_undo_and_undo_works(self) -> None:
+        self.request("animations", "on")
+        self.ui.on_click("go")
+        self.assertEqual(self.kept()["kind"], "done")
+        self.restart()
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("done", "Animations are back on", "Done · 2 of 2 checked"))
+        self.assertEqual([row["state"] for row in card["rows"]], ["done", "done", "already"])
+        self.assertEqual([act["key"] for act in card["acts"]], ["undo"])
+        self.assertEqual((self.host.said, self.changes), ([], [True]))
+        self.valid()
+        self.assertTrue(self.ui.on_click("undo"))
+        self.assertEqual(self.ui.card_state(), "undone")
+        self.assertFalse(self.fake.client or self.fake.minmax)
+        self.assertFalse(self.file.exists())                                       # an undone card is not kept
+        self.restart()
+        self.assertIsNone(self.ui.view())
+
+    def test_a_done_startup_card_comes_back_with_its_rows(self) -> None:
+        self.request("startup_apps", "list")
+        for tick in ("tick:1", "tick:3"):
+            self.ui.on_click(tick, True)
+        self.ui.on_click("go")
+        self.restart()
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual((card["state"], card["title"], card["meta"]), ("done", "Startup apps changed", "Done · 2 of 2 checked"))
+        self.assertEqual([(row["what"], row["state"]) for row in card["rows"]],
+                         [("Alpha Sync", "done"), ("Gamma Notes", "unticked"), ("Beta Helper", "done"),
+                          ("Delta Service", "unticked")])
+        self.ui.on_click("undo")
+        self.assertEqual(self.ui.card_state(), "undone")
+        self.assertIsNone(self.fake.startup[0].flag)
+        self.valid()
+
+    def test_a_done_temp_card_comes_back_and_undo_restores_the_files(self) -> None:
+        paths = self.temp_files()
+        self.request("clear_temp", "clear")
+        self.ui.on_click("go")
+        self.restart()
+        self.assertEqual(self.ui.card_state(), "done")
+        self.ui.on_click("undo")
+        self.assertTrue(all(self.fake.disk.exists(path) for path in paths))
+
+    def test_a_card_whose_undo_days_have_passed_is_not_brought_back(self) -> None:
+        self.request("animations", "on")
+        self.ui.on_click("go")
+        self.now += 8 * 86_400
+        self.restart()
+        self.assertIsNone(self.ui.view())
+        self.assertFalse(self.file.exists())
+
+    def test_a_done_card_whose_rows_the_journal_no_longer_has_as_done_is_not_brought_back(self) -> None:
+        self.request("animations", "on")
+        self.ui.on_click("go")
+        control = self.ui._control()                                               # noqa: SLF001
+        control.undo(self.ui._card.run_id)                                         # noqa: SLF001 - undone from somewhere else
+        self.restart()
+        self.assertIsNone(self.ui.view())
+        self.assertFalse(self.file.exists())
+
+    def test_a_keep_awake_hold_does_not_come_back(self) -> None:
+        self.request("keep_awake", "2")
+        self.ui.on_click("go")
+        self.assertEqual(self.ui.card_state(), "done")
+        self.assertFalse(self.file.exists())
+        self.restart()
+        self.assertIsNone(self.ui.view())
+
+    def test_a_partial_card_comes_back_with_what_was_done(self) -> None:
+        self.fake.stuck.add("set_minmax_animation")
+        self.request("animations", "on")
+        self.ui.on_click("go")
+        self.assertEqual(self.ui.card_state(), "partial")
+        self.restart()
+        card = self.ui.view()
+        assert card is not None
+        self.assertEqual(card["state"], "done")
+        self.assertEqual([act["key"] for act in card["acts"]], ["undo"])
+
+
+class RestartGuidedTests(RestartCase):
+    def test_a_guided_card_comes_back_as_it_was_and_opens_nothing(self) -> None:
+        found = sr.settings_request("turn on night light")
+        assert found is not None
+        self.ui.on_route(found[0], found[1], "turn on night light")
+        before = self.ui.view()
+        assert before is not None
+        self.restart()
+        self.assertEqual(self.ui.view(), before)
+        self.assertEqual((self.fake.opened, self.host.said), ([], []))
+        self.assertTrue(self.ui.on_click("open_page"))
+        self.assertEqual((self.fake.opened, self.ui.card_state()), (["nightlight"], "opened"))
+        self.restart()
+        self.assertEqual(self.ui.card_state(), "opened")                           # (opened once; not opened again)
+        self.assertEqual(self.fake.opened, ["nightlight"])
+
+    def test_an_off_limits_and_a_not_in_the_library_card_come_back(self) -> None:
+        for words, state in (("turn off the firewall", "off_limits"), ("change my screen resolution", "info")):
+            with self.subTest(words=words):
+                found = sr.settings_request(words)
+                assert found is not None
+                self.ui.on_route(found[0], found[1], words)
+                before = self.ui.view()
+                self.restart()
+                self.assertEqual((self.ui.card_state(), self.ui.view()), (state, before))
+                self.ui.on_click("close" if "close" in self.acts() else "not_now")
+                self.assertFalse(self.file.exists())
+
+    def test_a_part_five_info_card_is_made_again(self) -> None:
+        self.request("startup_apps", "off:zeta quasar")
+        self.assertEqual(self.kept(), {"kind": "again", "recipe": "startup_apps", "value": "off:zeta quasar"})
+        self.restart()
+        self.assertEqual((self.ui.card_state(), self.ui.view()["lead"]), ("info", "I can't find zeta quasar in what starts with Windows."))
+        self.assertEqual(self.host.said, [])
+
+    def test_the_quiet_flip_card_and_a_do_not_disturb_answer_are_not_kept(self) -> None:
+        self.fake.client = True
+        self.ui.poll_now()
+        self.fake.client = False
+        self.ui.poll_now()
+        self.assertEqual(self.ui.card_state(), "flip")
+        self.assertFalse(self.file.exists())
+        found = sr.settings_request("turn on do not disturb")
+        assert found is not None
+        self.fake.dnd = "on"
+        self.ui.on_route(found[0], found[1], "turn on do not disturb")
+        self.assertTrue(self.file.exists())
+        self.ui.on_click("open_page")
+        self.assertEqual(self.ui.card_state(), "done")                              # it already reads as asked
+        self.assertFalse(self.file.exists())
+
+
+class RestartSafetyTests(RestartCase):
+    def test_a_damaged_file_is_ignored_removed_and_logged_as_a_kind_only(self) -> None:
+        secret = "Pretend Private Words"
+        for text in ("", "not json", "[]", "7", '{"kind":"waits"}', '{"kind":"bogus"}',
+                     json.dumps({"kind": "waits", "recipe": "theme", "value": secret, "ticks": []}),
+                     json.dumps({"kind": "waits", "recipe": "not_a_recipe", "value": "x", "ticks": []}),
+                     json.dumps({"kind": "waits", "recipe": "theme", "value": "dark", "ticks": [True]}),
+                     json.dumps({"kind": "waits", "recipe": "theme", "value": "dark", "ticks": [0]}),
+                     json.dumps({"kind": "waits", "recipe": "theme", "value": "dark", "ticks": list(range(1, 200))}),
+                     json.dumps({"kind": "again", "recipe": "startup_apps", "value": "off:" + secret * 20}),
+                     json.dumps({"kind": "guided", "state": "opened", "route": "made_up", "value": "x", "at": 1}),
+                     json.dumps({"kind": "guided", "state": "waits", "route": "sound", "value": "x", "at": 1}),
+                     json.dumps({"kind": "done", "run": "../x", "recipe": "theme", "value": "dark", "made": 1, "at": 1,
+                                 "ticks": [1], "rows": [{"n": 1, "key": "apps_theme", "before": "light", "after": "dark",
+                                                         "path": "", "problem": ""}]}),
+                     json.dumps({"kind": "done", "run": "set-abc", "recipe": "theme", "value": "dark", "made": 1, "at": 1,
+                                 "ticks": [1], "rows": [{"n": 1, "key": "evil_key", "before": "a", "after": "b",
+                                                         "path": "", "problem": ""}]}),
+                     "x" * (settings_ui.MAX_CARD_BYTES + 5)):
+            with self.subTest(text=text[:40]):
+                self.file.parent.mkdir(parents=True, exist_ok=True)
+                self.file.write_text(text, encoding="utf-8")
+                with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+                    self.restart()
+                    logger_line = "x"
+                    logging.getLogger("briefing_reader").debug(logger_line)       # (keeps assertLogs happy when nothing logs)
+                self.assertIsNone(self.ui.view())
+                self.assertFalse(self.file.exists())
+                self.assertNotIn(secret, "\n".join(record.getMessage() for record in logs.records))
+                self.assertEqual(self.sets(), [])
+
+    def test_a_card_already_on_screen_is_not_replaced_by_the_kept_one(self) -> None:
+        self.request("animations", "on")
+        kept = self.file.read_text(encoding="utf-8")
+        self.ui.on_click("not_now")
+        self.file.write_text(kept, encoding="utf-8")
+        self.request("theme", "dark")
+        self.ui.restore()
+        self.assertEqual(self.ui.view()["title"], "Dark mode")
+
+    def test_nothing_is_kept_unless_the_app_asks_for_it(self) -> None:
+        plain = settings_ui.SettingsUi(self.host, backend_factory=lambda: self.fake,
+                                       journal_folder=lambda: self.base / "journal", clock=lambda: self.now, inline=True)
+        self.addCleanup(plain.shutdown)
+        self.ui.shutdown()
+        plain.on_route("animations", "on", "turn animations back on")
+        self.assertIsNotNone(plain.view())
+        self.assertFalse(self.file.exists())
+        plain.start()                                                                # (and nothing is read either)
+        self.assertEqual(plain.card_state(), "waits")
+
+    def test_no_file_is_made_without_a_journal_folder_while_the_tests_run(self) -> None:
+        bare = settings_ui.SettingsUi(self.host, backend_factory=lambda: self.fake, clock=lambda: self.now, inline=True,
+                                      persist=True)
+        self.addCleanup(bare.shutdown)
+        bare.on_route("animations", "on", "x")
+        self.assertIsNone(bare._card_file())                                         # noqa: SLF001 - the default folder refuses
+        bare.restore()
+
+    def test_the_file_is_written_atomically_and_changes_only_when_the_card_does(self) -> None:
+        self.request("animations", "on")
+        first = self.file.stat().st_mtime_ns
+        self.ui.on_click("tick:1", True)                                            # no change in what is kept
+        self.assertEqual(self.file.stat().st_mtime_ns, first)
+        self.assertEqual([path.name for path in self.file.parent.iterdir() if path.suffix == ".tmp"], [])
+        self.assertEqual(self.file.read_bytes().count(b"\n"), 1)
+        self.assertNotIn(b"\r", self.file.read_bytes())
 
 
 if __name__ == "__main__":

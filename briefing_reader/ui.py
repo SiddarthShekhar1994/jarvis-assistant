@@ -17723,7 +17723,7 @@ class AppController(QObject):
             self, backend_factory=self._settings_backend, journal_folder=self._settings_folder,
             watch=settings_watch.AnimationWatch(settings_watch.counts_path(self.config.data_dir)),
             tally=settings_guided.AskTally(settings_guided.tally_path(self.config.data_dir)),   # kinds of ask, never words
-            inline=PROD_INLINE, poll=poll and not PROD_INLINE, parent=self)
+            inline=PROD_INLINE, poll=poll and not PROD_INLINE, persist=poll, parent=self)
         if self.ask is not None:
             self.ask.settingRequested.connect(controller.on_route)
             self.ask.set_settings_gate(controller.take_spoken)   # said "yes": it is on the card; voice never approves
