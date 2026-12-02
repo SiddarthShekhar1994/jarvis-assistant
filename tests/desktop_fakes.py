@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Any
 
 from briefing_reader.desktop import backend as dbk
-from briefing_reader.desktop import fileops
+from briefing_reader.desktop import fileops, guard
 
 OWNER = "C:\\Users\\Owner"
 WORD_EXE = "C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE"     # invented install paths
@@ -494,6 +494,9 @@ class FakeSettings:
         self.stuck: set[str] = set()
         self.before_call: Callable[[str, Any], None] | None = None
         self.broadcasts = 0
+        self.opened: list[str] = []                    # the Settings pages the app asked to open (nothing is opened)
+        self.dnd = "off"                               # Do Not Disturb as read back: "on", "off" or "unknown"
+        self.dnd_after: list[str] = []                 # the values the next reads give, one each, then ``dnd`` stays
 
     def _call(self, method: str, argument: Any = None) -> None:
         self.calls.append((method, argument))
@@ -627,6 +630,22 @@ class FakeSettings:
         temporary = Path(path).with_name(Path(path).name + ".tmp")
         temporary.write_bytes(data)
         os.replace(temporary, path)
+
+    def open_settings_page(self, page: str) -> None:
+        """Part 6: records the page id the app asked to open (``opened``) and opens nothing; like the real seam it refuses an
+        id that is not on guard.SETTINGS_PAGES (ValueError)."""
+        self._call("open_settings_page", page)
+        if guard.settings_page_problem(page):
+            raise ValueError("refused by the last guard")
+        self.opened.append(page)
+
+    def dnd_state(self) -> str:
+        """Part 6: Do Not Disturb as ``dnd`` says ("on", "off" or "unknown"); one value per read from ``dnd_after`` (a list:
+        the first is taken now) when a test sets it."""
+        self._call("dnd_state")
+        if self.dnd_after:
+            self.dnd = self.dnd_after.pop(0)
+        return self.dnd
 
 
 @dataclass

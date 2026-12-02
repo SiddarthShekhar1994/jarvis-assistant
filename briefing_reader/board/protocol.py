@@ -155,11 +155,15 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                  number on the card (1 to SETTING_N_MAX: a row whose box the owner can press; 0: no box to press),
                  "what" (SETTING_WORDS_CAP) and the change as words, "from" and "to" (SETTING_WORDS_CAP each; "to" ""
                  for a row that is only said), the row's "state" SETTING_ROW_STATES (ticked / unticked: the box; already:
-                 nothing to do; checking / done / failed: while it is made and after; back: put back), "why" (WORDS_CAP:
+                 nothing to do; checking / done / failed: while it is made and after; back: put back; step: a numbered
+                 line of plain words, up to WORDS_CAP, no box), "why" (WORDS_CAP:
                  why it failed, "" none) - a "note" under them (TEXT_CAP; **bold** words as the page's own bold) and up
                  to SETTING_ACTS_CAP buttons: its "key" one of SETTING_ACTS, its "words" (SETTING_ACT_CAP), its "style"
                  SETTING_STYLES, "disabled". Every key present. The frame is amber (waits) in the states that ask or
-                 run, else plain. Only the app changes anything: the page's buttons ask the "setting" request
+                 run, else plain. Only the app changes anything: the page's buttons ask the "setting" request.
+                 Part 6: "guided" (the owner's click on open_page opens a Settings page from the app's own fixed list;
+                 amber), "opened", "info" (a kind of ask with no recipe: steps, a page when it has one) and "off_limits"
+                 (red; its one button closes it): the rows are "step" lines, and no state here changes a setting
       The briefing rundown (PLAN-briefing part 3: the board's Briefing group; rundown_ui builds it):
         frame    + the kind "briefing" {"style", "rows": [{"chip", "due", "title", "text", "lines", "acts", "waits",
                  "token", "host"}], "foot"}: "style" BRIEFING_STYLES (items - the top items; questions - the quick
@@ -360,10 +364,13 @@ BRIEFING_TOKEN_LEN = 8           # a row's token: this many lowercase hex charac
 BRIEFING_HOST_CAP = 120          # the host an Open opens (and the IDN warning)
 BRIEFING_TOKEN_RE = re.compile(r"[0-9a-f]{%d}" % BRIEFING_TOKEN_LEN)
 # The settings card (plan "Jarvis changes Windows settings", part 3): its states, its rows' states, its buttons.
-SETTING_STATES = ("waits", "running", "done", "partial", "undone", "undo_waits", "flip")
-SETTING_ROW_STATES = ("ticked", "unticked", "already", "checking", "done", "failed", "back")
+# Part 6 (guided pages): guided (asks the owner to click Open that page), opened, info (a kind of ask with no recipe: steps
+# and maybe a page), off_limits (red, no button but Close); a "step" row is a numbered line of plain words (WORDS_CAP).
+SETTING_STATES = ("waits", "running", "done", "partial", "undone", "undo_waits", "flip",
+                  "guided", "opened", "info", "off_limits")
+SETTING_ROW_STATES = ("ticked", "unticked", "already", "checking", "done", "failed", "back", "step")
 SETTING_STYLES = ("go", "quiet", "plain")
-SETTING_ACTS = ("go", "not_now", "undo", "undo_force", "leave", "retry", "turn_on")
+SETTING_ACTS = ("go", "not_now", "undo", "undo_force", "leave", "retry", "turn_on", "open_page", "check", "close")
 SETTING_N_MAX = 99               # a row's number on the card (0: no box to press)
 SETTING_WORDS_CAP = 60           # a row's words and its from / to
 SETTING_ACT_CAP = 40             # a button's words
@@ -874,7 +881,7 @@ def _setting_row(value: Any) -> dict[str, Any]:
     number = _number(fields["n"], 0, SETTING_N_MAX)
     if number and state not in ("ticked", "unticked"):      # only a box can be pressed
         raise Refused(R_SHAPE)
-    what = _text(fields["what"], SETTING_WORDS_CAP)
+    what = _text(fields["what"], WORDS_CAP if state == "step" else SETTING_WORDS_CAP)     # a step is a sentence
     if not what:
         raise Refused(R_SHAPE)
     return {"n": number, "what": what, "from": _text(fields["from"], SETTING_WORDS_CAP),

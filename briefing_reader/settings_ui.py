@@ -30,6 +30,16 @@ settings", part 3). Qt, GUI thread; the work goes to one worker thread.
   in Now (no voice, no sound, nothing changes until the owner says so). Never while the tests run unless a backend is
   injected, and then only when a test asks (``poll_now``).
 
+* part 6, the answers for what Jarvis can't change itself (desktop.settings_guided; no journal row, no Undo, nothing
+  is changed): a guided card ("switch to headphones", "turn on night light", "turn on do not disturb", "open pdfs in
+  edge") shows numbered steps and one "Open that page" button - the click opens a Settings page from the fixed list
+  guard.SETTINGS_PAGES (the page is the card's own, never the page's or a plan's), and nothing opens without it; Do Not
+  Disturb is read back after the click (at once, then 2 s, 6 s and 15 s later, and on "Check it") and said. A kind of ask
+  no recipe covers ("change my screen resolution") is an "info" card: steps and, for a kind with a page, the same button;
+  it is counted as a KIND (desktop.settings_guided.AskTally: never the owner's words). An ask that names an off-limits
+  area (a firewall, a Wi-Fi password ...) is the red "off_limits" card: one line, nothing opened, a Close button only.
+  Voice never opens a page: words said while such a card waits that only say yes get "It's on the card".
+
 ``view()`` is the card as plain data (board.frames.from_settings turns it into the frame; canvas_now puts it up first
 in Now); ``changed(fresh)`` says it changed (``fresh``: a new card). Logs: recipe ids, run ids, kinds, counts, states and
 exception types only - never a value, a file name or a path.
@@ -43,11 +53,14 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from . import hud
+from .desktop import guard
+from .desktop import settings_guided as sg
 from .desktop import settings_recipes as sr
 from .persona import with_address
 from .speech import KIND_RESULT
@@ -57,7 +70,11 @@ logger = logging.getLogger(__name__)
 # The card's states (board.protocol.SETTING_STATES) that ask the owner or run, and the ones that are results.
 WAITS, RUNNING, DONE, PARTIAL, UNDONE, UNDO_WAITS, FLIP = ("waits", "running", "done", "partial", "undone", "undo_waits",
                                                            "flip")
+GUIDED, OPENED, INFO, OFF_LIMITS = "guided", "opened", "info", "off_limits"       # part 6: no recipe, nothing changed
 ASKING = (WAITS, UNDO_WAITS, FLIP)
+NOTICED = ASKING + (DONE, PARTIAL, UNDONE, GUIDED, OPENED, INFO)                  # the states a stale press's notice shows in
+GUIDED_SHOWN_S = 3600.0          # an opened, info or off-limits card (and a checked one) goes after an hour
+DND_READ_MS = (2000, 6000, 15000)    # Do Not Disturb read back this long after the click (as the HUD's chip does)
 UNDONE_SHOWN_S = 3600.0          # an Undo's own card goes after an hour (a done one stays undo_days)
 POLL_EVERY_MS = 30_000           # the watch reads Windows' animation setting this often while Jarvis runs
 POLL_FIRST_MS = 3_000
@@ -79,11 +96,21 @@ STALE = "That was for an older card, so nothing was changed."
 NEED_TICK = "Tick at least one row first."
 ALREADY_WORDS = "They're already on, {sir}."
 ON_THE_CARD = {WAITS: "It's on the card, {sir}. Click Make these changes.",
-               UNDO_WAITS: "It's on the card, {sir}. Click Put back.", FLIP: "It's on the card, {sir}. Click Turn back on."}
+               UNDO_WAITS: "It's on the card, {sir}. Click Put back.", FLIP: "It's on the card, {sir}. Click Turn back on.",
+               GUIDED: "It's on the card, {sir}. Click Open that page.", INFO: "It's on the card, {sir}. Click Open that page."}
+GUIDED_LINE = "That one is yours to click, {sir}. I can take you straight there."
+INFO_LINE = "Not something I can change yet, {sir}. Here's how."
+OFF_LIMITS_LINE = "That one's off limits for me, {sir}. You'd change it yourself in Settings."
+INFO_LEAD = "I don't have a tested way to change this yet, so here are the steps."
+INFO_LEAD_PAGE = " The page is on my list, so I can open it."
+INFO_NOTE = "I've noted the kind of ask (not your words), so it can become a recipe later."
+OPENED_LEAD = "The page is open. The change is yours to make there."
+NOT_OPENED = "Windows didn't open the page. Try again."
 # What a spoken yes is: it never carries anything out (see the module doc).
 _YES = re.compile(r"(?:jarvis[,:]?\s+)?(?:please\s+)?(?:yes|yeah|yep|yup|sure|ok|okay|alright|do it|go ahead|go for it|"
                   r"make it so|approve(?:d)?|confirm(?:ed)?|proceed|make (?:the|these|those) changes|apply (?:them|it|the "
-                  r"changes)|change them|yes please|please do|put (?:it|them) back)(?:,?\s+please)?[.!]?", re.IGNORECASE)
+                  r"changes)|change them|yes please|please do|put (?:it|them) back|open (?:it|that|the page|that page))"
+                  r"(?:,?\s+please)?[.!]?", re.IGNORECASE)
 _NUMBER_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
 
 _WHY = {
@@ -124,6 +151,24 @@ def _why(end: sr.RowEnd) -> str:
     return _WHY.get(end.reason, "It didn't work.")
 
 
+@dataclass
+class _Guided:
+    """The card of a guided page, a kind of ask with no recipe, or an off-limits area (part 6): its ``route`` (a
+    settings_guided route id), ``value``, ``title``, ``lead``, the plain ``steps``, the ``page`` its button opens (an id of
+    guard.SETTINGS_PAGES, "" none), whether Do Not Disturb is read back (``read_back``), a ``note`` and what the last
+    read-back said (``result``: "on", "off", "unknown", "" not read)."""
+
+    route: str
+    value: str
+    title: str
+    lead: str = ""
+    steps: tuple[str, ...] = ()
+    page: str = ""
+    read_back: bool = False
+    note: str = ""
+    result: str = ""
+
+
 class _Delivery(QObject):
     """Results of the worker thread: emitted there, delivered (queued) on the GUI thread."""
 
@@ -137,13 +182,16 @@ class SettingsUi(QObject):
     made while the tests run - the card then says Jarvis can't reach the settings); ``journal_folder``: where the runs'
     journals go (a callable; None: the app's desktop journal folder); ``watch``: the settings_watch.AnimationWatch;
     ``inline``: run the worker's calls on the GUI thread at once (tests); ``poll``: the 30 s watch runs once ``start()``
-    is called (the app: only when the real settings can be reached)."""
+    is called (the app: only when the real settings can be reached); ``tally``: the settings_guided.AskTally that counts
+    the kinds of ask with no recipe (None: none is kept); ``dnd_read_ms``: how long after the click Do Not Disturb is read
+    back again."""
 
     changed = Signal(bool)                   # the card changed (True: a new card, or the quiet one appearing)
 
     def __init__(self, host: Any, *, backend_factory: Callable[[], Any] | None = None,
                  journal_folder: Callable[[], Any] | None = None, clock: Callable[[], float] = time.time,
-                 watch: Any = None, inline: bool = False, poll: bool = False, parent: QObject | None = None) -> None:
+                 watch: Any = None, inline: bool = False, poll: bool = False, tally: Any = None,
+                 dnd_read_ms: tuple[int, ...] = DND_READ_MS, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.host = host
         self._backend_factory = backend_factory
@@ -169,6 +217,10 @@ class SettingsUi(QObject):
         self._awake_timer.timeout.connect(self.awake_due)
         self._awake_end = 0                                # when the hold Jarvis made ends (epoch seconds; 0: none)
         self._ended = False                                # the done card of a hold that has ended
+        self._tally = tally
+        self._guided: _Guided | None = None                # the card of a guided page / no recipe / off limits (part 6)
+        self._dnd_read_ms = tuple(int(ms) for ms in dnd_read_ms)
+        self._dnd_timers: list[QTimer] = []
         # The card.
         self._state = ""                                   # "" none, else one of the module's states
         self._card: sr.SettingsCard | None = None
@@ -253,6 +305,7 @@ class SettingsUi(QObject):
         self._closed = True
         self._timer.stop()
         self._awake_timer.stop()
+        self._stop_dnd_reads()
         if self._pool is not None:
             self._pool.shutdown(wait=False, cancel_futures=True)
 
@@ -266,6 +319,10 @@ class SettingsUi(QObject):
         return self._state
 
     def _expire(self) -> None:
+        if self._guided is not None:
+            if self._state in (OPENED, OFF_LIMITS, DONE) and self._clock() - self._finished_at > GUIDED_SHOWN_S:
+                self._drop("expired")
+            return
         if self._state in (DONE, PARTIAL, UNDONE) and self._finished_at:
             days = self._days()
             if self._clock() - self._finished_at > (UNDONE_SHOWN_S if self._state == UNDONE else days * 86_400.0):
@@ -282,6 +339,8 @@ class SettingsUi(QObject):
         state, card = self._state, self._card
         if not state:
             return None
+        if self._guided is not None:
+            return self._guided_view(state, self._guided)
         title = sr.recipe_title(card.recipe_id, card.value) if card is not None else ""
         if state == FLIP:
             return self._frame(FLIP, FLIP_TITLE, self._flip_meta(), [], lead=FLIP_LEAD,
@@ -334,7 +393,7 @@ class SettingsUi(QObject):
 
     def _frame(self, state: str, title: str, meta: str, rows: list[dict[str, Any]], *, lead: str = "", note: str = "",
                acts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        if self._notice and state in ASKING + (DONE, PARTIAL, UNDONE):
+        if self._notice and state in NOTICED:
             note = self._notice
         return {"state": state, "title": title, "meta": meta, "lead": lead, "rows": rows, "note": note,
                 "acts": acts or []}
@@ -500,6 +559,9 @@ class SettingsUi(QObject):
             self._tell("I'm still changing settings, {sir}.", tone=hud.TONE_WARN)
             return
         self._count("route")
+        if recipe_id in sg.ROUTE_IDS:                      # part 6: steps, a page the owner opens, or "off limits"
+            self._show_guided(recipe_id, value)
+            return
         self._propose(recipe_id, value, speak=True)
 
     def _propose(self, recipe_id: str, value: str, *, speak: bool) -> None:
@@ -535,7 +597,8 @@ class SettingsUi(QObject):
                 self._tell(ALREADY_WORDS if result.recipe_id == sr.ANIMATIONS
                            else sr.recipe_words(result.recipe_id, result.value).already or ALREADY_WORDS)
             return
-        self._state, self._card = WAITS, result
+        self._stop_dnd_reads()
+        self._state, self._card, self._guided = WAITS, result, None
         self._ticks = {row.seq for row in changing}
         self._ends, self._undo_ends, self._undo_ticks = {}, {}, set()
         self._notice, self._finished_at, self._ended = "", 0.0, False
@@ -561,7 +624,7 @@ class SettingsUi(QObject):
     def take_spoken(self, text: str) -> bool:
         """Words SAID (never typed) while a card waits: one that only says yes is answered ("It's on the card") and
         nothing is carried out - voice never approves. True when it was answered here."""
-        if self._closed or self._state not in ASKING or not _YES.fullmatch(" ".join(str(text or "").split())):
+        if self._closed or not self._gate_open() or not _YES.fullmatch(" ".join(str(text or "").split())):
             return False
         self._count("voice_yes")
         logger.info("Settings: spoken words were not taken as the owner's OK (%s)", self._state)
@@ -571,6 +634,12 @@ class SettingsUi(QObject):
             logger.warning("Settings: the words were not shown (%s)", type(exc).__name__)
         self._tell(ON_THE_CARD[self._state], tone=hud.TONE_WARN)
         return True
+
+    def _gate_open(self) -> bool:
+        """A card waits for the owner's click: a recipe's, or a guided or info card that has a page to open."""
+        if self._state in ASKING:
+            return True
+        return self._state in (GUIDED, INFO) and self._guided is not None and bool(self._guided.page)
 
     # ---- the clicks -------------------------------------------------------------------------------------------------
 
@@ -595,6 +664,8 @@ class SettingsUi(QObject):
 
     def _take(self, state: str, key: str, on: bool) -> bool:
         self._notice = ""
+        if self._guided is not None:
+            return self._take_guided(state, key)
         if key.startswith("tick:"):
             number = int(key[5:]) if key[5:].isdigit() else 0
             wanted = {row.seq for row in self._card.changing()} if self._card is not None and state == WAITS else (
@@ -629,11 +700,223 @@ class SettingsUi(QObject):
 
     def _drop(self, why: str) -> None:
         logger.info("Settings: the card was put away (%s)", why)
-        self._state, self._card = "", None
+        self._state, self._card, self._guided = "", None, None
         self._ticks, self._ends, self._undo_ends, self._undo_ticks = set(), {}, {}, set()
         self._notice, self._running_kind, self._ended = "", "", False
+        self._stop_dnd_reads()
         self._op += 1                                       # an answer still on its way is not wanted
         self.changed.emit(False)
+
+    # ---- guided pages, kinds of ask with no recipe, and what is off limits (part 6) ---------------------------------
+
+    @staticmethod
+    def _guided_card(route: str, value: str) -> _Guided | None:
+        """The card for a route of settings_guided and its value; None for one the tables don't have."""
+        if route == sg.NOT_IN_LIBRARY:
+            kind = sg.library_kind(value)
+            if kind is None:
+                return None
+            lead = INFO_LEAD + (INFO_LEAD_PAGE if kind.page else "")
+            return _Guided(route, value, kind.title, lead, kind.steps, kind.page, False, INFO_NOTE)
+        if route == sg.OFF_LIMITS:
+            words = sg.off_limits_words(value)
+            if words is None:
+                return None
+            return _Guided(route, value, words[0], sg.OFF_LIMITS_LEAD, (), "", False,
+                           f"{words[1]} {sg.OFF_LIMITS_NOTE}")
+        words_ = sg.guided_words(route, value)
+        if words_ is None or guard.settings_page_problem(words_.page):
+            return None
+        return _Guided(route, value, words_.title, words_.lead, words_.steps, words_.page, words_.read_back)
+
+    def _show_guided(self, route: str, value: str) -> None:
+        """Put up the card of a guided page, a kind of ask with no recipe or an off-limits area, and say one line. Nothing is
+        opened here: the card's button is the owner's click."""
+        guided = self._guided_card(route, value)
+        if guided is None:
+            logger.info("Settings: a guided card could not be made (unknown)")
+            self._tell("I can't change that one, {sir}.", tone=hud.TONE_WARN)
+            return
+        self._op += 1                                       # a card still being made for an older ask is not wanted
+        self._stop_dnd_reads()
+        state = OFF_LIMITS if route == sg.OFF_LIMITS else INFO if route == sg.NOT_IN_LIBRARY else GUIDED
+        self._state, self._card, self._guided = state, None, guided
+        self._ticks, self._ends, self._undo_ends, self._undo_ticks = set(), {}, {}, set()
+        self._notice, self._ended, self._finished_at = "", False, self._clock()
+        self._count("guided" if state == GUIDED else state)
+        kind = sg.tally_kind(route, value)
+        if kind and self._tally is not None:
+            try:
+                self._tally.count(kind)                     # the KIND only (never the owner's words)
+            except Exception as exc:  # noqa: BLE001 - a tally that can't be kept never stops the answer
+                logger.warning("Settings: the ask was not counted (%s)", type(exc).__name__)
+        logger.info("Settings: a %s card shows (%s)", state, route)
+        self.changed.emit(True)
+        if state == OFF_LIMITS:
+            self._tell(OFF_LIMITS_LINE, tone=hud.TONE_WARN)
+        else:
+            self._tell(INFO_LINE if state == INFO else GUIDED_LINE)
+
+    def _guided_steps(self, guided: _Guided) -> list[dict[str, Any]]:
+        return [self._row(0, step, "", "", "step") for step in guided.steps]
+
+    def _guided_view(self, state: str, guided: _Guided) -> dict[str, Any]:
+        """The guided card as plain data (see ``view``)."""
+        open_act = self._act("open_page", sg.OPEN_LABEL, "go")
+        if state == GUIDED:
+            return self._frame(GUIDED, guided.title, "Guided", self._guided_steps(guided), lead=guided.lead,
+                               acts=[open_act, self._act("not_now", "Not now", "quiet")])
+        if state == INFO:
+            acts = [open_act, self._act("not_now", "Not now", "plain")] if guided.page else [
+                self._act("close", "Close", "plain")]
+            return self._frame(INFO, guided.title, "Not in the library", self._guided_steps(guided), lead=guided.lead,
+                               note=guided.note, acts=acts)
+        if state == OFF_LIMITS:
+            return self._frame(OFF_LIMITS, guided.title, "Off limits", [], lead=guided.lead, note=guided.note,
+                               acts=[self._act("close", "Close", "plain")])
+        if state == DONE:                                   # Do Not Disturb read back as the owner asked
+            words = f"Do not disturb is {guided.result}, read back from Windows"
+            return self._frame(DONE, f"Do not disturb is {guided.result}", "Done · checked",
+                               [self._row(0, words, "", "", "done")], acts=[self._act("close", "Close", "plain")])
+        # OPENED
+        note = self._opened_note(guided)
+        acts = [self._act("check", "Check it", "go"), self._act("close", "Close", "plain")] if guided.read_back else [
+            self._act("close", "Done", "plain")]
+        meta = "Opened · waiting for you" if guided.route in sg.GUIDED_IDS else "Opened"
+        return self._frame(OPENED, guided.title, meta, self._guided_steps(guided), lead=OPENED_LEAD, note=note, acts=acts)
+
+    @staticmethod
+    def _opened_note(guided: _Guided) -> str:
+        if not guided.read_back:
+            return sg.READ_BACK_DONE if guided.route in sg.GUIDED_IDS else guided.note
+        if guided.result in ("on", "off"):
+            return f"Do not disturb reads {guided.result} right now. I'll check again after you flip it."
+        return "Windows won't say yet. Press Check it once you've flipped it."
+
+    def _take_guided(self, state: str, key: str) -> bool:
+        """A press on a guided, info or off-limits card: only what that card offers now is taken (a stale one is refused)."""
+        guided = self._guided
+        if guided is None:
+            return False
+        if state in (GUIDED, INFO) and key == "open_page" and guided.page:
+            return self._open_page(guided)
+        if state in (GUIDED, INFO) and key == "not_now" and (state == GUIDED or guided.page):
+            self._drop("not_now")
+            return True
+        if state == OPENED and key == "check" and guided.read_back:
+            self.dnd_read_now(speak=True)
+            return True
+        if key == "close" and (state in (OPENED, OFF_LIMITS, DONE) or (state == INFO and not guided.page)):
+            self._drop("closed")
+            return True
+        return False
+
+    def _open_page(self, guided: _Guided) -> bool:
+        """The owner's click on "Open that page": the worker opens the card's own page (an id of the fixed list, checked
+        again by the control and the seam) and, for Do Not Disturb, reads its state back."""
+        page, read_back = guided.page, guided.read_back
+        if guard.settings_page_problem(page):               # (the tables are checked in tests: this is the last guard)
+            logger.warning("Settings: a page was refused (%s)", guard.settings_page_problem(page).partition(":")[0])
+            return False
+        self._op += 1
+        op = self._op
+        self._count("open_page")
+        logger.info("Settings: a page opens (%s, the owner's click)", guided.route)
+
+        def work() -> Any:
+            control = self._control()
+            if control is None:
+                raise sr.SettingsUnavailable("the settings can't be reached")
+            control.open_page(page)
+            return control.read_dnd() if read_back else ""
+
+        self._submit(work, lambda result: self._page_opened(op, result))
+        return True
+
+    def _page_opened(self, op: int, result: Any) -> None:
+        guided = self._guided
+        if op != self._op or guided is None or self._state not in (GUIDED, INFO):
+            return
+        if isinstance(result, BaseException):
+            logger.info("Settings: the page was not opened (%s)", type(result).__name__)
+            self._notice = NOT_OPENED
+            self.changed.emit(False)
+            self._tell("I couldn't open that page, {sir}.", tone=hud.TONE_WARN)
+            return
+        self._state, self._finished_at = OPENED, self._clock()
+        try:
+            self.host._activity(hud.TAG_DONE, "Opened a Settings page", "YOUR CLICK")  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Settings: Activity was not told (%s)", type(exc).__name__)
+        if not guided.read_back:
+            self.changed.emit(False)
+            self._tell("It's open, {sir}.")
+            return
+        self._schedule_dnd_reads()
+        if not self._dnd_seen(guided, str(result), speak=False):
+            self.changed.emit(False)
+            now = {"on": "on", "off": "off"}.get(str(result))
+            self._tell(f"It's open, {{sir}}. Do not disturb reads {now} right now." if now
+                       else "It's open, {sir}. I can't read Do not disturb right now.")
+
+    def _dnd_seen(self, guided: _Guided, state: str, *, speak: bool) -> bool:
+        """Do Not Disturb read back as ``state``: when it is what the owner asked, the card is done and says so (True).
+        Else the card's note says what it reads."""
+        guided.result = state if state in ("on", "off") else "unknown"
+        self._count(f"dnd:{guided.result}")
+        logger.info("Settings: Do Not Disturb read back as %s", guided.result)
+        if guided.result == guided.value:
+            self._stop_dnd_reads()
+            self._state, self._finished_at = DONE, self._clock()
+            try:
+                self.host._activity(hud.TAG_DONE, "Checked Do not disturb", f"IT IS {guided.result.upper()}")  # noqa: SLF001
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Settings: Activity was not told (%s)", type(exc).__name__)
+            self.changed.emit(False)
+            self._tell(f"Checked, {{sir}}. Do not disturb is {guided.result}.")
+            return True
+        if speak:
+            self.changed.emit(False)
+            self._tell(f"Do not disturb still reads {guided.result}, {{sir}}." if guided.result != "unknown"
+                       else "Windows won't say right now, {sir}.", tone=hud.TONE_WARN)
+        return False
+
+    def dnd_read_now(self, *, speak: bool = False) -> None:
+        """Read Do Not Disturb back on the worker (the timers after the click, and "Check it"); read only."""
+        guided = self._guided
+        if self._closed or guided is None or not guided.read_back or self._state != OPENED:
+            return
+        self._op += 1
+        op = self._op
+
+        def work() -> Any:
+            control = self._control()
+            return control.read_dnd() if control is not None else "unknown"
+
+        self._submit(work, lambda result: self._dnd_read(op, result, speak))
+
+    def _dnd_read(self, op: int, result: Any, speak: bool) -> None:
+        guided = self._guided
+        if op != self._op or guided is None or self._state != OPENED or not guided.read_back:
+            return
+        self._dnd_seen(guided, str(result) if not isinstance(result, BaseException) else "unknown", speak=speak)
+        if self._state == OPENED and not speak:
+            self.changed.emit(False)
+
+    def _schedule_dnd_reads(self) -> None:
+        self._stop_dnd_reads()
+        for ms in self._dnd_read_ms:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self.dnd_read_now)
+            timer.start(max(1, ms))
+            self._dnd_timers.append(timer)
+
+    def _stop_dnd_reads(self) -> None:
+        for timer in self._dnd_timers:
+            timer.stop()
+            timer.deleteLater()
+        self._dnd_timers = []
 
     # ---- making the changes -----------------------------------------------------------------------------------------
 
@@ -913,10 +1196,11 @@ class SettingsUi(QObject):
 
     def flipped(self) -> None:
         """Windows switched animations off again (the watch counted it): the quiet card, unless one waits or runs."""
-        if self._closed or self._state in (WAITS, RUNNING, UNDO_WAITS):
+        if self._closed or self._state in (WAITS, RUNNING, UNDO_WAITS, GUIDED):
             return
         self._flips = int(getattr(self._watch, "flips", 1) or 1)
-        self._state, self._card = FLIP, None
+        self._stop_dnd_reads()
+        self._state, self._card, self._guided = FLIP, None, None
         self._ticks, self._ends, self._undo_ends, self._undo_ticks = set(), {}, {}, set()
         self._notice, self._finished_at, self._ended = "", 0.0, False
         self._count("flip")
@@ -924,4 +1208,5 @@ class SettingsUi(QObject):
         self.changed.emit(True)
 
 
-__all__ = ["ASKING", "DONE", "FLIP", "PARTIAL", "RUNNING", "SettingsUi", "UNDONE", "UNDO_WAITS", "WAITS", "ordinal"]
+__all__ = ["ASKING", "DONE", "FLIP", "GUIDED", "INFO", "OFF_LIMITS", "OPENED", "PARTIAL", "RUNNING", "SettingsUi", "UNDONE",
+           "UNDO_WAITS", "WAITS", "ordinal"]

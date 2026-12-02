@@ -343,6 +343,39 @@ class NeverListTests(unittest.TestCase):
         # "registry" stays a capability no skill or backend method may be named for (the recipe id is all a plan carries)
         self.assertIn("registry", guard.NEVER_CAPABILITIES)
 
+    def test_never_settings_pages(self) -> None:
+        """The Settings pages Jarvis may open for a click are a fixed list of harmless ones (part 6): every id is plain
+        lowercase letters, every address is an ms-settings: one, none says an off-limits area (privacy permissions, Windows
+        Security, network, sign-in, Windows Update, developer mode, Remote Desktop, accounts, family, payment ...), the
+        notifications page is the one Do Not Disturb has always opened, and nothing but an exact id gets an address."""
+        self.assertTrue(guard.SETTINGS_PAGES)
+        self.assertEqual(guard.SETTINGS_PAGES["notifications"], guard.DND_OPENER_URI)
+        banned = ("privacy", "windowsdefender", "defender", "network", "wifi", "vpn", "proxy", "signin", "windowsupdate",
+                  "developers", "remotedesktop", "yourinfo", "family", "otherusers", "emailandaccounts", "workplace",
+                  "payment", "wallet", "windowsinsider", "security", "findmydevice", "backup", "recovery", "activation")
+        for page, uri in guard.SETTINGS_PAGES.items():
+            with self.subTest(page=page):
+                self.assertRegex(page, r"[a-z]{3,20}")
+                self.assertRegex(uri, r"ms-settings:[a-z]+(?:-[a-z]+)*")
+                self.assertEqual(guard.settings_page_uri(page), uri)
+                self.assertEqual(guard.settings_page_problem(page), "")
+                self.assertFalse(any(word in uri.casefold() or word in page for word in banned), uri)
+                self.assertEqual(guard._off_limits_area(f"{page} {uri}"), "")
+                self.assertEqual(guard.url_problem(uri), guard.URL_SCHEME)       # never a plan's address
+        for bad in ("", "Sound", "SOUND", "sound ", "ms-settings:sound", "ms-settings:privacy", "privacy", "privacy-camera",
+                    "windowsdefender", "network-wifi", "signinoptions", "windowsupdate", "remotedesktop", "developers",
+                    "yourinfo", "family", "payment", "regedit", "..", "sound" + chr(10), None, 7, ["sound"], b"sound"):
+            with self.subTest(bad=bad):
+                self.assertEqual(guard.settings_page_uri(bad), "")
+                self.assertEqual(guard.settings_page_problem(bad), "unknown_page")
+
+    def test_a_page_that_says_an_off_limits_area_is_refused_even_if_it_were_listed(self) -> None:
+        listed = {**guard.SETTINGS_PAGES, "privacycamera": "ms-settings:privacy-webcam", "firewallpage": "ms-settings:firewall"}
+        with mock.patch.object(guard, "SETTINGS_PAGES", listed):
+            self.assertTrue(guard.settings_page_problem("privacycamera").startswith("off_limits:"))
+            self.assertTrue(guard.settings_page_problem("firewallpage").startswith("off_limits:"))
+            self.assertEqual(guard.settings_page_problem("sound"), "")
+
     # ---- other ---------------------------------------------------------------------------------------
 
     def test_never_never_capabilities(self) -> None:

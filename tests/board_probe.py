@@ -149,7 +149,9 @@ Cases:
                hit area of 32 px or more) and buttons; a real click on a box posts "setting" (tick:<n>, on) and one on
                a button posts its key; the card's states (waits, running, done, partial, Undo that asks, the quiet
                flip) as the app builds them; hostile words stay text; bodies the page and the protocol refuse; the
-               keyboard stays on its box when the app's frame rebuilds the card; stills (built-<state>.png) when
+               keyboard stays on its box when the app's frame rebuilds the card; part 6: a guided card (amber, its
+               steps numbered, "Open that page" posts "open_page"), the opened card, the card of a kind of ask with
+               no recipe and the red off-limits card with its one Close; stills (built-<state>.png) when
                JARVIS_PROBE_STILLS names a folder
     canvas_now  the resting group "Now" (its group message "rest") with 3, 4 and 5 frames at 1120x700, 1389x868 and
                1920x1080: the layout in numbers and the group's rows (each row's frames, their lines, widths, heights,
@@ -6388,6 +6390,47 @@ def settings_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle
     pump(0.3)
     report["asked_turn_on"] = [list(item) for item in asked[before:]]
 
+    # 8b. part 6: a guided page, a kind of ask with no recipe, what is off limits (their rows are numbered steps)
+    ui.shutdown()
+    ui = settings_ui.SettingsUi(Host(), backend_factory=lambda: fake, journal_folder=lambda: base / "journal3",
+                                watch=settings_watch.AnimationWatch(base / "flips3.json"), inline=True)
+    fake.dnd = "unknown"
+    ui.on_route("sound_output", "headphones", "")
+    show("guided", 1.5)
+    report["guided_look"] = look()
+    report["guided_rows"] = rows()
+    report["guided_frame_class"] = main_world(board, "document.querySelector('#board .frame').className")
+    report["guided_protocol"] = json.loads(protocol.check_message(frames.from_settings(ui.view(), frame_id="st1").frame).text)["body"]["state"]
+    before = len(asked)
+    click("#board .st-act.go")
+    pump(0.3)
+    report["asked_open_page"] = [list(item) for item in asked[before:]]
+    report["opened_by_the_page"] = list(fake.opened)                  # a press only asks: the app opens (nothing yet)
+    ui.on_click("open_page")                                          # what the app does with that press
+    show("opened", 1.2)
+    report["opened_look"] = look()
+    report["opened_frame_class"] = main_world(board, "document.querySelector('#board .frame').className")
+    ui.on_click("close")
+    ui.on_route("not_in_library", "pointer", "")
+    show("info", 1.5)
+    report["info_look"] = look()
+    report["info_rows"] = rows()
+    report["info_frame_class"] = main_world(board, "document.querySelector('#board .frame').className")
+    ui.on_click("not_now")
+    ui.on_route("off_limits", "security.firewall", "")
+    show("off_limits", 1.8)
+    report["limit_look"] = look()
+    report["limit_rows"] = rows()
+    report["limit_frame_class"] = main_world(board, "document.querySelector('#board .frame').className")
+    report["limit_red"] = main_world(board, "(function () { var f = document.querySelector('#board .frame'); return "
+                                             "f.matches(':has(> .f-body.st-off_limits)') + ' ' + "
+                                             "getComputedStyle(f.querySelector('.f-title')).color; })()")
+    before = len(asked)
+    click("#board .st-act")
+    pump(0.3)
+    report["asked_close"] = [list(item) for item in asked[before:]]
+    ui.on_click("close")
+
     # 9. hostile words stay text; no attribute holds a word of the data
     hostile = {"state": "waits", "title": "Turn <b>animations</b> back on", "meta": "Waits for your OK",
                "lead": "<img src=x onerror=window.pwned=41> lead",
@@ -6425,6 +6468,9 @@ def settings_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle
         dict(base_frame, body=dict(good, acts=[act, act])),
         dict(base_frame, body=dict(good, acts=[dict(act, disabled="no")])),
         dict(base_frame, body=dict(good, rows=[dict(row, onclick="x")])),
+        dict(base_frame, body=dict(good, state="guided", rows=[dict(row, state="step", n=1)])),          # a step has no box
+        dict(base_frame, body=dict(good, acts=[dict(act, key="ms-settings:privacy")])),                  # never an address
+        dict(base_frame, body=dict(good, state="off_limits2")),
     ]
     report["page_refuses"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in bad]
     refused = []

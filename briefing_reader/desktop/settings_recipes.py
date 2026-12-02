@@ -55,6 +55,12 @@ Recipes 2, 3 and 10 (part 4) run on the same engine, card, journal and Undo:
   any row, so Undo works - and when nothing is held any more it is "already back".
 Each has a local route in ``settings_request`` ("dark mode", "show file extensions", "keep the pc awake for 3 hours").
 
+Part 6 adds the answers for what Jarvis can't change itself - desktop.settings_guided: guided recipes (sound output,
+night light, Do Not Disturb, default apps), the "not in the library" answer for kinds of ask no recipe covers and the
+off-limits answer. They are not recipes (nothing is touched, nothing journalled): the one thing the seam does for them is
+``open_settings_page(page)`` for an id of guard.SETTINGS_PAGES, from ``SettingsControl.open_page``, after the owner's click on
+the card; Do Not Disturb is read back with ``dnd_state()`` (``SettingsControl.read_dnd``).
+
 Words are Jarvis's own short sentences (``card_words``, ``run_words``); ``live_note`` is the Live line: recipe ids,
 kinds and counts only. Logs carry recipe ids, row ids, counts, reason codes and exception types only - never a value,
 a file name, a path, a time or a device name (``settings: recipe=animations rows=3 done=3 failed=0``).
@@ -90,7 +96,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
-from . import guard
+from . import guard, settings_guided
 from .backend import KNOWN_FOLDERS, RealBackendInTests, cloud_tag, link_tag, real_backend_blocked
 from .settings_journal import (DOING, DONE as J_DONE, FAILED as J_FAILED, UNDO_REFUSED, UNDONE as J_UNDONE,
                                JournalError, Record, SettingsJournal, run_files)
@@ -485,7 +491,8 @@ def _awake_hours(text: str | None) -> str | None:
 def settings_request(text: Any) -> tuple[str, str] | None:
     """The (recipe id, value) a typed request asks for, or None: a case-insensitive full match of the
     whitespace-collapsed text, with an optional leading "jarvis," / "please" and a trailing ".", "!" or "?" (as
-    ask.routes reads its shortcuts). Pure."""
+    ask.routes reads its shortcuts). The recipes above come first; then desktop.settings_guided's (a guided page, a kind
+    of ask with no recipe, an off-limits area: their ids are not recipes - ``RECIPES`` never holds them). Pure."""
     if not isinstance(text, str):
         return None
     words = " ".join(text.split())
@@ -500,7 +507,7 @@ def settings_request(text: Any) -> tuple[str, str] | None:
     if found:
         hours = _awake_hours(found.group("hours"))
         return (KEEP_AWAKE, hours) if hours else None
-    return None
+    return settings_guided.guided_request(words)      # part 6: guided pages, "not in the library", off limits
 
 
 # ---- a .rdp file's experience lines (pure) -------------------------------------------------------------------------
@@ -756,6 +763,15 @@ class SettingsBackend(Protocol):
         """Replace a file ``rdp_files()`` lists right now (a temporary file, then a replace)."""
         ...
 
+    def open_settings_page(self, page: str) -> None:
+        """Open the Windows Settings page ``page`` - an id of guard.SETTINGS_PAGES; any other text is refused - for the
+        owner's own click on a guided card (nothing is changed by opening it)."""
+        ...
+
+    def dnd_state(self) -> str:
+        """Windows' Do Not Disturb, read only ("on", "off" or "unknown": pcctl's read-back)."""
+        ...
+
 
 class Win32Settings:
     """The real settings seam (Windows); see the module docstring. Every public method raises RealBackendInTests while
@@ -886,6 +902,20 @@ class Win32Settings:
             raise ValueError("refused by the last guard")
         _listed_now(path, _scan_rdp(_documents_folder()))
         _atomic_write(path, data)
+
+    @_real
+    def open_settings_page(self, page: str) -> None:
+        if guard.settings_page_problem(page):
+            raise ValueError("refused by the last guard")
+        from .backend import _shell_open
+
+        _shell_open(guard.SETTINGS_PAGES[page])           # only an id of the fixed list: never an address a plan gave
+
+    @_real
+    def dnd_state(self) -> str:
+        from . import pcctl
+
+        return str(pcctl._dnd_read())                      # the read-back the HUD's Do Not Disturb chip already uses
 
 
 def _listed_now(path: Any, listed: tuple[str, ...]) -> None:
@@ -1661,6 +1691,41 @@ class SettingsControl:
         return SettingsRun(run_id, recipe_id, value, tuple(ends), RUN_JOURNAL, max(record.at for record in records))
 
     # ---- Jarvis's own hold on the PC (keep awake) -----------------------------------------------------------------
+
+    # ---- guided pages (part 6): nothing is changed, a page is opened for the owner's own click -------------------------
+
+    def open_page(self, page: str) -> None:
+        """Open the Settings page ``page`` for the owner's click on a guided card. ValueError for anything that is not an
+        id of guard.SETTINGS_PAGES (checked here and again by the real seam); SettingsUnavailable when the settings can't
+        be reached or Windows would not open it. Logged as the page id only."""
+        problem = guard.settings_page_problem(page)
+        if problem:
+            logger.warning("settings: a page was refused (%s)", problem.partition(":")[0])
+            raise ValueError("refused by the last guard")
+        with self._lock:
+            backend = self.backend()
+            if backend is None:
+                raise SettingsUnavailable("the settings can't be reached")
+            try:
+                backend.open_settings_page(page)
+            except Exception as exc:  # noqa: BLE001 - Windows did not open it
+                logger.warning("settings: page=%s was not opened (%s %s)", page, type(exc).__name__, _winerror(exc))
+                raise SettingsUnavailable("the page can't be opened") from None
+        logger.info("settings: page=%s opened (the owner's click)", page)
+
+    def read_dnd(self) -> str:
+        """Windows' Do Not Disturb read back (read only): "on", "off" or "unknown" (when the settings can't be reached or
+        Windows does not say)."""
+        with self._lock:
+            backend = self.backend()
+            if backend is None:
+                return "unknown"
+            try:
+                state = str(backend.dnd_state())
+            except Exception as exc:  # noqa: BLE001 - can't be read
+                logger.info("settings: Do Not Disturb could not be read (%s)", type(exc).__name__)
+                return "unknown"
+        return state if state in ("on", "off") else "unknown"
 
     def end_awake(self, end: int = 0) -> tuple[str, int]:
         """Let go of Jarvis's hold on the PC when its time (``end``, seconds since the epoch; 0: whatever it is) has come,

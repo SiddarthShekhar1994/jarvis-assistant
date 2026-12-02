@@ -1711,3 +1711,32 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
 /* the done frame's meta: mint; one that did not all stick: amber */
 :root.canvas .frame:has(> .f-body.st-done) .f-meta, :root.canvas .frame:has(> .f-body.st-undone) .f-meta { color: var(--ok); }
 :root.canvas .frame:has(> .f-body.st-partial) .f-meta { color: var(--amber); }
+
+/* ---- part 6: guided pages, a kind of ask with no recipe yet, and what is off limits (the owner-approved frames work/
+   pc-settings/mock/canvas/Guided and NotInLibrary). A "step" row is a numbered line of plain words: its box holds the
+   page's own count. A guided card asks (amber, like every card that waits); the card of a kind with no recipe is the
+   canvas's cyan with a cyan main button; an off-limits card is red all through and has one button, Close. Nothing here
+   moves: the colours change with the state and every transition is x --k. ---- */
+:root.canvas .st-row.step { align-items: baseline; }
+:root.canvas .st-num {
+  display: grid; place-items: center; width: 18px; height: 18px; margin: 1px 0 0 -2px; border: 1px solid var(--holo-hi);
+  color: var(--holo-hi); font: 600 11px/16px var(--font-mono); letter-spacing: 0;
+}
+:root.canvas .frame.waits .st-num { border-color: var(--amber); color: var(--amber); }
+:root.canvas .frame:has(> .f-body.st-guided) .f-meta { color: var(--amber); }
+:root.canvas .st-info .f-act.st-act.go, :root.canvas .st-opened .f-act.st-act.go {
+  border-color: var(--holo-hi); background: var(--holo-hi); color: #03181d;
+}
+:root.canvas .st-info .f-act.st-act.go:hover, :root.canvas .st-opened .f-act.st-act.go:hover {
+  border-color: #fff; background: #fff;
+}
+:root.canvas .frame:has(> .f-body.st-off_limits) { background: var(--tile-alert); border-color: var(--alert-line); }
+:root.canvas .frame:has(> .f-body.st-off_limits) .f-title, :root.canvas .frame:has(> .f-body.st-off_limits) .f-meta {
+  color: var(--alert-tx);
+}
+:root.canvas .st-off_limits .st-lead { color: var(--alert-tx2); }
+:root.canvas .st-off_limits .st-note { border-top-color: var(--alert-line); color: var(--alert-tx2); }
+:root.canvas .st-off_limits .f-act.st-act {
+  border-color: var(--alert-line); background: var(--alert-wash); color: var(--alert-tx2);
+}
+:root.canvas .st-off_limits .f-act.st-act:hover { border-color: #fff; color: #fff; }
