@@ -10,6 +10,15 @@
         guard); a folder OneDrive syncs is asked about first ("Save here" / "Choose another"); the .csv carries the Mark
         of the Web. A link cell opens only through Open link, checked with actions.web_link_allowed.
 
+Less friction part 4 (``[autonomy] docs``, the ``auto`` hook): what Jarvis proposes in an item (an Ask's change, an
+agent's run) no longer waits for Keep. It is kept at once through the very path of Keep (``keep_many``), which saves a
+version of the item as it was first ("Before a Keep"), and the item's notice says "Kept on my own" with Restore: Restore
+puts that version back (what was there becomes a version first) and works until the notice is replaced by another or
+the card is closed, never past AUTO_RESTORE_DAYS days. A change marked "Changed since Jarvis read it" keeps its own
+Keep; a read-only item and one whose section has gone are left waiting. Items live only in Jarvis's own data folder (a
+file leaves it only by the owner's Export click, which still asks about a synced folder), so no change is ever made to a
+shared or outside file here. The Versions list and its Restore are as ever.
+
 Logs hold item ids, kinds, counts and reason words only: never a name, a heading, a cell or a path.
 """
 
@@ -18,7 +27,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +41,10 @@ from .docs.store import DocsStore, Row
 logger = logging.getLogger(__name__)
 
 SAVE_DELAY_MS = 800
+AUTO_RESTORE_DAYS = 7
+AUTO_KEPT_TEXT = "Kept on my own."
+AUTO_HELD_TEXT = "Kept on my own. A change marked \u201cChanged since Jarvis read it\u201d still waits for its own Keep."
+AUTO_RESTORE_GONE_TEXT = "That saved version is gone, so there is nothing to restore."
 READ_ONLY_TEXT = ("Jarvis can't safely read the documents file in the data folder, so nothing here can change "
                   "this run (the file is left as it is)")
 ITEM_READ_ONLY_TEXT = "Jarvis can't safely read this one's file, so it is shown read-only (the file is left as it is)"
@@ -120,6 +133,7 @@ class DocsController(QObject):
                  ask_on: Callable[[], bool] | None = None, conversation: Callable[[], Any] | None = None,
                  tables: Callable[[], Any] | None = None, status: Callable[[str], None] | None = None,
                  board: Callable[[str, Callable[[str], Any], bool], Any] | None = None,
+                 auto: Callable[[], bool] | None = None, auto_done: Callable[[str, str, int], None] | None = None,
                  parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.reading = reading
@@ -144,6 +158,10 @@ class DocsController(QObject):
         self._undo: tuple[str, str, Any, list[dict[str, Any]]] | None = None   # the last Keep or Discard
         self._let_go: dict[str, int] = {}                     # older changes let go past the caps, by item
         self._board = board                                   # part 3: (key, build, refresh) -> the frame on the board
+        self._auto = auto                                     # [autonomy] docs: is a change kept as it arrives?
+        self._auto_done = auto_done                           # (item id, name, count) once some were kept on their own
+        self._restore: tuple[str, str, datetime, Any] | None = None   # (item id, version name, when, the Keep's undo)
+        self._held_auto = False                               # the last Keep on its own left a held change waiting
         self.pane = docs_view.DocsPane()                      # part 3: the canvas's document pane
         self.pane.hide()
         self.pane.closeRequested.connect(self.close_pane)
@@ -334,6 +352,7 @@ class DocsController(QObject):
                 return
             self.stage.show_sheet(sheet, meta=meta, read_only_text=self._read_only_text(sheet.read_only))
         self._show_pending(item_id)
+        self._show_auto_notice(item_id)                   # its Restore, until another notice replaces it
         self._sync_ask_lines()
         self.stage.restyle()
         logger.info("Docs: %s opened (%s)", item_id, info.kind)
@@ -551,6 +570,9 @@ class DocsController(QObject):
         if pending is not None:
             self._write(*pending)
             return
+        if self._restore is not None and self._restore[3] is self._undo:     # the notice is the one of a Keep on its own
+            self.restore_auto()
+            return
         self.undo_last()
 
     def _notice_second(self) -> None:
@@ -727,6 +749,85 @@ class DocsController(QObject):
         if self._current == item_id:
             self.show_item(item_id, keep_mode=True, focus=not self.pane.holds_editors())
         self._show_frame(item_id)
+        self.auto_keep(item_id, [str(item.get("id")) for item in proposal.items])
+
+    # ---- kept on their own ([autonomy] docs) ---------------------------------------------------------------------------
+
+    def auto_keep(self, item_id: str, pending_ids: list[str]) -> int:
+        """Keep the changes ``pending_ids`` of ``item_id`` at once when ``[autonomy] docs`` is on, through Keep itself (a
+        version of the item as it was is saved first). A change marked "Changed since Jarvis read it", one whose section
+        has gone and an item that is read-only are left waiting. The notice then says "Kept on my own" with Restore. How
+        many were kept (0 when none, or the switch is off)."""
+        if not pending_ids or self._auto is None:
+            return 0
+        try:
+            if not self._auto():
+                return 0
+        except Exception:  # noqa: BLE001 - unknown: it waits for Keep, as before
+            return 0
+        info = self.store.info(item_id)
+        if info is None or info.trashed or self.store.read_only:
+            return 0
+        before_names = {version.name for version in self.store.versions(item_id)}
+        waiting = self._waiting_ids(item_id)
+        wanted = [pending_id for pending_id in pending_ids if pending_id in waiting]
+        if not wanted:
+            return 0
+        self.keep_many(item_id, wanted, show=False)
+        left = self._waiting_ids(item_id)
+        kept = sum(1 for pending_id in wanted if pending_id not in left)
+        if not kept:
+            return 0
+        held = any(pending_id in left for pending_id in wanted)
+        made = [version for version in self.store.versions(item_id) if version.name not in before_names]
+        name = made[0].name if made else ""
+        self._restore = (item_id, name, self._clock(), self._undo)
+        self._held_auto = held
+        self._show_auto_notice(item_id)
+        logger.info("Docs: %s kept %d change(s) on its own (version saved: %s)", item_id, kept, bool(name))
+        if self._auto_done is not None:
+            try:
+                self._auto_done(item_id, info.name, kept)
+            except Exception as exc:  # noqa: BLE001 - the change is kept; only the note is lost
+                logger.info("Docs: the note of a Keep on its own was not made (%s)", type(exc).__name__)
+        return kept
+
+    def _show_auto_notice(self, item_id: str) -> None:
+        """"Kept on my own." with Restore in the notice of the item the last Keep on its own was for (when it is open)."""
+        record = self._restore
+        editor = self._editor(item_id)
+        if record is None or record[0] != item_id or record[3] is not self._undo or editor is None:
+            return
+        editor.notice.show_text(AUTO_HELD_TEXT if self._held_auto else AUTO_KEPT_TEXT, docs_view.RESTORE_TEXT)
+
+    def _waiting_ids(self, item_id: str) -> set[str]:
+        if model.kind_of(item_id) == model.KIND_DOC:
+            doc = self.store.read_doc(item_id)
+            return {str(item.get("id")) for item in (doc.pending if doc is not None else [])}
+        sheet = self.store.read_sheet(item_id)
+        return {str(item.get("id")) for item in (sheet.pending if sheet is not None else [])}
+
+    def restore_auto(self) -> bool:
+        """The notice's Restore after a Keep on its own: the version saved just before it comes back (what is there now
+        becomes a version first). False when there is none, it is older than AUTO_RESTORE_DAYS days or gone."""
+        record, self._restore = self._restore, None
+        if record is None:
+            return False
+        item_id, name, when, undo = record
+        editor = self._editor(item_id)
+        try:
+            old = (self._clock() - when) > timedelta(days=AUTO_RESTORE_DAYS)
+        except TypeError:
+            old = False
+        if not name or old:
+            if undo is not None and self._undo is undo and not old:
+                self.undo_last()                    # nothing was there before (an empty item): Undo puts it back
+                return True
+            if editor is not None:
+                editor.notice.show_text(AUTO_RESTORE_GONE_TEXT)
+            return False
+        self.restore_version(item_id, name)
+        return True
 
     # ---- the changes that wait: shown, kept, discarded ---------------------------------------------------------------
 
@@ -806,7 +907,10 @@ class DocsController(QObject):
             ids = [str(item.get("id")) for item in (sheet.pending if sheet is not None else [])]
         self.keep_many(item_id, ids)
 
-    def keep_many(self, item_id: str, pending_ids: list[str], *, at_end: bool = False, single: bool = False) -> None:
+    def keep_many(self, item_id: str, pending_ids: list[str], *, at_end: bool = False, single: bool = False,
+                  show: bool = True) -> None:
+        """``show`` False (a Keep on Jarvis's own, see auto_keep): the item is not brought up on the stage unless it is
+        the one open already."""
         info = self.store.info(item_id)
         if info is None or not pending_ids:
             return
@@ -887,7 +991,8 @@ class DocsController(QObject):
             self._remember_undo(item_id, model.KIND_SHEET, before, removed, words)
         logger.info("Docs: %s kept %d change(s)", item_id, len(wanted))
         self.refresh_list()
-        self.show_item(item_id, keep_mode=True, focus=not self.pane.holds_editors())
+        if show or self._current == item_id:
+            self.show_item(item_id, keep_mode=True, focus=not self.pane.holds_editors())
         self._show_frame(item_id, refresh=True)
 
     def _held_note(self, item_id: str) -> None:
@@ -1021,6 +1126,7 @@ class DocsController(QObject):
             self.flush()                    # what he typed is saved first: the item is read again below
         taken: list[str] = []
         touched: set[str] = set()
+        fresh: dict[str, list[str]] = {}          # item id -> the changes this call made (kept on their own, see auto_keep)
         bad = 0
         for run in sorted(runs, key=lambda item: item.started or datetime.min.replace(tzinfo=self._clock().tzinfo)):
             if run.id in done or run.job_kind != "agent" or run.status != "ok":
@@ -1053,6 +1159,7 @@ class DocsController(QObject):
                 kept, _let_go = proposals.add_pending(doc.pending, [item], model.MAX_PENDING_SECTIONS)
                 if not self.store.set_doc_pending(item_id, kept):
                     touched.add(item_id)
+                    fresh.setdefault(item_id, []).append(str(item.get("id")))
                     taken.append(run.id)
                 continue
             sheet = self.store.read_sheet(item_id)
@@ -1087,6 +1194,7 @@ class DocsController(QObject):
             if not self.store.save_sheet(item_id, sheet, version=None):
                 self._let_go[item_id] = self._let_go.get(item_id, 0) + let_go
                 touched.add(item_id)
+                fresh.setdefault(item_id, []).extend(str(item.get("id")) for item in items)
                 taken.append(run.id)
         if taken:
             self.store.mark_imported(taken)
@@ -1098,6 +1206,8 @@ class DocsController(QObject):
                 if self._current == item_id:
                     self.show_item(item_id, keep_mode=True, focus=not self.pane.holds_editors())
                 self._show_frame(item_id, refresh=True)
+            for item_id, ids in fresh.items():
+                self.auto_keep(item_id, ids)
         return len(taken)
 
     # ---- links ------------------------------------------------------------------------------------------------

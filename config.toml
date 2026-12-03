@@ -537,3 +537,9 @@ calendar = true
 rsvp = true
 # A Windows setting you ask for in words (dark mode, animations, file extensions, hidden files, keep awake, brightness) is changed at once, with Undo, and animations Windows switches off again are turned back on. Startup apps and Clear Temp still wait for your click.
 settings = true
+# A meeting's own to-dos and calendar holds go onto your Notion list and calendar as they are found (never an invite to guests), with Undo for 10 minutes; the start card remembers its three ticks, has one "Everyone knows - start" button (recording still starts only on that click), and Add block after a call is one step.
+meetings = true
+# A file or text you drop on capture is read at once, and the events with no guests and the to-dos it finds are added, with Undo.
+capture = true
+# A change Jarvis proposes in one of your documents or sheets is kept at once, after a version of it is saved, with Restore.
+docs = true

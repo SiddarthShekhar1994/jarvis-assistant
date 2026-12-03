@@ -74,7 +74,8 @@ class SwitchTests(unittest.TestCase):
             cfg = self.load(text)
             self.assertTrue(autonomy.allowed(cfg, autonomy.CALENDAR))
             self.assertTrue(autonomy.allowed(cfg, autonomy.RSVP))
-        self.assertEqual(autonomy.KINDS, ("todos", "calendar", "rsvp", "settings"))
+        # (part 4 added meetings, capture and docs to the kinds: the list is asserted on purpose)
+        self.assertEqual(autonomy.KINDS, ("todos", "calendar", "rsvp", "settings", "meetings", "capture", "docs"))
 
     def test_each_switch_and_the_master_switch_turn_off(self) -> None:
         self.assertFalse(autonomy.allowed(self.load("[autonomy]\ncalendar = false\n"), autonomy.CALENDAR))
@@ -441,6 +442,8 @@ class UndoTests(AutoCase):
 
 class NotByItselfTests(AutoCase):
     def test_standing_capture_meeting_and_web_cards_wait_for_a_click(self) -> None:
+        # Part 4: a capture's and a meeting's own-calendar cards go only under [autonomy] capture / meetings, which this
+        # config (calendar and rsvp only) leaves off; tests/test_capture_auto.py and tests/test_meeting_auto.py cover them on.
         self.go()
         standing = card_of("Calendar: Agent block | 2026-10-06 19:00-21:00 | | |", SOURCE_STANDING, mode=MODE_STANDING_RULE)
         self.c._take_standing_cards([standing])                       # noqa: SLF001

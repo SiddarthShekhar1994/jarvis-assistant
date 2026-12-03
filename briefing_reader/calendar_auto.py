@@ -10,9 +10,12 @@ for a click, under ``[autonomy] calendar`` and ``[autonomy] rsvp``:
     rsvp      an RSVP answer (Accept / Decline / Maybe)
 
 Only cards of the briefing (SOURCE_BRIEFING) and of Ask (SOURCE_ASK, no planner mode but a day plan) go this way: never a
-standing agent's or rule's card (the owner declined agent calendar blocks 15 of 15), a capture's, a meeting's or a web
-research card. A Cancel, Reply, Email, Unsubscribe, Share, Slack card and anything held or that sends mail is not here:
-it keeps its one click.
+standing agent's or rule's card (the owner declined agent calendar blocks 15 of 15) or a web research card. Two more
+shapes go, each under a switch of its own and only when ``kind_of`` is given the config (less friction part 4): a
+capture's own-calendar card (a Calendar event, which never carries guests, or a to-do's block; never an RSVP, a Move or
+anything that sends) under ``[autonomy] capture``, and the Calendar card a meeting's "Add block" proposes
+(MODE_MEETING) under ``[autonomy] meetings``. A Cancel, Reply, Email, Unsubscribe, Share, Slack card and anything held
+or that sends mail is not here: it keeps its one click.
 
 The app (ui.py's ``_ca_*`` methods) approves such a card itself through the very path of a click (``approve_action`` ->
 ``_carry_out`` / ``_approve_event``), so its result card shows the same 10-minute Undo. It never signs in, never opens a
@@ -44,14 +47,21 @@ WORDS = {
 UNDO_SUB = "Undo on its card"
 
 
-def kind_of(action: Any) -> str | None:
+def kind_of(action: Any, cfg: Any = None) -> str | None:
     """The ``[autonomy]`` kind (autonomy.CALENDAR or autonomy.RSVP) this card could be carried out under, or None when
-    its shape never goes by itself (its source, mode, kind, a warning or an error on the line)."""
-    if getattr(action, "source", "") not in BY_ASK_OR_BRIEFING or getattr(action, "mode", "") not in PLANNER_MODES:
-        return None
+    its shape never goes by itself (its source, mode, kind, a warning or an error on the line). With ``cfg`` (the app's
+    Config) a capture's own-calendar card is autonomy.CAPTURE and a meeting's Add block card autonomy.MEETINGS, when that
+    switch is on; without it those shapes are None, as they were."""
+    source, mode = getattr(action, "source", ""), getattr(action, "mode", "")
     if getattr(action, "web", False) or getattr(action, "error", "") or getattr(action, "warnings", ()):
         return None
     if not action.decidable or not action.actionable or action.held or action.sends_mail:
+        return None
+    if cfg is not None and source == actions.SOURCE_CAPTURE and mode == actions.MODE_CAPTURE:
+        return _owner_only(action, autonomy.CAPTURE, cfg)
+    if cfg is not None and mode == actions.MODE_MEETING and action.kind == actions.CALENDAR:
+        return _owner_only(action, autonomy.MEETINGS, cfg)
+    if source not in BY_ASK_OR_BRIEFING or mode not in PLANNER_MODES:
         return None
     kind = action.kind
     if kind == actions.RSVP and not action.mode:
@@ -62,6 +72,16 @@ def kind_of(action: Any) -> str | None:
         return autonomy.CALENDAR
     if kind == actions.MOVE and not action.mode:
         return autonomy.CALENDAR
+    return None
+
+
+def _owner_only(action: Any, kind: str, cfg: Any) -> str | None:
+    """``kind`` for a card that touches only the owner's own calendar (a Calendar event, which never carries guests, or a
+    to-do's block) when its switch is on; None for anything else (an RSVP, a Move, a Cancel, a message)."""
+    if not autonomy.allowed(cfg, kind):
+        return None
+    if action.kind == actions.CALENDAR or (action.kind == actions.TODO and action.block_event() is not None):
+        return kind
     return None
 
 

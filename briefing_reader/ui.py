@@ -9510,7 +9510,7 @@ class AppController(QObject):
                 or action_id in self._jobs or self._store.is_decided(action_id)
                 or self._account_dialog is not None):
             return
-        if auto and calendar_auto.kind_of(action) is None:
+        if auto and calendar_auto.kind_of(action, self.config) is None:
             return
         if not action.actionable:
             self._mark_done(action)
@@ -11567,7 +11567,8 @@ class AppController(QObject):
         """Look at the cards for one to carry out, once the GUI thread is free (many changes, one look)."""
         if self._ca_pending or self.state != STATE_READING:
             return
-        if not (autonomy.allowed(self.config, autonomy.CALENDAR) or autonomy.allowed(self.config, autonomy.RSVP)):
+        if not any(autonomy.allowed(self.config, kind) for kind in
+                   (autonomy.CALENDAR, autonomy.RSVP, autonomy.CAPTURE, autonomy.MEETINGS)):
             return
         self._ca_pending = True
         QTimer.singleShot(0, self, self._ca_run)
@@ -11596,7 +11597,7 @@ class AppController(QObject):
         """The ``[autonomy]`` kind this card may be carried out under now, or None: its shape (calendar_auto.kind_of),
         the switches, not yet answered or edited, never done by Jarvis before (or undone), not a retry, and not in
         the past."""
-        kind = calendar_auto.kind_of(action)
+        kind = calendar_auto.kind_of(action, self.config)
         if kind is None or not autonomy.allowed(self.config, kind):
             return None
         if (action.id in self._jobs or action.id in self._edits or self._store.is_decided(action.id)
@@ -14018,8 +14019,11 @@ class AppController(QObject):
 
     def _on_meeting_add_block(self, meeting_id: str, index: int) -> None:
         """Add block on one of the owner's action items: a Calendar card (MEETING . CALENDAR) for the first free
-        half hour Jarvis sees on the agenda, under ASK and under the item - nothing is added until that card's own
-        Add (and Undo takes it back). Nothing at all happens without this click, and never for a meeting in person
+        half hour Jarvis sees on the agenda, under ASK and under the item. Under ``[autonomy] meetings`` this click is
+        the whole step: the block goes onto the owner's own calendar at once, through the very path of the card's own
+        Add (calendar_auto.py: no second confirm, no dialog), with the same 10-minute Undo; when that way is not clear
+        (a job running, Google not signed in, an account question) the card waits for its own Add as it always did, and
+        so it does with the switch off. Nothing at all happens without this click, and never for a meeting in person
         or not linked to a calendar meeting (meetings_ui.blocks_allowed)."""
         from .ask import meeting_summary as ms
         from .ask.context import ContextIndex
@@ -14064,6 +14068,7 @@ class AppController(QObject):
         logger.info("Meeting %s: a block was proposed for one of your action items", meeting_id)
         self._refresh_actions_ui()
         self._render_meeting_summary(meeting_id)
+        self._ca_schedule()          # [autonomy] meetings: the click was the one step (calendar_auto.kind_of)
 
     def _record_offer_info(self, offer: Any, link_id: str, question: str, entry: int) -> offer_view.OfferInfo:
         """Home's tile for a record offer (memory only): the meeting's time, title, account and guest count; its
@@ -17914,6 +17919,7 @@ class AppController(QObject):
                 data_dir=self.config.data_dir, submit_mode=self.ask.submit_mode if self.ask is not None else None,
                 ask_enabled=lambda: self.ask is not None and bool(self.config.ask.enabled),
                 decided=self._store.is_decided, decided_at=self._capture_decided_at,
+                auto_read=lambda: autonomy.allowed(self.config, autonomy.CAPTURE),
                 take_cards=self._take_capture_cards, show_frame=self._show_capture_frame,
                 events=self._capture_events, zone=local_timezone, now=self._now, status=self._capture_status,
                 parent=self)
@@ -17988,7 +17994,8 @@ class AppController(QObject):
                 submit_mode=ask.submit_mode if ask is not None else None,
                 ask_on=lambda: self.ask is not None and bool(self.config.ask.enabled),
                 conversation=self._conversation_turns, tables=lambda: tuple(self._doc_tables_seen),
-                status=self._docs_status, board=self._docs_frame, parent=self)
+                status=self._docs_status, board=self._docs_frame,
+                auto=lambda: autonomy.allowed(self.config, autonomy.DOCS), auto_done=self._docs_auto_done, parent=self)
             planner = getattr(ask, "planner", None) if ask is not None else None
             if planner is not None:   # an Ask's first run may hand a request to a document or a sheet
                 planner.docs_allowed = lambda: not controller.store.read_only
@@ -17996,6 +18003,15 @@ class AppController(QObject):
         except Exception as exc:  # noqa: BLE001 - Jarvis runs on without documents
             logger.warning("Docs: not started (%s)", type(exc).__name__)
             return None
+
+    def _docs_auto_done(self, item_id: str, name: str, count: int) -> None:
+        """Changes Jarvis proposed in a document or sheet were kept on its own ([autonomy] docs; docs_ui.auto_keep): one
+        entry in the autonomy log (the name in the file and memory only, never logged) and an ACTIVITY line; the item's
+        notice offers Restore."""
+        now = self._now()
+        self._al.record(f"docs:{item_id}:{now:%Y%m%d%H%M%S%f}", autonomy.DOCS, name, now)
+        logger.info("Docs: %d change(s) of %s kept on my own", count, item_id)
+        self._activity(hud.TAG_DONE, f"Kept on my own: {_short(name, _ACTIVITY_TITLE_CHARS)}", "Restore on its notice")
 
     def _docs_frame(self, key: str, build: Any, refresh: bool) -> None:
         """A document's or sheet's frame on the board (desk_ui.on_doc), while the new look's board is there."""

@@ -3,8 +3,10 @@
 It ties the parts together and keeps the owner's rules:
 
 * A recording starts ONLY in ``start_recording(request)`` - the start card's Start, which exists only while the
-  consent tick is ticked; the request must carry ``consent=True`` again here. Nothing else calls it: not the
-  voice, not Ask, not an offer, not the Find list (its "Record a meeting" only opens the card).
+  consent tick is ticked (under ``[autonomy] meetings``: the one button "Everyone knows - start", whose click is the
+  consent); the request must carry ``consent=True`` again here, and a consent older than CONSENT_FRESH_S is refused.
+  Nothing else calls it: not the voice, not Ask, not an offer, not the Find list (its "Record a meeting" only opens
+  the card).
 * While it records: REC with the time and Stop in the header (every screen) and on Home, the orb's recording look,
   the Dock's coral dot on Meetings, the always-on-top pill (also while Jarvis is minimised or hidden; held hidden
   while the desktop HUD shows, where REC is a chip: ``pillCreated`` hands it over) and the tray tooltip ("Jarvis:
@@ -17,7 +19,9 @@ It ties the parts together and keeps the owner's rules:
   removes is announced like a Delete: ``meetingDeleted``, so its waiting drafts and notes go too).
 * The start card closes - both ticks unticked - when the Meetings screen gives way to another, when the window is
   hidden or minimised, and its consent tick counts for CONSENT_FRESH_S only: a tick is never carried over to
-  another call. The meeting record keeps when the box was ticked.
+  another call. The meeting record keeps when the box was ticked. Under ``[autonomy] meetings`` the card opens with
+  its three preference ticks (live helper, summarise, keep audio) as the owner left them (``prefs.ticks()``, kept in
+  devices.json; ``remember_ticks`` at each start) - the consent is never one of them.
 * The device library is made fresh for each start card, Settings > Meetings and each start (PortAudio lists the
   devices only when it starts); while recording, the call audio that can't be recorded shows on REC, the pill
   and the meeting's row ("No call audio" - never in person, where the call audio is never opened).
@@ -66,6 +70,7 @@ from typing import Any
 import shiboken6
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from . import autonomy
 from . import meeting_audio as ma
 from . import meeting_speech as sp
 from . import meeting_summary_view as sv
@@ -86,6 +91,7 @@ _SUMMARISABLE = (mt.STATUS_TRANSCRIBED, mt.STATUS_SUMMARY_READY)
 SETTINGS_KEY = "meetings"
 SETTINGS_TITLE = "Meetings"
 SETTINGS_NOTE = "Jarvis records a meeting only when you click Start, after the consent tick."
+SETTINGS_NOTE_ONE = "Jarvis records a meeting only when you click \"Everyone knows - start\"."
 SETTINGS_HOW = ("Recording is turned on or off with [meetings] in config.toml (or JARVIS_MEETINGS_ENABLED in .env), "
                 "then a restart. The devices and the speech model are chosen here.")
 SUMMARY_ROW_ON = ("Only when you ask: the tick on the start card, or Summarise on the meeting. Your own Claude Code "
@@ -198,7 +204,9 @@ class MeetingsController(QObject):
         self.settings_panel.callAudioPicked.connect(lambda name: self.pick_devices(call_audio=name))
         self.settings_panel.downloadClicked.connect(self.download_model)
         settings = reading.settings_page
-        settings.add_group(SETTINGS_KEY, SETTINGS_TITLE, note=SETTINGS_NOTE, how=SETTINGS_HOW, rows=self.settings_rows,
+        settings.add_group(SETTINGS_KEY, SETTINGS_TITLE,
+                           note=SETTINGS_NOTE_ONE if autonomy.allowed(self.config, autonomy.MEETINGS) else SETTINGS_NOTE,
+                           how=SETTINGS_HOW, rows=self.settings_rows,
                            extra=self.settings_panel)
         settings.groupChanged.connect(lambda key: self.refresh_settings() if key == SETTINGS_KEY else None)
         reading.set_meetings_available(True)
@@ -385,10 +393,44 @@ class MeetingsController(QObject):
             return False
 
     def live_card(self) -> dict[str, Any]:
-        """The start card's live arguments (open_card): empty while live is off - the card is as it was."""
+        """The start card's extra arguments (open_card): the live helper's while live is on, and under ``[autonomy]
+        meetings`` the one-button start with the preference ticks as the owner left them. Empty while both are off - the
+        card is as it was."""
+        extras = self.card_extras()
         if not self.live_on():
+            return extras
+        return {"live": True, "device": self.live.device_word(), "live_claude": self.live.claude_on(), **extras}
+
+    def card_extras(self) -> dict[str, Any]:
+        """``[autonomy] meetings`` on: "Everyone knows - start" is the consent and Start in one click, and the three
+        preference ticks open as he left them (never the consent). Off: nothing, the card is as it was."""
+        if not autonomy.allowed(self.config, autonomy.MEETINGS):
             return {}
-        return {"live": True, "device": self.live.device_word(), "live_claude": self.live.claude_on()}
+        return {"one_click": True, "ticks": self.prefs.ticks()}
+
+    def remember_ticks(self, request: mt.StartRequest) -> None:
+        """Under ``[autonomy] meetings`` the card's preference ticks of this start are what it opens with next time:
+        the live helper and keep-audio ticks only when the card showed them (live on), the summary tick only when it
+        showed it (Ask on)."""
+        if not autonomy.allowed(self.config, autonomy.MEETINGS):
+            return
+        changes: dict[str, bool] = {}
+        if self.live_on():
+            changes.update(helper=request.live_helper, keep_audio=request.keep_audio)
+        if self.summaries_on():
+            changes["summarise"] = request.summarise
+        if changes:
+            self.prefs.set(**changes)
+
+    def _consent_fresh(self, request: mt.StartRequest) -> bool:
+        """The consent counts for CONSENT_FRESH_S only (the start card's own rule, held here too): a request whose consent
+        is older than that, or from the future, never starts a recording."""
+        moment, now = request.consent_at, self._now()
+        if not isinstance(moment, datetime):
+            return False
+        if (now.tzinfo is None) != (moment.tzinfo is None):
+            now, moment = now.replace(tzinfo=None), moment.replace(tzinfo=None)
+        return -5.0 <= (now - moment).total_seconds() <= meetings_view.CONSENT_FRESH_S
 
     def _link_choices(self, info: mt.MeetingInfo | None) -> list[mt.MeetingInfo]:
         """The calendar meetings the card may link (``info``, the one it is linked to, first)."""
@@ -416,8 +458,13 @@ class MeetingsController(QObject):
         if self._shut or not isinstance(request, mt.StartRequest) or request.consent is not True:
             logger.warning("Meetings: a start without the consent tick was refused")
             return False
+        if not self._consent_fresh(request):
+            logger.warning("Meetings: a start on a consent older than %d minutes was refused",
+                           meetings_view.CONSENT_FRESH_S // 60)
+            return False
         if self.is_recording():
             return False
+        self.remember_ticks(request)
         linked = request.info if request.linked else None
         again = {"kind": request.kind, "title": request.title or "",     # a card opened again keeps his choices
                  "choices": self._link_choices(linked), **self.live_card()}
@@ -902,8 +949,11 @@ class MeetingsController(QObject):
     # ---- Settings > Meetings ----------------------------------------------------------------------------
 
     def settings_rows(self) -> list[tuple[str, str]]:
-        return [("Recording", "On - starts only when you click Start, after the consent tick"),
-                ("Consent", "Ticked on the card for every meeting; never remembered"),
+        one = autonomy.allowed(self.config, autonomy.MEETINGS)
+        return [("Recording", "On - starts only when you click \"Everyone knows - start\"" if one
+                 else "On - starts only when you click Start, after the consent tick"),
+                ("Consent", "That click, for every meeting, good for 5 minutes; never remembered" if one
+                 else "Ticked on the card for every meeting; never remembered"),
                 ("In person or on a call", "In person: only the microphone, nothing this PC plays. On a call: your "
                                            "microphone and the call audio"),
                 ("Calendar link", "Optional: a meeting not linked to your calendar has no guests and no drafts"),

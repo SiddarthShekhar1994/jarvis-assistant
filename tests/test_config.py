@@ -403,9 +403,11 @@ class ConfigFileTests(ProjectTestCase):
             cfg = load_config(config.PROJECT_ROOT, environ=self.environ)
         self.assertEqual(cfg.voice, VoiceConfig())
         self.assertEqual(cfg.prompt, PromptConfig())
-        # Less friction parts 1-3: the shipped [autonomy] table has every switch on (to-dos, calendar, RSVP, settings).
+        # Less friction parts 1-4: the shipped [autonomy] table has every switch on (to-dos, calendar, RSVP, settings,
+        # meetings, capture, docs).
         self.assertEqual(cfg.autonomy, config.AutonomyConfig(enabled=True, todos=True, calendar=True, rsvp=True,
-                                                             settings=True))
+                                                             settings=True, meetings=True, capture=True,
+                                                             docs=True))
         self.assertEqual(cfg.polling, PollingConfig())
         self.assertEqual(cfg.sections.ignore, ("Ignore",))
         names = ["Work inbox", "Due", "Actionable", "Newsletters"]

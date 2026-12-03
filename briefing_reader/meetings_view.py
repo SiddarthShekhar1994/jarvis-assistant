@@ -26,6 +26,11 @@ Public API
     ``info()`` / ``linked()``, ``link_choices()``, ``link_meeting(index)``, ``unlink()``, ``kind()`` /
     ``set_kind(kind)``.
 ``KindChoice``: the card's "In person" / "On a call" choice (``kind()``, ``set_kind()``, ``kindChanged(str)``).
+Less friction part 4 (``[autonomy] meetings``): ``open_card(..., one_click=True, ticks=(helper, summarise, keep_audio))``
+    opens with the three preference ticks as the owner left them (the controller remembers them, meetings.DevicePrefs)
+    and the consent tick and Start are ONE button, "Everyone knows - start": its click is the consent (``consent_at`` is
+    that moment, so the CONSENT_FRESH_S rule holds as ever: ``meetings_ui.start_recording`` refuses a consent older
+    than that), nothing records without it, and voice never presses it. Without ``one_click`` the card is as above.
 ``RecBadge(home=False)``: the alert dot, "REC 12:04" and Stop (the header on every screen; Home's larger one).
     ``set_elapsed(text)``, ``set_warning(text)`` (coral: "No call audio" while it can't be recorded);
     ``stopClicked``.
@@ -70,6 +75,7 @@ from .memory_view import COLUMN_MAX, PANEL_PAD, PanelFrame, Rule, SectionHead, b
 MEETINGS_TITLE = "MEETINGS"
 RECORD_TEXT = "Record a meeting"
 START_TEXT = "Start recording"
+ONE_CLICK_TEXT = "Everyone knows — start"          # one button: its click is the consent (autonomy meetings)
 CANCEL_TEXT = "Cancel"
 STOP_TEXT = "Stop"
 DELETE_TEXT = "Delete"
@@ -355,6 +361,8 @@ class StartCard(QWidget):
         self._problem = ""
         self._summaries = False
         self._live = False                   # [meetings] live: the live helper's ticks show
+        self._one_click = False              # [autonomy] meetings: "Everyone knows - start" is the consent and Start
+        self._ticks = (False, False, False)  # the three preference ticks as the owner left them (helper, summarise, keep)
         self._filled = ""                    # the title the link filled in (it goes with an Unlink while untouched)
         self._ticked_at: datetime | None = None
         self._summary_at: datetime | None = None
@@ -452,19 +460,25 @@ class StartCard(QWidget):
     def open_card(self, info: mt.MeetingInfo | None, mic: tuple[str, bool], call: tuple[str, bool], *,
                   problem: str = "", choices: Sequence[mt.MeetingInfo] = (), summaries: bool = False,
                   kind: str = mt.KIND_CALL, title: str = "", live: bool = False, device: str = "gpu",
-                  live_claude: bool = True) -> None:
+                  live_claude: bool = True, one_click: bool = False,
+                  ticks: Sequence[bool] = (False, False, False)) -> None:
         """Show the card linked to ``info`` (None: linked to no calendar meeting) with the devices it will use;
         ``choices`` the calendar meetings it may link instead; ``summaries``: the "summarise it" box shows (Ask
         Jarvis is on); ``kind`` the choice it starts on (the kind recorded last); ``title`` what the box holds.
         ``live`` (``[meetings] live``): the live helper's ticks show (``device``: the speech runs on the "gpu" or the
-        "cpu"; ``live_claude`` False: nothing goes to Claude during the call). Every tick is ALWAYS unticked here:
-        never remembered from an earlier meeting."""
+        "cpu"; ``live_claude`` False: nothing goes to Claude during the call). The consent tick is ALWAYS unticked here
+        (never remembered); the three preference ticks are unticked too unless ``one_click`` ([autonomy] meetings): then
+        ``ticks`` (helper, summarise, keep audio) are as the owner left them, and the consent tick and Start are one
+        button."""
         self._mic, self._call = mic, call
+        self._one_click = bool(one_click)
+        flags = tuple(bool(on) for on in ticks)[:3]
+        self._ticks = flags + (False,) * (3 - len(flags)) if self._one_click else (False, False, False)
+        self.tick.setVisible(not self._one_click)
+        self.start_button.setText(ONE_CLICK_TEXT if self._one_click else START_TEXT)
         self._problem = problem
         self._summaries = bool(summaries)
         self._live = bool(live)
-        for tick in (self.helper_tick, self.keep_tick):
-            tick.setChecked(False)
         for widget in (self.helper_tick, self.helper_note, self.keep_tick, self.keep_note):
             widget.setVisible(self._live)
         self.note_label.setText(LIVE_NOTE if self._live else CARD_NOTE)
@@ -500,9 +514,9 @@ class StartCard(QWidget):
         changed goes with it."""
         self._linked = info
         self.tick.setChecked(False)
-        self.summary_tick.setChecked(False)
-        self.helper_tick.setChecked(False)
-        self.keep_tick.setChecked(False)
+        self.helper_tick.setChecked(self._ticks[0])
+        self.summary_tick.setChecked(self._ticks[1])
+        self.keep_tick.setChecked(self._ticks[2])
         self.stale_label.hide()
         typed = mt.clean_title(self.title_edit.text())
         if self._filled and typed == self._filled:
@@ -634,13 +648,15 @@ class StartCard(QWidget):
         return 0 <= (now - ticked).total_seconds() <= CONSENT_FRESH_S
 
     def _sync(self, *_args: Any) -> None:
-        ready = self.tick.isChecked() and not self._problem
+        ready = (self.tick.isChecked() or self._one_click) and not self._problem
         self.start_button.setEnabled(ready)
         self.start_button.setAccessibleDescription("" if ready else "Tick the consent box first")
 
     def _on_start(self) -> None:
-        if not self.isVisible() or not self.tick.isChecked() or self._problem:
+        if not self.isVisible() or self._problem or not (self.tick.isChecked() or self._one_click):
             return
+        if self._one_click:
+            self._ticked_at = self._now()         # the click IS the consent: it is as old as this click
         if not self._fresh_tick():
             self._expire_tick()
             self.stale_label.show()

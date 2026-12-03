@@ -4,7 +4,10 @@ Owner decisions (2026-10-18, binding; SPEC "Meeting summaries"):
 
 * Recording starts ONLY from the owner's click on Start in the start card, after he ticked "Everyone in this
   meeting has agreed to be recorded" - every meeting, never remembered. ``StartRequest`` refuses to exist
-  without that tick, and the record keeps that he confirmed it and when (``consent_at``).
+  without that tick, and the record keeps that he confirmed it and when (``consent_at``). Under ``[autonomy]
+  meetings`` (less friction part 4) the tick and Start are one button, "Everyone knows - start": its click is the
+  consent (``consent_at`` is that click), still never remembered and never voice's; a consent older than five minutes
+  starts nothing (meetings_ui.start_recording).
 * Everything stays under ``%LOCALAPPDATA%\\briefing-reader\\meetings\\<id>\\`` (``meetings_root(config)``; a
   root inside a synced folder - OneDrive, Dropbox, Google Drive, iCloud, Downloads - is refused). Audio: 16 kHz
   mono WAV files - on a call two, ``mic.wav`` ("You") and ``loopback.wav`` ("Others"); in person
@@ -750,13 +753,18 @@ def _age(now: datetime, then: datetime) -> timedelta:
 
 class DevicePrefs:
     """The microphone and the call-audio device the owner picked ("" follows the Windows default), and the kind of
-    meeting he recorded last (``kind``: the start card's choice the next time; "" before his first, a call)."""
+    meeting he recorded last (``kind``: the start card's choice the next time; "" before his first, a call). Under
+    ``[autonomy] meetings`` also the start card's three preference ticks as he left them (``helper``, ``summarise``,
+    ``keep_audio``; unticked before his first start): the consent tick is never remembered."""
 
     def __init__(self, root: Path) -> None:
         self.path = Path(root) / DEVICES_FILE
         self.microphone = ""
         self.call_audio = ""
         self.kind = ""
+        self.helper = False
+        self.summarise = False
+        self.keep_audio = False
         self._load()
 
     def _load(self) -> None:
@@ -768,23 +776,40 @@ class DevicePrefs:
             self.microphone = str(data.get("microphone") or "")[:200]
             self.call_audio = str(data.get("call_audio") or "")[:200]
             self.kind = data.get("kind") if data.get("kind") in KINDS else ""
+            ticks = data.get("ticks") if isinstance(data.get("ticks"), Mapping) else {}
+            self.helper = ticks.get("helper") is True
+            self.summarise = ticks.get("summarise") is True
+            self.keep_audio = ticks.get("keep_audio") is True
+
+    def ticks(self) -> tuple[bool, bool, bool]:
+        """The start card's preference ticks as he left them: (live helper, summarise, keep the audio)."""
+        return self.helper, self.summarise, self.keep_audio
 
     def card_kind(self) -> str:
         """The kind the start card starts on: the one recorded last, "On a call" the first time."""
         return self.kind or KIND_CALL
 
-    def set(self, *, microphone: str | None = None, call_audio: str | None = None, kind: str | None = None) -> None:
+    def set(self, *, microphone: str | None = None, call_audio: str | None = None, kind: str | None = None,
+            helper: bool | None = None, summarise: bool | None = None, keep_audio: bool | None = None) -> None:
         if microphone is not None:
             self.microphone = str(microphone)[:200]
         if call_audio is not None:
             self.call_audio = str(call_audio)[:200]
         if kind is not None:
             self.kind = clean_kind(kind)
+        if helper is not None:
+            self.helper = helper is True
+        if summarise is not None:
+            self.summarise = summarise is True
+        if keep_audio is not None:
+            self.keep_audio = keep_audio is True
         if unsafe_root(self.path.parent):
             return
-        data = {"microphone": self.microphone, "call_audio": self.call_audio}
+        data: dict[str, Any] = {"microphone": self.microphone, "call_audio": self.call_audio}
         if self.kind:
             data["kind"] = self.kind
+        if self.helper or self.summarise or self.keep_audio:
+            data["ticks"] = {"helper": self.helper, "summarise": self.summarise, "keep_audio": self.keep_audio}
         try:
             _write_json(self.path, data)
         except OSError as exc:

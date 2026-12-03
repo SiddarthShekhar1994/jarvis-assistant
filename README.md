@@ -5199,7 +5199,8 @@ cannot be undone keeps its one click. Two switches in `config.toml`'s
 `calendar` - a Calendar-event card, a to-do's block, a day plan's block and a
 Move of an event Google shows with no guest but you - and `rsvp` - an RSVP
 answer. Only cards of the briefing and of Ask go this way (never a standing
-agent's, a capture's, a meeting's or a web research card), and Jarvis approves
+agent's or a web research card; a capture's and a meeting's own-calendar cards
+only under their own switches, below), and Jarvis approves
 the card through the very path of a click, so the result card shows the same
 10-minute **Undo** and ACTIVITY says "Added on my own: ... - Undo on its card".
 It never signs in, never opens a dialog (the account question, Edit, an RSVP
@@ -5208,6 +5209,24 @@ waits for a click exactly as before. One card at a time; each card at most once
 ever (`autonomy_log.json` in the app's data folder, kept 30 days: an Undo marks
 it, and an undone card waits for a click); a failed one is not tried again.
 Cancels, replies, emails, unsubscribes and shares are never done this way.
+
+Three more switches (all on; each off is the old behaviour):
+`meetings` - a call's to-dos and calendar holds are kept as the live helper
+finds them (a Notion row, an event with no guest and nobody told; never an
+"Invite too"; a hold that clashes with a busy time, or when Notion or Calendar
+is not set up or refuses, stays a card with its click), each with the
+10-minute Undo; the start card opens with its three ticks (live helper,
+summarise, keep the audio) as you left them; the consent tick and Start are one
+button, "Everyone knows - start", whose click is the consent (it never starts
+on its own, voice never presses it, and a consent older than five minutes
+starts nothing); and Add block after a call is one step. `capture` - a file,
+picture or text you drop or paste is read at once (a link still waits for Read
+it, since it is fetched over the network) and the events without guests and
+the to-do blocks it finds are added at once, with Undo. `docs` - a change Jarvis
+proposes in a document or sheet (an Ask's, an agent's run) is kept at once after
+a version of the item as it was is saved; its notice says "Kept on my own" with
+**Restore**, which puts that version back (until another notice replaces it, at
+most 7 days); a change marked "Changed since Jarvis read it" keeps its own Keep.
 
 **Quieter repeats.** An "Open" hand-off card first shown more than a day ago
 and still undecided is no longer shown (it is not marked done). The briefing

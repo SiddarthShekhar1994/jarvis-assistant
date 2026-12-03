@@ -15,7 +15,11 @@ During the call. Speech has a thread of its own (meeting_live.LiveListener.run_t
 ``pipeline.tick()`` - the live checks (Claude on Haiku through the owner's own Claude Code, only when a rule marked a
 line, or every few minutes with "Summarise as we go") and the final pass's Claude Code started ahead - so a slow check
 never holds the words up. The GUI thread pushes the screen at most ~4 times a second and only when it changed. A check's
-items become waiting cards (MeetingCards.add); NOTHING is made until the owner's click on that card.
+items become waiting cards (MeetingCards.add); NOTHING is made until the owner's click on that card - except, under
+``[autonomy] meetings`` (autonomy.py), a to-do and an own-calendar hold: those touch only the owner's own Notion list and
+calendar and can be undone, so they are kept as they are found (``MeetingCards.keep_auto``: no guest is ever invited,
+the same 10-minute Undo on the card, an ACTIVITY line "Added on my own: a to-do from the call", one entry in the
+autonomy log). A card that does not go that way waits for a click as before.
 
 End call. The recorder stops, ``pipeline.stop()`` writes the live transcript (nothing is written down again), the meeting
 is "Transcript ready" at once, then (if the summary was asked) the final pass streams the summary into the screen, the
@@ -46,7 +50,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import gcal, hud
+from . import autonomy, gcal, hud
 from . import meeting_audio as ma
 from . import meeting_cards as mcd
 from . import meeting_frames as mfr
@@ -391,9 +395,39 @@ class MeetingLiveUi(QObject):
             if number:
                 call.card_line[card.id] = number
                 call.flags[number] = card.kind
+            self._auto_keep(call, card)
 
         if outcome.notes_added or outcome.notes_dropped:
             call.note_marks.append(call.checker.notes.upto)
+
+    def _auto_keep(self, call: _Call, card: mcd.MeetingCard) -> None:
+        """Under ``[autonomy] meetings`` keep a new to-do or own-calendar hold at once, on a worker (never an invite; a card
+        that cannot go that way is waiting again, untouched). Called on the worker thread that found the card."""
+        cards = call.cards
+        if cards is None or not autonomy.allowed(self.config, autonomy.MEETINGS) or card.id in call.invite:
+            return
+        if card.kind == mcd.KIND_EMAIL or not cards.can_keep_auto(card):
+            return
+        call.busy_cards.add(card.id)
+        self._submit(lambda: cards.keep_auto(card.id), lambda _r: self._auto_done(call, card.id))
+
+    def _auto_done(self, call: _Call, card_id: str) -> None:
+        """A card kept on its own is in (GUI thread): the log and ACTIVITY say so; the card shows its Undo."""
+        call.busy_cards.discard(card_id)
+        card = call.cards.get(card_id) if call.cards is not None else None
+        if card is not None and card.status == mcd.STATUS_KEPT and card.fields.get("auto") == "kept":
+            logger.info("Meeting live %s: card %s kept on its own", call.record.id, card.id)
+            log = getattr(self.host, "_al", None)
+            try:
+                if log is not None:
+                    log.record(f"meeting:{card.id}", autonomy.MEETINGS, card.title, self._now())
+                what = "a to-do" if card.kind == mcd.KIND_TODO else "a hold on your calendar"
+                self.host._activity(hud.TAG_DONE, f"Added on my own: {what} from the call",   # noqa: SLF001
+                                    "Undo on its card")
+            except Exception as exc:  # noqa: BLE001 - the card stands; only the note is lost
+                logger.info("Meeting live: the note of a card kept on its own was not made (%s)", type(exc).__name__)
+        self._sweep_deleted(call)
+        self.push(force=True)
 
     @staticmethod
     def _line_of(call: _Call, item: Any) -> int:
