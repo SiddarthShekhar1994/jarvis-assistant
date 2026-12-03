@@ -15,6 +15,10 @@
                          usage: Ask pauses until the plan's limit resets)
         counts(kind=None)   (runs in the last hour, in the last 24 hours), of one kind or all
 
+A live meeting check (``kind="meeting_live"``, meeting_watch) is recorded here too but never counts
+against any cap of this file: the live helper keeps its own per-call caps. ``counts(kind="meeting_live")``
+gives those runs; every other kind leaves them out.
+
 Every run counts against the Ask caps ([ask] max_per_hour / max_per_day), web research runs
 included; web research runs also count against their own caps ([research] max_per_hour /
 max_per_day), and bundle runs against [productivity] max_runs_per_day; a bundle run is refused
@@ -70,7 +74,8 @@ KIND_PREP = "prep"
 KIND_NUDGE = "nudge"
 BUNDLE_KINDS = frozenset({KIND_PLAN_DAY, KIND_PREP, KIND_NUDGE})
 KIND_BUNDLE = "bundle"         # counts(kind=...): any bundle run
-_KEPT_KINDS = BUNDLE_KINDS | {KIND_RESEARCH}
+KIND_MEETING_LIVE = "meeting_live"   # a live meeting check (meeting_watch): counted, never against Ask's caps
+_KEPT_KINDS = BUNDLE_KINDS | {KIND_RESEARCH, KIND_MEETING_LIVE}
 
 
 @dataclass(frozen=True)
@@ -282,7 +287,11 @@ class UsageLog:
         now = now or self._clock()
         with self._lock, _FileLock(self.lock_path):
             entries, _ = self._state(now)
-        if kind == KIND_BUNDLE:
+        if kind is not None and kind != KIND_MEETING_LIVE:
+            entries = [entry for entry in entries if not _is_live(entry)]
+        if kind == KIND_MEETING_LIVE:
+            entries = [entry for entry in entries if _is_live(entry)]
+        elif kind == KIND_BUNDLE:
             entries = [entry for entry in entries if entry.get("kind") in BUNDLE_KINDS]
         elif kind in BUNDLE_KINDS:
             entries = [entry for entry in entries if entry.get("kind") == kind]
@@ -319,6 +328,7 @@ class UsageLog:
         now = now or self._clock()
         with self._lock, _FileLock(self.lock_path):
             entries, hold = self._state(now)
+        entries = [entry for entry in entries if not _is_live(entry)]     # live meeting checks: their own caps
         entries.sort(key=lambda entry: entry["at"])
         hour = [entry["at"] for entry in entries if now - entry["at"] < HOUR]
         day = [entry["at"] for entry in entries if now - entry["at"] < DAY]
@@ -432,6 +442,10 @@ def _aware(text: Any) -> datetime | None:
     except ValueError:
         return None
     return moment if moment.tzinfo is not None else None
+
+
+def _is_live(entry: dict[str, Any]) -> bool:
+    return entry.get("kind") == KIND_MEETING_LIVE
 
 
 def _is_research(entry: dict[str, Any]) -> bool:
