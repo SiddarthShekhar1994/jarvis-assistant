@@ -62,6 +62,12 @@ MAX_QUERY_PAGES = 20             # a database query's pages of PAGE_SIZE rows (2
 BRIEFING_SUBJECT = "The briefing page"
 DATABASE_SUBJECT = "The to-do database"
 PAGE_SUBJECT = "The to-do page"
+INSERT_CAPABILITY_MESSAGE = (
+    "Jarvis can't add rows to your To-do's database yet: turn on Insert content for the briefing-reader integration "
+    "at notion.so/profile/integrations (Capabilities).")
+UPDATE_CAPABILITY_MESSAGE = (
+    "Jarvis can't remove that row from your To-do's database yet: turn on Update content for the briefing-reader "
+    "integration at notion.so/profile/integrations (Capabilities).")
 _ID_TEXT = re.compile(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _ID_ANYWHERE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32}")
 
@@ -85,6 +91,11 @@ class NotionError(Exception):
 
 class NotionAuthError(NotionError):
     """401 (bad token), 403 or 404 (page not shared with the integration). Not retried."""
+
+
+class NotionCapabilityError(NotionAuthError):
+    """403 on a write: the integration lacks a capability (Insert content, Update content). Its message is plain
+    words saying what to turn on; never an id or the token. Not retried."""
 
 
 class NotionConfigError(NotionError):
@@ -239,15 +250,34 @@ class NotionClient:
         return self._request_json("PATCH", url, None, {"properties": properties}, None, PAGE_SUBJECT,
                                   max_retries=min(self._max_retries, 1))
 
+    def create_page(self, database_id: str, properties: dict[str, Any]) -> dict:
+        """POST pages: a new row in the database ``database_id`` with exactly ``properties`` (a write: the caller decides
+        what; the live meeting helper's to-do card, on the owner's click). One retry at most, like ``update_page``.
+        Returns Notion's page (its "id" is the new row). A 403 for a missing "Insert content" capability is a
+        NotionCapabilityError whose message says what to turn on."""
+        url = f"{NOTION_API}/pages"
+        body = {"parent": {"database_id": _checked_id(database_id)}, "properties": properties}
+        return self._request_json("POST", url, None, body, None, DATABASE_SUBJECT,
+                                  max_retries=min(self._max_retries, 1), capability=INSERT_CAPABILITY_MESSAGE)
+
+    def archive_page(self, page_id: str) -> dict:
+        """PATCH pages/{id} with exactly ``{"archived": true}``: the row goes to Notion's trash (the Undo of a row
+        Jarvis added). One retry at most. A 403 for a missing capability is a NotionCapabilityError."""
+        url = f"{NOTION_API}/pages/{_checked_id(page_id)}"
+        return self._request_json("PATCH", url, None, {"archived": True}, None, PAGE_SUBJECT,
+                                  max_retries=min(self._max_retries, 1), capability=UPDATE_CAPABILITY_MESSAGE)
+
     def _get_json(self, url: str, params: dict[str, Any],
                   budget: _RequestBudget | None) -> dict:
         """GET with retries for 429, 5xx and network errors; raises NotionError subclasses."""
         return self._request_json("GET", url, params, None, budget, BRIEFING_SUBJECT)
 
     def _request_json(self, method: str, url: str, params: dict[str, Any] | None, body: dict[str, Any] | None,
-                      budget: _RequestBudget | None, subject: str, *, max_retries: int | None = None) -> dict:
+                      budget: _RequestBudget | None, subject: str, *, max_retries: int | None = None,
+                      capability: str = "") -> dict:
         """One request (GET with ``params``; POST or PATCH with the JSON ``body``) with retries for 429, 5xx and
-        network errors; raises NotionError subclasses. ``subject`` names what a 403 or 404 is about."""
+        network errors; raises NotionError subclasses. ``subject`` names what a 403 or 404 is about. ``capability``:
+        the plain message of a write whose 403 means the integration lacks that capability (NotionCapabilityError)."""
         self._ensure_token()
         limit = self._max_retries if max_retries is None else max(0, int(max_retries))
         retries = 0
@@ -289,6 +319,8 @@ class NotionClient:
                     )
                     delay = _backoff_delay(retries)
                 else:
+                    if capability and status == 403 and self._lacks_capability(response):
+                        raise NotionCapabilityError(capability, status=status)
                     raise self._error_for(status, response, subject)
             if retries >= limit:
                 raise failure
@@ -335,6 +367,20 @@ class NotionClient:
                 status=status,
             )
         return NotionError(f"Notion API error (HTTP {status}).{detail}", status=status)
+
+    def _lacks_capability(self, response: Any) -> bool:
+        """A 403 that says the integration may not do this (Notion's code restricted_resource, or "insufficient
+        permissions" in its message), as against a page or database that is not shared with it."""
+        try:
+            data = response.json()
+        except Exception:  # noqa: BLE001 - an undecodable body says nothing
+            return False
+        if not isinstance(data, dict):
+            return False
+        code = data.get("code")
+        message = data.get("message")
+        return code == "restricted_resource" or (
+            isinstance(message, str) and "insufficient permissions" in message.casefold())
 
     def _notion_message(self, response: Any) -> str:
         try:

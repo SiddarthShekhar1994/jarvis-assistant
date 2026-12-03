@@ -137,9 +137,15 @@ class LiveChecker:
         return rules
 
     def add_found(self, kind: str, title: str, status: str = "waiting", start: datetime | None = None) -> None:
-        """A card of this call (kept, waiting, "not this", undone ...): never proposed again."""
+        """A card of this call (kept, waiting, "not this", undone ...): never proposed again. A card already in
+        ``found`` (same kind, title and start) only has its status changed, so one card is one row."""
+        card = mc.FoundCard(kind, title, status, start)
         with self._lock:
-            self.found.append(mc.FoundCard(kind, title, status, start))
+            for index, old in enumerate(self.found):
+                if old.kind == kind and old.title == title and old.start == start:
+                    self.found[index] = card
+                    return
+            self.found.append(card)
 
     def _new_talk(self) -> tuple[float, int]:
         """Seconds of call and words since the notes' reach."""
