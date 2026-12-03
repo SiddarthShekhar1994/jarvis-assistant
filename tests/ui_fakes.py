@@ -602,7 +602,7 @@ def calendar_auto_off(extra: str) -> str:
     ``meetings = true`` / ``capture = true`` / ``docs = true`` in its config_extra.
     """
     head = re.search(r"^\[autonomy\][ \t]*$", extra, re.M)
-    keys = ("calendar", "rsvp", "settings", "meetings", "capture", "docs")
+    keys = ("calendar", "rsvp", "settings", "meetings", "capture", "docs", "trust")   # (part 5: earned trust, trust.py)
     if head is None:
         return extra + "\n[autonomy]\n" + "".join(f"{key} = false\n" for key in keys)
     rest = extra[head.end():]

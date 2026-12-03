@@ -22,6 +22,11 @@ says so, with an Undo. Anything that reaches other people, or cannot be undone, 
     docs      a change Jarvis proposes in a document or sheet is kept at once, after a version of it is saved, and its
               notice offers Restore (docs_ui.py); a change marked "Changed since Jarvis read it" keeps its own Keep
 
+    trust     earned trust (trust.py, not a kind of card): after five approvals in a row of a card that still waits for a
+              click, Jarvis asks once whether to do those on its own, and stops suggesting a kind that is always declined;
+              ``trust.active(cfg)`` asks it. Reply, Email, Cancel, Unsubscribe, Share, Slack, held cards, a Move and
+              anything with guests never take part.
+
 ``allowed(cfg, "todos")`` is the one question every later part asks. A config without the section (a test's stub) is
 the defaults. Nothing here reads a file or logs.
 """

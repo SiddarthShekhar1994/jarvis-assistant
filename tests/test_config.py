@@ -407,7 +407,7 @@ class ConfigFileTests(ProjectTestCase):
         # meetings, capture, docs).
         self.assertEqual(cfg.autonomy, config.AutonomyConfig(enabled=True, todos=True, calendar=True, rsvp=True,
                                                              settings=True, meetings=True, capture=True,
-                                                             docs=True))
+                                                             docs=True, trust=True))   # (part 5: trust)
         self.assertEqual(cfg.polling, PollingConfig())
         self.assertEqual(cfg.sections.ignore, ("Ignore",))
         names = ["Work inbox", "Due", "Actionable", "Newsletters"]

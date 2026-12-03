@@ -543,3 +543,5 @@ meetings = true
 capture = true
 # A change Jarvis proposes in one of your documents or sheets is kept at once, after a version of it is saved, with Restore.
 docs = true
+# After five approvals in a row of a card that still waits for your click, Jarvis asks once if it may do those on its own (with Undo), and stops suggesting what you keep declining.
+trust = true

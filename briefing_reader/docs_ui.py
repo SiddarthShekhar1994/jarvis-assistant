@@ -807,6 +807,11 @@ class DocsController(QObject):
         sheet = self.store.read_sheet(item_id)
         return {str(item.get("id")) for item in (sheet.pending if sheet is not None else [])}
 
+    def can_restore(self, item_id: str) -> bool:
+        """The last Keep on its own was for ``item_id`` and its Restore is still on offer (the "Done on my own" list)."""
+        record = self._restore
+        return record is not None and record[0] == item_id and record[3] is self._undo
+
     def restore_auto(self) -> bool:
         """The notice's Restore after a Keep on its own: the version saved just before it comes back (what is there now
         becomes a version first). False when there is none, it is older than AUTO_RESTORE_DAYS days or gone."""

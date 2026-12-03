@@ -721,7 +721,8 @@ class AutonomyConfig:
     ticks and has one "Everyone knows - start" button, and a summary's Add block is one step (meeting_cards.py);
     ``capture``: a dropped file or text is read at once and its own-calendar events are added (capture_ui.py);
     ``docs``: a change Jarvis proposes in a document or sheet is kept at once, after a version is saved, with Restore
-    (docs_ui.py)."""
+    (docs_ui.py); ``trust``: after five approvals in a row of a kind that still waits for a click, Jarvis asks once whether
+    to do those on its own, and stops suggesting a kind the owner keeps declining (trust.py)."""
 
     enabled: bool = True
     todos: bool = True
@@ -731,6 +732,7 @@ class AutonomyConfig:
     meetings: bool = True
     capture: bool = True
     docs: bool = True
+    trust: bool = True
 
 
 CODER_MODELS = ("opus", "sonnet", "haiku")
@@ -1797,7 +1799,8 @@ def _parse_autonomy(doc: Mapping[str, Any]) -> AutonomyConfig:
     return AutonomyConfig(enabled=r.boolean("enabled", d.enabled), todos=r.boolean("todos", d.todos),
                           calendar=r.boolean("calendar", d.calendar), rsvp=r.boolean("rsvp", d.rsvp),
                           settings=r.boolean("settings", d.settings), meetings=r.boolean("meetings", d.meetings),
-                          capture=r.boolean("capture", d.capture), docs=r.boolean("docs", d.docs))
+                          capture=r.boolean("capture", d.capture), docs=r.boolean("docs", d.docs),
+                          trust=r.boolean("trust", d.trust))
 
 
 def _parse_coder(doc: Mapping[str, Any]) -> CoderConfig:

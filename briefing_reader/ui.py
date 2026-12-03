@@ -127,7 +127,7 @@ from . import (alive, approvals_view, batch, brief_view, briefing_view, context_
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_fx)
 from . import (autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, overrides, todo_auto, todo_done, todo_notion,
-               todo_rescan)
+               todo_rescan, trust)
 from . import dock as dock_mod
 from . import holo, home, hud, window_chrome
 from .board import view as board_view
@@ -6930,6 +6930,9 @@ class AppController(QObject):
         # The cards already shown when the page now on screen was taken (a run that brings only those says nothing more
         # about them: not in the spoken "Needs your OK", not in the greeting's count).
         self._al_quiet: frozenset[str] = frozenset(self._al.seen)
+        # Less friction part 5 (trust.py): what the owner approved, undid and declined, per kind group; the allowances
+        # they gave and the kinds Jarvis stopped suggesting. The data folder's trust.json.
+        self._trust = trust.Trust(Path(config.data_dir))
         self._ca_pending = False                   # a scan of the cards for ones to carry out is queued
         self._ca_inflight: dict[str, str] = {}     # card id -> the autonomy kind Jarvis is carrying it out under
         self._calendars: dict[str, Any]
@@ -7357,6 +7360,7 @@ class AppController(QObject):
         reading.approvals_stage.batchRequested.connect(self.request_batch)
         reading.approvals_stage.batchStopRequested.connect(self.stop_batch)
         reading.approvals_stage.overdueDoneRequested.connect(self.request_overdue_done)
+        reading.approvals_stage.ownRequested.connect(self.on_own_requested)
         reading.denyClicked.connect(self.deny_action)
         reading.lockedClicked.connect(self._on_locked_click)
         reading.openLink.connect(self.open_action_link)
@@ -8485,12 +8489,12 @@ class AppController(QObject):
         to decide (the same id is the same proposal and has one decision); a standing card whose id an Ask card
         has already is left out. A to-do Jarvis is adding to the Notion list, or added long ago, has no card
         (_ta_visible)."""
-        briefing = self._open_current(self._ta_visible(self._source_lists[SOURCE_BRIEFING]))
+        briefing = self._open_current(self._tr_visible(self._ta_visible(self._source_lists[SOURCE_BRIEFING])))
         page_ids = {action.id for action in briefing}
         merged: list[ProposedAction] = []
         seen: set[str] = set()
         for source in (SOURCE_ASK, SOURCE_CAPTURE, SOURCE_STANDING):
-            for action in self._open_current(self._ta_visible(self._source_lists.get(source, ()))):
+            for action in self._open_current(self._tr_visible(self._ta_visible(self._source_lists.get(source, ())))):
                 if action.id in page_ids and not action.error:
                     action = with_error(action, ALREADY_LISTED_TEXT)
                 if action.id not in seen and action.id not in page_ids:
@@ -9100,6 +9104,7 @@ class AppController(QObject):
         self._look_call("on_pending_silent" if self._rescan_quiet else "on_pending", pending)
         self._sync_mail_cards()
         self._sync_batch_bar()
+        self._sync_own()
         self._update_service_chips()
         self._render_followups()   # a row whose reply card waits reads "draft waiting" (R31)
 
@@ -9510,7 +9515,7 @@ class AppController(QObject):
                 or action_id in self._jobs or self._store.is_decided(action_id)
                 or self._account_dialog is not None):
             return
-        if auto and calendar_auto.kind_of(action, self.config) is None:
+        if auto and calendar_auto.kind_of(action, self.config) is None and self._tr_kind(action) is None:
             return
         if not action.actionable:
             self._mark_done(action)
@@ -9962,6 +9967,7 @@ class AppController(QObject):
                 self._request_agenda()   # the agenda may show the change
             if self._al.mark_undone(action_id):
                 logger.info("Action %s: undone; it is not done on its own again", action_id)
+            self._tr_note(action, "undo")
         elif status == UNDO_REFUSED:
             self._undos.pop(action_id, None)
             self._result_notes[action_id] = UNDO_CHANGED_TEXT
@@ -10000,6 +10006,7 @@ class AppController(QObject):
             logger.info("Undo of action %s is no longer offered (10 minutes passed)", action_id)
             self._show_card_state(action_id)
         self._sync_undo_timer()
+        self._sync_own()
 
     def _sync_undo_timer(self) -> None:
         if self._undos and self.state != STATE_QUITTING:
@@ -10104,6 +10111,7 @@ class AppController(QObject):
         self._hints.pop(action_id, None)
         self._store.set(action_id, STATUS_DENIED, kind=action.kind, account=action.account)
         self._show_card_state(action_id)
+        self._tr_note(action, "decline")
         if action.kind == CALENDAR:
             self._activity(hud.TAG_STOP, f"Denied {_activity_title(action)}", "nothing was created")
         elif action.kind == TODO:
@@ -10608,10 +10616,11 @@ class AppController(QObject):
             self._ask_account(account_of(action), card_id=action_id)
         self._batch_result(action_id, result, error, status)
         own = self._ca_inflight.pop(action_id, None)
+        ok = result is not None and error is None and status in (STATUS_CREATED, STATUS_EXISTS, STATUS_SENT)
         if own is not None:
-            self._ca_finished(action_id, action, status,
-                              result is not None and error is None and status in (STATUS_CREATED, STATUS_EXISTS,
-                                                                                  STATUS_SENT))
+            self._ca_finished(action_id, action, status, ok)
+        elif ok and action is not None:
+            self._tr_note(action, "approve")         # the owner's click went through
         self._ca_schedule()          # the next card that may go by itself goes now (one at a time)
 
     def _calendar_result(self, action_id: str, action: ProposedAction | None, result: ExecResult | None,
@@ -11558,6 +11567,170 @@ class AppController(QObject):
         self._sync_card_locks()
         self._refresh_actions_ui()
 
+    # ---- earned trust and the "on my own" lists (less friction part 5: trust.py) ----------------------------------------
+
+    def _tr_group(self, action: ProposedAction) -> trust.Group | None:
+        """The kind group of ``action`` (None: never counted, asked about, hidden or done by itself: a card of another
+        shape, trust switched off, or a card an [autonomy] switch already carries out)."""
+        if not trust.active(self.config):
+            return None
+        kind = calendar_auto.kind_of(action, self.config)
+        if kind is not None and autonomy.allowed(self.config, kind):
+            return None
+        job = None
+        if action.source == SOURCE_STANDING:
+            standing = getattr(self, "standing", None)
+            job = standing.job_of(action.id) if standing is not None else None
+        return trust.group(action, job)
+
+    def _tr_kind(self, action: ProposedAction) -> str | None:
+        """The kind word a card is carried out under on its own because the owner said "Yes, on my own" to its group."""
+        if not self._trust.any_allowed():
+            return None
+        grp = self._tr_group(action)
+        return grp.kind if grp is not None and self._trust.allowed(grp.key) else None
+
+    def _tr_visible(self, cards: Sequence[ProposedAction]) -> list[ProposedAction]:
+        """``cards`` without the undecided ones of a group Jarvis stopped suggesting (not marked, not declined: left out)."""
+        if not any(rec.state == trust.STOPPED for rec in self._trust.keys.values()) or not trust.active(self.config):
+            return list(cards)
+        kept = []
+        for card in cards:
+            grp = self._tr_group(card)
+            hidden = (grp is not None and self._trust.stopped(grp.key) and not self._store.is_decided(card.id)
+                      and card.id not in self._jobs and card.id not in self._undos)
+            if not hidden:
+                kept.append(card)
+        return kept
+
+    def _tr_note(self, action: ProposedAction, what: str) -> None:
+        """The owner approved (a click that went through), undid or declined ``action``: count it for its group; say so
+        once when it makes Jarvis ask, stop suggesting, or lose an allowance. Logs: the key's hash and counts only."""
+        grp = self._tr_group(action)
+        if grp is None:
+            return
+        now = self._now()
+        count = {"approve": self._trust.approved, "undo": self._trust.undone, "decline": self._trust.declined}[what]
+        event = count(grp, now)
+        if event:
+            logger.info("Trust %s: %s (%s declined in a row)", grp.key, event, self._trust.declines(grp.key))
+        if event == trust.ASK:
+            self._activity(hud.TAG_WAIT, f"{trust.QUESTION} {grp.what} from {grp.who}", "answer on Approvals")
+        elif event == trust.STOP:
+            self._activity(hud.TAG_STOP, f"I'll stop suggesting {grp.what} from {grp.who}",
+                           f"you said no {self._trust.declines(grp.key)} times")
+            self._set_actions(self._merged_actions())
+        elif event == trust.DROPPED:
+            self._activity(hud.TAG_WAIT, f"Back to asking about {grp.what} from {grp.who}", "you took one back")
+        self._sync_own()
+
+    def on_own_requested(self, what: str, key: str) -> None:
+        """A button of the Approvals "on my own" lists: the owner's click, never voice."""
+        if self.state == STATE_QUITTING:
+            return
+        now = self._now()
+        if what in (approvals_view.OWN_UNDO, approvals_view.OWN_RESTORE):
+            if what == approvals_view.OWN_RESTORE and key.startswith("docs:") and getattr(self, "docs", None) is not None:
+                self.docs.restore_auto()
+            elif what == approvals_view.OWN_UNDO:
+                self.undo_action(key)
+        elif what in (approvals_view.OWN_YES, approvals_view.OWN_KEEP):
+            if self._trust.answer(key, what == approvals_view.OWN_YES, now):
+                logger.info("Trust %s: %s", key, "allowed" if what == approvals_view.OWN_YES else "keep asking")
+                if what == approvals_view.OWN_YES:
+                    self._ca_schedule()          # the cards of that group that wait go now, each with its Undo
+        elif what in (approvals_view.OWN_STOP, approvals_view.OWN_AGAIN):
+            was_stopped = self._trust.stopped(key)
+            if self._trust.revoke(key, now):
+                logger.info("Trust %s: %s", key, "suggested again" if was_stopped else "allowance stopped")
+                if was_stopped:
+                    self._set_actions(self._merged_actions())
+        self._sync_own()
+
+    _OWN_WORDS = {autonomy.TODOS: "To-do", autonomy.CALENDAR: "Calendar", autonomy.RSVP: "Invitation",
+                  autonomy.SETTINGS: "PC setting", autonomy.MEETINGS: "Meeting", autonomy.CAPTURE: "Capture",
+                  autonomy.DOCS: "Document"}
+    _OWN_SWITCHES = ((autonomy.TODOS, "To-dos go onto your Notion list"),
+                     (autonomy.CALENDAR, "Calendar events and blocks from Ask and the briefing are added"),
+                     (autonomy.RSVP, "Invitation answers from Ask and the briefing are sent"),
+                     (autonomy.SETTINGS, "PC settings you ask for in words are changed"),
+                     (autonomy.MEETINGS, "A call's to-dos and calendar holds are kept"),
+                     (autonomy.CAPTURE, "What capture finds is added"),
+                     (autonomy.DOCS, "Changes in your documents are kept, with a saved version"))
+
+    def _own_undo(self, key: str, kind: str, now_mono: float) -> approvals_view.OwnButton | None:
+        """The button a "Done on my own today" line has while its window lasts (else None)."""
+        if kind == autonomy.DOCS:
+            docs = getattr(self, "docs", None)
+            item_id = key.split(":")[1] if key.startswith("docs:") and key.count(":") >= 2 else ""
+            if docs is not None and item_id and docs.can_restore(item_id):
+                return approvals_view.OwnButton(approvals_view.OWN_RESTORE, "Restore", "Restore the document")
+            return None
+        offer = self._undos.get(key)
+        if offer is not None and now_mono < offer.until:
+            return approvals_view.OwnButton(approvals_view.OWN_UNDO, "Undo", "Undo this change")
+        return None
+
+    def _own_items(self) -> tuple[list[approvals_view.OwnItem], list[approvals_view.OwnItem]]:
+        """"Done on my own today" (autonomy_log's entries and the to-do ledger's, newest first) and "What I do on my own"
+        (the question, the switches that are on, each allowance, each stopped kind)."""
+        now, mono = self._now(), time.monotonic()
+        rows: list[tuple[datetime, approvals_view.OwnItem]] = []
+        for entry in self._al.today(now):
+            if entry.undone:
+                continue
+            word = self._OWN_WORDS.get(entry.kind, "Done")
+            text = f"{word}: {entry.title}" if entry.title else word
+            button = self._own_undo(entry.key, entry.kind, mono)
+            rows.append((entry.at, approvals_view.OwnItem(entry.key, text, entry.at.strftime("%H:%M"),
+                                                          (button,) if button else ())))
+        ledger = self._ta
+        moment = now if now.utcoffset() is not None else now.astimezone()
+        start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+        for entry in (ledger.entries.values() if ledger is not None else ()):
+            at = entry.at if entry.at.utcoffset() is not None else entry.at.astimezone()
+            if entry.undone or at < start:
+                continue
+            button = self._own_undo(entry.key, autonomy.TODOS, mono)
+            text = f"To-do: {entry.title}" if entry.title else "To-do"
+            rows.append((at, approvals_view.OwnItem(entry.key, text, at.strftime("%H:%M"), (button,) if button else ())))
+        rows.sort(key=lambda row: row[0].timestamp(), reverse=True)
+        done = [item for _, item in rows]
+        rules: list[approvals_view.OwnItem] = []
+        if trust.active(self.config):
+            for key, what, who in self._trust.listed(trust.PENDING):
+                rules.append(approvals_view.OwnItem(
+                    f"{key}", f"{trust.QUESTION} {what} from {who}", "", (
+                        approvals_view.OwnButton(approvals_view.OWN_YES, trust.YES_TEXT,
+                                                 f"{trust.YES_TEXT}: do {what} from {who} on my own"),
+                        approvals_view.OwnButton(approvals_view.OWN_KEEP, trust.KEEP_TEXT,
+                                                 f"{trust.KEEP_TEXT} about {what} from {who}"))))
+        table = getattr(self.config, "autonomy", None)
+        if table is not None and not bool(getattr(table, "enabled", True)):
+            rules.append(approvals_view.OwnItem("", "Everything waits for your click"))
+        else:
+            rules += [approvals_view.OwnItem("", text) for kind, text in self._OWN_SWITCHES
+                      if autonomy.allowed(self.config, kind)]
+        if trust.active(self.config):
+            for key, what, who in self._trust.listed(trust.ALLOWED):
+                rules.append(approvals_view.OwnItem(key, f"{what} from {who}", "", (approvals_view.OwnButton(
+                    approvals_view.OWN_STOP, trust.STOP_TEXT, f"Stop doing {what} from {who} on my own"),)))
+            for key, what, who in self._trust.listed(trust.STOPPED):
+                rules.append(approvals_view.OwnItem(key, f"Not suggesting {what} from {who}", "", (
+                    approvals_view.OwnButton(approvals_view.OWN_AGAIN, trust.AGAIN_TEXT,
+                                             f"Suggest {what} from {who} again"),)))
+        path = getattr(self.config, "config_path", None)
+        if path is not None:
+            rules.append(approvals_view.OwnItem("", "Switches: [autonomy] in config.toml", tip=str(path)))
+        return done, rules
+
+    def _sync_own(self) -> None:
+        """The Approvals screen's two "on my own" lists, from what is true now (a list that did not change stays as it is)."""
+        stage = getattr(self.window.reading, "approvals_stage", None)
+        if stage is None or self.state == STATE_QUITTING:
+            return
+        stage.set_own(*self._own_items())
+
     # ---- Ask's and the briefing's own-calendar cards and RSVPs, carried out at once (less friction part 2) ---------------
     # calendar_auto.py says which cards may go; autonomy_log.py remembers each one carried out (once, ever; an Undo keeps
     # it from going again). They go through approve_action(auto=True): the very path of a click, so the result card
@@ -11568,7 +11741,8 @@ class AppController(QObject):
         if self._ca_pending or self.state != STATE_READING:
             return
         if not any(autonomy.allowed(self.config, kind) for kind in
-                   (autonomy.CALENDAR, autonomy.RSVP, autonomy.CAPTURE, autonomy.MEETINGS)):
+                   (autonomy.CALENDAR, autonomy.RSVP, autonomy.CAPTURE, autonomy.MEETINGS)) and not (
+                       trust.active(self.config) and self._trust.any_allowed()):
             return
         self._ca_pending = True
         QTimer.singleShot(0, self, self._ca_run)
@@ -11599,6 +11773,8 @@ class AppController(QObject):
         the past."""
         kind = calendar_auto.kind_of(action, self.config)
         if kind is None or not autonomy.allowed(self.config, kind):
+            kind = self._tr_kind(action)             # ... or the owner's allowance for this kind (trust.py)
+        if kind is None:
             return None
         if (action.id in self._jobs or action.id in self._edits or self._store.is_decided(action.id)
                 or self._al.get(action.id) is not None):
