@@ -535,3 +535,5 @@ todos = true
 calendar = true
 # An RSVP answer (Accept / Decline / Maybe) proposed by Ask or the briefing is sent at once, with Undo for 10 minutes.
 rsvp = true
+# A Windows setting you ask for in words (dark mode, animations, file extensions, hidden files, keep awake, brightness) is changed at once, with Undo, and animations Windows switches off again are turned back on. Startup apps and Clear Temp still wait for your click.
+settings = true

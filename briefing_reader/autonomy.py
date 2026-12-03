@@ -10,6 +10,9 @@ says so, with an Undo. Anything that reaches other people, or cannot be undone, 
     calendar  a Calendar-event card, a to-do's block, a day plan's block and a Move of an event with no other guests are
               carried out at once, for cards of Ask and the briefing only (calendar_auto.py)
     rsvp      an RSVP answer (Accept / Decline / Maybe) is sent at once, for cards of Ask and the briefing only
+    settings  a PC setting asked for in words (dark mode, animations, file extensions, hidden items, keep awake, monitor
+              brightness) is carried out at once, and Windows switching animations off again is put back by itself
+              (settings_ui.py); Startup apps and Clear Temp keep their card and click
 
 ``allowed(cfg, "todos")`` is the one question every later part asks. A config without the section (a test's stub) is
 the defaults. Nothing here reads a file or logs.
@@ -22,7 +25,8 @@ from typing import Any
 TODOS = "todos"
 CALENDAR = "calendar"
 RSVP = "rsvp"
-KINDS = (TODOS, CALENDAR, RSVP)
+SETTINGS = "settings"
+KINDS = (TODOS, CALENDAR, RSVP, SETTINGS)
 
 
 def allowed(cfg: Any, kind: str) -> bool:

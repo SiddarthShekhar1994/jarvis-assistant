@@ -18071,7 +18071,9 @@ class AppController(QObject):
 
     def _create_settings(self) -> Any:
         """settings_ui.SettingsUi: "turn animations back on" (typed or said; always on, never gated on [desktop]) shows a
-        card in Now that only a click on it carries out; Undo; the quiet card when Windows switched animations off again.
+        card in Now, carried out at once with Undo under ``[autonomy] settings`` (Startup apps and Clear Temp, or the
+        switch off: a click carries it out); animations Windows switched off again are put back by Jarvis himself (else
+        the quiet card).
         The real settings are used only outside the tests (a backend passed in stands in for them); the watch reads
         every 30 s only when they can be reached."""
         from . import settings_ui

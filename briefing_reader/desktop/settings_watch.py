@@ -17,7 +17,7 @@ ever kept or logged.
 Public API
 ==========
 ``AnimationWatch(counts_file, clock=)`` (``observe(on, now=)``, ``expect(on, until)``, ``flips`` (the last 7 days'),
-``last_flip``, ``reset()``), ``counts_path(data_dir)``, ``COUNTS_FILE``, ``WINDOW_S``.
+``events`` (flips since the app started: an event's id), ``last_flip``, ``reset()``), ``counts_path(data_dir)``, ``COUNTS_FILE``, ``WINDOW_S``.
 """
 
 from __future__ import annotations
@@ -55,6 +55,7 @@ class AnimationWatch:
         self._lock = threading.Lock()
         self._last: bool | None = None                 # what animations read as the last time anyone looked
         self._expected: tuple[bool, float] | None = None
+        self._events = 0                               # flips told of since the app started (never kept): an event's id
         self._times, self._last_flip = self._load()
 
     def __repr__(self) -> str:                         # the file is the owner's; never in a log
@@ -69,6 +70,11 @@ class AnimationWatch:
 
     def _recent(self, moment: float) -> int:
         return sum(1 for when in self._times if when > moment - WINDOW_S)
+
+    @property
+    def events(self) -> int:
+        """How many flips this watch has told of since it was made (in memory only): one flip event, one number."""
+        return self._events
 
     @property
     def last_flip(self) -> str:
@@ -98,6 +104,7 @@ class AnimationWatch:
             kept = [when for when in self._times if when > moment - WINDOW_S]   # older ones are dropped
             self._times = (kept + [int(moment)])[-_MAX_KEPT:]
             self._last_flip = datetime.fromtimestamp(moment).strftime("%Y-%m-%d")
+            self._events += 1
             self._save()
             count = self._recent(moment)
         logger.info("settings: windows switched animations off (flips=%d)", count)

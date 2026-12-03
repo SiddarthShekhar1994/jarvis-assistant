@@ -2896,9 +2896,17 @@ memory there.
 
 Jarvis changes a few of your Windows settings, each by a **recipe**: reviewed code with a fixed list of
 what it may touch, never something a model makes up. Ask in your own words, typed or said; it works with
-`[desktop]` off. Nothing changes until you click **Make these changes** on the card in Now: every row says
-what it is now and what it would become (a row already right is shown and left alone), and the done card
-has **Undo** for 7 days (it also works after a restart). A said "yes" only gets "It's on the card." The
+`[desktop]` off. What you ask for is done at once (`[autonomy] settings`, on by default): the card in Now
+shows each row (what it was and what it became; a row already right is shown and left alone) as **Done**, and
+has **Undo** for 7 days (it also works after a restart); ACTIVITY says "Changed on my own: ... - Undo on its
+card". **Startup apps** and **Clear temp files** keep their card and the click on **Make these changes**, and so
+does any card with a row Jarvis can't tick (a refused or problem row) and everything with `[autonomy] settings`
+or `enabled` set to `false`. A said "yes" never approves anything: the request is the OK, and a "yes" while a card
+waits only gets "It's on the card." When Windows switches animations off again Jarvis turns them back on by
+himself (once per switch-off, at most 6 times a day, never after you undid one that day; quiet: no voice, no sound,
+the card and ACTIVITY say "Windows turned animations off again; I turned them back on", with Undo); past that the
+quiet "Animations are off again" card waits for your click as before. Each such run is in `autonomy_log.json`
+(kind `settings`, the recipe's words as the title). The
 journal keeps each row's old value before it is changed, on this PC only; logs hold recipe ids, kinds and
 counts, never a value, a path or a time.
 
@@ -2918,7 +2926,7 @@ Loosely worded asks ("my screen is too bright", "make it stop going to sleep", "
 match none of the phrasings above go to your own Claude Code, which may only **pick** one id from this library
 (a recipe and one of its own values, a guided page, or a kind with steps only) or "none": no tools, nothing
 saved, its answer checked again against the tables. You then get exactly the card the phrasing above would
-give, and nothing changes until your click; with no fit Jarvis says "That one isn't in my settings library".
+give (done at once, or waiting for your click, by the same rules); with no fit Jarvis says "That one isn't in my settings library".
 Asks about mail, the calendar, reminders, notes, code, music or search never go there.
 
 A hold lasts only while Jarvis runs: closing Jarvis (or restarting the PC) ends it, and after a restart nothing

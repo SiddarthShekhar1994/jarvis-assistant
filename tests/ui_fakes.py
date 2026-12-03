@@ -590,15 +590,17 @@ RUNDOWN_OFF = "\n[briefing]\nrundown = false\n"     # the whole-page reading, as
 
 
 def calendar_auto_off(extra: str) -> str:
-    """``extra`` with ``[autonomy] calendar = false`` and ``rsvp = false`` added unless it sets them itself.
+    """``extra`` with ``[autonomy] calendar = false``, ``rsvp = false`` and ``settings = false`` added unless it sets them.
 
     Shipped, Ask's and the briefing's own-calendar cards and RSVP answers are carried out at once (calendar_auto.py,
-    "less friction" part 2). Nearly every older test is about the click path (a card waits, a click carries it out), so
-    the harness gives them the switched-off behaviour, which is exactly the old behaviour; tests/test_calendar_auto.py
-    and any test that wants the new behaviour puts ``[autonomy] calendar = true`` / ``rsvp = true`` in its config_extra.
+    "less friction" part 2), and so is a PC setting asked for in words (settings_ui.py, part 3). Nearly every older
+    test is about the click path (a card waits, a click carries it out), so the harness gives them the switched-off
+    behaviour, which is exactly the old behaviour; tests/test_calendar_auto.py, tests/test_settings_auto.py and any test
+    that wants the new behaviour puts ``[autonomy] calendar = true`` / ``rsvp = true`` / ``settings = true`` in its
+    config_extra.
     """
     head = re.search(r"^\[autonomy\][ \t]*$", extra, re.M)
-    keys = ("calendar", "rsvp")
+    keys = ("calendar", "rsvp", "settings")
     if head is None:
         return extra + "\n[autonomy]\n" + "".join(f"{key} = false\n" for key in keys)
     rest = extra[head.end():]

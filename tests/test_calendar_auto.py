@@ -74,7 +74,7 @@ class SwitchTests(unittest.TestCase):
             cfg = self.load(text)
             self.assertTrue(autonomy.allowed(cfg, autonomy.CALENDAR))
             self.assertTrue(autonomy.allowed(cfg, autonomy.RSVP))
-        self.assertEqual(autonomy.KINDS, ("todos", "calendar", "rsvp"))
+        self.assertEqual(autonomy.KINDS, ("todos", "calendar", "rsvp", "settings"))
 
     def test_each_switch_and_the_master_switch_turn_off(self) -> None:
         self.assertFalse(autonomy.allowed(self.load("[autonomy]\ncalendar = false\n"), autonomy.CALENDAR))

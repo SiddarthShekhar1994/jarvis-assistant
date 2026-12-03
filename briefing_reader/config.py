@@ -715,12 +715,14 @@ class AutonomyConfig:
     waits for a click); ``todos``: a to-do goes into the Notion to-do database at once (todo_auto.py; needs
     ``[todo] notion_database``); ``calendar``: a Calendar event, a to-do's block, a day plan's block and a Move of an event
     with no other guests, from Ask or the briefing, are carried out at once (calendar_auto.py); ``rsvp``: an RSVP answer,
-    from Ask or the briefing, is sent at once."""
+    from Ask or the briefing, is sent at once; ``settings``: a Windows setting asked for in words is changed at once (not
+    Startup apps or Clear Temp) and animations Windows switched off again are turned back on (settings_ui.py)."""
 
     enabled: bool = True
     todos: bool = True
     calendar: bool = True
     rsvp: bool = True
+    settings: bool = True
 
 
 CODER_MODELS = ("opus", "sonnet", "haiku")
@@ -1785,7 +1787,8 @@ def _parse_autonomy(doc: Mapping[str, Any]) -> AutonomyConfig:
     d = AutonomyConfig()
     r = _TableReader(doc, "autonomy", _field_names(AutonomyConfig))
     return AutonomyConfig(enabled=r.boolean("enabled", d.enabled), todos=r.boolean("todos", d.todos),
-                          calendar=r.boolean("calendar", d.calendar), rsvp=r.boolean("rsvp", d.rsvp))
+                          calendar=r.boolean("calendar", d.calendar), rsvp=r.boolean("rsvp", d.rsvp),
+                          settings=r.boolean("settings", d.settings))
 
 
 def _parse_coder(doc: Mapping[str, Any]) -> CoderConfig:
