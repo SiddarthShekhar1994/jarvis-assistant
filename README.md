@@ -5207,7 +5207,9 @@ It never signs in, never opens a dialog (the account question, Edit, an RSVP
 note the card cuts) and never answers a mismatch: a card whose way is not clear
 waits for a click exactly as before. One card at a time; each card at most once
 ever (`autonomy_log.json` in the app's data folder, kept 30 days: an Undo marks
-it, and an undone card waits for a click); a failed one is not tried again.
+it, and an undone card ends as declined, stamped UNDONE, and is not proposed
+again; the change's frame on the board is drawn again without it, and its LIVE
+step says "Done on my own"); a failed one is not tried again.
 Cancels, replies, emails, unsubscribes and shares are never done this way.
 
 Three more switches (all on; each off is the old behaviour):

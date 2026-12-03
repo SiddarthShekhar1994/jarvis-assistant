@@ -5427,6 +5427,10 @@ UNDONE_NOTES = {CALENDAR: "Undone - the event was removed from your calendar.",
                 TODO: "Undone - the block was removed from your calendar.",
                 RSVP: "Undone - your answer is back as it was.",
                 MOVE: "Undone - the event is back at its old time."}
+# The LIVE step of a card Jarvis carried out by itself (a click's says "You approved"; the fixes of 2026-12-03).
+AUTO_APPROVED_STEP = "Done on my own"
+# A card Jarvis did by itself and the owner undid ends there (a decline): its result stamp.
+AUTO_UNDONE_TEXT = "Undone"
 UNDO_FAILED_NOTE = "Undo didn't go through: {reason} - Retry tries again"
 UNDO_UNKNOWN_NOTE = "Undo may or may not have gone through - Retry checks the event first"
 UNDO_GONE_SUB = {CALENDAR: "removed from your calendar", TODO: "removed from your calendar",
@@ -6935,6 +6939,7 @@ class AppController(QObject):
         self._trust = trust.Trust(Path(config.data_dir))
         self._ca_pending = False                   # a scan of the cards for ones to carry out is queued
         self._ca_inflight: dict[str, str] = {}     # card id -> the autonomy kind Jarvis is carrying it out under
+        self._ca_auto = ""                         # the card _ca_go is approving itself right now (its LIVE step says so)
         self._calendars: dict[str, Any]
         self._senders: dict[str, Any]
         self._google_accounts: dict[str, Any] = {}   # build_accounts' (no factories): shared by Ask's readers
@@ -8796,6 +8801,8 @@ class AppController(QObject):
             message = UNKNOWN_MAIL_CARD_TEXT if mail else UNKNOWN_CARD_TEXT
         elif status == STATUS_SENT:
             message = entry.get("message", "") or (result_text(action, status) if action is not None else "")
+        elif status == STATUS_DENIED and entry.get("message"):
+            message = entry.get("message", "")     # a card Jarvis did by itself, then undone: "Undone" (_ca_undone)
         else:
             message = result_text(action, status) if action is not None else ""
         shown = _CARD_FOR_STATUS.get(status, hud.CARD_PENDING)
@@ -9782,7 +9789,8 @@ class AppController(QObject):
 
     @_live.quiet(_live.NO_TASK)
     def _live_action_task(self, action: ProposedAction, *, hold_end: float | None = None) -> Any:
-        """An approved card's LIVE view task: "You approved", what it sends or changes exactly
+        """An approved card's LIVE view task: "You approved" ("Done on my own" when Jarvis approved it itself: _ca_go),
+        what it sends or changes exactly
         (Executor.preview: no network) and, for a Send / Cancel, its hidden hold ("SENDING": the truth,
         never a number)."""
         if not self.live.enabled:
@@ -9807,7 +9815,8 @@ class AppController(QObject):
             fields.append(("Google's event now", check.text))
         if retry:
             fields.append(("Retry", f"the last try ended {str(saved.get('status')).upper()}"))
-        task.step(_live.ACTION_APPROVED, "You approved", status=_live.STATUS_OK, fields=fields)
+        approved = AUTO_APPROVED_STEP if self._ca_auto == action.id else "You approved"
+        task.step(_live.ACTION_APPROVED, approved, status=_live.STATUS_OK, fields=fields)
         preview = self._executor.preview(action)
         if preview is not None:
             payload = task.step(_live.ACTION_PAYLOAD, preview.title, status_text="SENDING")
@@ -9940,9 +9949,9 @@ class AppController(QObject):
         worker.undo(action, offer.record)
 
     def _on_undo_result(self, action_id: str, outcome: Any) -> None:
-        """A card's Undo came back: UNDONE (the card waits again and says so), UNDO_REFUSED (gone or changed
-        since: left as it is, the card says so in one sentence) or a failure (the card keeps its result and
-        its Undo reads Retry)."""
+        """A card's Undo came back: UNDONE (the card waits again and says so; a card Jarvis did by itself ends
+        instead: _ca_undone), UNDO_REFUSED (gone or changed since: left as it is, the card says so in one sentence)
+        or a failure (the card keeps its result and its Undo reads Retry)."""
         if self.state == STATE_QUITTING:
             return
         self._jobs.pop(action_id, None)
@@ -9954,6 +9963,8 @@ class AppController(QObject):
         if action is None:
             self._undos.pop(action_id, None)
         elif status == UNDONE:
+            done = self._al.get(action_id)
+            own = done is not None and not done.undone and not done.failed    # Jarvis did it by itself
             self._undos.pop(action_id, None)
             self._carried.pop(action_id, None)
             self._hints[action_id] = UNDONE_NOTES.get(action.kind, "Undone.")
@@ -9967,7 +9978,10 @@ class AppController(QObject):
                 self._request_agenda()   # the agenda may show the change
             if self._al.mark_undone(action_id):
                 logger.info("Action %s: undone; it is not done on its own again", action_id)
-            self._tr_note(action, "undo")
+            if own:
+                self._ca_undone(action)
+            else:
+                self._tr_note(action, "undo")
         elif status == UNDO_REFUSED:
             self._undos.pop(action_id, None)
             self._result_notes[action_id] = UNDO_CHANGED_TEXT
@@ -11547,16 +11561,21 @@ class AppController(QObject):
         gone = result.outcome == todo_auto.REFUSED and result.status == 404     # the page is not there any more
         if result.outcome == todo_auto.ARCHIVED or gone:
             if self._ta is not None:
-                self._ta.mark_undone(action_id)  # never added again behind the owner's back: its card waits for a click
+                self._ta.mark_undone(action_id)  # never added again behind the owner's back
             self._undos.pop(action_id, None)
             self._store.forget(action_id, (STATUS_CREATED,))
             if self._tn is not None and offer is not None and isinstance(offer.record, todo_auto.UndoRecord):
                 self._tn.drop_row(offer.record.page_id)
             self._hints[action_id] = todo_auto.TODO_UNDONE_TEXT
             logger.info("Undo of to-do %s done (the row is archived)", action_id)
-            card = offer.action if offer is not None else None
+            card = offer.action if offer is not None else self._shown(action_id)
             if card is not None:
                 self._activity(hud.TAG_STOP, f"Undone: {_activity_title(card)}", "removed from your to-dos")
+                # Jarvis added it by itself, so the Undo means "I didn't want it": the card ends as a decline, not a
+                # card that waits again (the fixes of 2026-12-03).
+                self._store.set(action_id, STATUS_DENIED, message=AUTO_UNDONE_TEXT, kind=card.kind,
+                                account=card.account)
+                self._tr_note(card, "decline")
         elif offer is not None:
             logger.info("Undo of to-do %s failed (%s, status %s)", action_id, result.kind or result.outcome,
                         result.status if result.status is not None else "-")
@@ -11788,7 +11807,11 @@ class AppController(QObject):
     def _ca_go(self, action: ProposedAction, kind: str) -> bool:
         """Approve ``action`` itself. True when its call started (it is then in the log, once and for good); False when a
         click's way was not clear (nothing was said or opened) and the card waits as before."""
-        self.approve_action(action.id, auto=True)
+        self._ca_auto = action.id
+        try:
+            self.approve_action(action.id, auto=True)
+        finally:
+            self._ca_auto = ""
         if action.id not in self._jobs:
             return False
         self._ca_inflight[action.id] = kind
@@ -11805,6 +11828,35 @@ class AppController(QObject):
             return
         logger.info("Action %s (%s): done on its own", action_id, action.kind)
         self._activity(hud.TAG_DONE, f"{calendar_auto.words(action)}: {_activity_title(action)}", calendar_auto.UNDO_SUB)
+
+    def _ca_undone(self, action: ProposedAction) -> None:
+        """The owner undid a card Jarvis carried out by itself: "I didn't want it". The card ends as a decline (it leaves
+        NEEDS YOUR OK for Decided today, stamped UNDONE; the briefing never proposes a decided card again), it counts as
+        a decline for earned trust, and its change on the board (the answer's calendar frame) is drawn again without
+        it (the fixes of 2026-12-03; before, the card waited again with Approve / Deny)."""
+        self._store.set(action.id, STATUS_DENIED, message=AUTO_UNDONE_TEXT, kind=action.kind, account=action.account)
+        logger.info("Action %s: done on its own, then undone; it ends as declined", action.id)
+        self._tr_note(action, "decline")
+        self._ca_redraw(action)
+
+    def _ca_redraw(self, action: ProposedAction) -> None:
+        """The answer's frame of ``action``'s change ("card:<id>", desk_ui._card_entries), when it is on the board: drawn
+        again as undone (the event's new block left out, a moved one back where it was, its answer chip gone)."""
+        desk = getattr(getattr(self, "look", None), "desk", None)
+        if desk is None or action.kind not in _pictures.UNDONE_KINDS:
+            return
+        picture = self._live_day_picture(action)
+        if picture is None:
+            return
+        undone = _pictures.undone_change(picture)
+        hour24 = self.config.display.hour24
+
+        def build(frame_id: str) -> Any:
+            from .board import frames as board_frames
+
+            return board_frames.from_picture(undone, frame_id=frame_id, now=self._now(), hour24=hour24)
+
+        desk.on_card(f"card:{action.id}", build)
 
     def _rescan_start_page(self) -> None:
         """The briefing page, read on a thread of its own (the answer: todoRescan). Not while a fetch of the page is

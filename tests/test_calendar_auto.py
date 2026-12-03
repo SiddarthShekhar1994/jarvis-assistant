@@ -26,7 +26,8 @@ from unittest import mock
 
 from PySide6.QtWidgets import QApplication
 
-from briefing_reader import actions, autonomy, autonomy_log, calendar_auto, config, executor, gcal, hud, text_prep, ui
+from briefing_reader import (actions, autonomy, autonomy_log, calendar_auto, config, executor, gcal, hud, live,
+                             text_prep, ui)
 from briefing_reader.actions import (MODE_CAPTURE, MODE_MEETING, MODE_PLAN, MODE_STANDING_RULE, SOURCE_ASK,
                                      SOURCE_BRIEFING, SOURCE_CAPTURE, SOURCE_STANDING, parse_action_line)
 from briefing_reader.notion_client import fetch_briefing
@@ -388,7 +389,9 @@ class EachKindTests(AutoCase):
 
 
 class UndoTests(AutoCase):
-    def test_an_undo_marks_the_log_and_the_card_is_never_done_by_itself_again(self) -> None:
+    def test_an_undo_ends_the_card_as_declined_and_it_is_never_done_or_proposed_again(self) -> None:
+        # The fixes of 2026-12-03 (bug 1 of the live test): part 2 put the card back waiting with Approve / Deny after an
+        # Undo, and it needed a Deny. An Undo of what Jarvis did by itself now means "I didn't want it": the card ends.
         self.go(B_CALENDAR)
         action = self.card_of_kind("calendar")
         self.done(action)
@@ -397,17 +400,30 @@ class UndoTests(AutoCase):
         self.assertEqual([call[0] for call in self.personal.calls if call[0].startswith("undo")], ["undo_create"])
         self.assertTrue(self.log().get(action.id).undone)
         view = self.card(action)
-        self.assertEqual((view.status(), view.undo_text()), (hud.CARD_PENDING, ""))
-        self.assertIsNone(self.app.store.get(action.id))
-        for _ in range(2):                                            # scanned again and again: it waits for a click
+        self.assertEqual((view.status(), view.result_text(), view.undo_text()), (hud.CARD_DENIED, "UNDONE", ""))
+        self.assertEqual(self.app.store.get(action.id)["status"], actions.STATUS_DENIED)
+        self.assertNotIn(action.id, [card.id for card in self.c._pending_actions()])   # noqa: SLF001
+        queue = self.reading.approvals_stage.queue
+        self.assertIsNone(queue.tile(action.id))                      # not in NEEDS YOUR OK: in Decided today
+        self.assertEqual([row.stamp for row in queue.decided_rows()], ["UNDONE"])
+        for _ in range(2):                                            # scanned again and again: nothing is redone
             self.c._ca_schedule()                                     # noqa: SLF001
             self.c._ca_scan()                                         # noqa: SLF001
             self.quiet()
+        self.c._set_actions(self.c._merged_actions())                 # noqa: SLF001 - the cards shown again
+        settle()
         self.assertEqual(len(self.writes(self.personal)), 1)
-        self.assertEqual(self.card(action).status(), hud.CARD_PENDING)
-        view.approve_button.click()                                   # a click still works
+        self.assertEqual(self.card(action).status(), hud.CARD_DENIED)
+
+    def test_the_live_step_of_a_card_done_on_my_own_says_so(self) -> None:
+        # Bug 4 of the live test: the ACTIVITY step list said "You approved" for what Jarvis did by itself.
+        self.go(B_CALENDAR)
+        action = self.card_of_kind("calendar")
         self.done(action)
-        self.assertEqual(len(self.writes(self.personal)), 2)
+        steps = [step.title for task in self.c.live.snapshot() for step in task.steps
+                 if step.kind == live.ACTION_APPROVED]
+        self.assertEqual(steps, [ui.AUTO_APPROVED_STEP])
+        self.assertEqual(ui.AUTO_APPROVED_STEP, "Done on my own")
 
     def test_a_card_done_once_is_not_done_again_even_when_its_decision_is_forgotten(self) -> None:
         self.go(B_CALENDAR)

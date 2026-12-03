@@ -299,6 +299,16 @@ class AllowanceTests(TrustCase):
         self.assertEqual(len(self.writes(self.personal)), 8)
         self.assertTrue(any("Back to asking" in row for row in self.activity()))
 
+    def test_an_undo_of_a_card_done_on_my_own_counts_as_a_decline_and_ends_it(self) -> None:
+        # The fixes of 2026-12-03: such an Undo means "I didn't want it" (a decline), not a card to decide again.
+        cards = self.yes()
+        self.done(*cards[5:])
+        key = self.key(cards[5])
+        self.click_undo(cards[5])
+        self.assertEqual(self.c._trust.declines(key), 1)                     # noqa: SLF001
+        self.assertEqual(self.card(cards[5]).status(), hud.CARD_DENIED)
+        self.assertEqual(self.card(cards[5]).result_text(), "UNDONE")
+
     def test_a_decline_drops_the_allowance(self) -> None:
         cards = self.yes()
         self.done(*cards[5:])
@@ -452,6 +462,35 @@ class ListTests(TrustCase):
         self.c._ta = ledger                                                  # noqa: SLF001
         texts = [item.text for item in self.done_items()]
         self.assertEqual(texts, ["To-do: buy paper"])
+
+    def test_the_lists_sit_above_the_waiting_tiles_and_done_opens_when_it_has_items(self) -> None:
+        # The fixes of 2026-12-03 (bug 3 of the live test): the lists sat closed under ~13 tiles, out of sight.
+        self.go(B_CALENDAR, RSVP_NO)
+        self.put(*[standing(f"Block W{i}", "2026-10-07") for i in range(3)])  # cards that wait for a click
+        queue = self.reading.approvals_stage.queue
+        self.assertTrue(queue.tiles())
+        self.done(*[a for a in self.c._actions if a.source == SOURCE_BRIEFING])   # noqa: SLF001
+        self.c._sync_own()                                                   # noqa: SLF001
+        settle()
+        column = queue._column                                               # noqa: SLF001
+        order = [column.itemAt(i).widget() or column.itemAt(i).layout() for i in range(column.count())]
+        self.assertLess(order.index(queue.done_toggle), order.index(queue._tile_box))   # noqa: SLF001
+        self.assertLess(order.index(queue.rules_toggle), order.index(queue._tile_box))  # noqa: SLF001
+        self.assertTrue(queue.done_toggle.isChecked())
+        self.assertEqual(len(queue.own_rows("done")), 2)
+        self.assertFalse(queue.rules_toggle.isChecked())                      # (the rules list keeps its own rule)
+
+    def test_done_stays_closed_while_empty_and_a_close_holds(self) -> None:
+        self.go()
+        queue = self.reading.approvals_stage.queue
+        self.c._sync_own()                                                   # noqa: SLF001
+        self.assertFalse(queue.done_toggle.isChecked())
+        item = approvals_view.OwnItem("k1", "Calendar: A", "10:00")
+        queue.set_own([item], [])
+        self.assertTrue(queue.done_toggle.isChecked())
+        queue.done_toggle.setChecked(False)                                   # the owner closes it
+        queue.set_own([item, approvals_view.OwnItem("k2", "Calendar: B", "10:05")], [])
+        self.assertFalse(queue.done_toggle.isChecked())
 
     def test_empty_states_are_one_plain_line(self) -> None:
         self.go()

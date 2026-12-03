@@ -10,7 +10,7 @@ One small file in the app's data folder, ``autonomy_log.json`` (written whole an
 
 ``done``  every card Jarvis carried out by itself (calendar_auto.py), once and for good: an entry stays after the card
           was decided, so one card is never done twice, and an entry the owner undid (``undone``) is never done again
-          behind their back (its card waits for a click). ``failed``: the call did not go through (the card then
+          behind their back (its card ends as a decline, stamped UNDONE: ui._ca_undone). ``failed``: the call did not go through (the card then
           shows its error and waits for a click, as ever). Kept KEEP_DAYS days. It is generic on purpose: a later
           part lists it as "Done on my own today", and the next kinds (settings, meetings) write to it the same way.
 ``seen``  the first time a card was shown on the Approvals list, by its id: an "Open" hand-off card retires a day after

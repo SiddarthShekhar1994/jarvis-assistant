@@ -1188,6 +1188,11 @@ class DeskController(QObject):
         logger.info("Board: a %s frame %s", key.partition(":")[0], "drawn again" if refresh else "went up")
         return made[0] if made else ""
 
+    def on_card(self, key: str, build: Any) -> str:
+        """An answer's calendar card frame ("card:<id>", _card_entries) drawn again in its place, only when it is on the
+        board (its change was undone: the fixes of 2026-12-03). Returns the frame's id ("" none)."""
+        return self.on_doc(key, build, refresh=True)
+
     def on_briefing(self, entries: list[tuple[str, Callable[[str], Any]]]) -> dict[str, str]:
         """The briefing rundown's group "Briefing" (PLAN-briefing part 3; rundown_ui builds the entries: each (source,
         build(frame_id) -> Built), in the group's order; the source is also the frame's key). The first time it is a

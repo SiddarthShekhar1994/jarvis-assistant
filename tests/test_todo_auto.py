@@ -421,7 +421,9 @@ class CreateTests(AppCase):
 
 
 class UndoTests(AppCase):
-    def test_undo_archives_the_page_and_the_card_waits_again_and_is_never_re_added(self) -> None:
+    def test_undo_archives_the_page_and_the_card_ends_and_is_never_re_added(self) -> None:
+        # The fixes of 2026-12-03: an Undo of a to-do Jarvis added by itself means "I didn't want it" - the card ends as
+        # a decline stamped UNDONE (part 1 left it waiting for a click).
         poster, = self.propose(POSTER)
         self.settled()
         page_id = self.session.created[0]["id"]
@@ -429,16 +431,15 @@ class UndoTests(AppCase):
         self.assertEqual(self.session.archived, [page_id])
         self.assertEqual(self.session.calls[-1][2], {"archived": True})
         view = self.card(poster)
-        self.assertEqual((view.status(), view.undo_text()), (hud.CARD_PENDING, ""))
-        self.assertEqual(view.note(), todo_auto.TODO_UNDONE_TEXT)
-        self.assertIsNone(self.app.store.get(poster.id))
+        self.assertEqual((view.status(), view.result_text(), view.undo_text()), (hud.CARD_DENIED, "UNDONE", ""))
+        self.assertEqual(self.app.store.get(poster.id)["status"], actions.STATUS_DENIED)
         self.assertNotIn(poster.id, self.c._undos)           # noqa: SLF001
         self.assertFalse(self.c._tn.knows(page_id))          # noqa: SLF001 - the row left the frame
         self.assertTrue(todo_auto.Ledger(self.c.config.data_dir, DATABASE).get(poster.id).undone)
         self.propose(POSTER)                                  # the briefing proposes it again
         self.settled()
         self.assertEqual(len(self.session.created), 1)       # (not behind the owner's back)
-        self.assertEqual(self.card(poster).status(), hud.CARD_PENDING)
+        self.assertEqual(self.card(poster).status(), hud.CARD_DENIED)
 
     def test_an_undo_that_cannot_reach_notion_reads_retry_and_changes_nothing(self) -> None:
         poster, = self.propose(POSTER)
@@ -451,7 +452,7 @@ class UndoTests(AppCase):
         self.session.archive_error = None
         self.click_undo(poster)
         self.assertEqual(len(self.session.archived), 1)
-        self.assertEqual(self.card(poster).status(), hud.CARD_PENDING)
+        self.assertEqual(self.card(poster).status(), hud.CARD_DENIED)   # (the fixes of 2026-12-03: it ends)
 
     def test_the_undo_works_for_24_hours_and_a_line_older_than_that_goes(self) -> None:
         poster, = self.propose(POSTER)

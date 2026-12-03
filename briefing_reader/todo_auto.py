@@ -23,8 +23,8 @@ briefing's, Ask's, a capture's, a standing agent's or rule's - now becomes a row
 
 THE LEDGER ``todo_auto.json`` (the app's data folder): {"version": 1, "database": <id>, "entries": {source key: {"page":
 page id, "at": ISO time, "title": normalised title, "undone": bool}}}. A file of another database than the one set is
-ignored whole. An entry the owner undid stays (so the same to-do is never added again behind their back; its card waits
-for a click as before); entries older than KEEP_DAYS go.
+ignored whole. An entry the owner undid stays (so the same to-do is never added again behind their back; its card ends
+as a decline, stamped UNDONE: ui._ta_undone); entries older than KEEP_DAYS go.
 
 Logs: ids, kinds, counts and HTTP statuses only; never a title, a page id, the database id or the token.
 """
@@ -239,7 +239,7 @@ def decide(action: Any, *, ledger: Ledger, open_titles: Collection[str], now: da
     block = has_block(action)
     if entry is not None:
         if entry.undone:
-            return SHOW                                  # the owner took it back: the card waits for them as before
+            return SHOW                                  # the owner took it back: its card (declined, UNDONE) as it is
         if block:
             return SHOW                                  # (its row is in; the card and Add block are as they were)
         if entry.live(now):

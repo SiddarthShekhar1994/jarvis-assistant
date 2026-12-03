@@ -21,7 +21,7 @@ The app (ui.py's ``_ca_*`` methods) approves such a card itself through the very
 ``_carry_out`` / ``_approve_event``), so its result card shows the same 10-minute Undo. It never signs in, never opens a
 dialog (the account question, Edit, an RSVP's long note) and never answers a mismatch: a card whose way is not clear
 waits for a click exactly as before. Each card is carried out at most once, ever (autonomy_log.py), and one that was
-undone waits for a click.
+undone ends there: the owner did not want it (a decline, stamped UNDONE; it is not proposed again).
 
 This module only says which cards may go, and in which words. Nothing here reads a file, logs or changes anything.
 """

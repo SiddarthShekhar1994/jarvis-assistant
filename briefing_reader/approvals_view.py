@@ -29,8 +29,9 @@ Public API
     ``set_overdue(count)`` sets it, ``overdueDoneRequested`` is its click (the app's confirm, then each card's own Done).
 
 ``Done on my own today`` / ``What I do on my own`` (the "less friction" work, part 5)
-    Two quiet lists under Decided today, each a closed toggle that opens on its rows: what Jarvis did by itself today (time,
-    what, and Undo / Restore while it lasts) and what it may do by itself (the [autonomy] switches that are on, each
+    Two quiet lists at the top of the queue, above the waiting tiles (the owner found them under the tiles; fixes of
+    2026-12-03), each a toggle that opens on its rows: what Jarvis did by itself today (time, what, and Undo / Restore while
+    it lasts; it opens by itself when it gets its first line of the day) and what it may do by itself (the [autonomy] switches that are on, each
     allowance with Stop, each kind it stopped suggesting with Suggest again, and the one question "Do these on your own
     from now?" with Yes, on my own / Keep asking). ``ApprovalsStage.set_own(done, rules)`` sets them from ``OwnItem``s;
     ``ownRequested(what, key)`` is a button's click (what: ``OWN_UNDO`` ...). The lists use the rows, fonts, colours and
@@ -412,6 +413,22 @@ class ApprovalQueue(QWidget):
         self._column = QVBoxLayout(content)
         self._column.setContentsMargins(0, 0, 0, 0)
         self._column.setSpacing(12)
+        # The two "on my own" lists (part 5): a toggle that always opens, and the rows under it. At the top of the
+        # column, above the waiting tiles, so they are found (the fixes of 2026-12-03); a hairline under them.
+        self.done_toggle = _DecidedToggle(title=DONE_OWN_TITLE, always=True)
+        self.rules_toggle = _DecidedToggle(title=RULES_OWN_TITLE, always=True)
+        self._own_boxes = {"done": QVBoxLayout(), "rules": QVBoxLayout()}
+        for kind, toggle in (("done", self.done_toggle), ("rules", self.rules_toggle)):
+            box = self._own_boxes[kind]
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(2)
+            toggle.set_count(0)
+            toggle.toggled.connect(lambda checked, which=kind: self._on_own_toggle(which, checked))
+            self._column.addWidget(toggle)
+            self._column.addLayout(box)
+        self._own_rule = QWidget()
+        self._own_rule.setFixedHeight(1)
+        self._column.addWidget(self._own_rule)
         self._tile_box = QVBoxLayout()
         self._tile_box.setContentsMargins(0, 0, 0, 0)
         self._tile_box.setSpacing(12)
@@ -426,18 +443,6 @@ class ApprovalQueue(QWidget):
         self._column.addWidget(self._rule)
         self._column.addWidget(self.decided_toggle)
         self._column.addLayout(self._decided_box)
-        # The two "on my own" lists (part 5): a toggle that always opens, and the rows under it.
-        self.done_toggle = _DecidedToggle(title=DONE_OWN_TITLE, always=True)
-        self.rules_toggle = _DecidedToggle(title=RULES_OWN_TITLE, always=True)
-        self._own_boxes = {"done": QVBoxLayout(), "rules": QVBoxLayout()}
-        for kind, toggle in (("done", self.done_toggle), ("rules", self.rules_toggle)):
-            box = self._own_boxes[kind]
-            box.setContentsMargins(0, 0, 0, 0)
-            box.setSpacing(2)
-            toggle.set_count(0)
-            toggle.toggled.connect(lambda checked, which=kind: self._on_own_toggle(which, checked))
-            self._column.addWidget(toggle)
-            self._column.addLayout(box)
         self._column.addStretch(1)
 
     # ---- content ---------------------------------------------------------------------------
@@ -492,6 +497,7 @@ class ApprovalQueue(QWidget):
         if state == self._own:
             return
         asked_before = {item.key for item in self._own[1] if any(b.what == OWN_YES for b in item.buttons)}
+        had_done = bool(self._own[0])
         self._own = state
         for kind, items, empty in (("done", state[0], DONE_OWN_EMPTY), ("rules", state[1], RULES_OWN_EMPTY)):
             toggle = self.done_toggle if kind == "done" else self.rules_toggle
@@ -512,6 +518,8 @@ class ApprovalQueue(QWidget):
         asked = {item.key for item in state[1] if any(b.what == OWN_YES for b in item.buttons)}
         if asked - asked_before:
             self.rules_toggle.setChecked(True)
+        if state[0] and not had_done:
+            self.done_toggle.setChecked(True)    # open by default once it has something today (a close then holds)
         self.update()
 
     def own_rows(self, which: str) -> list[OwnRow]:
@@ -593,12 +601,13 @@ class ApprovalQueue(QWidget):
                     x1 = x + (right - x) * (i + 1) / 24
                     painter.setPen(QPen(holo.alpha(holo.AMBER, a), 1))
                     painter.drawLine(QPointF(x0, y), QPointF(x1, y))
-            if self._rule.isVisible():
-                rule_y = self._rule.mapTo(self, QPoint(0, 0)).y()
-                view = self.scroll.geometry()
-                if view.top() <= rule_y <= view.bottom():
-                    painter.setPen(QPen(holo.LINE_FAINT, 1))
-                    painter.drawLine(QPointF(QUEUE_GAP, rule_y + 0.5), QPointF(self.width(), rule_y + 0.5))
+            for rule in (self._own_rule, self._rule):
+                if rule.isVisible():
+                    rule_y = rule.mapTo(self, QPoint(0, 0)).y()
+                    view = self.scroll.geometry()
+                    if view.top() <= rule_y <= view.bottom():
+                        painter.setPen(QPen(holo.LINE_FAINT, 1))
+                        painter.drawLine(QPointF(QUEUE_GAP, rule_y + 0.5), QPointF(self.width(), rule_y + 0.5))
             selected = self.tile(self._selected)
             if selected is not None and selected.isVisible():
                 top_left = selected.mapTo(self, QPoint(0, 0))
