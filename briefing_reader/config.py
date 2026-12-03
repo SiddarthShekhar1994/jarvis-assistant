@@ -124,7 +124,7 @@ _MISSING = object()
 _KNOWN_TABLES = ("voice", "prompt", "polling", "sections", "notion", "calendar", "actions",
                  "accounts", "schedule", "hotkey", "agenda", "display", "ask", "research", "assistant", "live",
                  "productivity", "ui", "meetings", "desktop", "agent", "talk", "instant", "standing", "look",
-                 "docs", "wake", "mcp", "microsoft", "local_model", "briefing", "todo", "coder")
+                 "docs", "wake", "mcp", "microsoft", "local_model", "briefing", "todo", "coder", "autonomy")
 # Library loggers kept at WARNING, also under --debug. The Google sign-in libraries log the
 # authorization code, the access token and the refresh token at DEBUG (requests_oauthlib),
 # before Jarvis could register them for redaction, so they never get DEBUG here.
@@ -707,6 +707,18 @@ class TodoConfig:
     notion_database: str = ""
 
 
+@dataclass(frozen=True)
+class AutonomyConfig:
+    """``[autonomy]``: what Jarvis does at once and says so, with an Undo (autonomy.py; the table may be absent from
+    config.toml: these defaults hold). The rule: anything that touches only the owner's own things and can be undone is
+    done without a card. ``enabled`` is the master switch (false: every kind below behaves as before, as a card that
+    waits for a click); ``todos``: a to-do goes into the Notion to-do database at once (todo_auto.py; needs
+    ``[todo] notion_database``)."""
+
+    enabled: bool = True
+    todos: bool = True
+
+
 CODER_MODELS = ("opus", "sonnet", "haiku")
 CODER_TURNS_RANGE = (5, 200)
 DEFAULT_CODER_ROOTS = ("C:\\Projects",)
@@ -770,6 +782,7 @@ class Config:
     briefing: BriefingConfig = field(default_factory=BriefingConfig)
     todo: TodoConfig = field(default_factory=TodoConfig)
     coder: CoderConfig = field(default_factory=CoderConfig)
+    autonomy: AutonomyConfig = field(default_factory=AutonomyConfig)
     # Settings changed in the app (overrides.py: settings.json in the data folder, merged before the parsers): the
     # "table.key" names in use here, and what config.toml alone gives each of them. hash=False keeps Config hashable.
     overridden: frozenset[str] = frozenset()
@@ -927,6 +940,7 @@ def load_config(project_root: Path | None = None, *,
         briefing=_parse_briefing(doc),
         todo=_parse_todo(doc),
         coder=_parse_coder(doc),
+        autonomy=_parse_autonomy(doc),
         overridden=overridden,
         toml_values=MappingProxyType(toml_values),
     )
@@ -1760,6 +1774,13 @@ def _parse_todo(doc: Mapping[str, Any]) -> TodoConfig:
     r = _TableReader(doc, "todo", _field_names(TodoConfig))
     return TodoConfig(rescan_hours=r.hours("rescan_hours", d.rescan_hours, *TODO_RESCAN_RANGE),
                       notion_database=_database_id(r.table.get("notion_database", "")))
+
+
+def _parse_autonomy(doc: Mapping[str, Any]) -> AutonomyConfig:
+    """``[autonomy]`` from config.toml, or the defaults (everything on) when the table is absent."""
+    d = AutonomyConfig()
+    r = _TableReader(doc, "autonomy", _field_names(AutonomyConfig))
+    return AutonomyConfig(enabled=r.boolean("enabled", d.enabled), todos=r.boolean("todos", d.todos))
 
 
 def _parse_coder(doc: Mapping[str, Any]) -> CoderConfig:

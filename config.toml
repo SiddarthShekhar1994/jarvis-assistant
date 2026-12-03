@@ -516,7 +516,18 @@ rescan_hours = 3
 # Your Notion to-do database as the To-dos list. Put its id here (32 characters; or paste the database's
 # address) after you share the database with Jarvis in Notion (its ... menu > Connections). Then the list
 # is that database's rows (Status not Done, due within 30 days back and 14 ahead, or In progress with no
-# date), a tick on the board sets the row's Status to Done in Notion, and an un-tick sets it back. Nothing
-# else is ever written there. Empty: the list is the briefing page's deadlines and the calendar's, as before.
+# date), a tick on the board sets the row's Status to Done in Notion, and an un-tick sets it back. A to-do
+# Jarvis finds (briefing, Ask, capture, standing agents) is added there as a new row, with Undo for a day
+# ([autonomy] todos below). Nothing else is ever written there. Empty: the list is the briefing page's deadlines and the calendar's, as before.
 # Keep your own id in the installed copy of this file only; this one is public.
 notion_database = ""
+
+[autonomy]
+# What Jarvis does at once and tells you about, with Undo, instead of a card that waits for your click.
+# The rule: only things that touch your own stuff and can be undone. Anything that reaches other people
+# (an email, an invite to guests, a form) or can't be undone still waits for your click.
+# enabled = false turns all of it off: every card waits for a click, as before.
+enabled = true
+# A to-do goes straight onto your Notion to-do list ([todo] notion_database), with Undo for 24 hours.
+# If Notion says no (Jarvis needs "Insert content" on that database), the to-do stays a card.
+todos = true

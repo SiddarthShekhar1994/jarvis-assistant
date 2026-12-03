@@ -41,7 +41,11 @@ with Undo at once while the real call waits a hidden hold ([actions]
 undo_seconds; "held" is saved meanwhile). Each has "running" saved right before
 its one call (executor.py, ui.py). The other kinds are hand-offs: their cards open the
 source link, copy the drafted text and record Done or Deny, and nothing is
-sent. Free-text lines and lines that cannot be read stay informational;
+sent. A Todo (no block, or with one) is the exception to "nothing without a
+click": with ``[todo] notion_database`` set and ``[autonomy] todos`` on, Jarvis
+adds its row to the Notion to-do list at once and says so on its card, with an
+Undo for 24 hours (todo_auto.py); Done / Deny stay the card's own when that is
+off or cannot be done. Free-text lines and lines that cannot be read stay informational;
 ``error`` says why a line could not be read. Nothing here talks to Google:
 gcal.py and gmail.py do that, and only after an explicit click on that card.
 
@@ -407,6 +411,7 @@ def approve_label(action: ProposedAction) -> str:
 
 
 SEND_TEXT = "Send"
+TODO_ADDED_TEXT = "Added to your to-dos"   # a Todo card Jarvis put on the Notion list by itself (todo_auto.py)
 UNSUBSCRIBE_TEXT = "Unsubscribe"
 UNSUBSCRIBE_ONE_CLICK = "one_click"     # the one method an Unsubscribe card carries out (the others are Email / Open)
 UNSUBSCRIBE_BODY = ("Jarvis tells the sender's server once that you want no more of this list. Undo works only "
@@ -2411,7 +2416,7 @@ def card_view(action: ProposedAction, today: date) -> CardView:
 def result_text(action: ProposedAction, status: str) -> str:
     """A card's result text when it differs from the HUD's default ("" = the default)."""
     if action.kind == TODO and status == STATUS_CREATED:
-        return "Block added"
+        return "Block added" if action.start is not None else TODO_ADDED_TEXT   # (no block: Jarvis added the row)
     if action.decidable and not action.actionable and status == STATUS_DENIED:
         return "Dismissed"
     if action.changes_event and status == STATUS_DENIED:

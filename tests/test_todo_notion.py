@@ -995,7 +995,9 @@ class PageTests(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 def database_config(database: str = DATABASE) -> str:
-    return f'\n[todo]\nnotion_database = "{database}"\n'
+    # These cases are about reading and ticking the list: the page's to-do cards are not added to it by themselves
+    # here (that is test_todo_auto's, under [autonomy] todos, on by default).
+    return f'\n[todo]\nnotion_database = "{database}"\n\n[autonomy]\ntodos = false\n'
 
 
 class Clock:

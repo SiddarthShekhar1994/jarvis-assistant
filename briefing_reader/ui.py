@@ -126,7 +126,7 @@ from PySide6.QtWidgets import (
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_fx)
-from . import canvas_view, desk_view, overrides, todo_done, todo_notion, todo_rescan
+from . import autonomy, canvas_view, desk_view, overrides, todo_auto, todo_done, todo_notion, todo_rescan
 from . import dock as dock_mod
 from . import holo, home, hud, window_chrome
 from .board import view as board_view
@@ -5410,6 +5410,12 @@ _HOLD_TICK_MS = 200
 # A calendar change's Undo (delete the added event, put the answer back, move the event back) stays this
 # long, or until its card is cleared.
 UNDO_WINDOW_S = 600
+# A to-do Jarvis could not add now (offline, 5xx) is tried again after this; a refusal (401 / 403 / 404) ends it for the run.
+_TODO_AUTO_RETRY_S = 300.0
+# The one line a run says when to-dos can't go onto the Notion list by themselves (their cards stay, as before).
+TODO_AUTO_REFUSED_TEXT = ("To-dos stay as cards for now",
+                          "Notion said no. In Notion, give Jarvis \"Insert content\" on your to-do list")
+TODO_AUTO_UNSET_TEXT = ("To-dos stay as cards for now", "No Notion to-do list is set ([todo] notion_database)")
 _UNDO_TICK_MS = 1000
 UNDO_TEXT = hud.UNDO_TEXT
 HOLD_UNDONE_NOTE = "Not sent - undone."            # a Reply's / Email's Undo during its hold
@@ -5727,6 +5733,7 @@ class _Bridge(QObject):
     agendaResult = Signal(int, object, str, str)      # request id, events | None, _PROBLEM_* or "", message
     todoRescan = Signal(int, object, object)          # rescan id, Briefing | None, NotionError | None (the quiet rescan)
     todoNotion = Signal(int, int, object)             # job id, rescan id (0: none), todo_notion.SyncResult (part 2)
+    todoAuto = Signal(str, str, object)               # "create" / "undo" / "batch", action id, todo_auto.Result (less friction 1)
     instantCalendar = Signal(int, object, object)     # request id, {alias: events}, {alias: _PROBLEM_*} (round 2)
     outlookMail = Signal(object)                      # {alias: unread messages | [] | None}: Outlook's unread headers
     accountConnect = Signal(str, str, str, str)       # alias, _CONNECT_* stage, failure message, PROBLEM_*
@@ -6906,6 +6913,15 @@ class AppController(QObject):
         self._tn_busy = False                      # a worker is sending ticks or reading the database
         self._tn_job = 0
         self._tn_want: int | None = None           # a rescan waits for the running worker to read after it (its id)
+        # Less friction part 1 (autonomy.py, todo_auto.py): a to-do Jarvis proposes goes onto that Notion list at once. None
+        # while no database is set (nothing of it exists then).
+        self._ta: todo_auto.Ledger | None = (
+            todo_auto.Ledger(Path(config.data_dir), self._tn_db) if self._tn_db else None)
+        self._ta_busy = False                      # a worker is adding rows
+        self._ta_flight: set[str] = set()          # card ids whose row is being added
+        self._ta_failed: dict[str, float] = {}     # card id -> time.monotonic() it may be tried again (its card shows)
+        self._ta_off = False                       # Notion refused a write this run (401 / 403 / 404): cards as before
+        self._ta_told = False                      # the one plain line about why to-dos stay cards was shown this run
         self._calendars: dict[str, Any]
         self._senders: dict[str, Any]
         self._google_accounts: dict[str, Any] = {}   # build_accounts' (no factories): shared by Ask's readers
@@ -7313,6 +7329,7 @@ class AppController(QObject):
         bridge.agendaResult.connect(self._on_agenda_result, queued)
         bridge.todoRescan.connect(self._on_todo_rescan_page, queued)
         bridge.todoNotion.connect(self._on_todo_notion, queued)
+        bridge.todoAuto.connect(self._on_todo_auto, queued)
         bridge.outlookMail.connect(self._on_outlook_mail, queued)
         bridge.instantCalendar.connect(self._on_instant_calendar, queued)
         bridge.accountConnect.connect(self._on_account_connect, queued)
@@ -8447,6 +8464,7 @@ class AppController(QObject):
         cards shown are all sources merged (_merged_actions), so a briefing refresh keeps the Ask
         cards and an Ask keeps the briefing's."""
         self._source_lists[source] = list(actions)
+        self._ta_scan()    # to-dos Jarvis may add to the Notion list at once start now; their cards are left out below
         self._set_actions(self._merged_actions())
 
     def _merged_actions(self) -> list[ProposedAction]:
@@ -8454,13 +8472,14 @@ class AppController(QObject):
         card whose id the briefing
         also has is information only ("Already in your list under BRIEFING"): the briefing's card stays the one
         to decide (the same id is the same proposal and has one decision); a standing card whose id an Ask card
-        has already is left out."""
-        briefing = self._source_lists[SOURCE_BRIEFING]
+        has already is left out. A to-do Jarvis is adding to the Notion list, or added long ago, has no card
+        (_ta_visible)."""
+        briefing = self._ta_visible(self._source_lists[SOURCE_BRIEFING])
         page_ids = {action.id for action in briefing}
         merged: list[ProposedAction] = []
         seen: set[str] = set()
         for source in (SOURCE_ASK, SOURCE_CAPTURE, SOURCE_STANDING):
-            for action in self._source_lists.get(source, ()):
+            for action in self._ta_visible(self._source_lists.get(source, ())):
                 if action.id in page_ids and not action.error:
                     action = with_error(action, ALREADY_LISTED_TEXT)
                 if action.id not in seen and action.id not in page_ids:
@@ -9850,6 +9869,9 @@ class AppController(QObject):
             return
         if (now - offer.shown) * 1000 < QApplication.doubleClickInterval():
             logger.info("Ignored an Undo click right after the approval")
+            return
+        if isinstance(offer.record, todo_auto.UndoRecord):   # a to-do Jarvis added to Notion: archive that row
+            self._ta_undo(action_id, offer)
             return
         if self._jobs or self._connect_running or self._send_hold is not None or self._batch is not None:
             logger.info(_LOCKED_MESSAGE)
@@ -11277,6 +11299,208 @@ class AppController(QObject):
         elif any(page_id not in store.failed for page_id in store.pending):
             self._tn_request(query=False)              # the owner ticked again while the worker ran
 
+    # ---- to-dos that go onto the Notion list at once (less friction part 1: autonomy.py, todo_auto.py) --------------------
+
+    def _ta_context(self) -> tuple[frozenset[str], frozenset[str], datetime]:
+        """What ``todo_auto.decide`` needs besides the card: the open rows' titles, the ids whose adding fell back to
+        their card (for now), and the time."""
+        now = time.monotonic()
+        titles = todo_auto.open_titles(self._tn.rows) if self._tn is not None else frozenset()
+        failed = frozenset(key for key, until in self._ta_failed.items() if until > now)
+        return titles, failed, self._now()
+
+    def _ta_decision(self, action: ProposedAction, context: tuple[frozenset[str], frozenset[str], datetime]) -> str:
+        """What to do with this card (todo_auto.SHOW ... ADDED). SHOW - the card as it always was - while Notion is not
+        set up, ``[autonomy]`` says no, or Notion refused a write this run."""
+        ledger = self._ta
+        if ledger is None or not autonomy.allowed(self.config, autonomy.TODOS) or self.state == STATE_QUITTING:
+            return todo_auto.SHOW
+        titles, failed, now = context
+        decision = todo_auto.decide(action, ledger=ledger, open_titles=titles, now=now, in_flight=self._ta_flight,
+                                    failed=failed, decided=self._store.is_decided(action.id),
+                                    edited=action.id in self._edits)
+        if self._ta_off and decision in (todo_auto.CREATE, todo_auto.CREATE_KEEP):
+            return todo_auto.SHOW
+        return decision
+
+    def _ta_visible(self, cards: Sequence[ProposedAction]) -> list[ProposedAction]:
+        """``cards`` without the to-dos that have no card to show: one being added, one already on the list (an open
+        Notion row, or Jarvis's own past its Undo). One Jarvis added within 24 h stays, as its "Added to your to-dos"
+        line."""
+        if self._ta is None or not any(card.kind == TODO for card in cards):
+            return list(cards)
+        context = self._ta_context()
+        hidden = (todo_auto.CREATE, todo_auto.WAIT, todo_auto.HIDE)
+        return [card for card in cards if self._ta_decision(card, context) not in hidden]
+
+    def _ta_scan(self) -> None:
+        """Look at every source's to-do cards: start adding the new ones (one worker at a time, BATCH_MAX each) and make
+        sure a card Jarvis added within 24 h shows its line and Undo (also after a restart: the ledger remembers)."""
+        if self.state == STATE_QUITTING or self._closing.is_set() or not autonomy.allowed(self.config, autonomy.TODOS):
+            return
+        if self._ta is None:
+            if any(card.kind == TODO and todo_auto.eligible(card)
+                   for cards in self._source_lists.values() for card in cards):
+                self._ta_tell(TODO_AUTO_UNSET_TEXT)
+            return
+        context = self._ta_context()
+        fresh: list[ProposedAction] = []
+        ids: set[str] = set()
+        titles: set[str] = set()
+        for source in (SOURCE_ASK, SOURCE_CAPTURE, SOURCE_STANDING, SOURCE_BRIEFING):
+            for card in self._source_lists.get(source, ()):
+                if card.kind != TODO or card.id in ids:
+                    continue
+                decision = self._ta_decision(card, context)
+                if decision == todo_auto.ADDED:
+                    entry = self._ta.get(card.id)
+                    if entry is not None:
+                        self._ta_show_added(card, entry, fresh=False)
+                elif decision in (todo_auto.CREATE, todo_auto.CREATE_KEEP) and not self._ta_busy:
+                    key = todo_auto.title_key(card.title)
+                    if key not in titles and len(fresh) < todo_auto.BATCH_MAX:
+                        titles.add(key)
+                        ids.add(card.id)
+                        fresh.append(card)
+        if not fresh:
+            return
+        self._ta_busy = True
+        self._ta_flight.update(card.id for card in fresh)
+        jobs = [(card.id, card.title, todo_auto.due_of(card)) for card in fresh]
+        client, database, bridge, closing = self.client, self._tn_db, self._bridge, self._closing
+
+        def work() -> None:
+            refused = False
+            for action_id, title, due in jobs:
+                if refused:                     # Notion said no to the first: not asked again for the rest
+                    result = todo_auto.Result(todo_auto.REFUSED, kind="Skipped")
+                else:
+                    result = todo_auto.create(client, database, title, due)
+                    refused = result.outcome == todo_auto.REFUSED
+                _emit_from_worker(bridge, "todoAuto", closing, "create", action_id, result)
+            _emit_from_worker(bridge, "todoAuto", closing, "batch", "", None)
+
+        logger.info("Adding %d to-do(s) to the Notion list", len(jobs))
+        threading.Thread(target=work, name="todo-auto", daemon=True).start()
+
+    def _ta_tell(self, words: tuple[str, str]) -> None:
+        """Once a run, plainly, in ACTIVITY: why to-dos stay cards that wait for a click (Notion not set up, or it said no)."""
+        if self._ta_told:
+            return
+        self._ta_told = True
+        self._activity(hud.TAG_WAIT, *words)
+
+    def _ta_find(self, action_id: str) -> ProposedAction | None:
+        for source in (SOURCE_ASK, SOURCE_CAPTURE, SOURCE_STANDING, SOURCE_BRIEFING):
+            for card in self._source_lists.get(source, ()):
+                if card.id == action_id:
+                    return card
+        return None
+
+    def _ta_show_added(self, card: ProposedAction, entry: todo_auto.Entry, *, fresh: bool) -> None:
+        """The card says "Added to your to-dos" (the ADDED state) and offers Undo until the 24 hours are up."""
+        status = (self._store.get(card.id) or {}).get("status", "")
+        if status != STATUS_CREATED:
+            self._store.set(card.id, STATUS_CREATED, kind=TODO, account=card.account, message=todo_auto.TODO_ADDED_TEXT)
+        if card.id in self._undos:
+            return
+        left = entry.remaining(self._now())
+        if left <= 0:
+            return
+        mono = time.monotonic()
+        # (a line that comes back from the ledger after a restart has been there a while: no double-click guard)
+        self._undos[card.id] = _UndoOffer(card, todo_auto.UndoRecord(entry.page_id), until=mono + left,
+                                          shown=mono if fresh else mono - 10, at=entry.at)
+        self._sync_undo_timer()
+        if card.id in {action.id for action in self._actions}:
+            self._show_card_state(card.id)
+
+    def _on_todo_auto(self, what: str, action_id: str, result: todo_auto.Result | None) -> None:
+        """A worker's answer (GUI thread): a row added (or not), a row archived (the Undo), or the batch is done."""
+        if self.state == STATE_QUITTING:
+            return
+        if what == "batch":
+            self._ta_busy = False
+            self._ta_scan()                      # more were waiting, or cards came while it worked
+            self._set_actions(self._merged_actions())
+        elif what == "create" and result is not None:
+            self._ta_created(action_id, result)
+        elif what == "undo" and result is not None:
+            self._ta_undone(action_id, result)
+
+    def _ta_created(self, action_id: str, result: todo_auto.Result) -> None:
+        self._ta_flight.discard(action_id)
+        card = self._ta_find(action_id)
+        if result.outcome != todo_auto.CREATED:
+            if result.kind != "Skipped":
+                todo_auto.log_fallback(result)
+            if result.outcome == todo_auto.REFUSED:
+                self._ta_off = True              # 401 / 403 / 404 (or no token): nothing more is tried this run
+                if result.kind != "Skipped":
+                    self._ta_tell(TODO_AUTO_REFUSED_TEXT)
+            else:
+                self._ta_failed[action_id] = time.monotonic() + _TODO_AUTO_RETRY_S
+            self._set_actions(self._merged_actions())      # its card shows, exactly as before
+            return
+        ledger = self._ta
+        if ledger is None:
+            return
+        entry = ledger.record(action_id, result.page_id, result.title, self._now())
+        if self._tn is not None:                 # the To-dos frame shows the row now, and its box ticks
+            self._tn.add_row(todo_notion.NotionTodo(result.page_id, result.title, todo_notion.STATUS_NOT_STARTED,
+                                                    result.due, server=todo_notion.STATUS_NOT_STARTED))
+        block = card is not None and todo_auto.has_block(card)
+        logger.info("To-do %s added to the Notion list%s", action_id, " (its block card stays)" if block else "")
+        if card is not None:
+            self._activity(hud.TAG_DONE, f"Added to your to-dos: {_activity_title(card)}", "NOTION")
+        if card is not None and not block:
+            self._ta_show_added(card, entry, fresh=True)
+        self._set_actions(self._merged_actions())
+        self._refresh_actions_ui()
+
+    def _ta_undo(self, action_id: str, offer: _UndoOffer) -> None:
+        """The Undo of a to-do Jarvis added: archive its page (Notion's trash), on a thread of its own."""
+        if self._jobs.get(action_id) == _STAGE_UNDOING or self.client is None:
+            return
+        record = offer.record
+        self._decision_clicked_at = self._click_now()    # a second Space right after never re-applies it
+        self._jobs[action_id] = _STAGE_UNDOING
+        logger.info("Undo of to-do %s asked for", action_id)
+        self._show_card_state(action_id)
+        self._sync_card_locks()
+        client, bridge, closing = self.client, self._bridge, self._closing
+
+        def work() -> None:
+            _emit_from_worker(bridge, "todoAuto", closing, "undo", action_id, todo_auto.archive(client, record.page_id))
+
+        threading.Thread(target=work, name="todo-auto-undo", daemon=True).start()
+
+    def _ta_undone(self, action_id: str, result: todo_auto.Result) -> None:
+        self._jobs.pop(action_id, None)
+        offer = self._undos.get(action_id)
+        gone = result.outcome == todo_auto.REFUSED and result.status == 404     # the page is not there any more
+        if result.outcome == todo_auto.ARCHIVED or gone:
+            if self._ta is not None:
+                self._ta.mark_undone(action_id)  # never added again behind the owner's back: its card waits for a click
+            self._undos.pop(action_id, None)
+            self._store.forget(action_id, (STATUS_CREATED,))
+            if self._tn is not None and offer is not None and isinstance(offer.record, todo_auto.UndoRecord):
+                self._tn.drop_row(offer.record.page_id)
+            self._hints[action_id] = todo_auto.TODO_UNDONE_TEXT
+            logger.info("Undo of to-do %s done (the row is archived)", action_id)
+            card = offer.action if offer is not None else None
+            if card is not None:
+                self._activity(hud.TAG_STOP, f"Undone: {_activity_title(card)}", "removed from your to-dos")
+        elif offer is not None:
+            logger.info("Undo of to-do %s failed (%s, status %s)", action_id, result.kind or result.outcome,
+                        result.status if result.status is not None else "-")
+            reason = "offline" if result.outcome == todo_auto.FAILED else "Notion said no"
+            offer.note = todo_auto.TODO_UNDO_FAILED_TEXT.format(reason=reason)   # the Undo then reads Retry
+        self._sync_undo_timer()
+        self._show_card_state(action_id)
+        self._sync_card_locks()
+        self._refresh_actions_ui()
+
     def _rescan_start_page(self) -> None:
         """The briefing page, read on a thread of its own (the answer: todoRescan). Not while a fetch of the page is
         already on its way (a scheduled run's poll, a loading screen): it hands the page over itself."""
@@ -11317,7 +11541,8 @@ class AppController(QObject):
         now = time.monotonic()
         busy = (self._script is not None or self._dialog is not None or self._send_hold is not None
                 or self._batch is not None or bool(self._jobs) or self.fetching or self._pending_briefing is not None
-                or any(now < offer.until for offer in self._undos.values()))
+                or any(now < offer.until for offer in self._undos.values()
+                       if not isinstance(getattr(offer, "record", None), todo_auto.UndoRecord)))   # (a to-do's 24 h Undo holds nothing back)
         if busy:
             # A reading, an open Edit, a send, a fetch on its way, a newer briefing waiting or an Undo on offer: the
             # cards are left alone (a card must not change under a click, nor lose its Undo); the deadlines, which are

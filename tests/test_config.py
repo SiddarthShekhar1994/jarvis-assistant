@@ -391,6 +391,8 @@ class ConfigFileTests(ProjectTestCase):
             "todo": {f.name for f in dataclasses.fields(config.TodoConfig)},
             # Coder part 5: [coder] (model, sub_model, max_turns, roots) is listed, at its defaults.
             "coder": {f.name for f in dataclasses.fields(config.CoderConfig)},
+            # Less friction: [autonomy] (the master switch and one per kind) is listed, at its defaults (on).
+            "autonomy": {f.name for f in dataclasses.fields(config.AutonomyConfig)},
         }
         self.assertEqual(set(doc), set(expected_keys))
         for table, keys in expected_keys.items():

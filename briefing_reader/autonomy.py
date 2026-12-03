@@ -1,0 +1,32 @@
+"""What Jarvis may do at once, without a card (the "less friction" work; no Qt, standard library only).
+
+The owner's rule (2026-12-03): anything that touches only their own things and can be undone, Jarvis does at once and
+says so, with an Undo. Anything that reaches other people, or cannot be undone, stays a card with a click.
+
+``[autonomy]`` in config.toml (config.AutonomyConfig) switches each kind on or off, both ON by default:
+
+    enabled   the master switch; false = every kind below behaves as it did before (a card waits for a click)
+    todos     a to-do goes into the Notion to-do database at once (todo_auto.py)
+
+``allowed(cfg, "todos")`` is the one question every later part asks. A config without the section (a test's stub) is
+the defaults. Nothing here reads a file or logs.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+TODOS = "todos"
+KINDS = (TODOS,)
+
+
+def allowed(cfg: Any, kind: str) -> bool:
+    """True when Jarvis may do ``kind`` (one of KINDS) at once: the master switch and that kind's own switch are both on.
+    An unknown kind is never allowed. ``cfg`` is the app's Config (or anything with an ``autonomy`` table); one without
+    it gets the defaults (on)."""
+    if kind not in KINDS:
+        return False
+    table = getattr(cfg, "autonomy", None)
+    if table is None:
+        return True
+    return bool(getattr(table, "enabled", True)) and bool(getattr(table, kind, True))
