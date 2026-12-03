@@ -1,17 +1,19 @@
-"""Add all in the app (mail extras, part 1): the bar on Approvals, the one more confirm, one card at a time.
+"""Add all in the app (mail extras, part 1; less friction part 2: no confirm dialog): the bar on Approvals, one card at
+a time.
 
-The bar shows only while at least two own-calendar cards could go together; Cancel adds nothing; "Add N" adds them in
-card order through each card's own path, every card locked meanwhile, and stops on a failure, on Stop or on a list that
-changed; each added card keeps its own Undo; the Approvals count falls; the logs hold counts and reason words only.
+The bar shows only while at least two own-calendar cards could go together; its click adds them at once, in card order
+through each card's own path, every card locked meanwhile (no dialog opens: the "less friction" rule is that what touches
+only the owner's calendar and can be undone is done and said), and stops on a failure, on Stop or on a card that is no
+longer exactly what the list said; each added card keeps its own Undo; the Approvals count falls; the logs hold counts and
+reason words only.
 AppHarness: fake calendars that only record, Qt offscreen; every name and id is invented."""
 
 from __future__ import annotations
 
 import logging
 import unittest
+from unittest import mock
 
-from PySide6.QtCore import Qt
-from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from briefing_reader import approvals_view, batch, hud, ui
@@ -50,13 +52,13 @@ class BatchAppTestCase(unittest.TestCase):
     def own_adds(self):
         return [a for a in self.c._actions if a.kind in ("calendar", "todo") and a.actionable]
 
-    def open_dialog(self) -> hud.BatchConfirmDialog:
+    def start_batch(self) -> None:
+        """The bar's click: the batch starts at once, and no confirm dialog is ever made."""
         self.assertEqual(self.stage.batch_bar.state(), approvals_view.BATCH_IDLE)
-        self.stage.batch_bar.button.click()
-        settle()
-        dialog = self.c._batch_dialog
-        self.assertIsNotNone(dialog)
-        return dialog
+        with mock.patch.object(hud, "BatchConfirmDialog", side_effect=AssertionError("Add all opens no dialog")):
+            self.stage.batch_bar.button.click()
+            settle()
+        self.assertIsNone(self.c._batch_dialog)
 
     def finish(self, timeout: float = 10) -> None:
         self.assertTrue(wait_for(lambda: self.c._batch is None, timeout), "the batch ends")
@@ -71,7 +73,7 @@ class BarTests(BatchAppTestCase):
         bar = self.stage.batch_bar
         self.assertTrue(bar.isVisibleTo(self.stage))
         self.assertEqual(bar.count(), 4)                       # three events and a block; never the Move or Email
-        self.assertEqual(bar.button.text(), "Add all 4 to calendar...")
+        self.assertEqual(bar.button.text(), "Add all 4 to calendar")     # no "..." any more: nothing opens first
 
     def test_the_bar_is_hidden_under_two(self) -> None:
         adds = self.own_adds()
@@ -88,31 +90,22 @@ class BarTests(BatchAppTestCase):
         settle()
         self.assertEqual(self.stage.batch_bar.state(), approvals_view.BATCH_HIDDEN)
 
-    def test_cancel_adds_nothing(self) -> None:
-        dialog = self.open_dialog()
-        self.assertEqual(len(dialog.rows), 4)
-        self.assertEqual(dialog.add_button.text(), "Add 4")
-        self.assertIn("Nobody is invited or told.", dialog.footer_label.text())
-        self.assertTrue(dialog.excluded_label.isVisibleTo(dialog))        # the Move and the Email
-        self.assertIn("2 other cards wait for their own click.", dialog.excluded_label.text())
-        dialog.cancel_button.click()
-        settle()
-        self.assertIsNone(self.c._batch_dialog)
-        self.assertIsNone(self.c._batch)
-        self.assertEqual(self.creates(), [])
+    def test_the_click_starts_the_batch_at_once_with_no_dialog_and_no_confirm(self) -> None:
+        self.assertEqual(self.stage.batch_bar.button.toolTip(), approvals_view.BATCH_TIP)
+        self.assertNotIn("confirm", approvals_view.BATCH_TIP)
+        self.start_batch()
+        self.assertIsNotNone(self.c._batch)                       # it began on the click itself
+        self.assertEqual(self.stage.batch_bar.state(), approvals_view.BATCH_RUNNING)
+        self.finish()
+        self.assertEqual(len(self.creates()), 4)                  # the same four the bar counted
 
-    def test_enter_and_esc_add_nothing(self) -> None:
-        dialog = self.open_dialog()
-        self.assertFalse(dialog.add_button.hasFocus())
-        self.assertFalse(dialog.cancel_button.hasFocus())
-        QTest.keyClick(dialog, Qt.Key.Key_Return)
-        settle()
-        self.assertEqual(self.creates(), [])
-        self.assertTrue(dialog.isVisible())
-        QTest.keyClick(dialog, Qt.Key.Key_Escape)
-        settle()
-        self.assertIsNone(self.c._batch_dialog)
-        self.assertEqual(self.creates(), [])
+    def test_the_move_and_the_email_never_go_in_it(self) -> None:
+        self.start_batch()
+        self.finish()
+        for kind in ("move", "email"):
+            card = next(a for a in self.c._actions if a.kind == kind)
+            self.assertEqual(self.reading.action_card(card.id).status(), hud.CARD_PENDING)
+            self.assertIsNone(self.app.store.get(card.id))
 
 
 class RunTests(BatchAppTestCase):
@@ -129,9 +122,8 @@ class RunTests(BatchAppTestCase):
             self.assertEqual(self.stage.batch_bar.state(), approvals_view.BATCH_RUNNING)
 
         self.c._carry_out = carry
-        dialog = self.open_dialog()
         with self.assertLogs("briefing_reader", logging.INFO) as logs:
-            dialog.add_button.click()
+            self.start_batch()
             self.finish()
         self.assertEqual(self.creates(), [a.title if a.kind == "calendar" else a.title for a in adds])
         self.assertEqual(locked, [True] * 4)
@@ -151,7 +143,7 @@ class RunTests(BatchAppTestCase):
 
     def test_undo_on_one_added_card_deletes_only_it(self) -> None:
         adds = self.own_adds()
-        self.open_dialog().add_button.click()
+        self.start_batch()
         self.finish()
         first = adds[0]
         offer = self.c._undos[first.id]
@@ -176,7 +168,7 @@ class RunTests(BatchAppTestCase):
             return inner(action, interactive=interactive, **kwargs)
 
         self.personal.create_event = create_event
-        self.open_dialog().add_button.click()
+        self.start_batch()
         self.finish()
         self.assertEqual(self.creates(), [adds[0].title, adds[1].title])   # the third and fourth never went
         self.assertEqual(self.reading.action_card(adds[0].id).status(), hud.CARD_ADDED)
@@ -196,19 +188,20 @@ class RunTests(BatchAppTestCase):
 
         self.c._carry_out = carry
         with self.assertLogs("briefing_reader", logging.INFO) as logs:
-            self.open_dialog().add_button.click()
+            self.start_batch()
             self.finish()
         self.assertEqual(self.creates(), [adds[0].title, adds[1].title])
         self.assertIn("Add all ended: 2 of 4 added; stopped", "\n".join(logs.output))
 
-    def test_a_list_changed_before_the_confirm_adds_nothing(self) -> None:
+    def test_a_card_decided_before_the_click_is_not_in_the_batch(self) -> None:
         adds = self.own_adds()
-        dialog = self.open_dialog()
-        self.app.store.set(adds[2].id, "denied", kind=adds[2].kind)   # decided meanwhile (another way)
-        dialog.add_button.click()
+        self.app.store.set(adds[2].id, "denied", kind=adds[2].kind)   # decided another way before the click
+        self.c._refresh_actions_ui()
         settle()
-        self.assertIsNone(self.c._batch)
-        self.assertEqual(self.creates(), [])
+        self.assertEqual(self.stage.batch_bar.count(), 3)             # the bar says what the click will add
+        self.start_batch()
+        self.finish()
+        self.assertEqual(self.creates(), [a.title for a in adds if a.id != adds[2].id])
 
     def test_a_card_decided_during_the_batch_ends_it_there(self) -> None:
         adds = self.own_adds()
@@ -220,7 +213,7 @@ class RunTests(BatchAppTestCase):
                 self.app.store.set(adds[1].id, "denied", kind=adds[1].kind)
 
         self.c._carry_out = carry
-        self.open_dialog().add_button.click()
+        self.start_batch()
         self.finish()
         self.assertEqual(self.creates(), [adds[0].title])
 
@@ -236,7 +229,7 @@ class RunTests(BatchAppTestCase):
                 tried.append(self.c._locked_out(move.id))
 
         self.c._carry_out = carry
-        self.open_dialog().add_button.click()
+        self.start_batch()
         self.finish()
         self.assertEqual(tried, [True])
         self.assertNotIn(move.id, self.c._jobs)
@@ -256,8 +249,9 @@ class RunTests(BatchAppTestCase):
 
 
 class FixRoundTests(BatchAppTestCase):
-    """Fix round 1: each step checks the card's whole row (low 9), something that starts before the confirm says so
-    (medium 4), and a standing Reply's check keeps the bar away (medium 4)."""
+    """Fix round 1: each step checks the card's whole row (low 9), a click while something else runs starts nothing
+    (medium 4; it used to be "something started before the confirm"), and a standing Reply's check keeps the bar away
+    (medium 4)."""
 
     def test_a_card_whose_place_changed_under_the_same_id_ends_it(self) -> None:
         import dataclasses
@@ -279,21 +273,20 @@ class FixRoundTests(BatchAppTestCase):
 
         self.c._carry_out = carry
         with self.assertLogs("briefing_reader.batch", logging.INFO) as logs:
-            self.open_dialog().add_button.click()
+            self.start_batch()
             self.finish()
         self.assertNotIn(target.title, self.creates())
         self.assertEqual(self.creates(), [a.title for a in adds[:adds.index(target)]])
         self.assertIn("changed", logs.records[-1].getMessage())
 
-    def test_something_started_before_the_confirm_says_the_list_changed(self) -> None:
-        dialog = self.open_dialog()
+    def test_a_click_while_something_else_runs_starts_nothing(self) -> None:
         self.c._jobs["elsewhere"] = "working"
-        dialog.add_button.click()
+        self.c.request_batch()                                       # the "something else started" guard, kept
         settle()
         self.c._jobs.pop("elsewhere", None)
         self.assertIsNone(self.c._batch)
+        self.assertIsNone(self.c._batch_dialog)
         self.assertEqual(self.creates(), [])
-        self.assertIn(ui.BATCH_CHANGED_TEXT, " ".join(self.reading.activity.entries()[0]))
 
     def test_a_standing_reply_check_keeps_add_all_waiting(self) -> None:
         from types import SimpleNamespace

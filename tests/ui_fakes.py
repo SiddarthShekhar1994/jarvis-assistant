@@ -13,6 +13,7 @@ import copy
 import dataclasses
 import gc
 import json
+import re
 import tempfile
 import threading
 from collections.abc import Sequence
@@ -588,6 +589,25 @@ PRODUCTIVITY_ON = "\n[productivity]\nenabled = true\n"
 RUNDOWN_OFF = "\n[briefing]\nrundown = false\n"     # the whole-page reading, as before the short rundown
 
 
+def calendar_auto_off(extra: str) -> str:
+    """``extra`` with ``[autonomy] calendar = false`` and ``rsvp = false`` added unless it sets them itself.
+
+    Shipped, Ask's and the briefing's own-calendar cards and RSVP answers are carried out at once (calendar_auto.py,
+    "less friction" part 2). Nearly every older test is about the click path (a card waits, a click carries it out), so
+    the harness gives them the switched-off behaviour, which is exactly the old behaviour; tests/test_calendar_auto.py
+    and any test that wants the new behaviour puts ``[autonomy] calendar = true`` / ``rsvp = true`` in its config_extra.
+    """
+    head = re.search(r"^\[autonomy\][ \t]*$", extra, re.M)
+    keys = ("calendar", "rsvp")
+    if head is None:
+        return extra + "\n[autonomy]\n" + "".join(f"{key} = false\n" for key in keys)
+    rest = extra[head.end():]
+    following = re.search(r"^\[", rest, re.M)
+    body = rest[:following.start()] if following else rest
+    add = "".join(f"{key} = false\n" for key in keys if not re.search(rf"^[ \t]*{key}[ \t]*=", body, re.M))
+    return extra[:head.end()] + "\n" + add + rest.lstrip("\n") if add else extra
+
+
 class AppHarness:
     """One AppController (offscreen, nothing real reached) and what it was built with.
 
@@ -637,6 +657,7 @@ class AppHarness:
             config_extra = PRODUCTIVITY_ON + prod_extra + config_extra
         if "[briefing]" not in config_extra:
             config_extra += RUNDOWN_OFF    # the whole-page reading (tests/test_rundown_app.py turns the rundown on)
+        config_extra = calendar_auto_off(config_extra)    # the click path (tests/test_calendar_auto.py turns them on)
         (root / "config.toml").write_text(CONFIG.format(enabled="true" if ask else "false") + config_extra,
                                           encoding="utf-8")
         base = load_config(root, environ={"LOCALAPPDATA": str(root / "local")})

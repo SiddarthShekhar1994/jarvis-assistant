@@ -342,9 +342,10 @@ def fake_controller(*, bundle: bool, pending: int = 0, events: list | None = Non
         config=SimpleNamespace(agenda=SimpleNamespace(deadline_days=14, deadline_keywords=("due",))),
         _page_deadlines=deadlines if deadlines is not None else [
             Deadline("Hackathon entry", NOW + timedelta(days=1)), Deadline("Old one", NOW - timedelta(days=2))],
-        _pending_actions=lambda: [object()] * pending, state=ui.STATE_READING, _context_tiles=[],
-        _context_timer=QTimer())
-    fake._context_facts = lambda: ui.AppController._context_facts(fake)
+        # (cards with ids, and none shown before this page: less friction part 2 says only unseen cards are spoken)
+        _pending_actions=lambda: [SimpleNamespace(id=f"card{n}") for n in range(pending)], _al_quiet=frozenset(),
+        state=ui.STATE_READING, _context_tiles=[], _context_timer=QTimer())
+    fake._context_facts = lambda spoken=False: ui.AppController._context_facts(fake, spoken=spoken)
     return fake
 
 

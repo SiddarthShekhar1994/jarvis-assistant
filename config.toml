@@ -531,3 +531,7 @@ enabled = true
 # A to-do goes straight onto your Notion to-do list ([todo] notion_database), with Undo for 24 hours.
 # If Notion says no (Jarvis needs "Insert content" on that database), the to-do stays a card.
 todos = true
+# A calendar event, a to-do's block, a day plan's block and a move of an event with no other guests, proposed by Ask or the briefing, are added at once, with Undo for 10 minutes.
+calendar = true
+# An RSVP answer (Accept / Decline / Maybe) proposed by Ask or the briefing is sent at once, with Undo for 10 minutes.
+rsvp = true

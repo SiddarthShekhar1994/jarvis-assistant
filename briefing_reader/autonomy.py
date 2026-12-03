@@ -7,6 +7,9 @@ says so, with an Undo. Anything that reaches other people, or cannot be undone, 
 
     enabled   the master switch; false = every kind below behaves as it did before (a card waits for a click)
     todos     a to-do goes into the Notion to-do database at once (todo_auto.py)
+    calendar  a Calendar-event card, a to-do's block, a day plan's block and a Move of an event with no other guests are
+              carried out at once, for cards of Ask and the briefing only (calendar_auto.py)
+    rsvp      an RSVP answer (Accept / Decline / Maybe) is sent at once, for cards of Ask and the briefing only
 
 ``allowed(cfg, "todos")`` is the one question every later part asks. A config without the section (a test's stub) is
 the defaults. Nothing here reads a file or logs.
@@ -17,7 +20,9 @@ from __future__ import annotations
 from typing import Any
 
 TODOS = "todos"
-KINDS = (TODOS,)
+CALENDAR = "calendar"
+RSVP = "rsvp"
+KINDS = (TODOS, CALENDAR, RSVP)
 
 
 def allowed(cfg: Any, kind: str) -> bool:

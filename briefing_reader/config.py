@@ -713,10 +713,14 @@ class AutonomyConfig:
     config.toml: these defaults hold). The rule: anything that touches only the owner's own things and can be undone is
     done without a card. ``enabled`` is the master switch (false: every kind below behaves as before, as a card that
     waits for a click); ``todos``: a to-do goes into the Notion to-do database at once (todo_auto.py; needs
-    ``[todo] notion_database``)."""
+    ``[todo] notion_database``); ``calendar``: a Calendar event, a to-do's block, a day plan's block and a Move of an event
+    with no other guests, from Ask or the briefing, are carried out at once (calendar_auto.py); ``rsvp``: an RSVP answer,
+    from Ask or the briefing, is sent at once."""
 
     enabled: bool = True
     todos: bool = True
+    calendar: bool = True
+    rsvp: bool = True
 
 
 CODER_MODELS = ("opus", "sonnet", "haiku")
@@ -1780,7 +1784,8 @@ def _parse_autonomy(doc: Mapping[str, Any]) -> AutonomyConfig:
     """``[autonomy]`` from config.toml, or the defaults (everything on) when the table is absent."""
     d = AutonomyConfig()
     r = _TableReader(doc, "autonomy", _field_names(AutonomyConfig))
-    return AutonomyConfig(enabled=r.boolean("enabled", d.enabled), todos=r.boolean("todos", d.todos))
+    return AutonomyConfig(enabled=r.boolean("enabled", d.enabled), todos=r.boolean("todos", d.todos),
+                          calendar=r.boolean("calendar", d.calendar), rsvp=r.boolean("rsvp", d.rsvp))
 
 
 def _parse_coder(doc: Mapping[str, Any]) -> CoderConfig:

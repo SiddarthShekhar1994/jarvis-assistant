@@ -390,6 +390,9 @@ class EventCheck:
     end: datetime | None = field(default=None, compare=False)
     all_day_start: date | None = field(default=None, compare=False)
     all_day_end: date | None = field(default=None, compare=False)
+    # Guests other than you on Google's event (EventDetails.other_guests; None = not known). Not part of equality,
+    # shown nowhere, never logged: an automatic Move goes only when it is 0.
+    others: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -2003,7 +2006,8 @@ def check_event(action: ProposedAction, details: EventDetails, today: date) -> E
         tips.append("The briefing says: " + _SEPARATOR.join(part for part in said if part))
     return EventCheck(text, allowed=not reason, reason=reason, mismatch=mismatch, title=details.title,
                       identity=identity, link=details.link, tooltip="\n".join(tips), start=details.start,
-                      end=details.end, all_day_start=details.all_day_start, all_day_end=details.all_day_end)
+                      end=details.end, all_day_start=details.all_day_start, all_day_end=details.all_day_end,
+                      others=getattr(details, "other_guests", None))
 
 
 MISMATCH_TITLE = "title"

@@ -5172,18 +5172,41 @@ and asks for none.
 
 **Add all for calendar cards.** On Approvals (Ctrl+3), while at least two
 cards would each add an event or a to-do's block to your personal calendar, a
-bar over the cards reads **Add all N to calendar...**. It opens a list of
-exactly what each card adds (title, time, place, calendar) with **Cancel** and
-**Add N**; no button is focused, so Enter adds nothing. **Add N** checks the
-list again (if anything changed: "The list changed - check it again") and then
-adds the cards one at a time, each through its own Approve path, with every
+bar over the cards reads **Add all N to calendar**. Its click adds them at
+once (no list to confirm first: they only touch your own calendar, tell nobody
+and can be undone), one at a time, each through its own Approve path, with every
 card locked meanwhile ("Adding 2 of 5..." with **Stop**). It stops at the first
-card that fails or is unknown, at Stop, at a sign-in or when Jarvis closes;
+card that fails or is unknown, at Stop, at a sign-in, at a card that is no
+longer exactly what the bar counted, or when Jarvis closes;
 each added card keeps its own **Undo** for 10 minutes, and one ACTIVITY row
 says how far it got ("Added 3 of 5; stopped: failed"). Replies, emails,
 invitations, moves, cancels, unsubscribes, day plan blocks and cards with an
 amber note never go in Add all: each waits for its own click. Voice, Ask, the
 canvas and the desktop HUD never start it.
+
+**Done on its own (`[autonomy]`).** What touches only your own calendar and can
+be undone is done at once and said, with Undo; what reaches other people or
+cannot be undone keeps its one click. Two switches in `config.toml`'s
+`[autonomy]` table (both on; `enabled = false` turns everything off):
+`calendar` - a Calendar-event card, a to-do's block, a day plan's block and a
+Move of an event Google shows with no guest but you - and `rsvp` - an RSVP
+answer. Only cards of the briefing and of Ask go this way (never a standing
+agent's, a capture's, a meeting's or a web research card), and Jarvis approves
+the card through the very path of a click, so the result card shows the same
+10-minute **Undo** and ACTIVITY says "Added on my own: ... - Undo on its card".
+It never signs in, never opens a dialog (the account question, Edit, an RSVP
+note the card cuts) and never answers a mismatch: a card whose way is not clear
+waits for a click exactly as before. One card at a time; each card at most once
+ever (`autonomy_log.json` in the app's data folder, kept 30 days: an Undo marks
+it, and an undone card waits for a click); a failed one is not tried again.
+Cancels, replies, emails, unsubscribes and shares are never done this way.
+
+**Quieter repeats.** An "Open" hand-off card first shown more than a day ago
+and still undecided is no longer shown (it is not marked done). The briefing
+brings the same cards run after run: a run whose undecided cards were all shown
+before adds no "Needs your OK" section to the reading and no "proposals are
+waiting" to the spoken greeting; a card that is new is still named. The
+Approvals list, its chip, Home's tile and Ask still show every card.
 
 **Overdue to-dos.** A card whose due day has passed says so: "Overdue, was due
 Sun Nov 22" (spoken: "overdue, it was due Sunday November 22"). While two or

@@ -126,7 +126,8 @@ from PySide6.QtWidgets import (
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_fx)
-from . import autonomy, canvas_view, desk_view, overrides, todo_auto, todo_done, todo_notion, todo_rescan
+from . import (autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, overrides, todo_auto, todo_done, todo_notion,
+               todo_rescan)
 from . import dock as dock_mod
 from . import holo, home, hud, window_chrome
 from .board import view as board_view
@@ -141,6 +142,7 @@ from .actions import (
     EMAIL,
     MAX_RECIPIENTS,
     MOVE,
+    OPEN,
     REPLY,
     RETRY_TEXT,
     RSVP,
@@ -6922,6 +6924,14 @@ class AppController(QObject):
         self._ta_failed: dict[str, float] = {}     # card id -> time.monotonic() it may be tried again (its card shows)
         self._ta_off = False                       # Notion refused a write this run (401 / 403 / 404): cards as before
         self._ta_told = False                      # the one plain line about why to-dos stay cards was shown this run
+        # Less friction part 2 (autonomy_log.py, calendar_auto.py): Ask's and the briefing's own-calendar cards and RSVP
+        # answers are carried out at once, once each, ever. The log is the app data folder's autonomy_log.json.
+        self._al = autonomy_log.Log(Path(config.data_dir))
+        # The cards already shown when the page now on screen was taken (a run that brings only those says nothing more
+        # about them: not in the spoken "Needs your OK", not in the greeting's count).
+        self._al_quiet: frozenset[str] = frozenset(self._al.seen)
+        self._ca_pending = False                   # a scan of the cards for ones to carry out is queued
+        self._ca_inflight: dict[str, str] = {}     # card id -> the autonomy kind Jarvis is carrying it out under
         self._calendars: dict[str, Any]
         self._senders: dict[str, Any]
         self._google_accounts: dict[str, Any] = {}   # build_accounts' (no factories): shared by Ask's readers
@@ -8435,6 +8445,7 @@ class AppController(QObject):
         self._take_gen += 1   # a to-do rescan's page read that began before this is older than what is taken now
         key = briefing.content_key
         if key != self._actions_key:
+            self._al_quiet = frozenset(self._al.seen)   # what was shown before this page (see _fresh_page_actions)
             # Deadlines first, ending at a "Proposed actions" heading: either section may be
             # nested inside the other and both still land where they belong.
             headings = self.config.actions.headings
@@ -8474,18 +8485,46 @@ class AppController(QObject):
         to decide (the same id is the same proposal and has one decision); a standing card whose id an Ask card
         has already is left out. A to-do Jarvis is adding to the Notion list, or added long ago, has no card
         (_ta_visible)."""
-        briefing = self._ta_visible(self._source_lists[SOURCE_BRIEFING])
+        briefing = self._open_current(self._ta_visible(self._source_lists[SOURCE_BRIEFING]))
         page_ids = {action.id for action in briefing}
         merged: list[ProposedAction] = []
         seen: set[str] = set()
         for source in (SOURCE_ASK, SOURCE_CAPTURE, SOURCE_STANDING):
-            for action in self._ta_visible(self._source_lists.get(source, ())):
+            for action in self._open_current(self._ta_visible(self._source_lists.get(source, ()))):
                 if action.id in page_ids and not action.error:
                     action = with_error(action, ALREADY_LISTED_TEXT)
                 if action.id not in seen and action.id not in page_ids:
                     seen.add(action.id)
                     merged.append(action)
         return merged + briefing
+
+    def _open_current(self, cards: Sequence[ProposedAction]) -> list[ProposedAction]:
+        """``cards`` without the "Open" hand-offs that retired: one first shown on the Approvals list more than a day ago
+        (autonomy_log.OPEN_RETIRE_AFTER) and still undecided is not shown any more (not marked done: the briefing
+        brings the same links every run and nothing of them is ever answered). A decided one keeps its row."""
+        now = self._now()
+        kept = [card for card in cards if not (card.kind == OPEN and not self._store.is_decided(card.id)
+                                               and self._al.retired(card.id, now))]
+        if len(kept) != len(cards):
+            logger.info("%d \"Open\" card(s) first shown over a day ago are no longer shown", len(cards) - len(kept))
+        return kept
+
+    def _seen_stamp(self) -> None:
+        """The cards waiting on the Approvals list while the window is up are remembered by id (autonomy_log), with the
+        time they were first shown: an "Open" card retires a day after it, and a later briefing that brings the same
+        cards says nothing more about them. Not while the window is not showing (a hidden run shows nothing)."""
+        if self.state != STATE_READING:
+            return
+        count = self._al.see((action.id for action in self._actions
+                              if action.decidable and not self._store.is_decided(action.id)), self._now())
+        if count:
+            logger.info("%d card(s) shown for the first time", count)
+
+    def _fresh_page_actions(self) -> list[ProposedAction]:
+        """The briefing's undecided cards that were not already shown before this page was taken: what the spoken and
+        written "Needs your OK" of the briefing names. A run whose undecided cards were all shown before has none, so
+        it says nothing about them again (the Approvals list, its chip and Ask still hold every card)."""
+        return [action for action in self._pending_page_actions() if action.id not in self._al_quiet]
 
     def _take_ask_cards(self, cards: Sequence[ProposedAction], replace_mode: str = "", window: Any = None,
                         thread: tuple[str, str] | None = None) -> None:
@@ -8699,6 +8738,8 @@ class AppController(QObject):
         self._sync_card_locks()
         self._refresh_actions_ui()
         self._request_peeks()
+        self._seen_stamp()
+        self._ca_schedule()
 
     def _show_card_state(self, action_id: str) -> None:
         """The card's status from its hold, the running job (an Undo included) or the saved decision.
@@ -9126,7 +9167,7 @@ class AppController(QObject):
         if not self._decision_click_too_soon() and not self._locked_out(action_id):
             logger.info(_LOCKED_MESSAGE)
 
-    # ---- Add all (mail extras, part 1): own-calendar adds, one confirm, one card at a time -----------------
+    # ---- Add all (mail extras, part 1): own-calendar adds, no confirm (less friction part 2), one card at a time ----
 
     def _batch_candidates(self) -> list[ProposedAction]:
         """The cards Add all would add now (batch.eligible), as their cards show them."""
@@ -9159,7 +9200,7 @@ class AppController(QObject):
                     or checking)   # a standing Reply read again may start its Send hold when it passes
 
     def _sync_batch_bar(self) -> None:
-        """Approvals' batch bar: "Add all N to calendar..." while N >= 2 cards could go together and nothing else
+        """Approvals' batch bar: "Add all N to calendar" while N >= 2 cards could go together and nothing else
         runs; "Adding 2 of 5..." with Stop while a batch runs; hidden else."""
         stage = getattr(self.window.reading, "approvals_stage", None)
         if stage is None:
@@ -9224,8 +9265,12 @@ class AppController(QObject):
         self._sync_batch_bar()
 
     def request_batch(self) -> None:
-        """The bar's "Add all N to calendar...": the confirm dialog lists exactly what each card adds. Only this
-        click opens it (never voice, Ask, the canvas or the HUD); nothing is added before its "Add N"."""
+        """The bar's "Add all N to calendar": adds the cards the bar counted, at once, one at a time. No confirm dialog
+        (the owner's rule of 2026-12-03: what touches only their own calendar and can be undone is done and said): each
+        card is an event or a to-do's block on the personal calendar with no guest, found first so nothing is added
+        twice, and keeps its own 10-minute Undo; the bar's Stop ends it after the card being added. Only this click
+        starts it (never voice, Ask, the canvas or the HUD); the list is the one the bar showed, and the batch ends
+        at the first card that is not exactly what the list said."""
         if self._decision_click_too_soon() or self._batch is not None or self._batch_blocked():
             return
         listed = self._batch_candidates()
@@ -9233,41 +9278,17 @@ class AppController(QObject):
             self._sync_batch_bar()
             return
         rows = batch.rows(listed, self._now().date())
-        others = max(0, len(self._pending_actions()) - len(listed))
-        dialog = hud.BatchConfirmDialog(rows, others, parent=self.window)
-        dialog.confirmed.connect(self._on_batch_confirmed)
-        dialog.finished.connect(self._on_batch_dialog_closed)
-        self._batch_dialog = dialog
-        logger.info("Add all: listing %d card(s) (%d other(s) wait for their own click)", len(rows), others)
-        self._sync_batch_bar()
-        dialog.open()
+        self._decision_clicked_at = self._click_now()   # a second click right after never decides a card
+        self._batch = _Batch(ids=[action.id for action in listed], rows={row.action_id: row for row in rows})
+        logger.info("Add all: adding %d card(s), one at a time", len(listed))
+        self._sync_card_locks()
+        self._batch_step()
 
     def _on_batch_dialog_closed(self, _result: int = 0) -> None:
         dialog, self._batch_dialog = self._batch_dialog, None
         if dialog is not None:
             dialog.deleteLater()
         self._sync_batch_bar()
-
-    def _on_batch_confirmed(self, shown: str) -> None:
-        """"Add N": the list is made again now; it goes only when it is exactly the one the dialog showed."""
-        self._batch_dialog = None
-        if self._batch is not None or self._batch_blocked():
-            logger.info("Add all: something else started before the confirm; nothing added")
-            self._activity(hud.TAG_WAIT, BATCH_CHANGED_TEXT, "ADD ALL")
-            self._sync_batch_bar()
-            return
-        listed = self._batch_candidates()
-        confirmed = batch.rows(listed, self._now().date())
-        if not listed or batch.digest(confirmed) != shown:
-            logger.info("Add all: the list changed before the confirm; nothing added")
-            self._activity(hud.TAG_WAIT, BATCH_CHANGED_TEXT, "ADD ALL")
-            self._sync_batch_bar()
-            return
-        self._decision_clicked_at = self._click_now()   # a second click right after never decides a card
-        self._batch = _Batch(ids=[action.id for action in listed], rows={row.action_id: row for row in confirmed})
-        logger.info("Add all: adding %d card(s), one at a time", len(listed))
-        self._sync_card_locks()
-        self._batch_step()
 
     def stop_batch(self) -> None:
         """The bar's Stop: the batch ends after the card being added now (each added card keeps its Undo)."""
@@ -9363,6 +9384,7 @@ class AppController(QObject):
                            f"ADD ALL {DOT} GOOGLE CALENDAR")
             self._sync_card_locks()
             self._refresh_actions_ui()
+            self._ca_schedule()
 
     # ---- the day plan's cards (the productivity bundle) -----------------------------------------
 
@@ -9455,7 +9477,7 @@ class AppController(QObject):
         logger.info("Plan: a served to-do was noted")
         self._show_card_state(todo_id)
 
-    def approve_action(self, action_id: str) -> None:
+    def approve_action(self, action_id: str, *, auto: bool = False) -> None:
         """The card's right-hand button.
 
         Approve (a Calendar event) and Add block (a Todo's block) go to the action
@@ -9472,29 +9494,39 @@ class AppController(QObject):
         A day plan's Add block is refused when the block's start has passed (nothing added), and a
         key press on a plan card within a second of Jarvis moving the focus there never approves
         it (R1 / R25).
+
+        ``auto``: Jarvis approves the card itself (calendar_auto.py: Ask's and the briefing's own-calendar cards and RSVP
+        answers, [autonomy]), through this very path. The two click guards are skipped (nothing was clicked) and the
+        lock is not: a running job holds it back. It does only what a click would do when nothing is in the way:
+        wherever a click would sign in, ask, open a dialog, ask for the event's check, answer a mismatch, note a passed
+        block or mark the card done, it returns, and says nothing.
         """
-        if self._plan_key_too_soon(action_id):
+        if not auto and self._plan_key_too_soon(action_id):
             return
-        if self._decision_click_too_soon() or self._locked_out(action_id):
+        if (not auto and self._decision_click_too_soon()) or self._locked_out(action_id):
             return
         action = self._current(action_id)
         if (action is None or not action.decidable or self.state == STATE_QUITTING
                 or action_id in self._jobs or self._store.is_decided(action_id)
                 or self._account_dialog is not None):
             return
+        if auto and calendar_auto.kind_of(action) is None:
+            return
         if not action.actionable:
             self._mark_done(action)
             return
         if action.mode == MODE_PLAN and self._plan_block_passed(action):
             logger.info("Approve %s: a plan block whose time has passed; nothing added", action_id)
-            self._hint(action_id, PLAN_BLOCK_PASSED_NOTE)
+            if not auto:
+                self._hint(action_id, PLAN_BLOCK_PASSED_NOTE)
             return
         if action.changes_event:
             status = (self._store.get(action_id) or {}).get("status", "")
             if self._approve_text(action, status) == DONE_TEXT:   # what the button says
-                self._mark_done(action)
+                if not auto:
+                    self._mark_done(action)
                 return
-            self._approve_event(action)
+            self._approve_event(action, auto=auto)
             return
         if action.sends_mail:
             self._approve_mail(action)
@@ -9507,6 +9539,8 @@ class AppController(QObject):
         card = self.window.reading.action_card(action_id)
         worker = self._start_calendar()
         if worker is None or self._executor.readiness(action):
+            if auto:
+                return
             logger.info("Approve %s: Google Calendar is not set up", action_id)
             if card is not None:
                 card.set_note(CALENDAR_SETUP_NOTE)
@@ -9514,6 +9548,9 @@ class AppController(QObject):
             return
         alias = account_of(action)
         unknown = self._account_unknown(alias)
+        if auto and (unknown or not self._account_signed_in(alias) or self._account_unconfirmed(alias)
+                     or self._pending_account(alias)):
+            return   # a click would sign in or ask the account question: this waits for one
         if unknown or (not self._account_signed_in(alias) and self._account_unconfirmed(alias)):
             # Its sign-in binds a Google account to confirm first: sign in and ask before anything is
             # added, so nothing goes for an event that can't be added.
@@ -9622,15 +9659,18 @@ class AppController(QObject):
         cut = card is None or card.body_cut()
         return cut and self._reviewed.get(action.id) != _review_digest("", action.body)
 
-    def _approve_event(self, action: ProposedAction) -> None:
+    def _approve_event(self, action: ProposedAction, *, auto: bool = False) -> None:
         """Accept / Move / Cancel event / Retry: sign in or check first when needed, else carry it out (an
-        RSVP or Move at once; a Cancel after its hidden hold)."""
+        RSVP or Move at once; a Cancel after its hidden hold). ``auto`` (approve_action's): every step that would
+        sign in, ask, check, answer a mismatch or open a dialog returns instead, without a word."""
         action_id = action.id
         card = self.window.reading.action_card(action_id)
         button = card.approve_text() if card is not None else "Approve"
         reason = self._executor.readiness(action)
         if not reason and self._start_calendar() is None:
             reason = CALENDAR_SETUP_NOTE
+        if reason and auto:
+            return
         if reason:
             logger.info("Approve %s: Jarvis can't carry it out here (%s, %s)", action_id, action.kind,
                         logged_alias(action.account))
@@ -9639,6 +9679,8 @@ class AppController(QObject):
                            _short(reason))
             return
         unknown = self._account_unknown(action.account)
+        if auto and (unknown or not self._account_signed_in(action.account) or self._pending_account(action.account)):
+            return
         if unknown or not self._account_signed_in(action.account):
             logger.info("Approve %s: signing in to the %s account first%s", action_id, logged_alias(action.account),
                         " (Jarvis has no binding for its saved sign-in)" if unknown else "")
@@ -9650,6 +9692,9 @@ class AppController(QObject):
                         logged_alias(action.account))
             return
         check = self._checks.get(action_id)
+        if auto and (check is None or not check.allowed or check.mismatch or self._note_unread(action)
+                     or action.held or (action.kind == MOVE and not calendar_auto.alone(check))):
+            return   # the click's own steps (a check, a mismatch, the note's review) or a Move with guests: a click
         if check is None or not check.allowed:
             logger.info("Approve %s: checking the event with Google first", action_id)
             self._hint(action_id, CHECK_FIRST_NOTE.format(button=button))
@@ -9915,6 +9960,8 @@ class AppController(QObject):
                 self._show_card_state(action.serves)
             if account_of(action) == DEFAULT_ACCOUNT:
                 self._request_agenda()   # the agenda may show the change
+            if self._al.mark_undone(action_id):
+                logger.info("Action %s: undone; it is not done on its own again", action_id)
         elif status == UNDO_REFUSED:
             self._undos.pop(action_id, None)
             self._result_notes[action_id] = UNDO_CHANGED_TEXT
@@ -9932,6 +9979,7 @@ class AppController(QObject):
         self._show_card_state(action_id)
         self._sync_card_locks()
         self._refresh_actions_ui()
+        self._ca_schedule()          # the lock is free again: the next card that may go by itself goes
 
     def _offer_undo(self, action: ProposedAction, record: Any) -> None:
         """Jarvis's calendar change can be reversed: its card's Undo, for UNDO_WINDOW_S or until it is cleared."""
@@ -10433,6 +10481,7 @@ class AppController(QObject):
         self._update_service_chips()
         self._request_peeks()
         self._refresh_ask()   # which accounts' mail Ask may read
+        self._ca_schedule()   # a sign-in that arrived may be what a card was waiting for
 
     def _request_peeks(self, actions: Sequence[ProposedAction] | None = None, *, force: bool = False) -> None:
         """Read the events of RSVP / Move / Cancel cards for their check lines: only signed-in
@@ -10492,6 +10541,7 @@ class AppController(QObject):
         self._refresh_editable_cards()
         if accounts_changed:
             self._update_service_chips()
+        self._ca_schedule()          # a check that came back may be what an RSVP or a Move was waiting for
 
     def _on_action_progress(self, action_id: str, stage: str) -> None:
         if self.state == STATE_QUITTING or action_id not in self._jobs:
@@ -10557,6 +10607,12 @@ class AppController(QObject):
             # changed): ask now, so the next click goes ahead.
             self._ask_account(account_of(action), card_id=action_id)
         self._batch_result(action_id, result, error, status)
+        own = self._ca_inflight.pop(action_id, None)
+        if own is not None:
+            self._ca_finished(action_id, action, status,
+                              result is not None and error is None and status in (STATUS_CREATED, STATUS_EXISTS,
+                                                                                  STATUS_SENT))
+        self._ca_schedule()          # the next card that may go by itself goes now (one at a time)
 
     def _calendar_result(self, action_id: str, action: ProposedAction | None, result: ExecResult | None,
                          error: ExecError | None, status: str, *, saved: bool = False) -> None:
@@ -10845,6 +10901,7 @@ class AppController(QObject):
                 self._show_card_state(card_id)
             self._refresh_editable_cards()
             self._sync_card_locks()
+            self._ca_schedule()      # an account question that was answered (or closed) may free a card that waited
 
     def _on_account_connect(self, alias: str, stage: str, message: str, problem: str) -> None:
         if self.state == STATE_QUITTING or self._connect_alias != alias:
@@ -11500,6 +11557,77 @@ class AppController(QObject):
         self._show_card_state(action_id)
         self._sync_card_locks()
         self._refresh_actions_ui()
+
+    # ---- Ask's and the briefing's own-calendar cards and RSVPs, carried out at once (less friction part 2) ---------------
+    # calendar_auto.py says which cards may go; autonomy_log.py remembers each one carried out (once, ever; an Undo keeps
+    # it from going again). They go through approve_action(auto=True): the very path of a click, so the result card
+    # shows the same 10-minute Undo. Never a sign-in, a dialog or an answer to a mismatch: such a card waits for a click.
+
+    def _ca_schedule(self) -> None:
+        """Look at the cards for one to carry out, once the GUI thread is free (many changes, one look)."""
+        if self._ca_pending or self.state != STATE_READING:
+            return
+        if not (autonomy.allowed(self.config, autonomy.CALENDAR) or autonomy.allowed(self.config, autonomy.RSVP)):
+            return
+        self._ca_pending = True
+        QTimer.singleShot(0, self, self._ca_run)
+
+    def _ca_run(self) -> None:
+        self._ca_pending = False
+        self._ca_scan()
+
+    def _ca_blocked(self) -> bool:
+        """Something else runs or is open (a job, a hold, a sign-in, a dialog, Add all): the next card goes when it ends."""
+        return bool(self._jobs or self._ca_inflight or self._send_hold is not None or self._connect_running
+                    or self._batch is not None or self._dialog is not None or self._account_dialog is not None
+                    or self._batch_dialog is not None or self.state != STATE_READING or self._closing.is_set())
+
+    def _ca_scan(self) -> None:
+        """Carry out the first card (in card order) that may go by itself; one at a time, the next when its result is in."""
+        if self._ca_blocked():
+            return
+        for page_action in list(self._actions):
+            action = self._current(page_action.id)
+            kind = self._ca_kind(action) if action is not None else None
+            if action is not None and kind is not None and self._ca_go(action, kind):
+                return
+
+    def _ca_kind(self, action: ProposedAction) -> str | None:
+        """The ``[autonomy]`` kind this card may be carried out under now, or None: its shape (calendar_auto.kind_of),
+        the switches, not yet answered or edited, never done by Jarvis before (or undone), not a retry, and not in
+        the past."""
+        kind = calendar_auto.kind_of(action)
+        if kind is None or not autonomy.allowed(self.config, kind):
+            return None
+        if (action.id in self._jobs or action.id in self._edits or self._store.is_decided(action.id)
+                or self._al.get(action.id) is not None):
+            return None
+        if (self._store.get(action.id) or {}).get("status") in (STATUS_FAILED, STATUS_UNKNOWN):
+            return None                      # a retry is the owner's click
+        if action.mode == MODE_PLAN:
+            return None if self._plan_block_passed(action) else kind
+        return None if calendar_auto.started(action, self._plan_now_wall()) else kind
+
+    def _ca_go(self, action: ProposedAction, kind: str) -> bool:
+        """Approve ``action`` itself. True when its call started (it is then in the log, once and for good); False when a
+        click's way was not clear (nothing was said or opened) and the card waits as before."""
+        self.approve_action(action.id, auto=True)
+        if action.id not in self._jobs:
+            return False
+        self._ca_inflight[action.id] = kind
+        self._al.record(action.id, kind, action.title, self._now())
+        logger.info("Action %s (%s): carrying it out on its own", action.id, action.kind)
+        return True
+
+    def _ca_finished(self, action_id: str, action: ProposedAction | None, status: str, ok: bool) -> None:
+        """The result of a card Jarvis carried out on its own is in: say so (ACTIVITY; the card shows it with Undo) or
+        note that it did not go (the card shows its error and waits for a click; it is not tried again)."""
+        if not ok or action is None:
+            self._al.mark_failed(action_id)
+            logger.info("Action %s: not done on its own (%s); it waits for a click", action_id, status or "failed")
+            return
+        logger.info("Action %s (%s): done on its own", action_id, action.kind)
+        self._activity(hud.TAG_DONE, f"{calendar_auto.words(action)}: {_activity_title(action)}", calendar_auto.UNDO_SUB)
 
     def _rescan_start_page(self) -> None:
         """The briefing page, read on a thread of its own (the answer: todoRescan). Not while a fetch of the page is
@@ -16419,14 +16547,16 @@ class AppController(QObject):
         or an address ("Your next meeting is at 2 PM, and two replies are waiting."); proposals waiting alone
         keep "Two proposals are waiting for your OK." Only data already loaded; never waits for Google."""
         try:
-            return context_view.spoken_context(self._context_facts())
+            return context_view.spoken_context(self._context_facts(spoken=True))
         except Exception as exc:  # noqa: BLE001 - the greeting goes on without a fact
             logger.debug("No greeting fact (%s)", type(exc).__name__)
             return ""
 
-    def _context_facts(self) -> context_view.ContextFacts:
+    def _context_facts(self, *, spoken: bool = False) -> context_view.ContextFacts:
         """What Home's context tiles show (memory only, never logged): the next timed meeting today, the oldest
-        thread waiting on the owner (the bundle's follow-ups), the nearest deadline and the waiting proposals."""
+        thread waiting on the owner (the bundle's follow-ups), the nearest deadline and the waiting proposals.
+        ``spoken``: the facts for what is said aloud, whose proposals are only those not shown before the page now on
+        screen was taken (a run that brings the same ones says nothing more about them); the tiles show the true count."""
         now = self._now()
         meeting = None
         self._next_meeting_event = None
@@ -16465,8 +16595,10 @@ class AppController(QObject):
             break
         meetings = getattr(self, "meetings", None)        # Record on the tile: [meetings] on, nothing recording
         record = meetings is not None and not meetings.is_recording()
+        # What is said aloud names only cards not shown before this page; the tile shows the true count.
+        waiting = sum(1 for action in self._pending_actions() if not spoken or action.id not in self._al_quiet)
         return context_view.ContextFacts(meeting=meeting, thread=thread, deadline=deadline,
-                                         deadline_at=deadline_at, approvals=len(self._pending_actions()),
+                                         deadline_at=deadline_at, approvals=waiting,
                                          replies=replies, record=record)
 
     def _queue_context_tiles(self, spoken: bool) -> None:
@@ -16713,7 +16845,7 @@ class AppController(QObject):
             briefing, now=self._now(), expected_run=self.expected_run,
             freshness=self._freshness(briefing),
             include_note=include_note, ignore_names=self.config.sections.ignore,
-            announce=self.config.sections.announce, actions=self._pending_page_actions())
+            announce=self.config.sections.announce, actions=self._fresh_page_actions())
 
     def _refresh_prefetch(self) -> None:
         """Prepare audio for the briefing while the prompt shows (rebuilt when it changes); while the start-up line
@@ -17110,6 +17242,8 @@ class AppController(QObject):
             self._recheck_before_reading()
         else:
             self._begin_reading()
+        self._seen_stamp()           # the cards waiting are on screen now
+        self._ca_schedule()          # ... and those that may go by themselves go
 
     def _settle_reading(self) -> None:
         """This reading answers its scheduled slot (once): at Read now, or at the first Play of a

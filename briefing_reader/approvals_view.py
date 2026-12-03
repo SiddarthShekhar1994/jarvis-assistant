@@ -21,10 +21,10 @@ Public API
     rebuilds it from the cards; ``tileClicked(action_id)``; ``set_selected(action_id)``; ``set_count(n)``.
 
 ``BatchBar`` (mail extras, part 1)
-    A slim bar over the card column at any width: "Add all N to calendar..." while at least two own-calendar cards
+    A slim bar over the card column at any width: "Add all N to calendar" while at least two own-calendar cards
     could go together, "Adding 2 of 5..." with Stop while a batch runs, hidden else. ``ApprovalsStage.set_batch(count,
-    state, text)`` sets it; ``batchRequested`` / ``batchStopRequested`` are its clicks. It only asks: the app opens the
-    confirm dialog, and each card is still carried out on its own path. Beside it, "Mark N overdue to-dos done..."
+    state, text)`` sets it; ``batchRequested`` / ``batchStopRequested`` are its clicks. It only asks: the app starts the
+    batch at once (no confirm dialog since the "less friction" work), and each card is still carried out on its own path. Beside it, "Mark N overdue to-dos done..."
     (the walkthrough of 2026-11-28) while two or more to-do hand-offs are overdue and no Add all runs:
     ``set_overdue(count)`` sets it, ``overdueDoneRequested`` is its click (the app's confirm, then each card's own Done).
 
@@ -498,13 +498,13 @@ class ApprovalQueue(QWidget):
             painter.end()
 
 
-BATCH_IDLE = "idle"          # "Add all N to calendar..."
+BATCH_IDLE = "idle"          # "Add all N to calendar"
 BATCH_RUNNING = "running"    # "Adding 2 of 5..." and Stop
 BATCH_HIDDEN = "hidden"
-BATCH_ADD_TEXT = "Add all {count} to calendar..."
+BATCH_ADD_TEXT = "Add all {count} to calendar"
 BATCH_STOP_TEXT = "Stop"
 BATCH_STOPPING_TEXT = "Stopping..."
-BATCH_TIP = "Lists them first; nothing is added before you confirm"
+BATCH_TIP = "Adds them one at a time; each keeps its own Undo, and Stop ends it"
 DONE_ALL_TEXT = "Mark {count} overdue to-dos done..."
 DONE_ALL_TIP = "Lists them first; Done only records that you handled them - nothing is sent or changed"
 
