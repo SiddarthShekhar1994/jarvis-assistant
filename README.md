@@ -2841,7 +2841,7 @@ you click it**, and voice never clicks.
   screen, its buttons off for a moment so a click can't land by accident:
   **Add to my to-dos** (your Notion To-do database), **Add to my calendar**
   (your Google calendar; it shows your busy times for the next 14 days and says
-  when you are free or clash), **Edit** and **Not this** (the check is told not
+  when you are free or clash), and **Not this** (the check is told not
   to propose it again). A calendar card has an **Invite <name> too** tick, off
   by default, that adds the guest to the event (only a guest of the invite,
   never your own address). A kept card turns green with **Undo** for 10

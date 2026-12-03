@@ -186,6 +186,7 @@ class MeetingLiveUi(QObject):
         self._delete_armed = 0.0
         self._closed = False
         self._pool: concurrent.futures.ThreadPoolExecutor | None = None
+        self._futures: set[concurrent.futures.Future[Any]] = set()    # work still on the workers (join waits for it)
         self._delivery = _Delivery(self)
         self._delivery.delivered.connect(self._deliver)
         self._timer = QTimer(self)
@@ -959,7 +960,10 @@ class MeetingLiveUi(QObject):
                 except RuntimeError:
                     pass                                    # the signal's object is gone (shutdown)
 
-        self._pool.submit(run).add_done_callback(finish)
+        future = self._pool.submit(run)
+        self._futures.add(future)
+        future.add_done_callback(self._futures.discard)
+        future.add_done_callback(finish)
 
     def _deliver(self, done: Callable[[Any], None], result: Any) -> None:
         if not self._closed:
@@ -969,13 +973,10 @@ class MeetingLiveUi(QObject):
                 logger.warning("Meeting live: a result was not taken (%s)", type(exc).__name__)
 
     def join(self, timeout: float = 10.0) -> None:
-        """Tests: wait for what is on the workers."""
-        pool = self._pool
-        if pool is not None:
-            marker = threading.Event()
-            for _ in range(3):
-                pool.submit(marker.set)
-            marker.wait(timeout)
+        """Tests: wait for what is on the workers (every piece of work handed to them, not just a free worker)."""
+        pending = list(self._futures)
+        if pending:
+            concurrent.futures.wait(pending, timeout=timeout)
 
     # ---- the page's presses -------------------------------------------------------------------------------------------
 
