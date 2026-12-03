@@ -6,14 +6,18 @@ True exactly when animations went from on to off and Jarvis itself did not just 
 change and its Undo - are marked by ``expect(on, until)`` (settings_recipes.SettingsControl calls it): the watch then
 takes ``on`` as the new state at once, and a change to ``on`` seen before ``until`` is Jarvis's, never a flip.
 
-Each flip is counted - the count and the date of the last one, nothing else - in a small JSON file the caller names
-(``counts_path(data_dir)`` is the app's: ``desktop\\animation_flips.json`` in its data folder), so the owner can see
-whether the Remote Desktop fix worked. No value, file name or device name is ever kept or logged.
+Each flip is kept as its moment (whole seconds since the epoch) and the date of the last one, nothing else, in a small
+JSON file the caller names (``counts_path(data_dir)`` is the app's: ``desktop\\animation_flips.json`` in its data
+folder), so the owner can see whether the Remote Desktop fix worked. The count is the LAST 7 DAYS (``WINDOW_S``), rolling:
+a flip counts while it is less than 7 days old at the moment the count is read, and older moments are dropped when the
+file is next saved. An older file ({"flips", "last"[, "week"]}, no moments) is migrated: its flips are placed at noon of
+its "last" date, so they count only while that date is within the last 7 days. No value, file name or device name is
+ever kept or logged.
 
 Public API
 ==========
-``AnimationWatch(counts_file, clock=)`` (``observe(on, now=)``, ``expect(on, until)``, ``flips``, ``last_flip``,
-``reset()``), ``counts_path(data_dir)``, ``COUNTS_FILE``.
+``AnimationWatch(counts_file, clock=)`` (``observe(on, now=)``, ``expect(on, until)``, ``flips`` (the last 7 days'),
+``last_flip``, ``reset()``), ``counts_path(data_dir)``, ``COUNTS_FILE``, ``WINDOW_S``.
 """
 
 from __future__ import annotations
@@ -32,6 +36,8 @@ logger = logging.getLogger(__name__)
 
 COUNTS_FILE = "animation_flips.json"
 _MAX_FLIPS = 1_000_000
+_MAX_KEPT = 1_000                  # moments kept at most (a flip is seen at most every ~30 s; the count caps here)
+WINDOW_S = 7 * 24 * 3600           # the count is the flips of the last 7 days
 
 
 def counts_path(data_dir: str | Path) -> Path:
@@ -49,15 +55,20 @@ class AnimationWatch:
         self._lock = threading.Lock()
         self._last: bool | None = None                 # what animations read as the last time anyone looked
         self._expected: tuple[bool, float] | None = None
-        self._flips, self._last_flip = self._load()
+        self._times, self._last_flip = self._load()
 
     def __repr__(self) -> str:                         # the file is the owner's; never in a log
-        return f"AnimationWatch(flips={self._flips})"
+        return f"AnimationWatch(flips={self.flips})"
 
     @property
     def flips(self) -> int:
-        """How many times Windows switched animations off again (counted by ``observe``)."""
-        return self._flips
+        """How many times Windows switched animations off again in the last 7 days (counted by ``observe``), as of the
+        clock now."""
+        with self._lock:
+            return self._recent(float(self._clock()))
+
+    def _recent(self, moment: float) -> int:
+        return sum(1 for when in self._times if when > moment - WINDOW_S)
 
     @property
     def last_flip(self) -> str:
@@ -84,36 +95,44 @@ class AnimationWatch:
                 return False
             if expected is not None and expected[0] is False:
                 return False                           # Jarvis's own Undo
-            self._flips = min(self._flips + 1, _MAX_FLIPS)
+            kept = [when for when in self._times if when > moment - WINDOW_S]   # older ones are dropped
+            self._times = (kept + [int(moment)])[-_MAX_KEPT:]
             self._last_flip = datetime.fromtimestamp(moment).strftime("%Y-%m-%d")
             self._save()
-        logger.info("settings: windows switched animations off (flips=%d)", self._flips)
+            count = self._recent(moment)
+        logger.info("settings: windows switched animations off (flips=%d)", count)
         return True
 
     def reset(self) -> None:
         """Forget the count (the owner's own reset)."""
         with self._lock:
-            self._flips, self._last_flip = 0, ""
+            self._times, self._last_flip = [], ""
             self._save()
 
     # ---- the counts file --------------------------------------------------------------------------------------------
 
-    def _load(self) -> tuple[int, str]:
+    def _load(self) -> tuple[list[int], str]:
         try:
             value = json.loads(self._path.read_text(encoding="ascii"))
         except (OSError, ValueError, UnicodeDecodeError, RecursionError):
-            return 0, ""
+            return [], ""
         if not isinstance(value, dict):
-            return 0, ""
-        flips, last = value.get("flips", 0), value.get("last", "")
-        if not isinstance(flips, int) or isinstance(flips, bool) or not 0 <= flips <= _MAX_FLIPS:
-            flips = 0
+            return [], ""
+        last = value.get("last", "")
         if not isinstance(last, str) or not _date_ok(last):
             last = ""
-        return flips, last
+        times = value.get("times")
+        if isinstance(times, list):                    # a damaged moment is dropped, not trusted
+            kept = [when for when in times if isinstance(when, int) and not isinstance(when, bool) and 0 < when < 2**40]
+            return sorted(kept)[-_MAX_KEPT:], last
+        flips = value.get("flips", 0)                  # an older file: its flips are placed at noon of its last date
+        if not isinstance(flips, int) or isinstance(flips, bool) or not 0 <= flips <= _MAX_FLIPS or not last:
+            return [], last
+        noon = int(datetime.strptime(last, "%Y-%m-%d").replace(hour=12).timestamp())
+        return [noon] * min(flips, _MAX_KEPT), last
 
     def _save(self) -> None:
-        data = json.dumps({"flips": self._flips, "last": self._last_flip}, separators=(",", ":")) + "\n"
+        data = json.dumps({"times": self._times, "last": self._last_flip}, separators=(",", ":")) + "\n"
         temporary = self._path.with_name(f"{self._path.name}.{secrets.token_hex(3)}.tmp")
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)

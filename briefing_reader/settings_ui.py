@@ -25,6 +25,12 @@ settings", part 3). Qt, GUI thread; the work goes to one worker thread.
   runs to the hold's end; then the worker lets go (``SettingsControl.end_awake``: logged as kinds and counts), the done
   card turns into the quiet "The PC can sleep again" card (an hour, no buttons) and Activity gets one row. Undo ("Let it
   sleep") lets go early and stops the timer. After a restart nothing is held and no card is shown.
+* a restart: with ``persist`` on, the card that is on screen is kept in ``shown_card.json``, in the settings folder beside the runs'
+  journals (an atomic file; recipe, value, run id, which rows are ticked, the rows a done card shows - no more than the
+  journal keeps) and ``restore()`` (called by ``start()``) brings it back: a card that waited is made again fresh (the PC is
+  read again; ticks kept where the row still exists; nothing is carried out by itself), a done card with Undo is rebuilt
+  within the undo days from the journal's run, a guided, info or off-limits card comes back as it was. A held keep-awake,
+  an undone card and the quiet flip card are not kept. A damaged file is ignored (logged as a kind only) and removed.
 * the watch: every 30 s while Jarvis runs the worker reads Windows' "Animation effects" and feeds the
   settings_watch.AnimationWatch; when Windows switched them off again and no card waits, the quiet "flip" card shows
   in Now (no voice, no sound, nothing changes until the owner says so). Never while the tests run unless a backend is
@@ -48,8 +54,11 @@ exception types only - never a value, a file name or a path.
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import logging
+import os
 import re
+import secrets
 import threading
 import time
 from collections.abc import Callable
@@ -61,6 +70,8 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from . import hud
 from .desktop import guard
 from .desktop import settings_guided as sg
+from .desktop import settings_journal as sj
+from .desktop import settings_pick as sp
 from .desktop import settings_recipes as sr
 from .persona import with_address
 from .speech import KIND_RESULT
@@ -78,6 +89,8 @@ DND_READ_MS = (2000, 6000, 15000)    # Do Not Disturb read back this long after 
 UNDONE_SHOWN_S = 3600.0          # an Undo's own card goes after an hour (a done one stays undo_days)
 POLL_EVERY_MS = 30_000           # the watch reads Windows' animation setting this often while Jarvis runs
 POLL_FIRST_MS = 3_000
+CARD_FILE = "shown_card.json"    # the card that is on screen, kept so it comes back after a restart (see ``restore``)
+MAX_CARD_BYTES = 64 * 1024
 
 TITLE_UNDO_WAITS = "Undo: {count} changed since"
 LEAD = "Remote Desktop switched them off. {count}, each with Undo."
@@ -86,8 +99,14 @@ FLIP_LEAD = ("Windows switched them off, likely after a Remote Desktop session. 
 NOTE = ("Connecting from another PC? On that one: Remote Desktop Connection › Show Options › Experience "
         "› **LAN**, tick **Menu and window animation**, then Save.")
 DONE_NOTE = "I'll tell you if Windows switches them off again."
+NO_PICK_WORDS = "That one isn't in my settings library, {sir}."
 GENERIC_LEAD = "{count}, each with Undo."
 AWAKE_LEAD = "Jarvis holds the PC awake itself. No Windows setting changes."
+STARTUP_LEAD = "Tick the ones to switch. Only their on/off switch changes, each with Undo."
+TEMP_LEAD = "Files older than a week in your own Temp folder go to the Recycle Bin, with Undo."
+INFO_STARTUP_META = "Nothing to change"
+INFO_DISPLAY_META = "Can't change it from here"
+INFO_DISPLAY_LEAD = "None of your monitors takes brightness commands from here. Windows' Display page may have a slider."
 AWAKE_ENDED_TITLE = "The PC can sleep again"
 AWAKE_ENDED_META = "Awake time is over"
 LET_SLEEP = "Let it sleep"
@@ -120,9 +139,17 @@ _WHY = {
     sr.GONE: "The file is gone.", sr.NO_BACKUP: "The kept copy is missing, so there is nothing to put back.",
     sr.UNAVAILABLE: "Jarvis couldn't reach the settings on this PC.", sr.INTERRUPTED: "It was interrupted.",
     sr.CHANGED: "It changed since the card was made, so it was left alone.",
+    sr.IN_USE: "Every file was in use, so none moved. Try again later.",
+    sr.NO_ANSWER: "Your monitor doesn't take brightness commands.",
+    sr.BIN_REFUSED: "The Recycle Bin wouldn't take them, so they stayed.",
 }
+_WHY_BY_KEY = {(sr.KEY_STARTUP, sr.GONE): "That app isn't in the startup list any more.",
+               (sr.KEY_TEMP, sr.GONE): "The folder isn't there.", (sr.KEY_TEMP, sr.CHANGED): "No old files are left to move.",
+               (sr.KEY_STARTUP, sr.CHANGED): "Its switch changed since the card was made, so it was left alone.",
+               (sr.KEY_TEMP, sr.OS_ERROR): "Some files wouldn't go. The rest are on the card.",
+               (sr.KEY_TEMP, sr.NO_BACKUP): "The list of what moved is missing, so there is nothing to put back."}
 _WHY_RDP_OPEN = "The file may be open in Remote Desktop, so it wasn't changed. Close it and try again."
-_RETRY_REASONS = (sr.DIDNT_STICK, sr.OS_ERROR, sr.NOT_SAVED, sr.UNAVAILABLE)
+_RETRY_REASONS = (sr.DIDNT_STICK, sr.OS_ERROR, sr.NOT_SAVED, sr.UNAVAILABLE, sr.IN_USE)
 
 
 def _word(number: int) -> str:
@@ -148,7 +175,8 @@ def _from_words(row: sr.SettingRow) -> str:
 def _why(end: sr.RowEnd) -> str:
     if end.key == sr.KEY_RDP and end.reason == sr.OS_ERROR:
         return _WHY_RDP_OPEN
-    return _WHY.get(end.reason, "It didn't work.")
+    words = _WHY_BY_KEY.get((end.key, end.reason)) or _WHY.get(end.reason, "It didn't work.")
+    return f"{words} {end.note}".strip() if end.note else words
 
 
 @dataclass
@@ -156,7 +184,8 @@ class _Guided:
     """The card of a guided page, a kind of ask with no recipe, or an off-limits area (part 6): its ``route`` (a
     settings_guided route id), ``value``, ``title``, ``lead``, the plain ``steps``, the ``page`` its button opens (an id of
     guard.SETTINGS_PAGES, "" none), whether Do Not Disturb is read back (``read_back``), a ``note`` and what the last
-    read-back said (``result``: "on", "off", "unknown", "" not read)."""
+    read-back said (``result``: "on", "off", "unknown", "" not read). Part 5 also makes an info card of its own (an app
+    that is not in the startup list, a monitor that takes no commands): its ``meta`` is the card's own words."""
 
     route: str
     value: str
@@ -167,6 +196,7 @@ class _Guided:
     read_back: bool = False
     note: str = ""
     result: str = ""
+    meta: str = ""
 
 
 class _Delivery(QObject):
@@ -184,14 +214,17 @@ class SettingsUi(QObject):
     ``inline``: run the worker's calls on the GUI thread at once (tests); ``poll``: the 30 s watch runs once ``start()``
     is called (the app: only when the real settings can be reached); ``tally``: the settings_guided.AskTally that counts
     the kinds of ask with no recipe (None: none is kept); ``dnd_read_ms``: how long after the click Do Not Disturb is read
-    back again."""
+    back again; ``persist``: keep the shown card on disk and bring it back after a restart; ``picker``: on the worker,
+    the (id, value) Claude picks from the library for a loosely worded ask (settings_pick; None: such an ask is told
+    Jarvis can't change that one)."""
 
     changed = Signal(bool)                   # the card changed (True: a new card, or the quiet one appearing)
 
     def __init__(self, host: Any, *, backend_factory: Callable[[], Any] | None = None,
                  journal_folder: Callable[[], Any] | None = None, clock: Callable[[], float] = time.time,
                  watch: Any = None, inline: bool = False, poll: bool = False, tally: Any = None,
-                 dnd_read_ms: tuple[int, ...] = DND_READ_MS, parent: QObject | None = None) -> None:
+                 dnd_read_ms: tuple[int, ...] = DND_READ_MS, persist: bool = False,
+                 picker: Callable[[str], Any] | None = None, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.host = host
         self._backend_factory = backend_factory
@@ -199,6 +232,8 @@ class SettingsUi(QObject):
         self._clock = clock
         self._watch = watch
         self._inline = bool(inline)
+        self._persist = bool(persist)
+        self._saved_text: str | None = None
         self._poll_on = bool(poll)
         self._ctl: sr.SettingsControl | None = None
         self._ctl_failed = False
@@ -218,6 +253,7 @@ class SettingsUi(QObject):
         self._awake_end = 0                                # when the hold Jarvis made ends (epoch seconds; 0: none)
         self._ended = False                                # the done card of a hold that has ended
         self._tally = tally
+        self._picker = picker                              # a loosely worded ask: settings_pick.SettingsPicker.pick
         self._guided: _Guided | None = None                # the card of a guided page / no recipe / off limits (part 6)
         self._dnd_read_ms = tuple(int(ms) for ms in dnd_read_ms)
         self._dnd_timers: list[QTimer] = []
@@ -296,7 +332,9 @@ class SettingsUi(QObject):
             marker.wait(timeout)
 
     def start(self) -> None:
-        """The app started: the watch runs from now (when it may)."""
+        """The app started: the card that was on screen last time comes back (``restore``) and the watch runs from now
+        (when it may)."""
+        self.restore()
         if self._poll_on and not self._closed and not self._timer.isActive():
             QTimer.singleShot(POLL_FIRST_MS, self, self.poll_now)
             self._timer.start()
@@ -359,6 +397,10 @@ class SettingsUi(QObject):
     def _lead(card: sr.SettingsCard, count: int) -> str:
         if card.recipe_id == sr.ANIMATIONS:
             return LEAD.format(count=_changes(count))
+        if card.recipe_id == sr.STARTUP_APPS:
+            return STARTUP_LEAD if card.untick else GENERIC_LEAD.format(count=_changes(count))
+        if card.recipe_id == sr.CLEAR_TEMP:
+            return TEMP_LEAD
         return AWAKE_LEAD if card.recipe_id == sr.KEEP_AWAKE else GENERIC_LEAD.format(count=_changes(count))
 
     @staticmethod
@@ -367,7 +409,8 @@ class SettingsUi(QObject):
         if card.recipe_id == sr.ANIMATIONS:
             return NOTE
         recipe = sr.RECIPES.get(card.recipe_id)
-        return recipe.risk_words if recipe is not None else ""
+        risk = recipe.risk_words if recipe is not None else ""
+        return f"{card.extra} {risk}".strip() if card.extra else risk
 
     @staticmethod
     def _done_note(card: sr.SettingsCard) -> str:
@@ -403,6 +446,8 @@ class SettingsUi(QObject):
         return {"n": n, "what": what, "from": before, "to": after, "state": state, "why": why}
 
     def _fine_row(self, row: sr.SettingRow) -> dict[str, Any]:
+        if row.problem:                                   # part 5: shown, never ticked, and the row says why
+            return self._row(0, row.label, _from_words(row), "", "unticked", row.problem)
         return self._row(0, row.label, f"{_from_words(row)} · already fine", "", "already")
 
     def _waits_view(self, card: sr.SettingsCard, title: str) -> dict[str, Any]:
@@ -427,7 +472,7 @@ class SettingsUi(QObject):
             if not row.changes:
                 rows.append(self._fine_row(row))
             elif end is not None and end.outcome == sr.DONE:
-                rows.append(self._row(0, row.label, _from_words(row), row.after_words, "done"))
+                rows.append(self._row(0, row.label, _from_words(row), row.after_words, "done", end.note))
             elif end is not None and end.outcome == sr.FAILED:
                 rows.append(self._row(0, row.label, _from_words(row), row.after_words, "failed", _why(end)))
             elif row.seq == current:
@@ -461,7 +506,7 @@ class SettingsUi(QObject):
         ticked = [row for row in card.changing() if row.seq in self._ticks]
         done = sum(1 for end in self._ends.values() if end.outcome == sr.DONE)
         failed = [end for end in self._ends.values() if end.outcome == sr.FAILED]
-        changing = len(card.changing())
+        changing = len(ticked) if card.untick else len(card.changing())        # (a list card: the ones the owner ticked)
         rows = self._change_rows(card, False)
         acts: list[dict[str, Any]] = []
         if done:
@@ -492,10 +537,11 @@ class SettingsUi(QObject):
                 continue
             if end.outcome == sr.UNDONE and end.reason == sr.ALREADY_BACK:
                 said = ("Already as it was · nothing to put back" if row.key in (sr.KEY_RDP, sr.KEY_AWAKE) else
+                        "Nothing left to put back" if row.key == sr.KEY_TEMP else
                         f"Already {row.before_words.lower()} (Windows did it) · nothing to put back")
-                rows.append(self._row(0, row.label, said, "", "already"))
+                rows.append(self._row(0, row.label, said, "", "already", end.note))
             elif end.outcome == sr.UNDONE:
-                rows.append(self._row(0, row.label, row.after_words, row.before_words, "back"))
+                rows.append(self._row(0, row.label, row.after_words, row.before_words, "back", end.note))
             elif end.outcome == sr.CHANGED and row.key == sr.KEY_RDP:
                 rows.append(self._row(0, row.label, "Saved again since, left as it is", "", "unticked"))
             elif end.outcome == sr.CHANGED:
@@ -529,7 +575,8 @@ class SettingsUi(QObject):
         return self._frame(UNDONE, "Put back", meta, rows)
 
     def _flip_meta(self) -> str:
-        return f"{ordinal(max(self._flips, 1))} time"
+        flips = max(self._flips, 1)              # (the last 7 days: settings_watch.WINDOW_S)
+        return "Off again once this week" if flips == 1 else f"Off again {flips} times this week"
 
     # ---- the owner's words ------------------------------------------------------------------------------------------
 
@@ -559,12 +606,55 @@ class SettingsUi(QObject):
             self._tell("I'm still changing settings, {sir}.", tone=hud.TONE_WARN)
             return
         self._count("route")
+        if recipe_id == sp.PICK:                           # "my screen is too bright": Claude picks; still only a card
+            self._pick(text)
+            return
         if recipe_id in sg.ROUTE_IDS:                      # part 6: steps, a page the owner opens, or "off limits"
             self._show_guided(recipe_id, value)
             return
         self._propose(recipe_id, value, speak=True)
 
-    def _propose(self, recipe_id: str, value: str, *, speak: bool) -> None:
+    def set_picker(self, picker: Callable[[str], Any] | None) -> None:
+        """The picker for loosely worded asks (tests pass a fake)."""
+        self._picker = picker
+
+    def _pick(self, text: str) -> None:
+        """A loosely worded ask: the picker (on the worker) names a recipe, a guided page or a kind with steps only, and
+        that card is shown exactly as for the strict routes; nothing is changed here."""
+        picker = self._picker
+        if picker is None or not text:
+            logger.info("Settings: a loosely worded ask was not picked (no picker)")
+            self._tell(NO_PICK_WORDS, tone=hud.TONE_WARN)
+            return
+        self._op += 1
+        op = self._op
+        self._count("pick")
+        self._submit(lambda: picker(text), lambda result: self._picked(op, result))
+
+    def _picked(self, op: int, result: Any) -> None:
+        if op != self._op or self._closed:
+            return
+        if self._state == RUNNING:
+            self._tell("I'm still changing settings, {sir}.", tone=hud.TONE_WARN)
+            return
+        if not (isinstance(result, tuple) and len(result) == 2 and all(isinstance(item, str) for item in result)):
+            logger.info("Settings: the picker gave nothing (%s)", type(result).__name__)
+            result = (sp.NONE, "")
+        recipe_id, value = result
+        if recipe_id == sp.NONE or recipe_id == sg.OFF_LIMITS:
+            self._count("pick:none")
+            self._tell(NO_PICK_WORDS, tone=hud.TONE_WARN)
+            return
+        if recipe_id in sg.ROUTE_IDS:
+            self._show_guided(recipe_id, value)
+            return
+        if recipe_id not in sr.RECIPE_VALUES or value not in sr.RECIPE_VALUES[recipe_id]:
+            self._count("pick:none")
+            self._tell(NO_PICK_WORDS, tone=hud.TONE_WARN)
+            return
+        self._propose(recipe_id, value, speak=True)
+
+    def _propose(self, recipe_id: str, value: str, *, speak: bool, ticks: Any = None) -> None:
         self._op += 1
         op = self._op
 
@@ -574,9 +664,9 @@ class SettingsUi(QObject):
                 raise sr.SettingsUnavailable("the settings can't be reached")
             return control.propose(recipe_id, value)
 
-        self._submit(work, lambda result: self._proposed(op, result, speak))
+        self._submit(work, lambda result: self._proposed(op, result, speak, ticks))
 
-    def _proposed(self, op: int, result: Any, speak: bool) -> None:
+    def _proposed(self, op: int, result: Any, speak: bool, ticks: Any = None) -> None:
         if op != self._op or self._state == RUNNING:
             return
         if isinstance(result, sr.SettingsUnavailable):
@@ -590,7 +680,12 @@ class SettingsUi(QObject):
                 self._tell("I can't change that one, {sir}.", tone=hud.TONE_WARN)
             return
         changing = result.changing()
-        if not changing:
+        locked = (not changing and result.recipe_id == sr.STARTUP_APPS and bool(result.rows)
+                  and all(row.problem for row in result.rows))
+        if result.info or locked or (result.page and not changing):
+            self._show_info(result, speak)                  # part 5: nothing to change here; the card says why
+            return
+        if not changing and not (result.recipe_id == sr.STARTUP_APPS and result.untick and result.rows):
             if self._state == FLIP and result.recipe_id == sr.ANIMATIONS:
                 self._drop("already_on")
             if speak:
@@ -599,18 +694,52 @@ class SettingsUi(QObject):
             return
         self._stop_dnd_reads()
         self._state, self._card, self._guided = WAITS, result, None
-        self._ticks = {row.seq for row in changing}
+        self._ticks = set() if result.untick else {row.seq for row in changing}
+        if ticks is not None:                                # a card brought back after a restart: the owner's ticks stay
+            self._ticks = {seq for seq in ticks if seq in {row.seq for row in changing}}
         self._ends, self._undo_ends, self._undo_ticks = {}, {}, set()
         self._notice, self._finished_at, self._ended = "", 0.0, False
         self._count("card")
         logger.info("Settings: a card waits (%s, %d rows, %d changing)", result.run_id, len(result.rows), len(changing))
-        self.changed.emit(True)
+        self._announce(True)
         if speak:
             self._tell(self._proposal_line(result, len(changing)))
+
+    def _show_info(self, card: sr.SettingsCard, speak: bool) -> None:
+        """A part 5 card with nothing to change (an app that is not in the startup list, no monitor that answers): the
+        quiet info card - its words, one Close button, or the Display page's button when the card has a page. Nothing is
+        changed or opened here; an app's name is on the card only (never said, never logged)."""
+        page = card.page if not guard.settings_page_problem(card.page) else ""
+        title = sr.recipe_title(card.recipe_id, card.value)
+        if card.recipe_id == sr.BRIGHTNESS:
+            steps = tuple(row.problem for row in card.rows[:1])
+            guided = _Guided(card.recipe_id, card.value, title, INFO_DISPLAY_LEAD, steps, page, False, "", "",
+                             INFO_DISPLAY_META)
+        else:
+            lead = card.info or " ".join(f"{row.label}: {row.problem}." for row in card.rows[:3])
+            guided = _Guided(card.recipe_id, card.value, title, lead, (), page, False, "", "", INFO_STARTUP_META)
+        self._stop_dnd_reads()
+        self._state, self._card, self._guided = INFO, None, guided
+        self._ticks, self._ends, self._undo_ends, self._undo_ticks = set(), {}, {}, set()
+        self._notice, self._ended, self._finished_at = "", False, self._clock()
+        self._count("info")
+        logger.info("Settings: an info card shows (%s)", card.recipe_id)
+        self._announce(True)
+        if speak:
+            self._tell("I can't change that from here, {sir}." if card.recipe_id == sr.BRIGHTNESS
+                       else "I can't find that in what starts with Windows, {sir}." if card.info
+                       else "I can't change that one, {sir}.", tone=hud.TONE_WARN)
 
     @staticmethod
     def _proposal_line(card: sr.SettingsCard, changing: int) -> str:
         """The one line Jarvis says when the card is made."""
+        if card.recipe_id == sr.STARTUP_APPS and card.untick:
+            return "Here's what starts with Windows, {sir}. Tick the ones to switch; it's on the card."
+        if card.recipe_id == sr.CLEAR_TEMP:
+            shown = sr.temp_state(card.rows[0].before) if card.rows else None
+            count = shown[0] if shown else changing
+            return (f"I found {count} old temp file{'' if count == 1 else 's'}, {{sir}}. They'd go to the Recycle Bin. "
+                    "It's on the card.")
         if card.recipe_id == sr.ANIMATIONS:
             return "Remote Desktop keeps switching them off, {sir}. " + _changes(changing) + ", on the card."
         if card.recipe_id == sr.KEEP_AWAKE:
@@ -653,13 +782,14 @@ class SettingsUi(QObject):
         state = self._state
         if not state or state == RUNNING:                 # no card, or it is being made: the press does nothing
             self._count("click:ignored")
+            logger.info("Settings: a click came with no card (%s)", "running" if state else "none")
             return False
         taken = self._take(state, key, bool(on))
         self._count("click:taken" if taken else "click:stale")
         if not taken:
             logger.info("Settings: a click was not taken (%s)", state)
             self._notice = STALE
-            self.changed.emit(False)
+            self._announce(False)
         return taken
 
     def _take(self, state: str, key: str, on: bool) -> bool:
@@ -674,7 +804,7 @@ class SettingsUi(QObject):
                 return False
             target = self._ticks if state == WAITS else self._undo_ticks
             (target.add if on else target.discard)(number)
-            self.changed.emit(False)
+            self._announce(False)
             return True
         if state == WAITS and key == "go":
             return self._go()
@@ -705,7 +835,7 @@ class SettingsUi(QObject):
         self._notice, self._running_kind, self._ended = "", "", False
         self._stop_dnd_reads()
         self._op += 1                                       # an answer still on its way is not wanted
-        self.changed.emit(False)
+        self._announce(False)
 
     # ---- guided pages, kinds of ask with no recipe, and what is off limits (part 6) ---------------------------------
 
@@ -751,7 +881,7 @@ class SettingsUi(QObject):
             except Exception as exc:  # noqa: BLE001 - a tally that can't be kept never stops the answer
                 logger.warning("Settings: the ask was not counted (%s)", type(exc).__name__)
         logger.info("Settings: a %s card shows (%s)", state, route)
-        self.changed.emit(True)
+        self._announce(True)
         if state == OFF_LIMITS:
             self._tell(OFF_LIMITS_LINE, tone=hud.TONE_WARN)
         else:
@@ -769,7 +899,8 @@ class SettingsUi(QObject):
         if state == INFO:
             acts = [open_act, self._act("not_now", "Not now", "plain")] if guided.page else [
                 self._act("close", "Close", "plain")]
-            return self._frame(INFO, guided.title, "Not in the library", self._guided_steps(guided), lead=guided.lead,
+            return self._frame(INFO, guided.title, guided.meta or "Not in the library", self._guided_steps(guided),
+                               lead=guided.lead,
                                note=guided.note, acts=acts)
         if state == OFF_LIMITS:
             return self._frame(OFF_LIMITS, guided.title, "Off limits", [], lead=guided.lead, note=guided.note,
@@ -840,7 +971,7 @@ class SettingsUi(QObject):
         if isinstance(result, BaseException):
             logger.info("Settings: the page was not opened (%s)", type(result).__name__)
             self._notice = NOT_OPENED
-            self.changed.emit(False)
+            self._announce(False)
             self._tell("I couldn't open that page, {sir}.", tone=hud.TONE_WARN)
             return
         self._state, self._finished_at = OPENED, self._clock()
@@ -849,12 +980,12 @@ class SettingsUi(QObject):
         except Exception as exc:  # noqa: BLE001
             logger.warning("Settings: Activity was not told (%s)", type(exc).__name__)
         if not guided.read_back:
-            self.changed.emit(False)
+            self._announce(False)
             self._tell("It's open, {sir}.")
             return
         self._schedule_dnd_reads()
         if not self._dnd_seen(guided, str(result), speak=False):
-            self.changed.emit(False)
+            self._announce(False)
             now = {"on": "on", "off": "off"}.get(str(result))
             self._tell(f"It's open, {{sir}}. Do not disturb reads {now} right now." if now
                        else "It's open, {sir}. I can't read Do not disturb right now.")
@@ -872,11 +1003,11 @@ class SettingsUi(QObject):
                 self.host._activity(hud.TAG_DONE, "Checked Do not disturb", f"IT IS {guided.result.upper()}")  # noqa: SLF001
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Settings: Activity was not told (%s)", type(exc).__name__)
-            self.changed.emit(False)
+            self._announce(False)
             self._tell(f"Checked, {{sir}}. Do not disturb is {guided.result}.")
             return True
         if speak:
-            self.changed.emit(False)
+            self._announce(False)
             self._tell(f"Do not disturb still reads {guided.result}, {{sir}}." if guided.result != "unknown"
                        else "Windows won't say right now, {sir}.", tone=hud.TONE_WARN)
         return False
@@ -901,7 +1032,7 @@ class SettingsUi(QObject):
             return
         self._dnd_seen(guided, str(result) if not isinstance(result, BaseException) else "unknown", speak=speak)
         if self._state == OPENED and not speak:
-            self.changed.emit(False)
+            self._announce(False)
 
     def _schedule_dnd_reads(self) -> None:
         self._stop_dnd_reads()
@@ -918,13 +1049,209 @@ class SettingsUi(QObject):
             timer.deleteLater()
         self._dnd_timers = []
 
+    # ---- the card kept across a restart -----------------------------------------------------------------------------
+
+    def _announce(self, fresh: bool) -> None:
+        """The card changed: keep what is shown (when it is worth keeping), then tell the canvas."""
+        self._save_card()
+        self.changed.emit(fresh)
+
+    def _card_file(self) -> Any:
+        """Where the shown card is kept (None: not kept - persistence off, or no journal folder: the tests' guard)."""
+        if not self._persist:
+            return None
+        try:
+            if self._journal_folder is not None:
+                folder = self._journal_folder()
+            else:
+                from .desktop import journal as desktop_journal
+
+                folder = desktop_journal.default_folder()
+            return sj.settings_folder(folder) / CARD_FILE
+        except Exception:  # noqa: BLE001 - RealBackendInTests in the tests; anything else: nothing is kept
+            return None
+
+    def _snapshot(self) -> dict[str, Any] | None | bool:
+        """What to keep of the card now: a dict; None for nothing (an earlier file is removed); True while a change runs
+        (the file as it was stays: a crash then brings back the card that waited)."""
+        state, card, guided = self._state, self._card, self._guided
+        if state == RUNNING:
+            return True
+        if guided is not None:
+            if guided.route in sr.RECIPES:                     # a part 5 info card: made again (the PC is read again)
+                return {"kind": "again", "recipe": guided.route, "value": guided.value}
+            if state in (GUIDED, INFO, OFF_LIMITS, OPENED):
+                return {"kind": "guided", "state": state, "route": guided.route, "value": guided.value,
+                        "at": self._finished_at}
+            return None
+        if card is None:
+            return None
+        if state == WAITS:
+            return {"kind": "waits", "recipe": card.recipe_id, "value": card.value, "ticks": sorted(self._ticks)}
+        if card.recipe_id == sr.KEEP_AWAKE:                    # a hold is never brought back as held
+            return None
+        if state in (DONE, PARTIAL, UNDO_WAITS) and any(end.outcome == sr.DONE for end in self._ends.values()):
+            return {"kind": "done", "run": card.run_id, "recipe": card.recipe_id, "value": card.value, "made": card.made_at,
+                    "at": self._finished_at, "ticks": sorted(self._ticks), "untick": card.untick,
+                    "rows": [{"n": row.seq, "key": row.key, "before": row.before, "after": row.after, "path": row.path,
+                              "problem": row.problem} for row in card.rows]}
+        return None
+
+    def _save_card(self) -> None:
+        path = self._card_file()
+        if path is None:
+            return
+        snapshot = self._snapshot()
+        if snapshot is True:
+            return
+        text = json.dumps(snapshot, separators=(",", ":")) + chr(10) if snapshot else ""
+        if text == self._saved_text:
+            return
+        try:
+            if not text:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = path.with_name(f"{path.name}.{secrets.token_hex(3)}.tmp")
+                with open(temporary, "w", encoding="utf-8", newline=chr(10)) as handle:
+                    handle.write(text)
+                os.replace(temporary, path)
+            self._saved_text = text
+        except OSError as exc:
+            logger.warning("Settings: the shown card was not kept (%s)", type(exc).__name__)
+
+    @staticmethod
+    def _plain(value: Any, limit: int = 400) -> bool:
+        return isinstance(value, str) and len(value) <= limit and not any(ord(char) < 0x20 for char in value)
+
+    def _read_card(self, path: Any) -> dict[str, Any] | None:
+        """The kept card, checked: its shape, its recipe and value (the library's own), its guided route. None for a
+        missing file; a damaged one is removed and logged as a kind only."""
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return None
+        data: Any = None
+        try:
+            if len(raw) <= MAX_CARD_BYTES:
+                data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            data = None
+        if not self._card_ok(data):
+            logger.info("Settings: a kept card was damaged and is ignored")
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        return data
+
+    def _card_ok(self, data: Any) -> bool:
+        if not isinstance(data, dict):
+            return False
+        kind = data.get("kind")
+        if kind in ("waits", "again", "done"):
+            recipe, value = data.get("recipe"), data.get("value")
+            if not self._plain(recipe, 40) or not self._plain(value, 80) or sr.recipe_problem(recipe, value):
+                return False
+            if kind == "again":
+                return True
+            ticks = data.get("ticks")
+            if not isinstance(ticks, list) or len(ticks) > 99 or not all(
+                    isinstance(seq, int) and not isinstance(seq, bool) and 0 < seq < 100 for seq in ticks):
+                return False
+            if kind == "waits":
+                return True
+            rows, run = data.get("rows"), data.get("run")
+            if not isinstance(rows, list) or not 0 < len(rows) <= 8 or not isinstance(run, str) or not sj.run_id_ok(run) \
+                    or not isinstance(data.get("made"), (int, float)) or not isinstance(data.get("at"), (int, float)):
+                return False
+            return all(isinstance(row, dict) and isinstance(row.get("n"), int) and 0 < row["n"] < 100
+                       and row.get("key") in sr.ROW_KEYS and all(self._plain(row.get(field), 300) for field in
+                                                                  ("before", "after", "path", "problem"))
+                       for row in rows)
+        if kind == "guided":
+            route, value = data.get("route"), data.get("value")
+            return (data.get("state") in (GUIDED, INFO, OFF_LIMITS, OPENED) and self._plain(route, 60)
+                    and self._plain(value, 80) and isinstance(data.get("at"), (int, float))
+                    and self._guided_card(route, value) is not None)
+        return False
+
+    def restore(self) -> None:
+        """Bring back the card that was on screen when Jarvis last closed (see the module doc). Nothing is carried out:
+        a waiting card is only proposed again. Does nothing when a card is already shown or persistence is off."""
+        path = self._card_file()
+        if self._closed or path is None or self._state:
+            return
+        self._op += 1
+        op = self._op
+
+        def work() -> Any:
+            data = self._read_card(path)
+            if data is None:
+                return None
+            if data["kind"] in ("waits", "again"):
+                control = self._control()
+                if control is None:
+                    raise sr.SettingsUnavailable("the settings can't be reached")
+                return data, control.propose(data["recipe"], data["value"])
+            if data["kind"] == "done":
+                control = self._control()
+                run = next((each for each in control.runs() if each.run_id == data["run"]), None) if control else None
+                return data, run
+            return data, None
+
+        self._submit(work, lambda result: self._restored(op, result))
+
+    def _restored(self, op: int, result: Any) -> None:
+        if op != self._op or self._state or self._closed or not isinstance(result, tuple):
+            return
+        data, found = result
+        kind = data["kind"]
+        logger.info("Settings: a kept card comes back (%s)", kind)
+        self._count("restore")
+        if kind in ("waits", "again"):
+            if isinstance(found, sr.SettingsCard):
+                self._proposed(op, found, False, data.get("ticks") if kind == "waits" else None)
+        elif kind == "done":
+            self._restore_done(data, found)
+        else:
+            guided = self._guided_card(data["route"], data["value"])
+            if guided is not None:
+                self._state, self._card, self._guided = data["state"], None, guided
+                self._ticks, self._ends, self._undo_ends, self._undo_ticks = set(), {}, {}, set()
+                self._notice, self._ended, self._finished_at = "", False, float(data["at"])
+                self._announce(True)
+        if not self._state:
+            self._save_card()                                   # nothing came back: the file goes
+
+    def _restore_done(self, data: dict[str, Any], run: Any) -> None:
+        """A done card with Undo, from the kept rows and the journal's run (only the rows still done there)."""
+        if not isinstance(run, sr.SettingsRun):
+            return
+        done = {end.seq for end in run.ends if end.outcome == sr.DONE}
+        rows = tuple(sr.SettingRow(row["n"], row["key"], sr.row_label(row["key"], row["path"]), row["before"], row["after"],
+                                   sr.value_words(row["key"], row["before"]), sr.value_words(row["key"], row["after"]), "",
+                                   row["path"], row["problem"]) for row in data["rows"])
+        if not done or not any(row.seq in done for row in rows):
+            return
+        card = sr.SettingsCard(data["run"], data["recipe"], data["value"], rows, (), float(data["made"]),
+                               bool(data.get("untick")))
+        self._card, self._guided = card, None
+        self._ticks = {seq for seq in data["ticks"]}
+        self._ends = {row.seq: sr.RowEnd(row.seq, row.key, sr.DONE, "", row.label) for row in rows if row.seq in done}
+        self._undo_ends, self._undo_ticks = {}, set()
+        self._state, self._notice, self._ended = DONE, "", False
+        self._finished_at = min(float(data["at"]), self._clock())
+        self._announce(True)
+
     # ---- making the changes -----------------------------------------------------------------------------------------
 
     def _go(self) -> bool:
         card = self._card
         if card is None or not self._ticks:
             self._notice = NEED_TICK
-            self.changed.emit(False)
+            self._announce(False)
             return True                                     # taken: the card says what is missing
         self._ends, self._undo_ends = {}, {}
         self._ended = False
@@ -947,7 +1274,7 @@ class SettingsUi(QObject):
         op = self._op
         self._count(kind)
         logger.info("Settings: %s begins (%s, %d rows)", kind, card.run_id, len(seqs))
-        self.changed.emit(False)
+        self._announce(False)
         progress = self._delivery.progressed
 
         def work() -> Any:
@@ -962,7 +1289,7 @@ class SettingsUi(QObject):
     def _on_progress(self, end: sr.RowEnd) -> None:
         if self._state == RUNNING and self._running_kind != "undo":
             self._ends[end.seq] = end
-            self.changed.emit(False)
+            self._announce(False)
 
     def _changed_done(self, op: int, card: sr.SettingsCard, seqs: list[int], result: Any) -> None:
         if op != self._op or self._state != RUNNING:
@@ -984,8 +1311,8 @@ class SettingsUi(QObject):
         self._finished_at = self._clock()
         logger.info("Settings: %s ended (%s, done=%d failed=%d)", card.run_id, self._state, done, failed)
         self._arm_after_change(card)
-        self._activity_done(card, done, failed, len(card.changing()))
-        self.changed.emit(False)
+        self._activity_done(card, done, failed, len(self._ticks) if card.untick else len(card.changing()))
+        self._announce(False)
         self._tell_result(card, done, failed)
 
     def _activity_done(self, card: sr.SettingsCard, done: int, failed: int, total: int) -> None:
@@ -1027,7 +1354,7 @@ class SettingsUi(QObject):
             seqs: list[int] | None = sorted(self._undo_ticks)
             if not seqs:
                 self._notice = NEED_TICK
-                self.changed.emit(False)
+                self._announce(False)
                 return True
         else:
             seqs = None
@@ -1038,7 +1365,7 @@ class SettingsUi(QObject):
         op = self._op
         self._count("undo_force" if force else "undo")
         logger.info("Settings: undo begins (%s%s)", card.run_id, ", forced" if force else "")
-        self.changed.emit(False)
+        self._announce(False)
 
         def work() -> Any:
             control = self._control()
@@ -1071,7 +1398,7 @@ class SettingsUi(QObject):
         put = sum(1 for end in self._undo_ends.values() if end.outcome == sr.UNDONE)
         self._arm_after_undo(card)
         self._activity_undone(card, put, len(self._undo_ends))
-        self.changed.emit(False)
+        self._announce(False)
         if forceable:
             self._tell(f"{_word(len(forceable))} changed since, {{sir}}. It's on the card.", tone=hud.TONE_WARN)
         elif put == len(self._undo_ends) and put and card.recipe_id == sr.KEEP_AWAKE and card.value != "off":
@@ -1163,7 +1490,7 @@ class SettingsUi(QObject):
             self.host._activity(hud.TAG_DONE, "The PC can sleep again", "AWAKE TIME OVER")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             logger.warning("Settings: Activity was not told (%s)", type(exc).__name__)
-        self.changed.emit(False)
+        self._announce(False)
 
     # ---- the watch --------------------------------------------------------------------------------------------------
 
@@ -1205,7 +1532,7 @@ class SettingsUi(QObject):
         self._notice, self._finished_at, self._ended = "", 0.0, False
         self._count("flip")
         logger.info("Settings: Windows switched animations off again (flips=%d)", self._flips)
-        self.changed.emit(True)
+        self._announce(True)
 
 
 __all__ = ["ASKING", "DONE", "FLIP", "GUIDED", "INFO", "OFF_LIMITS", "OPENED", "PARTIAL", "RUNNING", "SettingsUi", "UNDONE",

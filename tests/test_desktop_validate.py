@@ -986,7 +986,9 @@ class ChangeSettingTests(unittest.TestCase):
         self.assertEqual(dv.RECIPE_VALUES, {
             "animations": ("on",), "theme": ("dark", "light"), "file_extensions": ("show", "hide"),
             "hidden_files": ("show", "hide"),
-            "keep_awake": ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "off")})
+            "keep_awake": ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "off"),
+            "startup_apps": ("list",), "clear_temp": ("clear",),
+            "brightness": ("up", "down", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100")})
 
     def test_every_library_recipe_and_value_passes_the_shape(self) -> None:
         from briefing_reader.desktop import settings_recipes

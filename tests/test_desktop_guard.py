@@ -37,7 +37,8 @@ _HELPER_CONSTANTS = {"VK_TAB", "VK_RETURN", "VK_ESCAPE", "VK_DELETE", "VK_V", "M
                      "URL_SCHEME", "URL_ADDRESS", "MOVEFILE_REPLACE_EXISTING", "MOVEFILE_COPY_ALLOWED",
                      "MOVEFILE_DELAY_UNTIL_REBOOT", "FOF_NOCONFIRMATION", "FOF_ALLOWUNDO", "FOF_WANTNUKEWARNING",
                      "FOFX_RECYCLEONDELETE", "COPY_FILE_FAIL_IF_EXISTS", "SECURITY_MANDATORY_MEDIUM_RID",
-                     "NEVER_CONSTANTS", "SECRET_MARK", "POWER_REQUEST_WHERE"}
+                     "NEVER_CONSTANTS", "SECRET_MARK", "POWER_REQUEST_WHERE", "STARTUP_FLAGS_RUN_WHERE",
+                     "STARTUP_FLAGS_FOLDER_WHERE", "STARTUP_FLAG_WHERES", "TEMP_FILES_WHERE", "MONITOR_BRIGHTNESS_WHERE"}
 
 
 class NeverListTests(unittest.TestCase):
@@ -496,6 +497,11 @@ _SETTINGS_KEYS = frozenset({"Software\\Microsoft\\Windows\\CurrentVersion\\Explo
                             "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects",
                             "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                             "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"})
+# Part 5 (startup apps): desktop.guard names the two places Jarvis may write a startup on/off flag, as exactly these two
+# texts (HKCU only; they are what guard.setting_touch_problem compares a touch with, never a command line).
+_STARTUP_FLAG_WHERES = frozenset({
+    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder"})
 
 
 def shell_problems(source: str, *, data_module: bool = False) -> list[str]:
@@ -531,7 +537,8 @@ def shell_problems(source: str, *, data_module: bool = False) -> list[str]:
                 problems.append(f"command line {text[:40]!r}")
             elif not data_module and _SHELL_WORDS.search(text) and text not in _SETTINGS_KEYS:
                 problems.append(f"shell word {text[:40]!r}")
-            elif data_module and _SHELL_WORDS.search(text) and not re.fullmatch(r"[\w .+-]+", text):
+            elif data_module and _SHELL_WORDS.search(text) and text not in _STARTUP_FLAG_WHERES \
+                    and not re.fullmatch(r"[\w .+-]+", text):
                 problems.append(f"not a bare name {text[:40]!r}")
     code = []
     for token in tokenize.generate_tokens(io.StringIO(source).readline):

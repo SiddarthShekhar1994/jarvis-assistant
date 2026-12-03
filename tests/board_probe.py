@@ -1090,6 +1090,10 @@ def main(case: str) -> dict[str, Any]:
         report.update(todo_tick_case(make, wait_until, pump, main_world, settle_end))
     elif case == "settings":
         report.update(settings_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "code":
+        from tests.board_code_probe import code_case
+
+        report.update(code_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_layout":
         report.update(canvas_layout_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_ways":
@@ -1931,11 +1935,17 @@ def lit_case(wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> di
     report["amber_page"] = page()
     report["amber_native"] = native()
     # ---- the board scrolls: the stub hides (and the native part), then both are back -------------------------------
-    main_world(board, "document.getElementById('board').scrollTop = 60; 1")
-    pump(0.06)
+    # The hide lasts only SCROLL_END_MS (150 ms) after the last scroll event, so a fixed 60 ms sample missed it when
+    # the machine was busy (the module runs every probe side by side). The page keeps nudging the scroll while the
+    # probe waits for the native part to hide and reads both parts; then it lets go and they come back.
+    main_world(board, "var b = document.getElementById('board'), n = 0; b.scrollTop = 60;"
+                      " window.__nudge = setInterval(function () { n += 1; b.scrollTop = 60 + (n % 2); }, 20); 1")
+    report["scrolling_hid"] = wait_until(lambda: not reading.desk_page().cue_line.shown(), 10)
     report["scrolling_page"] = page()
     report["scrolling_native"] = native()
-    pump(0.6)
+    main_world(board, "clearInterval(window.__nudge); 1")
+    report["scrolled_back"] = wait_until(lambda: reading.desk_page().cue_line.shown(), 10)
+    pump(0.3)
     report["after_scroll_page"] = page()
     report["after_scroll_native"] = native()
     main_world(board, "document.getElementById('board').scrollTop = 0; 1")
@@ -6598,6 +6608,60 @@ def settings_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle
     board.set_motion("lively")
     pump(0.2)
     report["motion"] = motion
+
+    # a card that lands in a tile (the owner's restored window, a full canvas): only its title and its one fact - never
+    # its buttons over its title; then the window grows, the card opens, and a real click on Not now still asks the app
+    from briefing_reader.board import facts
+
+    board.apply({"type": "clear"})
+    host.resize(1120, 700)
+    board.setGeometry(0, 0, 1120, 700)
+    pump(0.4)
+    brief = canvas2_frames(5)
+    board.apply({"type": "group", "id": "tb1", "time": "9:44 AM", "topic": "Briefing", "frames": [], "older": False})
+    for frame in brief:
+        board.apply(dict(frame, group="tb1"))
+    board.apply({"type": "group", "id": "tb1", "time": "9:44 AM", "topic": "Briefing",
+                 "frames": [frame["id"] for frame in brief], "older": False})
+    now = canvas_now_frames(4)
+    board.apply({"type": "group", "id": "tn1", "time": "9:44 AM", "topic": "Now", "frames": [], "older": False, "rest": True})
+    for frame in now:
+        board.apply(dict(frame, group="tn1"))
+    board.apply({"type": "group", "id": "tn1", "time": "9:44 AM", "topic": "Now", "frames": [frame["id"] for frame in now],
+                 "older": False, "rest": True})
+    board.apply({"type": "desk", "state": "enter"})
+    pump(1.5)
+    fake.apps_light, fake.system_light = 0, 0
+    fresh("t1").on_route("theme", "light", "")
+    card = dict(frames.from_settings(ui.view(), frame_id="sx1").frame, group="tn1")
+    card["fact"] = facts.fact_of(card)                      # as the feed sends it
+    board.apply(card)
+    board.apply({"type": "group", "id": "tn1", "time": "9:44 AM", "topic": "Now",
+                 "frames": ["sx1"] + [frame["id"] for frame in now], "older": False, "rest": True})
+    tile_look = """JSON.stringify((function () {
+      var f = document.getElementById('title-sx1'); f = f && f.closest('.frame');
+      if (!f) { return null; }
+      function box(n) { var r = n.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }
+      function shown(n) { var r = n.getBoundingClientRect(); return getComputedStyle(n).display !== 'none' && r.width > 0 && r.height > 0; }
+      var sat = f.querySelector('.f-sat'), acts = f.querySelector('.st-acts'), body = f.querySelector('.f-body');
+      return {sat: f.classList.contains('sat'), frame: box(f), row: box(sat), row_shown: shown(sat), body_shown: shown(body),
+              acts_shown: !!acts && shown(acts), head_shown: shown(f.querySelector('.f-head')),
+              title: sat.querySelector('.s-title').textContent, fact: sat.querySelector('.s-words').textContent};
+    })())"""
+    samples = []
+    for _ in range(14):                                     # while it draws in and after it folds
+        pump(0.2)
+        samples.append(json.loads(main_world(board, tile_look)))
+    report["tile_samples"] = samples
+    still("tile")
+    host.resize(1389, 868)
+    board.setGeometry(0, 0, 1389, 868)
+    pump(1.5)
+    report["tile_grown"] = json.loads(main_world(board, tile_look))
+    asked.clear()
+    click("#board .frame:has(#title-sx1) .st-act.quiet")
+    pump(0.4)
+    report["tile_grown_asked"] = [list(item) for item in asked]
 
     ui.shutdown()
     settle_end(report, board)

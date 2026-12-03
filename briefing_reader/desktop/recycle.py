@@ -47,8 +47,9 @@ Public API
 ``BinState(on, capacity, used, items)`` (``room``), ``BinEntry(folder, name, deleted_at, size, key)``
 (``original``), ``SinkReport(pre_flags, post_hr, in_bin, perform_hr, aborted)``, ``decide(report, still_there)``,
 ``win32_code(hresult)``; ``BinSeam`` (``bin_state(drive)``, ``recycle_item(path)``, ``bin_entries(name)``,
-``restore_entry(entry, original)``); ``RecycleBin(backend, seam, scope=, caps=, clock=)`` (``check``, ``recycle``,
-``find``, ``restore``: desktop.fileops' Recycler); ``Win32RecycleBin()``.
+``restore_entry(entry, original)``); ``RecycleBin(backend, seam, scope=, caps=, clock=, temp_root=, profile=)`` (``check``,
+``recycle``, ``find``, ``restore``: desktop.fileops' Recycler; ``temp_root``: the one exception to "AppData is never a place",
+the user's own Temp folder - see guard.user_temp_problem - for desktop.settings_temp); ``Win32RecycleBin()``.
 """
 
 from __future__ import annotations
@@ -222,23 +223,28 @@ class RecycleBin:
     docstring."""
 
     def __init__(self, backend: DesktopBackend, seam: BinSeam, *, scope: Callable[[], paths.Scope] | None = None,
-                 caps: fo.SubtreeCaps = fo.SUBTREE_CAPS, clock: Callable[[], float] = time.monotonic) -> None:
+                 caps: fo.SubtreeCaps = fo.SUBTREE_CAPS, clock: Callable[[], float] = time.monotonic,
+                 temp_root: str = "", profile: str = "") -> None:
         self.backend = backend
         self.seam = seam
         self._scope = scope or paths.Scope
         self._caps = caps
         self._clock = clock
+        # Part 5's one exception to "AppData is never a place": the user's own Temp folder (``temp_root``, which must be
+        # exactly ``profile`` + AppData\Local\Temp: guard.user_temp_problem), for desktop.settings_temp's clear temp files.
+        if temp_root and guard.user_temp_problem(temp_root, profile):
+            raise ValueError("refused by the last guard")
+        self._temp_root = temp_root.rstrip("\\") if temp_root else ""
 
     def __repr__(self) -> str:
         return "RecycleBin()"
 
     # ---- the pre-checks ---------------------------------------------------------------------------------------
 
-    @staticmethod
-    def _text(path: Any) -> str:
+    def _text(self, path: Any) -> str:
         if not isinstance(path, str) or paths.lexical_problem(path):
             return fo.R_OUTSIDE
-        problem = paths.static_problem(path)
+        problem = paths.static_problem(path, self._temp_root)
         if problem:
             return problem
         return fo.R_EXCLUDED if guard.secret_file(path) else ""

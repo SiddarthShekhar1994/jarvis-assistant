@@ -343,6 +343,9 @@ class DeskController(QObject):
         setting = getattr(view, "settingRequested", None)
         if setting is not None:
             setting.connect(self._on_setting)
+        code = getattr(view, "codeRequested", None)
+        if code is not None:
+            code.connect(self._on_code)
         retry = getattr(view, "retryRequested", None)
         if retry is not None:
             retry.connect(self._on_retry)
@@ -788,8 +791,19 @@ class DeskController(QObject):
         it only when that card can take it now. Counted by word only; nothing of the card's words is kept."""
         message = self.feed.frame_message(frame_id) or {}
         handler = getattr(self.host, "on_setting", None)
-        taken = message.get("kind") == "settings" and callable(handler) and bool(handler(key, bool(on)))
+        mine = message.get("kind") == "settings"
+        taken = mine and callable(handler) and bool(handler(key, bool(on)))
         self.counts["setting:taken" if taken else "setting:refused"] += 1
+        if not taken:                            # (one line by kind: where a press that did nothing stopped)
+            logger.info("Board: a settings press was not taken (%s)", "app" if mine else "not_settings")
+
+    def _on_code(self, frame_id: str, key: str, ask: str) -> None:
+        """A press on the CODE screen (board.protocol's "code" request: the frame is one the app sent, the key a word of
+        CODE_ACTS or a pick): it goes to the app (host.on_code: coder_ui), which looks the key up in its own state and takes
+        it only when it can now (a press on a card that has been answered since does nothing). Counted by word only."""
+        handler = getattr(self.host, "on_code", None)
+        taken = callable(handler) and bool(handler(frame_id, key, ask))
+        self.counts["code:taken" if taken else "code:refused"] += 1
 
     def _todo_refused(self, frame_id: str, key: str) -> None:
         """A box's press the app did not take (the frame has no such row, or the host said no): the page lets go of the

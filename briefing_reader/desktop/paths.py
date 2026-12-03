@@ -316,10 +316,15 @@ def _place_problem(final: str, scope: Scope, backend: DesktopBackend, item_is_di
     return ""
 
 
-def components_problem(path: str) -> str:
+def components_problem(path: str, temp_root: str = "") -> str:
     """Why a plain absolute path lies in a place Jarvis never touches, from its names alone (no disk asked; an R_*
     word, or ""): a system folder right below the drive (guard.EXCLUDED_ROOT_NAMES), an excluded name or a secret
-    folder at any depth, a secret-shaped file name last, a component named like a code marker, a shell class name."""
+    folder at any depth, a secret-shaped file name last, a component named like a code marker, a shell class name.
+    ``temp_root`` (the user's own Temp folder, guard.user_temp_problem): a path strictly inside it is judged by the names
+    BELOW it only - the one narrow exception to "AppData is never a place" (part 5's clear temp files); every other
+    AppData path, and a path outside it, is judged as ever."""
+    if temp_root and guard.under_user_temp(path, temp_root):
+        path = "C:\\" + path.replace("/", "\\")[len(temp_root.rstrip("\\")) + 1:]
     parts = path[3:].rstrip("\\").split("\\") if path[3:].strip("\\") else []
     folded = [_fold(part) for part in parts]
     if folded and folded[0] in guard.EXCLUDED_ROOT_NAMES:
@@ -335,12 +340,13 @@ def components_problem(path: str) -> str:
     return ""
 
 
-def static_problem(path: object) -> str:
+def static_problem(path: object, temp_root: str = "") -> str:
     """The SPEC 4.4 code of a path that may never be an item or a place, from its text alone - nothing on the disk is
     asked (the planner's check; check_path asks the disk before the card shows and before each OS call): ""
     when its text passes, REFUSE_OUTSIDE for a path that is not plain (relative, a device path, a stream ...),
-    REFUSE_EXCLUDED for a network path or a name Jarvis never touches (``components_problem``)."""
-    reason = lexical_problem(path) or components_problem(str(path))
+    REFUSE_EXCLUDED for a network path or a name Jarvis never touches (``components_problem``, with its
+    ``temp_root`` exception)."""
+    reason = lexical_problem(path) or components_problem(str(path), temp_root)
     return _refused(reason).code if reason else ""
 
 

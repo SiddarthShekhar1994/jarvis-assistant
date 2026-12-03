@@ -6952,6 +6952,7 @@ class AppController(QObject):
         self.capture: Any = self._create_capture()      # build plan item 3: drops, pastes and the CAPTURE cards
         self.docs: Any = self._create_docs()            # build plan item 5: [docs] documents and datasheets, or None
         self.settings_ui: Any = self._create_settings()   # Windows settings by recipe: the card in Now (settings_ui)
+        self.coder_ui: Any = self._create_coder()       # "Jarvis codes for you": the CODE screen's wiring (coder_ui)
         self.window.reading.set_find_actions(self.productivity is not None)   # offers' links in the Find list
         # Jarvis's own voice: silent unless injected; start() builds the real one ([assistant] speak).
         self._voice_injected = voice_factory is not None
@@ -17722,7 +17723,12 @@ class AppController(QObject):
             self, backend_factory=self._settings_backend, journal_folder=self._settings_folder,
             watch=settings_watch.AnimationWatch(settings_watch.counts_path(self.config.data_dir)),
             tally=settings_guided.AskTally(settings_guided.tally_path(self.config.data_dir)),   # kinds of ask, never words
-            inline=PROD_INLINE, poll=poll and not PROD_INLINE, parent=self)
+            inline=PROD_INLINE, poll=poll and not PROD_INLINE, persist=poll, parent=self)
+        if self.ask is not None and not desktop_backend.real_backend_blocked():
+            # a loosely worded ask ("my screen is too bright"): the owner's Claude Code picks a recipe id (never in tests)
+            from .desktop import settings_pick
+
+            controller.set_picker(settings_pick.SettingsPicker(self.config.ask, self.config.data_dir).pick)
         if self.ask is not None:
             self.ask.settingRequested.connect(controller.on_route)
             self.ask.set_settings_gate(controller.take_spoken)   # said "yes": it is on the card; voice never approves
@@ -17735,6 +17741,43 @@ class AppController(QObject):
         if self.state == STATE_QUITTING or controller is None:
             return False
         return bool(controller.on_setting(key, bool(on)))
+
+    # ---- Jarvis codes for you (coder_ui) ---------------------------------------------------------------------------------
+
+    def _create_coder(self) -> Any:
+        """coder_ui.CoderUi: "code: add dark mode to my planner app" (typed or said; always on, never gated on [desktop]) shows
+        the project picker on the CODE screen and nothing starts until the owner's click; every card of a job (and the pull
+        request's confirm card) only a click answers. Needs Ask on (the owner's Claude Code and the typed routes)."""
+        if self.ask is None:
+            return None
+        from . import coder_ui
+
+        controller = coder_ui.CoderUi(
+            self, settings=self.config.coder, data_dir=self.config.data_dir,
+            jarvis_dirs=(self.config.project_root, self.config.data_dir), owner_emails=self._coder_owner_emails,
+            inline=PROD_INLINE, parent=self)
+        self.ask.codeRequested.connect(controller.on_route)
+        self.ask.set_coder_gate(controller.take_spoken)     # "stop the job" / "backtrack"; "yes" is a click on the card
+        return controller
+
+    def _coder_owner_emails(self) -> tuple[str, ...]:
+        """The owner's own addresses the app knows, for the pull request's secret scan (read on a worker; never logged)."""
+        try:
+            from . import productivity_ui
+
+            sources = getattr(getattr(self, "productivity", None), "_sources", None)
+            return tuple(sorted(productivity_ui._own_addresses(sources))) if sources is not None else ()  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001 - the scan still runs without them
+            logger.info("Coder: the owner's addresses were not read (%s)", type(exc).__name__)
+            return ()
+
+    def on_code(self, frame_id: str, key: str, ask: str) -> bool:
+        """A press on the CODE screen (desk_ui, after the page's "code" request and its checks): the screen takes it only when
+        it can now (coder_ui.CoderUi.on_code); True when it did."""
+        controller = getattr(self, "coder_ui", None)
+        if self.state == STATE_QUITTING or controller is None:
+            return False
+        return bool(controller.on_code(frame_id, key, ask))
 
     def _on_tab_for_standing(self, index: int) -> None:
         if index == SCREEN_AGENTS and self.standing is not None and self._window_active():
@@ -18318,6 +18361,8 @@ class AppController(QObject):
             self.docs.shutdown()       # what the owner typed and is not saved yet is saved now
         if getattr(self, "settings_ui", None) is not None:
             self.settings_ui.shutdown()   # the watch stops; what is on the settings thread is not waited for
+        if getattr(self, "coder_ui", None) is not None:
+            self.coder_ui.shutdown()      # a coding job that runs is stopped (its files stay as they are)
         if getattr(self, "task_feed", None) is not None:
             self.task_feed.shutdown()  # the task's panel and cards: before the HUD's windows go
         if getattr(self, "desktop", None) is not None:

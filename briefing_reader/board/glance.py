@@ -67,12 +67,16 @@ GLYPHS = {"text": "read_all", "calendar": "calendar", "mail_thread": "mail", "ma
           "picture": "image", "table": "table", "chart": "chart", "timeline": "timeline", "maths": "maths",
           "approvals": "approvals", "agents": "agents",            # part 3B: the resting frames
           "briefing": "todos",                                     # the briefing rundown's frames
-          "settings": "settings"}                                  # the settings card (Windows settings by recipe)
+          "settings": "settings",                                  # the settings card (Windows settings by recipe)
+          "code": "read_all"}                                      # the CODE screen's job (coder part 4)
 # Part 3B: the resting frames' words on a plain tile (the page's own words, as board.js says them).
 AGENT_WORDS = {"on": "On", "paused": "Paused", "off": "Not on yet"}
 WAIT_WORDS = ("{count} waits for your OK", "{count} wait for your OK")
 PROPOSAL_WORDS = ("{count} proposal waits", "{count} proposals wait")
 AGENTS_WORDS = ("{count} agent", "{count} agents")
+CODE_WORDS = {"pick": "Which project?", "working": "Claude Code is working", "waits": "Waits for your OK",
+              "done": "Done", "stopped": "Stopped", "scrapped": "Scrapped", "backtracked": "Backed up one change",
+              "capped": "Stopped at its limit", "failed": "Didn't finish"}      # the CODE screen's states, as a tile says them
 SETTING_WORDS = {"ticked": "Will change", "unticked": "Left as it is", "already": "Already fine",
                  "checking": "Checking", "done": "Done", "failed": "Didn't stick", "back": "Put back"}
 TODAY_WORD = "Today"                                           # part 6: a timeline's TODAY marker (badge role: caps)
@@ -437,7 +441,7 @@ class _Builder:
                  "mail_list": self.mail_list, "todos": self.todos, "picture": self.picture_body,
                  "table": self.table, "chart": self.chart, "timeline": self.timeline, "maths": self.maths,
                  "number": self.number, "approvals": self.approvals, "agents": self.agents,
-                 "briefing": self.briefing, "settings": self.settings}
+                 "briefing": self.briefing, "settings": self.settings, "code": self.code}
         blocks = kinds.get(kind, self.text)(data)
         if self.waits:
             blocks.append(self.waits_chip())
@@ -529,6 +533,15 @@ class _Builder:
         listed = [{"lead": "", "text": str(row.get("what", "")), "meta": SETTING_WORDS.get(str(row.get("state", "")), "")}
                   for row in rows]
         return blocks + self.text({"rows": listed})
+
+    def code(self, data: Mapping[str, Any]) -> list[_Block]:
+        """The CODE screen as a plain tile (read only: its buttons are the page's): its state in the page's words (amber
+        while a card waits), then (not on the second screen) the log's rows - the verb as the lead, the words as the text."""
+        state = str(data.get("state", ""))
+        blocks = [self.count_line(CODE_WORDS.get(state, ""), holo.AMBER_TX if state == "waits" else holo.INK_2)]
+        rows = [] if self.private else [row for row in (data.get("log") or []) if isinstance(row, Mapping)]
+        listed = [{"lead": str(row.get("verb", "")), "text": str(row.get("text", "")), "meta": ""} for row in rows[-6:]]
+        return blocks + (self.text({"rows": listed}) if listed else [])
 
     def approvals(self, data: Mapping[str, Any]) -> list[_Block]:
         """Part 3B: "waits for your OK" as a plain tile - how many wait, then (not on the second screen) the first

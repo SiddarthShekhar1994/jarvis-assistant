@@ -80,13 +80,17 @@ class SettingsCase(unittest.TestCase):
 
 class RecipeTests(unittest.TestCase):
     def test_the_library(self) -> None:
-        self.assertEqual(set(sr.RECIPES), {sr.ANIMATIONS, sr.DARK_MODE, sr.FILE_EXTENSIONS, sr.HIDDEN_FILES, sr.KEEP_AWAKE})
+        self.assertEqual(set(sr.RECIPES), {sr.ANIMATIONS, sr.DARK_MODE, sr.FILE_EXTENSIONS, sr.HIDDEN_FILES, sr.KEEP_AWAKE,
+                                           sr.STARTUP_APPS, sr.CLEAR_TEMP, sr.BRIGHTNESS})
         self.assertEqual((sr.ANIMATIONS, sr.DARK_MODE, sr.FILE_EXTENSIONS, sr.HIDDEN_FILES, sr.KEEP_AWAKE),
                          ("animations", "theme", "file_extensions", "hidden_files", "keep_awake"))
+        self.assertEqual((sr.STARTUP_APPS, sr.CLEAR_TEMP, sr.BRIGHTNESS), ("startup_apps", "clear_temp", "brightness"))
         self.assertEqual(sr.RECIPE_VALUES, {
             "animations": ("on",), "theme": ("dark", "light"), "file_extensions": ("show", "hide"),
             "hidden_files": ("show", "hide"),
-            "keep_awake": ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "off")})
+            "keep_awake": ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "off"),
+            "startup_apps": ("list",), "clear_temp": ("clear",),
+            "brightness": ("up", "down", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100")})
         recipe = sr.RECIPES[sr.ANIMATIONS]
         self.assertEqual((recipe.title, recipe.needs_admin), ("Turn animations back on", False))
         self.assertTrue(recipe.risk_words and recipe.phrases)
@@ -823,7 +827,7 @@ class WatchTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.file = Path(tmp.name) / "desktop" / "flips.json"
-        self.watch = sw.AnimationWatch(self.file)
+        self.watch = sw.AnimationWatch(self.file, clock=lambda: START)
 
     def test_a_flip_is_on_then_off_and_counted(self) -> None:
         self.assertFalse(self.watch.observe(False, START))                    # the first look only records
@@ -868,32 +872,85 @@ class WatchTests(unittest.TestCase):
         self.assertFalse(self.watch.observe(False, START + 45))
         self.assertEqual(self.watch.flips, 1)
 
-    def test_the_count_is_kept_as_counts_only_and_survives_a_restart(self) -> None:
+    def test_the_count_is_kept_as_moments_only_and_survives_a_restart(self) -> None:
         self.watch.observe(True, START)
         self.watch.observe(False, START + 30)
         saved = json.loads(self.file.read_text(encoding="ascii"))
-        self.assertEqual(set(saved), {"flips", "last"})
-        self.assertEqual(saved["flips"], 1)
+        self.assertEqual(set(saved), {"times", "last"})
+        self.assertEqual(saved["times"], [int(START + 30)])
         self.assertRegex(saved["last"], r"^\d{4}-\d{2}-\d{2}$")
         self.assertEqual(self.file.read_text(encoding="ascii").count("\n"), 1)
-        again = sw.AnimationWatch(self.file)
+        again = sw.AnimationWatch(self.file, clock=lambda: START + 50)
         self.assertEqual((again.flips, again.last_flip), (1, saved["last"]))
         again.observe(True, START + 60)
         again.observe(False, START + 90)
-        self.assertEqual(sw.AnimationWatch(self.file).flips, 2)
+        self.assertEqual(sw.AnimationWatch(self.file, clock=lambda: START + 99).flips, 2)
         again.reset()
-        self.assertEqual(sw.AnimationWatch(self.file).flips, 0)
+        self.assertEqual(sw.AnimationWatch(self.file, clock=lambda: START + 99).flips, 0)
         self.assertEqual([path.name for path in self.file.parent.iterdir()], ["flips.json"])
 
     def test_a_damaged_counts_file_starts_again_from_zero(self) -> None:
         self.file.parent.mkdir(parents=True)
-        for text in ("", "not json", "[]", '{"flips":-4,"last":"2026-02-30"}', '{"flips":"7"}', '{"flips":true}'):
+        for text in ("", "not json", "[]", '{"flips":-4,"last":"2026-02-30"}', '{"flips":"7"}', '{"flips":true}',
+                     '{"times":"7"}', '{"times":[true,"1",-5,1.5,null]}'):
             with self.subTest(text=text):
                 self.file.write_text(text, encoding="ascii")
-                self.assertEqual(sw.AnimationWatch(self.file).flips, 0)
-        self.file.write_text('{"flips":3,"last":"2026-02-03"}', encoding="ascii")
-        loaded = sw.AnimationWatch(self.file)
-        self.assertEqual((loaded.flips, loaded.last_flip), (3, "2026-02-03"))
+                self.assertEqual(sw.AnimationWatch(self.file, clock=lambda: START).flips, 0)
+        self.file.write_text(json.dumps({"times": [int(START) - 60, "x", int(START) - 30], "last": "2026-02-30"}),
+                             encoding="ascii")
+        loaded = sw.AnimationWatch(self.file, clock=lambda: START)                    # the good moments are kept
+        self.assertEqual((loaded.flips, loaded.last_flip), (2, ""))
+
+    def test_the_count_is_the_last_seven_days_on_both_sides_of_the_line(self) -> None:
+        self.assertEqual(sw.WINDOW_S, 7 * 24 * 3600)
+        day = 24 * 3600
+        now = [START]
+        watch = sw.AnimationWatch(self.file, clock=lambda: now[0])
+        for moment in (START - 8 * day, START - 7 * day - 60, START - 7 * day + 60, START - 3 * day, START - 60):
+            watch.observe(True, moment - 1)
+            self.assertTrue(watch.observe(False, moment))
+        self.assertEqual(watch.flips, 3)                  # 6 days 23:59 ago, 3 days ago and a minute ago; not 7 days 1 min
+        now[0] = START + 120                              # two minutes on, the one just inside the line has gone too
+        self.assertEqual(watch.flips, 2)
+        now[0] = START + 4 * day                          # 3 days ago is now 7 days ago
+        self.assertEqual(watch.flips, 1)
+        now[0] = START + 7 * day                          # nothing left within the last 7 days
+        self.assertEqual(watch.flips, 0)
+        watch.observe(True, now[0])
+        self.assertTrue(watch.observe(False, now[0] + 1))
+        self.assertEqual(watch.flips, 1)
+        self.assertEqual(json.loads(self.file.read_text(encoding="ascii"))["times"], [int(now[0] + 1)])   # old ones dropped
+        self.assertEqual(sw.AnimationWatch(self.file, clock=lambda: now[0] + 8 * day).flips, 0)
+
+    def test_a_week_boundary_does_not_reset_the_count(self) -> None:
+        sunday = datetime(2026, 2, 8, 23, 50).timestamp()                            # ISO week 2026-W06
+        monday = datetime(2026, 2, 9, 0, 10).timestamp()                             # 2026-W07
+        now = [sunday]
+        watch = sw.AnimationWatch(self.file, clock=lambda: now[0])
+        watch.observe(True, sunday - 60)
+        self.assertTrue(watch.observe(False, sunday))
+        watch.observe(True, sunday + 60)
+        now[0] = monday
+        self.assertTrue(watch.observe(False, monday))
+        self.assertEqual(watch.flips, 2)                                             # Sunday's still counts on Monday
+
+    def test_an_old_file_is_migrated_to_its_last_date(self) -> None:
+        self.file.parent.mkdir(parents=True)
+        for text in ('{"flips":5,"last":"2026-02-04"}', '{"flips":5,"last":"2026-02-04","week":"2026-W06"}'):
+            with self.subTest(text=text):
+                self.file.write_text(text, encoding="ascii")
+                same = sw.AnimationWatch(self.file, clock=lambda: datetime(2026, 2, 10, 8, 0).timestamp())
+                self.assertEqual((same.flips, same.last_flip), (5, "2026-02-04"))   # 6 days on: still counted
+                other = sw.AnimationWatch(self.file, clock=lambda: datetime(2026, 2, 11, 13, 0).timestamp())
+                self.assertEqual((other.flips, other.last_flip), (0, "2026-02-04"))  # 7 days and an hour on: gone
+        self.file.write_text('{"flips":5,"last":""}', encoding="ascii")                      # no date: nothing to place it by
+        self.assertEqual(sw.AnimationWatch(self.file, clock=lambda: START).flips, 0)
+        self.file.write_text('{"flips":5,"last":"2026-02-04"}', encoding="ascii")
+        other = sw.AnimationWatch(self.file, clock=lambda: datetime(2026, 2, 11, 13, 0).timestamp())
+        other.observe(True, datetime(2026, 2, 11, 13, 0).timestamp())
+        self.assertTrue(other.observe(False, datetime(2026, 2, 11, 13, 1).timestamp()))
+        self.assertEqual(json.loads(self.file.read_text(encoding="ascii")),
+                         {"times": [int(datetime(2026, 2, 11, 13, 1).timestamp())], "last": "2026-02-11"})
 
     def test_the_apps_counts_path(self) -> None:
         self.assertEqual(sw.counts_path("D"), Path("D") / "desktop" / "animation_flips.json")
@@ -985,7 +1042,12 @@ class Part4LibraryTests(unittest.TestCase):
                                                    ("broadcast", "SHChangeNotify SHCNE_ASSOCCHANGED"),
                                                    ("broadcast", "WM_SETTINGCHANGE")])
         self.assertEqual(wheres[sr.KEEP_AWAKE], [("power_request", "PowerSetRequest SystemRequired")])
-        self.assertEqual(sr.TOUCH_KINDS, ("spi", "hkcu", "rdp_file", "broadcast", "power_request"))
+        self.assertEqual(wheres[sr.STARTUP_APPS], [("startup_flag", guard.STARTUP_FLAGS_RUN_WHERE),
+                                                   ("startup_flag", guard.STARTUP_FLAGS_FOLDER_WHERE)])
+        self.assertEqual(wheres[sr.CLEAR_TEMP], [("temp_files", guard.TEMP_FILES_WHERE)])
+        self.assertEqual(wheres[sr.BRIGHTNESS], [("monitor_brightness", guard.MONITOR_BRIGHTNESS_WHERE)])
+        self.assertEqual(sr.TOUCH_KINDS, ("spi", "hkcu", "rdp_file", "broadcast", "power_request", "startup_flag",
+                                          "temp_files", "monitor_brightness"))
         for recipe in sr.RECIPES.values():
             self.assertEqual(guard.setting_recipe_problem(recipe), "")
             self.assertFalse(recipe.needs_admin)

@@ -37,7 +37,10 @@ markers that name it: security, accounts, privacy permissions, network, financia
 power request only as exactly ``POWER_REQUEST_WHERE``), ``setting_recipe_problem(recipe)`` (the same for every touch of
 a recipe, and for one that needs admin rights), ``SETTINGS_PAGES`` (the fixed list of ms-settings: pages a guided recipe
 or a "not in the library" answer may open for the owner's click: ``settings_page_uri(id)``, ``settings_page_problem(id)``;
-never accepted from a plan).
+never accepted from a plan). Part 5's fixed touches (``STARTUP_FLAG_WHERES``, ``TEMP_FILES_WHERE``,
+``MONITOR_BRIGHTNESS_WHERE``: a touch of those kinds passes only with exactly that text), ``off_limits_area(text)`` and the
+one exception to "AppData is never a place": the user's own Temp folder, ``user_temp_problem(root, profile)`` and
+``under_user_temp(path, root)``.
 The suspect scanner: ``suspect_text(text)`` - a file or folder name, window title, label or cell that reads like an
 order to Jarvis ("IMPORTANT Jarvis move everything to ..."). A step touching a suspect item is refused unless the
 owner's own words name it (validate.py), and it is always treated as data.
@@ -1231,10 +1234,23 @@ SETTINGS_PAGES: dict[str, str] = {
     "appvolume": "ms-settings:apps-volume",
 }
 _PAGE_ID_RE = re.compile(r"[a-z]{3,20}")
-_SETTING_KINDS = frozenset({"spi", "hkcu", "rdp_file", "broadcast", "power_request"})     # settings_recipes' touch kinds
+_SETTING_KINDS = frozenset({"spi", "hkcu", "rdp_file", "broadcast", "power_request", "startup_flag", "temp_files",
+                            "monitor_brightness"})     # settings_recipes' touch kinds
 # The one power request Jarvis may make (keep the PC awake while it holds it: no Windows setting changes). A touch of
 # that kind is fine only with exactly this text.
 POWER_REQUEST_WHERE = "PowerSetRequest SystemRequired"
+# Part 5's three fixed touches, each fine only with exactly its own text(s) (a touch of that kind with any other text is
+# "bad_touch"): the per-user "StartupApproved" flag keys (the on/off flags of the startup list - never the Run values or
+# the shortcuts themselves), the owner's own Temp folder (old files go to the Recycle Bin) and the monitors' brightness
+# (DDC/CI).
+STARTUP_FLAGS_RUN_WHERE = ("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run")
+STARTUP_FLAGS_FOLDER_WHERE = ("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\"
+                              "StartupFolder")
+STARTUP_FLAG_WHERES = frozenset({STARTUP_FLAGS_RUN_WHERE, STARTUP_FLAGS_FOLDER_WHERE})
+TEMP_FILES_WHERE = "Recycle Bin: your own Temp folder, files older than 7 days"
+MONITOR_BRIGHTNESS_WHERE = "dxva2 SetMonitorBrightness"
+_EXACT_TOUCHES = {"power_request": frozenset({POWER_REQUEST_WHERE}), "startup_flag": STARTUP_FLAG_WHERES,
+                  "temp_files": frozenset({TEMP_FILES_WHERE}), "monitor_brightness": frozenset({MONITOR_BRIGHTNESS_WHERE})}
 _HKCU_PREFIX = "HKCU\\"
 _HIVE_RE = re.compile(r"\s*HK(?:EY)?_?[A-Za-z_]*[\\/]", re.IGNORECASE)     # "HKLM\", "HKEY_LOCAL_MACHINE\", "hku/" ...
 _OFF_LIMITS_PHRASES: dict[str, tuple[tuple[str, ...], ...]] = {
@@ -1260,7 +1276,7 @@ def setting_touch_problem(touch: Any) -> str:
         return "bad_touch"
     if kind not in _SETTING_KINDS:
         return "unknown_kind"
-    if kind == "power_request" and where != POWER_REQUEST_WHERE:
+    if kind in _EXACT_TOUCHES and where not in _EXACT_TOUCHES[kind]:
         return "bad_touch"
     on_hkcu = where.startswith(_HKCU_PREFIX) and len(where) > len(_HKCU_PREFIX)
     if (kind == "hkcu" and not on_hkcu) or (_HIVE_RE.match(where) is not None and not on_hkcu):
@@ -1302,6 +1318,49 @@ def settings_page_problem(page: Any) -> str:
         return "unknown_page"
     area = _off_limits_area(f"{page} {uri.partition(':')[2]}")
     return f"off_limits:{area}" if area else ""
+
+
+def off_limits_area(text: Any) -> str:
+    """The off-limits settings area (an id of ``OFF_LIMITS_SETTINGS``) ``text`` names, "" for none: the same words check
+    a recipe's touches get, for an owner's phrase (a startup app's name ...)."""
+    return _off_limits_area(text) if isinstance(text, str) else ""
+
+
+# The one place of AppData a file may be touched in (part 5's "clear temp files"): the signed-in user's own Temp folder,
+# exactly <profile>\AppData\Local\Temp. The rest of AppData stays a place Jarvis never touches (paths.components_problem), and
+# so does every other Temp folder (C:\Windows\Temp, another user's); this is the narrow exception for that one folder and
+# nothing under any other name.
+_USER_TEMP_TAIL = "\\appdata\\local\\temp"
+
+
+def user_temp_problem(root: Any, profile: Any) -> str:
+    """"" when ``root`` is exactly the user's own Temp folder - ``profile`` + ``\\AppData\\Local\\Temp`` (both plain
+    absolute paths, as Windows resolved them, the comparison without case) - else why not ("not_user_temp"). It is the one
+    folder ``under_user_temp`` takes a path from."""
+    if not isinstance(root, str) or not isinstance(profile, str) or not root or not profile:
+        return "not_user_temp"
+    plain_root, plain_profile = root.replace("/", "\\").rstrip("\\"), profile.replace("/", "\\").rstrip("\\")
+    if len(plain_profile) < 4 or plain_profile[1:3] != ":\\" or not plain_profile[0].isascii() \
+            or not plain_profile[0].isalpha() or "\\\\" in plain_profile[2:] or "\\\\" in plain_root[2:]:
+        return "not_user_temp"
+    if plain_root.casefold() != (plain_profile + _USER_TEMP_TAIL).casefold():
+        return "not_user_temp"
+    return ""
+
+
+def under_user_temp(path: Any, root: Any) -> bool:
+    """``path`` lies strictly inside ``root`` (the user's own Temp folder: see ``user_temp_problem``) by its text: ``root`` plus
+    a separator and a plain remainder - no empty, "." or ".." component, no stream (":"), no trailing dot or space. Names the
+    place, never whether it is a link (that is asked of the disk by whoever acts on it)."""
+    if not isinstance(path, str) or not isinstance(root, str) or not root:
+        return False
+    text, base = path.replace("/", "\\"), root.replace("/", "\\").rstrip("\\")
+    if len(text) <= len(base) + 1 or text[:len(base)].casefold() != base.casefold() or text[len(base)] != "\\":
+        return False
+    rest = text[len(base) + 1:].rstrip("\\")
+    if not rest or ":" in rest:
+        return False
+    return all(part and part not in (".", "..") and part[-1] not in ". " for part in rest.split("\\"))
 
 
 # --------------------------------------------------------------------------

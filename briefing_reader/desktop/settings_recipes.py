@@ -55,6 +55,26 @@ Recipes 2, 3 and 10 (part 4) run on the same engine, card, journal and Undo:
   any row, so Undo works - and when nothing is held any more it is "already back".
 Each has a local route in ``settings_request`` ("dark mode", "show file extensions", "keep the pc awake for 3 hours").
 
+Recipes 4, 5 and 7 (part 5) run on the same engine, card, journal and Undo; each has its own seam methods (marked ``_real``
+like all the others) and its own module for the OS side:
+
+* ``STARTUP_APPS`` ("startup_apps"; desktop.settings_startup): the per-user startup list - the user's Run values and Startup
+  folder shortcuts with their on/off flags, and (read only) the all-users Run values, shown as rows that can't be ticked
+  ("Needs admin: not offered") and never written. "show my startup apps" is the card with every entry, rows unticked, each
+  flipped; "turn off <name> at startup" is the card with that one row ticked ("off:<name>" is its value: the name is the
+  owner's own words - a plan can only carry "list"); a name that matches nothing is an ``info`` card. Only the flag changes
+  (off: 0x03 and the time, on: 0x02; the old bytes - or "no flag" - are in the journal first and Undo writes them back
+  exactly); the Run value and the shortcut stay. App names show on the card only: never in a log, the tally or a journal
+  log line (the journal file keeps the one name its Undo needs).
+* ``CLEAR_TEMP`` ("clear_temp"; desktop.settings_temp): the owner's OWN Temp folder only (the one narrow exception to
+  "AppData is never a place": guard.user_temp_problem). One row - "214 files, 1.3 GB, older than a week" - and the click moves
+  them (never more than the card showed) to the Recycle Bin through the bin's own logic: never a permanent delete. A file in
+  use stays and is counted ("12 were in use and stayed"); the run is capped (500 files, 90 seconds). Undo restores them from
+  the bin while within the undo days. Logs carry counts and bytes only.
+* ``BRIGHTNESS`` ("brightness": "up", "down" - 20 percent either way, clamped - or 10 to 100 in tens; desktop.settings_display):
+  one row per monitor that answers DDC/CI ("Monitor 1": no device names), read back after setting; one that doesn't answer
+  is a failed row with its words, and when none does the card offers "Open that page" (Display settings). Undo sets each back.
+
 Part 6 adds the answers for what Jarvis can't change itself - desktop.settings_guided: guided recipes (sound output,
 night light, Do Not Disturb, default apps), the "not in the library" answer for kinds of ask no recipe covers and the
 off-limits answer. They are not recipes (nothing is touched, nothing journalled): the one thing the seam does for them is
@@ -67,10 +87,11 @@ a file name, a path, a time or a device name (``settings: recipe=animations rows
 
 Public API
 ==========
-``Touch(kind, where)`` (kinds ``SPI``, ``HKCU``, ``RDP_FILE``, ``BROADCAST``, ``POWER_REQUEST``), ``SettingRow``,
+``Touch(kind, where)`` (kinds ``SPI``, ``HKCU``, ``RDP_FILE``, ``BROADCAST``, ``POWER_REQUEST``, ``STARTUP_FLAG``,
+``TEMP_FILES``, ``MONITOR_BRIGHTNESS``), ``SettingRow``,
 ``Recipe``, ``ValueWords``, ``SettingsCard`` (``changing()``, ``rdp_found``), ``RowEnd``, ``SettingsRun`` (``counts()``,
 ``undoable``); ``RECIPES``, ``RECIPE_VALUES``, ``ANIMATIONS``, ``DARK_MODE``, ``FILE_EXTENSIONS``, ``HIDDEN_FILES``,
-``KEEP_AWAKE``; ``SettingsBackend`` (Protocol), ``Win32Settings()``;
+``KEEP_AWAKE``, ``STARTUP_APPS``, ``CLEAR_TEMP``, ``BRIGHTNESS``; ``SettingsBackend`` (Protocol), ``Win32Settings()``;
 ``SettingsControl(backend_factory, journal_folder, clock=, undo_days=, watch=)`` (``propose``, ``carry_out``, ``undo``,
 ``end_awake``, ``runs``, ``last_run``), ``SettingsUnavailable``; ``card_words``, ``run_words``, ``live_note``,
 ``value_words``, ``row_label``, ``recipe_title``, ``recipe_words``, ``recipe_note``, ``awake_end``, ``clock_words``;
@@ -96,20 +117,24 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
-from . import guard, settings_guided
+from . import guard, settings_display, settings_guided, settings_startup, settings_temp
 from .backend import KNOWN_FOLDERS, RealBackendInTests, cloud_tag, link_tag, real_backend_blocked
 from .settings_journal import (DOING, DONE as J_DONE, FAILED as J_FAILED, UNDO_REFUSED, UNDONE as J_UNDONE,
                                JournalError, Record, SettingsJournal, run_files)
 from .settings_journal import items as journal_items
+from .settings_startup import StartupEntry
+from .settings_temp import TempFile, TempScan
 
 logger = logging.getLogger(__name__)
 
 # ---- the shape --------------------------------------------------------------------------------------------------
 
 SPI, HKCU, RDP_FILE, BROADCAST, POWER_REQUEST = "spi", "hkcu", "rdp_file", "broadcast", "power_request"
-TOUCH_KINDS = (SPI, HKCU, RDP_FILE, BROADCAST, POWER_REQUEST)
+STARTUP_FLAG, TEMP_FILES, MONITOR_BRIGHTNESS = "startup_flag", "temp_files", "monitor_brightness"     # part 5's kinds
+TOUCH_KINDS = (SPI, HKCU, RDP_FILE, BROADCAST, POWER_REQUEST, STARTUP_FLAG, TEMP_FILES, MONITOR_BRIGHTNESS)
 ANIMATIONS, DARK_MODE, FILE_EXTENSIONS, HIDDEN_FILES, KEEP_AWAKE = (
     "animations", "theme", "file_extensions", "hidden_files", "keep_awake")
+STARTUP_APPS, CLEAR_TEMP, BRIGHTNESS = "startup_apps", "clear_temp", "brightness"
 
 # A row's fixed id (what it is, never what it holds).
 KEY_CLIENT = "client_area_animation"
@@ -121,8 +146,11 @@ KEY_SYSTEM_THEME = "system_theme"
 KEY_FILE_EXT = "file_name_extensions"
 KEY_HIDDEN = "hidden_items"
 KEY_AWAKE = "keep_awake"
+KEY_STARTUP = "startup_app"
+KEY_TEMP = "temp_files"
+KEY_BRIGHTNESS = "monitor_brightness"
 ROW_KEYS = (KEY_CLIENT, KEY_MINMAX, KEY_VISUAL_FX, KEY_RDP, KEY_APPS_THEME, KEY_SYSTEM_THEME, KEY_FILE_EXT, KEY_HIDDEN,
-            KEY_AWAKE)
+            KEY_AWAKE, KEY_STARTUP, KEY_TEMP, KEY_BRIGHTNESS)
 
 # What came of a row (RowEnd.outcome).
 DONE, FAILED, SKIPPED, ALREADY = "done", "failed", "skipped", "already"
@@ -141,8 +169,13 @@ CANCELLED = "cancelled"              # the owner stopped the run before this row
 UNTICKED = "unticked"                # the owner did not tick this row
 INTERRUPTED = "interrupted"          # a crash left it "doing": not known to have happened
 ALREADY_BACK = "already_back"        # Undo: it was back as it was before
+IN_USE = "in_use"                    # every file of the row was in use or refused: none moved
+NO_ANSWER = "no_answer"              # a monitor that doesn't take brightness commands
+BIN_REFUSED = "bin_refused"          # the Recycle Bin took none of them
 
 RUN_CHANGE, RUN_UNDO, RUN_JOURNAL = "change", "undo", "journal"
+# The rows that change nothing a "setting changed" broadcast would tell the running programs about.
+_NO_BROADCAST = (KEY_RDP, KEY_AWAKE, KEY_STARTUP, KEY_TEMP, KEY_BRIGHTNESS)
 MAX_RDP_FILES = 3
 MAX_RDP_BYTES = 256 * 1024           # a .rdp file is a few hundred bytes; bigger is not one
 UNDO_DAYS = 7
@@ -170,6 +203,19 @@ MAX_AWAKE_HOURS = 12
 MAX_AWAKE_S = MAX_AWAKE_HOURS * 3600
 AWAKE_NORMAL = "normal"
 AWAKE_UNTIL = "until:"
+# Part 5.
+STARTUP_ROWS = 8                     # the card shows 8 rows at most (board.protocol.ROWS_CAP)
+STARTUP_OFF = "off:"                 # a startup value that names one app ("off:<name>", the owner's own words)
+MAX_STARTUP_NAME = 60
+STARTUP_LOCKED_WORDS = "Needs admin: not offered"
+STARTUP_UNKNOWN_WORDS = "Windows keeps this one in a form I leave alone"
+BRIGHTNESS_STEP = 20                 # "up" and "down": this many percent
+BRIGHTNESS_TOLERANCE = 2             # a read-back within this many percent of what was set counts as set
+BRIGHTNESS_SILENT_WORDS = "Your monitor doesn't take brightness commands"
+BRIGHTNESS_PAGE = "display"          # guard.SETTINGS_PAGES: where the card sends the owner when no monitor answers
+BRIGHTNESS_VALUES = ("up", "down") + tuple(str(percent) for percent in range(10, 101, 10))
+TEMP_RUN_SECONDS = 90.0              # a clear-temp run (or its Undo) stops after this long
+TEMP_BIN = "bin"                     # the clear-temp row's target: "In the Recycle Bin"
 
 SPI_GETCLIENTAREAANIMATION, SPI_SETCLIENTAREAANIMATION = 0x1042, 0x1043
 SPI_GETANIMATION, SPI_SETANIMATION = 0x48, 0x49
@@ -185,7 +231,7 @@ _CONNECTION_WORDS = {1: "Modem", 2: "Low-speed broadband", 3: "Satellite", 4: "H
 
 _LABELS = {KEY_CLIENT: "Animation effects", KEY_MINMAX: "Animate windows when minimizing and maximizing",
            KEY_VISUAL_FX: "Visual effects preset", KEY_APPS_THEME: "App mode", KEY_SYSTEM_THEME: "Windows mode",
-           KEY_FILE_EXT: "File name extensions", KEY_HIDDEN: "Hidden items", KEY_AWAKE: "Sleep"}
+           KEY_FILE_EXT: "File name extensions", KEY_HIDDEN: "Hidden items", KEY_AWAKE: "Sleep", KEY_TEMP: "Temp files"}
 _ON_OFF_WORDS = {"on": "On", "off": "Off"}
 _THEME_WORDS = {"dark": "Dark", "light": "Light"}
 _SHOWN_WORDS = {"show": "Shown", "hide": "Hidden"}
@@ -197,6 +243,8 @@ _REASON_WORDS = {
     NOT_SAVED: "couldn't be saved to the journal first, so it was left alone", REFUSED: "was refused",
     UNREADABLE: "couldn't be read", GONE: "is gone", NO_BACKUP: "has no kept copy to put back",
     UNAVAILABLE: "couldn't be reached", INTERRUPTED: "was interrupted", CHANGED: "changed since, so it was left alone",
+    IN_USE: "was in use, so it stayed", NO_ANSWER: "doesn't take brightness commands",
+    BIN_REFUSED: "wasn't taken by the Recycle Bin",
 }
 
 
@@ -218,7 +266,9 @@ class SettingRow:
     """One row of a card: its number (``seq``), its fixed ``key``, its ``label`` in the owner's words, the value now
     (``before``) and the value it would become (``after``) as text, each in words, and how Undo puts it back
     (``undo_words``). ``changes`` is False for a row already at its target: shown, never ticked. ``path`` is a file's
-    path (the .rdp row only; the owner's: never logged)."""
+    path (the .rdp row), a startup entry's reference ("run|<name>": part 5) or a monitor's number - the owner's: never
+    logged. ``problem`` (part 5) is why the row can't be changed at all ("Needs admin: not offered"; a monitor that doesn't
+    answer): it is shown with its words and never ticked, whatever its values say."""
 
     seq: int
     key: str
@@ -229,13 +279,14 @@ class SettingRow:
     after_words: str = field(default="", repr=False)
     undo_words: str = field(default="", repr=False)
     path: str = field(default="", repr=False)
+    problem: str = field(default="", repr=False)
 
     def __repr__(self) -> str:
         return f"SettingRow({self.seq}, {self.key})"
 
     @property
     def changes(self) -> bool:
-        return self.before != self.after
+        return not self.problem and self.before != self.after
 
 
 @dataclass(frozen=True)
@@ -277,7 +328,11 @@ class Recipe:
 @dataclass(frozen=True)
 class SettingsCard:
     """What the owner is asked to approve: the recipe and value, the rows (``changing()``: the ones to tick), the
-    plain how-to ``steps`` for the device the owner connects from, and when it was made (seconds since the epoch)."""
+    plain how-to ``steps`` for the device the owner connects from, and when it was made (seconds since the epoch).
+    Part 5 adds: ``untick`` (the card starts with no row ticked: the startup list), ``extra`` (one more sentence for the
+    note: "Showing 8 of 14", "the first 500 files"), ``info`` (no changes to offer, only this sentence: an app that is not
+    in the startup list) and ``page`` (a Settings page id of guard.SETTINGS_PAGES the card's button opens when nothing
+    here can be changed: no monitor answers)."""
 
     run_id: str
     recipe_id: str
@@ -285,6 +340,10 @@ class SettingsCard:
     rows: tuple[SettingRow, ...] = ()
     steps: tuple[str, ...] = field(default=(), repr=False)
     made_at: float = 0.0
+    untick: bool = False
+    extra: str = field(default="", repr=False)
+    info: str = field(default="", repr=False)
+    page: str = ""
 
     def __repr__(self) -> str:
         return f"SettingsCard({self.run_id}, {self.recipe_id}, {len(self.rows)} rows)"
@@ -302,7 +361,8 @@ class SettingsCard:
 @dataclass(frozen=True)
 class RowEnd:
     """What came of one row: DONE, FAILED (with a ``reason``), SKIPPED (CANCELLED or UNTICKED), ALREADY, and for an Undo
-    UNDONE or CHANGED (``now_words``: "Now Off, put back to On?")."""
+    UNDONE or CHANGED (``now_words``: "Now Off, put back to On?"). ``note`` (part 5) is one more sentence for the row
+    ("12 were in use and stayed", "Put back 202 of 214"): counts only, never a name."""
 
     seq: int
     key: str
@@ -310,6 +370,7 @@ class RowEnd:
     reason: str = ""
     label: str = field(default="", repr=False)
     now_words: str = field(default="", repr=False)
+    note: str = field(default="", repr=False)
 
     def __repr__(self) -> str:
         return f"RowEnd({self.seq}, {self.key}, {self.outcome}{', ' + self.reason if self.reason else ''})"
@@ -361,6 +422,17 @@ _AWAKE_WORDS = tuple(
                        "It's already staying awake that long, {sir}." if value != "off"
                        else "Nothing is keeping the PC awake, {sir}.", None if value != "off" else ""))
     for value in _AWAKE_VALUES)
+_STARTUP_PHRASES = ("show my startup apps", "what starts with windows", "turn off steam at startup",
+                    "stop steam from starting with windows", "don't start steam with windows")
+_TEMP_PHRASES = ("clear temp files", "clean up my temp files", "delete temp files", "free up space from temp files")
+_BRIGHTNESS_PHRASES = ("brightness up", "brightness down", "turn the brightness up", "turn the brightness down",
+                       "make the screen brighter", "make the screen dimmer", "set brightness to 70")
+_BRIGHTNESS_WORDS = (
+    ("up", ValueWords("Brightness up", "Brightness is up.", "Brightness up", "It's already as bright as it goes, {sir}.")),
+    ("down", ValueWords("Brightness down", "Brightness is down.", "Brightness down",
+                        "It's already as dim as it goes, {sir}.")),
+) + tuple((value, ValueWords(f"Brightness {value}%", f"Brightness is {value}%.", f"Brightness {value}%",
+                             f"It's already at {value}%, {{sir}}.")) for value in BRIGHTNESS_VALUES[2:])
 RECIPES: dict[str, Recipe] = {
     ANIMATIONS: Recipe(
         ANIMATIONS, "Turn animations back on", ("on",),
@@ -397,6 +469,28 @@ RECIPES: dict[str, Recipe] = {
         KEEP_AWAKE, "Keep the PC awake", _AWAKE_VALUES, (Touch(POWER_REQUEST, guard.POWER_REQUEST_WHERE),),
         False, "Jarvis holds the PC awake itself; no Windows setting changes. Ends early if Jarvis closes.",
         _AWAKE_PHRASES, "The PC will stay awake.", "Ends early if Jarvis closes.", _AWAKE_WORDS),
+    # Part 5. The startup list's value is "list" (a plan may carry nothing else: an app's name is the owner's own words, so
+    # "turn off <name> at startup" is the local route's, as "off:<name>": ``recipe_problem`` takes that too).
+    STARTUP_APPS: Recipe(
+        STARTUP_APPS, "Startup apps", ("list",),
+        (Touch(STARTUP_FLAG, guard.STARTUP_FLAGS_RUN_WHERE), Touch(STARTUP_FLAG, guard.STARTUP_FLAGS_FOLDER_WHERE)),
+        False, "Only the on/off switch changes: the app and its shortcut stay. Undo puts the switch back as it was.",
+        _STARTUP_PHRASES, "Startup apps changed.", "They take effect the next time you sign in.",
+        (("list", ValueWords("Startup apps", "Startup apps changed.", "The startup list",
+                             "There's nothing to change in what starts with Windows, {sir}.")),
+         ("off", ValueWords("Turn off at startup", "Turned off at startup.", "That startup app",
+                            "It's already off at startup, {sir}.")))),
+    CLEAR_TEMP: Recipe(
+        CLEAR_TEMP, "Clear temp files", ("clear",), (Touch(TEMP_FILES, guard.TEMP_FILES_WHERE),),
+        False, "Moves old files from your own Temp folder to the Recycle Bin; nothing is deleted for good. Undo puts "
+               "them back from the Recycle Bin.",
+        _TEMP_PHRASES, "Old temp files are in the Recycle Bin.", "Empty the Recycle Bin when you're sure.",
+        (("clear", ValueWords("Clear temp files", "Old temp files are in the Recycle Bin.", "Clearing the temp files",
+                              "There are no temp files older than a week, {sir}.")),)),
+    BRIGHTNESS: Recipe(
+        BRIGHTNESS, "Screen brightness", BRIGHTNESS_VALUES, (Touch(MONITOR_BRIGHTNESS, guard.MONITOR_BRIGHTNESS_WHERE),),
+        False, "Changes the brightness of each monitor that answers; Undo sets each back.", _BRIGHTNESS_PHRASES,
+        "Brightness changed.", "", _BRIGHTNESS_WORDS),
 }
 RECIPE_VALUES: dict[str, tuple[str, ...]] = {recipe_id: recipe.values for recipe_id, recipe in RECIPES.items()}
 
@@ -407,7 +501,10 @@ def recipe_words(recipe_id: str, value: str = "") -> ValueWords:
     recipe = RECIPES.get(recipe_id) if isinstance(recipe_id, str) else None
     if recipe is None:
         return ValueWords("")
-    own = dict(recipe.words).get(value)
+    words = dict(recipe.words)
+    own = words.get(value)
+    if own is None and recipe_id == STARTUP_APPS and isinstance(value, str) and value.startswith(STARTUP_OFF):
+        own = words.get("off")                       # "off:<name>": the words of turning one off (never the name)
     return own if own is not None else ValueWords(recipe.title, recipe.done_words)
 
 
@@ -428,9 +525,20 @@ def recipe_title(recipe_id: str, value: str = "") -> str:
 def recipe_problem(recipe_id: str, value: str) -> str:
     """"" when ``value`` is one of recipe ``recipe_id``'s own and the recipe passes guard's settings checks, else why not."""
     recipe = RECIPES.get(recipe_id) if isinstance(recipe_id, str) else None
-    if recipe is None or value not in recipe.values:
+    if recipe is None or (value not in recipe.values and not _named_startup(recipe_id, value)):
         return "unknown_recipe"
     return guard.setting_recipe_problem(recipe)
+
+
+def _named_startup(recipe_id: Any, value: Any) -> bool:
+    """The startup recipe's one value that is not in its table: "off:<name>", the owner's own words naming one app (1 to
+    MAX_STARTUP_NAME plain characters). Only the local route makes it - a plan can carry "list" and nothing else
+    (``RECIPE_VALUES``)."""
+    if recipe_id != STARTUP_APPS or not isinstance(value, str) or not value.startswith(STARTUP_OFF):
+        return False
+    name = value[len(STARTUP_OFF):]
+    return (0 < len(name) <= MAX_STARTUP_NAME and name == name.strip() and guard.strip_hidden(name) == name
+            and not any(ord(char) < 0x20 for char in name))
 
 
 # ---- the owner's words (the local route) --------------------------------------------------------------------------
@@ -507,7 +615,65 @@ def settings_request(text: Any) -> tuple[str, str] | None:
     if found:
         hours = _awake_hours(found.group("hours"))
         return (KEEP_AWAKE, hours) if hours else None
+    asked = _part5_request(words)
+    if asked is not None:
+        return asked
     return settings_guided.guided_request(words)      # part 6: guided pages, "not in the library", off limits
+
+
+# Part 5: the startup list, clearing the temp files and the brightness.
+_APP = r"(?P<name>[A-Za-z0-9][A-Za-z0-9 .&'()+_-]{0,58}?)"
+_WHEN_WINDOWS = r"(?:with|when|at|on)\s+windows(?:\s+(?:starts?(?:\s?up)?|boots?(?:\s+up)?))?"
+_STARTUP_LIST_RES = tuple(re.compile(_PREFIX + "(?:" + core + ")" + _SUFFIX, re.IGNORECASE) for core in (
+    r"(?:show|list|see)\s+(?:me\s+)?(?:my|the)\s+startup\s+(?:apps|programs)",
+    r"what(?:\s+(?:apps|programs))?\s+(?:starts|start|runs)(?:\s+up)?\s+(?:with\s+windows|at\s+startup)",
+    r"what\s+starts\s+up\s+with\s+windows"))
+_STARTUP_OFF_RES = tuple(re.compile(_PREFIX + "(?:" + core + ")" + _SUFFIX, re.IGNORECASE) for core in (
+    rf"turn\s+off\s+{_APP}\s+(?:at|on|during)\s+(?:windows\s+)?start\s?up",
+    rf"turn\s+off\s+{_APP}\s+when\s+windows\s+starts(?:\s+up)?",
+    rf"stop\s+{_APP}\s+(?:from\s+)?(?:starting|launching|running|opening)(?:\s+up)?\s+{_WHEN_WINDOWS}",
+    rf"(?:don['’]?t|do\s+not)\s+(?:let\s+)?(?:start|launch|run|open)\s+{_APP}\s+{_WHEN_WINDOWS}",
+    rf"(?:don['’]?t|do\s+not)\s+let\s+{_APP}\s+(?:start|launch|run|open)\s+{_WHEN_WINDOWS}"))
+_NOT_AN_APP = frozenset({"it", "them", "that", "this", "everything", "all", "all apps", "all of them", "apps", "programs",
+                         "my apps", "my programs", "the apps", "anything", "stuff", "windows"})
+_TEMP_RES = tuple(re.compile(_PREFIX + "(?:" + core + ")" + _SUFFIX, re.IGNORECASE) for core in (
+    r"(?:clear|clean)\s+(?:out\s+|up\s+)?(?:my\s+|the\s+|all\s+)?(?:temp|temporary)\s+files",
+    r"delete\s+(?:my\s+|the\s+|all\s+)?(?:temp|temporary)\s+files",
+    r"free\s+up\s+(?:some\s+)?(?:disk\s+)?space\s+(?:from|by\s+(?:clearing|cleaning|deleting))\s+(?:my\s+|the\s+)?"
+    r"(?:temp|temporary)\s+files"))
+_BRIGHT = r"(?:the\s+)?(?:screen\s+)?brightness"
+_BRIGHTNESS_RES = tuple((re.compile(_PREFIX + "(?:" + core + ")" + _SUFFIX, re.IGNORECASE), group) for core, group in (
+    (rf"(?:turn\s+)?{_BRIGHT}\s+(?P<way>up|down)", "way"),
+    (rf"turn\s+(?P<way>up|down)\s+{_BRIGHT}", "way"),
+    (r"make\s+(?:the\s+)?(?:screen|display|monitor)\s+(?P<more>brighter|dimmer)", "more"),
+    (rf"(?:set|change|put)\s+{_BRIGHT}\s+(?:to|at)\s+(?P<percent>\d{{1,3}})(?:\s*(?:%|percent))?", "percent")))
+
+
+def _part5_request(words: str) -> tuple[str, str] | None:
+    """Part 5's routes on whitespace-collapsed ``words``: the startup list, one app turned off at startup, the temp files and
+    the brightness (up, down or a percent in tens); None for anything else."""
+    if any(pattern.fullmatch(words) for pattern in _STARTUP_LIST_RES):
+        return STARTUP_APPS, "list"
+    for pattern in _STARTUP_OFF_RES:
+        found = pattern.fullmatch(words)
+        if found:
+            name = " ".join(found.group("name").split())
+            if name.casefold() in _NOT_AN_APP:
+                return None
+            area = guard.off_limits_area(name)
+            if area:                                            # "turn off windows security at startup": off limits
+                return settings_guided.OFF_LIMITS, area
+            return STARTUP_APPS, STARTUP_OFF + name
+    if any(pattern.fullmatch(words) for pattern in _TEMP_RES):
+        return CLEAR_TEMP, "clear"
+    for pattern, group in _BRIGHTNESS_RES:
+        found = pattern.fullmatch(words)
+        if found:
+            said = found.group(group).casefold()
+            if group == "percent":
+                return (BRIGHTNESS, said.lstrip("0") or "0") if said.lstrip("0") in BRIGHTNESS_VALUES[2:] else None
+            return BRIGHTNESS, "up" if said in ("up", "brighter") else "down"
+    return None
 
 
 # ---- a .rdp file's experience lines (pure) -------------------------------------------------------------------------
@@ -637,14 +803,61 @@ def value_words(key: str, text: str) -> str:
     if key == KEY_AWAKE:
         end = awake_end(text)
         return f"Awake until {clock_words(end)}" if end else ("Normal" if text == AWAKE_NORMAL else "Unknown")
+    if key == KEY_STARTUP:
+        return {"on": "On", "off": "Off"}.get(text, "Unknown")
+    if key == KEY_TEMP:
+        return temp_words(text)
+    if key == KEY_BRIGHTNESS:
+        return f"{text}%" if text.isdigit() else ("No answer" if text == "none" else "Unknown")
     return "Unknown"
 
 
+def temp_state(text: str) -> tuple[int, int, bool] | None:
+    """A clear-temp row's text as (files, bytes, capped): "214:1395864371:0"; None for anything else."""
+    parts = text.split(":") if isinstance(text, str) else []
+    if len(parts) != 3 or not all(part.isdigit() and len(part) <= 15 for part in parts) or parts[2] not in ("0", "1"):
+        return None
+    return int(parts[0]), int(parts[1]), parts[2] == "1"
+
+
+def _size_words(size: int) -> str:
+    """A size as the owner reads it ("1.3 GB", "420 MB", "12 KB", "0 bytes")."""
+    if size >= 1 << 30:
+        return f"{size / (1 << 30):.1f} GB"
+    if size >= 1 << 20:
+        return f"{size / (1 << 20):.0f} MB" if size >= 100 << 20 else f"{size / (1 << 20):.1f} MB"
+    if size >= 1 << 10:
+        return f"{size >> 10} KB"
+    return f"{size} bytes" if size != 1 else "1 byte"
+
+
+def temp_words(text: str) -> str:
+    """A clear-temp row's value in words: "214 files, 1.3 GB, older than a week"; "In the Recycle Bin" for its target."""
+    if text == TEMP_BIN:
+        return "In the Recycle Bin"
+    state = temp_state(text)
+    if state is None:
+        return "Unknown"
+    count, size, _capped = state
+    return f"{count} file{'' if count == 1 else 's'}, {_size_words(size)}, older than a week"
+
+
+def startup_name(path: str) -> str:
+    """The name a startup row's reference ("run|<name>", "folder|<name>.lnk") shows: a shortcut without its ending."""
+    origin, _, name = path.partition("|")
+    return settings_startup.display_name(StartupEntry(origin, name))
+
+
 def row_label(key: str, path: str = "") -> str:
-    """A row's label in the owner's words; a Remote Desktop row names its file ("Remote Desktop (Home PC.rdp)")."""
+    """A row's label in the owner's words; a Remote Desktop row names its file ("Remote Desktop (Home PC.rdp)"), a startup
+    row its app, a brightness row its monitor's number ("Monitor 2")."""
     if key == KEY_RDP:
         name = ntpath.basename(path) if path else "file"
         return f"Remote Desktop ({name})"
+    if key == KEY_STARTUP:
+        return startup_name(path) or "Startup app"
+    if key == KEY_BRIGHTNESS:
+        return f"Monitor {path}" if path.isdigit() else "Monitor"
     return _LABELS.get(key, "Setting")
 
 
@@ -772,6 +985,40 @@ class SettingsBackend(Protocol):
         """Windows' Do Not Disturb, read only ("on", "off" or "unknown": pcctl's read-back)."""
         ...
 
+    def startup_entries(self) -> tuple[StartupEntry, ...]:
+        """Part 5: everything that starts with Windows for this user - the user's Run values, the Startup folder's shortcuts
+        and, read only, the all-users Run values - each with its on/off flag's bytes (None: no flag, which reads as on)."""
+        ...
+
+    def set_startup_flag(self, origin: str, name: str, data: bytes | None) -> None:
+        """Set the on/off flag of the user's own startup entry ``name`` of ``origin`` ("run" or "folder": never an all-users
+        one) to exactly ``data``, or delete the flag value when ``data`` is None. Only a name ``startup_entries()`` lists
+        right now; nothing else (the Run value, the shortcut) is touched."""
+        ...
+
+    def temp_scan(self, now: float) -> TempScan:
+        """Part 5: the old files (modified more than 7 days before ``now``) of the user's own Temp folder - oldest first,
+        capped (settings_temp). Nothing is changed."""
+        ...
+
+    def recycle_temp_file(self, path: str) -> None:
+        """Move ONE file of the user's own Temp folder to the Recycle Bin (never a permanent delete). fileops.RecycleUnavailable
+        (with a ``reason`` and a ``stop`` flag for a bin that can't be used) or OSError (in use ...) when it didn't go."""
+        ...
+
+    def restore_temp_file(self, path: str, size: int, since: float, until: float) -> str:
+        """Put back the file binned from ``path`` between ``since`` and ``until`` (its ``size`` the same): "restored",
+        "taken" (something is there now: never overwritten) or "gone" (the bin doesn't have it)."""
+        ...
+
+    def monitor_levels(self) -> tuple[int | None, ...]:
+        """Part 5: each monitor's brightness in percent (None: it doesn't answer DDC/CI), in Windows' order."""
+        ...
+
+    def set_monitor_level(self, number: int, percent: int) -> None:
+        """Set monitor ``number`` (from 1, as ``monitor_levels`` numbers them) to ``percent`` (0 to 100)."""
+        ...
+
 
 class Win32Settings:
     """The real settings seam (Windows); see the module docstring. Every public method raises RealBackendInTests while
@@ -780,6 +1027,7 @@ class Win32Settings:
 
     _awake_request: Any = None
     _awake_end: int = 0
+    _cleaner: Any = None
 
     def __init__(self) -> None:
         if real_backend_blocked():
@@ -916,6 +1164,64 @@ class Win32Settings:
         from . import pcctl
 
         return str(pcctl._dnd_read())                      # the read-back the HUD's Do Not Disturb chip already uses
+
+    # ---- part 5 -------------------------------------------------------------------------------------------------
+
+    @_real
+    def startup_entries(self) -> tuple[StartupEntry, ...]:
+        return settings_startup.read_entries()
+
+    @_real
+    def set_startup_flag(self, origin: str, name: str, data: bytes | None) -> None:
+        if origin not in (settings_startup.ORIGIN_RUN, settings_startup.ORIGIN_FOLDER) or not isinstance(name, str) \
+                or not name or (data is not None and (not isinstance(data, bytes)
+                                                      or not 1 <= len(data) <= settings_startup.MAX_FLAG_BYTES)):
+            raise ValueError("refused by the last guard")
+        settings_startup.write_flag(origin, name, data)
+
+    @_real
+    def temp_scan(self, now: float) -> TempScan:
+        if isinstance(now, bool) or not isinstance(now, (int, float)):
+            raise ValueError("refused by the last guard")
+        return self._temp_cleaner().scan(float(now))
+
+    @_real
+    def recycle_temp_file(self, path: str) -> None:
+        if not isinstance(path, str) or not path:
+            raise ValueError("refused by the last guard")
+        self._temp_cleaner().recycle(path)
+
+    @_real
+    def restore_temp_file(self, path: str, size: int, since: float, until: float) -> str:
+        if not isinstance(path, str) or not path or isinstance(size, bool) or not isinstance(size, int) or size < 0 \
+                or any(isinstance(each, bool) or not isinstance(each, (int, float)) for each in (since, until)):
+            raise ValueError("refused by the last guard")
+        return self._temp_cleaner().restore(path, size, float(since), float(until))
+
+    @_real
+    def monitor_levels(self) -> tuple[int | None, ...]:
+        return settings_display.read_levels()
+
+    @_real
+    def set_monitor_level(self, number: int, percent: int) -> None:
+        if isinstance(number, bool) or not isinstance(number, int) or isinstance(percent, bool) \
+                or not isinstance(percent, int) or not 1 <= number <= settings_display.MAX_MONITORS \
+                or not 0 <= percent <= 100:
+            raise ValueError("refused by the last guard")
+        settings_display.set_level(number, percent)
+
+    def _temp_cleaner(self) -> settings_temp.TempCleaner:
+        """The cleaner of the user's own Temp folder, made at the first use: the real disk and Recycle Bin, over the folder
+        %TEMP% resolves to - and only when that is exactly <profile>\\AppData\\Local\\Temp (ValueError otherwise)."""
+        if self._cleaner is None:
+            from .backend import Win32Backend
+            from .recycle import Win32RecycleBin
+
+            disk = Win32Backend()
+            root, profile = settings_temp.resolve_user_temp(disk, os.environ.get("TEMP") or os.environ.get("TMP"),
+                                                            disk.known_folder("profile"))
+            self._cleaner = settings_temp.TempCleaner(disk, Win32RecycleBin(), root, profile)
+        return self._cleaner
 
 
 def _listed_now(path: Any, listed: tuple[str, ...]) -> None:
@@ -1290,7 +1596,42 @@ def _read_row(backend: SettingsBackend, key: str, path: str = "", now: float = 0
         return str(value) if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 3 else "none"
     if key == KEY_RDP:
         return rdp_state(backend.read_file(path))
+    if key == KEY_BRIGHTNESS:
+        return _monitor_text(backend, path)
+    if key == KEY_STARTUP:
+        entry = _entry_at(backend.startup_entries(), path)
+        if entry is None:
+            raise LookupError("not listed")
+        return entry.state or "unknown"
     raise ValueError("refused by the last guard")
+
+
+class MonitorSilent(LookupError):
+    """A monitor that doesn't answer brightness commands (now, or since the card was made)."""
+
+
+def _monitor_text(backend: SettingsBackend, number: str) -> str:
+    """Monitor ``number``'s brightness as percent text ("70"); MonitorSilent when it doesn't answer (or isn't there)."""
+    levels = backend.monitor_levels()
+    at = int(number) if isinstance(number, str) and number.isdigit() else 0
+    level = levels[at - 1] if 1 <= at <= len(levels) else None
+    if isinstance(level, bool) or not isinstance(level, int):
+        raise MonitorSilent("no answer")
+    return str(max(0, min(100, level)))
+
+
+def _entry_at(entries: Collection[StartupEntry], ref: str) -> StartupEntry | None:
+    """The startup entry a row's reference ("run|<name>") names among ``entries`` (None: it isn't listed now)."""
+    origin, _, name = ref.partition("|")
+    return next((entry for entry in entries if entry.origin == origin and entry.name == name), None)
+
+
+def _same(key: str, now: str, wanted: str) -> bool:
+    """A read-back agrees with what was set: equal, or - brightness only - within BRIGHTNESS_TOLERANCE percent (a monitor
+    rounds to its own steps)."""
+    if key == KEY_BRIGHTNESS and now.isdigit() and wanted.isdigit():
+        return abs(int(now) - int(wanted)) <= BRIGHTNESS_TOLERANCE
+    return now == wanted
 
 
 def _settled(key: str, text: str, now: float) -> str:
@@ -1300,9 +1641,13 @@ def _settled(key: str, text: str, now: float) -> str:
     return text
 
 
-def _write_row(backend: SettingsBackend, key: str, text: str, now: float = 0.0) -> None:
-    """Set one simple row (not a file)."""
-    if key in (KEY_APPS_THEME, KEY_SYSTEM_THEME):
+def _write_row(backend: SettingsBackend, key: str, text: str, now: float = 0.0, ref: str = "") -> None:
+    """Set one simple row (not a file). ``ref``: a monitor's number for a brightness row."""
+    if key == KEY_BRIGHTNESS:
+        if not (isinstance(text, str) and text.isdigit() and 0 <= int(text) <= 100 and ref.isdigit()):
+            raise ValueError("refused by the last guard")
+        backend.set_monitor_level(int(ref), int(text))
+    elif key in (KEY_APPS_THEME, KEY_SYSTEM_THEME):
         if text not in ("dark", "light"):
             raise ValueError("refused by the last guard")
         (backend.set_app_theme if key == KEY_APPS_THEME else backend.set_system_theme)(0 if text == "dark" else 1)
@@ -1390,15 +1735,21 @@ class SettingsControl:
             backend = self.backend()
             if backend is None:
                 raise SettingsUnavailable("the settings can't be reached")
+            more: dict[str, Any] = {}
             try:
                 now = float(self._clock())
-                rows = _animation_rows(backend) if recipe_id == ANIMATIONS else _simple_rows(backend, recipe_id, value, now)
+                if recipe_id == ANIMATIONS:
+                    rows = _animation_rows(backend)
+                elif recipe_id in (STARTUP_APPS, CLEAR_TEMP, BRIGHTNESS):
+                    rows, more = _part5_rows(backend, recipe_id, value, now, self.undo_days)
+                else:
+                    rows = _simple_rows(backend, recipe_id, value, now)
             except Exception as exc:  # noqa: BLE001 - nothing was changed; the card can't be made
                 logger.warning("settings: recipe=%s the current values can't be read (%s %s)", recipe_id,
                                type(exc).__name__, _winerror(exc))
                 raise SettingsUnavailable("the settings can't be read") from None
             card = SettingsCard(f"set-{uuid.uuid4().hex[:12]}", recipe_id, value, tuple(rows),
-                                _animation_steps() if recipe_id == ANIMATIONS else (), float(self._clock()))
+                                _animation_steps() if recipe_id == ANIMATIONS else (), float(self._clock()), **more)
             logger.info("settings: recipe=%s proposed rows=%d changing=%d", recipe_id, len(rows),
                         len(card.changing()))
             return card
@@ -1435,7 +1786,7 @@ class SettingsControl:
                 else:
                     end = self._change_row(backend, journal, card, row)
                     ends.append(end)
-                    system_changed = system_changed or (end.outcome == DONE and row.key not in (KEY_RDP, KEY_AWAKE))
+                    system_changed = system_changed or (end.outcome == DONE and row.key not in _NO_BROADCAST)
                     if progress is not None:
                         try:
                             progress(end)
@@ -1490,7 +1841,7 @@ class SettingsControl:
     def _change_row(self, backend: SettingsBackend, journal: SettingsJournal, card: SettingsCard,
                     row: SettingRow) -> RowEnd:
         def line(state: str, **more: Any) -> Record:
-            return Record(row.seq, card.recipe_id, row.key, state, row.before, row.after, **more)
+            return Record(row.seq, card.recipe_id, row.key, state, row.before, row.after, **{"path": row.path, **more})
 
         def failed(reason: str, exc: BaseException | None = None) -> RowEnd:
             if exc is not None:
@@ -1503,20 +1854,132 @@ class SettingsControl:
 
         if row.key == KEY_RDP:
             return self._change_rdp(backend, journal, card, row, line, failed)
+        if row.key == KEY_STARTUP:
+            return self._change_startup(backend, journal, card, row, failed)
+        if row.key == KEY_TEMP:
+            return self._change_temp(backend, journal, card, row, line, failed)
         if not self._save(journal, line(DOING)):             # write-ahead: the before-value is on disk first
             logger.warning("settings: recipe=%s row=%s not done: the journal could not be saved", card.recipe_id,
                            row.key)
             return RowEnd(row.seq, row.key, FAILED, NOT_SAVED, row.label)
         try:
             moment = float(self._clock())
-            _write_row(backend, row.key, row.after, moment)
-            now = _read_row(backend, row.key, "", moment)
+            _write_row(backend, row.key, row.after, moment, row.path)
+            now = _read_row(backend, row.key, row.path, moment)
+        except MonitorSilent:
+            return failed(NO_ANSWER)
         except Exception as exc:  # noqa: BLE001 - a refusal, Windows' error: the row failed, the others go on
             return failed(OS_ERROR, exc)
-        if now != _settled(row.key, row.after, moment):
+        if not _same(row.key, now, _settled(row.key, row.after, moment)):
             return failed(DIDNT_STICK)
         self._save(journal, line(J_DONE))
         return RowEnd(row.seq, row.key, DONE, "", row.label)
+
+    def _change_startup(self, backend: SettingsBackend, journal: SettingsJournal, card: SettingsCard, row: SettingRow,
+                        failed: Callable[..., RowEnd]) -> RowEnd:
+        """Flip ONE startup entry's flag: read it now (it must be the state the card showed), save the old bytes and the new
+        ones to the journal first, write exactly the new flag, read it back. The Run value and the shortcut are never
+        touched. The journal's "before" is the old flag's bytes in hex ("none": it had none, so Undo deletes the one made)."""
+        origin, _, name = row.path.partition("|")
+        if origin not in (settings_startup.ORIGIN_RUN, settings_startup.ORIGIN_FOLDER) or row.after not in ("on", "off"):
+            return failed(REFUSED)
+        try:
+            entry = _entry_at(backend.startup_entries(), row.path)
+        except Exception as exc:  # noqa: BLE001
+            return failed(OS_ERROR, exc)
+        if entry is None:
+            return failed(GONE)
+        if entry.state != row.before or (entry.flag is not None and len(entry.flag) > settings_startup.MAX_FLAG_BYTES):
+            return failed(CHANGED)                            # not as the card showed: left alone
+        new = settings_startup.on_flag() if row.after == "on" else settings_startup.off_flag(float(self._clock()))
+        old_text = "none" if entry.flag is None else entry.flag.hex()
+
+        def line(state: str, **more: Any) -> Record:
+            return Record(row.seq, card.recipe_id, row.key, state, old_text, new.hex(), path=row.path, **more)
+
+        if not self._save(journal, line(DOING)):              # write-ahead: the old bytes are on disk first
+            logger.warning("settings: recipe=%s row=%s not done: the journal could not be saved", card.recipe_id,
+                           row.key)
+            return RowEnd(row.seq, row.key, FAILED, NOT_SAVED, row.label)
+        try:
+            backend.set_startup_flag(origin, name, new)
+            again = _entry_at(backend.startup_entries(), row.path)
+        except Exception as exc:  # noqa: BLE001
+            return failed(OS_ERROR, exc)
+        if again is None or again.flag != new:
+            return failed(DIDNT_STICK)
+        self._save(journal, line(J_DONE))
+        return RowEnd(row.seq, row.key, DONE, "", row.label)
+
+    def _change_temp(self, backend: SettingsBackend, journal: SettingsJournal, card: SettingsCard, row: SettingRow,
+                     line: Callable[..., Record], failed: Callable[..., RowEnd]) -> RowEnd:
+        """Move the card's old temp files to the Recycle Bin, one by one (never more than the card showed): the list of
+        them is saved first, then each file goes through the bin's own logic; a file in use or one the bin refuses stays and
+        is counted; a bin that can't be used (or the time cap) stops the rest. Read back = the bin took the file."""
+        shown = temp_state(row.before)
+        if shown is None:
+            return failed(REFUSED)
+        try:
+            scan = backend.temp_scan(float(self._clock()))
+        except Exception as exc:  # noqa: BLE001
+            return failed(OS_ERROR, exc)
+        chosen: list[TempFile] = []
+        total = 0
+        for file in scan.files:
+            if len(chosen) >= shown[0] or total + file.size > shown[1]:
+                continue
+            chosen.append(file)
+            total += file.size
+        if not chosen:
+            return failed(CHANGED)                            # nothing old is left of what the card showed
+        try:
+            journal.keep_list(row.seq, [(file.path, file.size) for file in chosen])     # write-ahead: the list first
+            journal.append(line(DOING))
+        except JournalError:
+            logger.warning("settings: recipe=%s row=%s not done: the journal could not be saved", card.recipe_id,
+                           row.key)
+            return RowEnd(row.seq, row.key, FAILED, NOT_SAVED, row.label)
+        moved: list[TempFile] = []
+        stayed, stopped, out_of_time = 0, "", False
+        began = time.monotonic()
+        for file in chosen:
+            if time.monotonic() - began > TEMP_RUN_SECONDS:
+                out_of_time = True
+                break
+            try:
+                backend.recycle_temp_file(file.path)
+            except Exception as exc:  # noqa: BLE001 - in use, refused, changed: it stays; a bin that can't be used stops all
+                if _bin_down(exc):
+                    stopped = str(getattr(exc, "reason", "") or BIN_REFUSED)
+                    break
+                stayed += 1
+            else:
+                moved.append(file)
+        left = len(chosen) - len(moved) - stayed
+        size = sum(file.size for file in moved)
+        logger.info("settings: recipe=%s moved=%d stayed=%d left=%d bytes=%d", card.recipe_id, len(moved), stayed, left,
+                    size)
+        if moved:
+            try:
+                journal.keep_list(row.seq, [(file.path, file.size) for file in moved])   # Undo asks for what went only
+            except JournalError:
+                logger.info("settings: recipe=%s the moved list was not narrowed", card.recipe_id)
+        if not moved:
+            return failed(IN_USE if stayed else BIN_REFUSED)
+        self._save(journal, Record(row.seq, card.recipe_id, row.key, J_DONE, row.before, f"{len(moved)}:{stayed}:{size}",
+                                   path=row.path))
+        notes = []
+        if stayed:
+            notes.append(f"{stayed} {'was' if stayed == 1 else 'were'} in use and stayed")
+        if stopped:
+            notes.append("The Recycle Bin stopped taking files")
+        if out_of_time:
+            notes.append("It stopped at the time limit")
+        if left > 0 and (stopped or out_of_time):
+            notes.append(f"{left} {'was' if left == 1 else 'were'} not tried")
+        if shown[2]:                                          # the card said it was the first batch only
+            notes.append("That was the first batch; ask again for more")
+        return RowEnd(row.seq, row.key, DONE, "", row.label, note=". ".join(notes) + ("." if notes else ""))
 
     def _change_rdp(self, backend: SettingsBackend, journal: SettingsJournal, card: SettingsCard, row: SettingRow,
                     line: Callable[..., Record], failed: Callable[..., RowEnd]) -> RowEnd:
@@ -1580,9 +2043,9 @@ class SettingsControl:
                 if backend is None:
                     ends.append(RowEnd(seq, item.key, FAILED, UNAVAILABLE, label))
                     continue
-                end = self._put_back(backend, journal, item.key, done, label, force)
+                end = self._put_back(backend, journal, item.key, done, label, force, item)
                 ends.append(end)
-                system_changed = system_changed or (end.outcome == UNDONE and item.key not in (KEY_RDP, KEY_AWAKE))
+                system_changed = system_changed or (end.outcome == UNDONE and item.key not in _NO_BROADCAST)
             if backend is not None and system_changed:
                 self._announce(backend, recipe_id)
             if any(end.key == KEY_CLIENT and end.outcome == UNDONE for end in ends):
@@ -1594,7 +2057,7 @@ class SettingsControl:
             return run
 
     def _put_back(self, backend: SettingsBackend, journal: SettingsJournal, key: str, done: Record, label: str,
-                  force: bool) -> RowEnd:
+                  force: bool, item: Any = None) -> RowEnd:
         seq = done.seq
 
         def line(state: str, **more: Any) -> Record:
@@ -1609,29 +2072,126 @@ class SettingsControl:
 
         if key == KEY_RDP:
             return self._put_back_rdp(backend, journal, done, label, line, refused)
+        if key == KEY_STARTUP:
+            return self._put_back_startup(backend, journal, done, label, line, refused, force)
+        if key == KEY_TEMP:
+            return self._put_back_temp(backend, journal, done, label, line, item)
         moment = float(self._clock())
         wanted = _settled(key, done.before, moment)              # (a hold that has run out is back as "normal")
         try:
-            current = _read_row(backend, key, "", moment)
+            current = _read_row(backend, key, done.path, moment)
+        except MonitorSilent:
+            return refused(NO_ANSWER)
         except Exception as exc:  # noqa: BLE001
             return refused(OS_ERROR, exc)
-        if current == wanted:                                    # back as it was already
+        if _same(key, current, wanted):                          # back as it was already
             self._save(journal, line(J_UNDONE, reason_code=ALREADY_BACK))
             return RowEnd(seq, key, UNDONE, ALREADY_BACK, label)
-        if current != done.after and not force:
+        if not _same(key, current, done.after) and not force:
             words = f"Now {value_words(key, current)}, put back to {value_words(key, done.before)}?"
             return RowEnd(seq, key, CHANGED, CHANGED, label, words)
         if not self._save(journal, line(DOING)):                 # write-ahead, as for the change
             return RowEnd(seq, key, FAILED, NOT_SAVED, label)
         try:
-            _write_row(backend, key, done.before, moment)
-            now = _read_row(backend, key, "", moment)
+            _write_row(backend, key, done.before, moment, done.path)
+            now = _read_row(backend, key, done.path, moment)
+        except MonitorSilent:
+            return refused(NO_ANSWER)
         except Exception as exc:  # noqa: BLE001
             return refused(OS_ERROR, exc)
-        if now != wanted:
+        if not _same(key, now, wanted):
             return refused(DIDNT_STICK)
         self._save(journal, line(J_UNDONE))
         return RowEnd(seq, key, UNDONE, "", label)
+
+    def _put_back_startup(self, backend: SettingsBackend, journal: SettingsJournal, done: Record, label: str,
+                          line: Callable[..., Record], refused: Callable[..., RowEnd], force: bool) -> RowEnd:
+        """Put one startup flag back exactly: the old bytes (its journal "before", hex) are written again, or the flag is
+        deleted when it did not exist before. A flag that is no longer what Jarvis left (the owner or Windows switched it
+        since) comes back CHANGED unless ``force``."""
+        seq = done.seq
+        origin, _, name = done.path.partition("|")
+        try:
+            old = None if done.before == "none" else bytes.fromhex(done.before)
+            new = bytes.fromhex(done.after)
+        except ValueError:
+            return refused(NO_BACKUP)
+        if origin not in (settings_startup.ORIGIN_RUN, settings_startup.ORIGIN_FOLDER) or not name:
+            return refused(REFUSED)
+        try:
+            entry = _entry_at(backend.startup_entries(), done.path)
+        except Exception as exc:  # noqa: BLE001
+            return refused(OS_ERROR, exc)
+        if entry is None:
+            return refused(GONE)                                 # the app's entry is gone: nothing to put back
+        if entry.flag == old:                                    # it is as it was before already
+            self._save(journal, line(J_UNDONE, reason_code=ALREADY_BACK))
+            return RowEnd(seq, KEY_STARTUP, UNDONE, ALREADY_BACK, label)
+        if entry.flag != new and not force:
+            words = f"Now {value_words(KEY_STARTUP, entry.state)}, put back to {value_words(KEY_STARTUP, flag_text(old))}?"
+            return RowEnd(seq, KEY_STARTUP, CHANGED, CHANGED, label, words)
+        if not self._save(journal, line(DOING)):
+            return RowEnd(seq, KEY_STARTUP, FAILED, NOT_SAVED, label)
+        try:
+            backend.set_startup_flag(origin, name, old)
+            again = _entry_at(backend.startup_entries(), done.path)
+        except Exception as exc:  # noqa: BLE001
+            return refused(OS_ERROR, exc)
+        if again is None or again.flag != old:
+            return refused(DIDNT_STICK)
+        self._save(journal, line(J_UNDONE))
+        return RowEnd(seq, KEY_STARTUP, UNDONE, "", label)
+
+    def _put_back_temp(self, backend: SettingsBackend, journal: SettingsJournal, done: Record, label: str,
+                       line: Callable[..., Record], item: Any) -> RowEnd:
+        """Put the files a clear-temp row moved back from the Recycle Bin (the bin's own Restore, one by one, never over
+        something that is at the old place now). Done when every file is back, was already, or isn't in the bin any more; a
+        file the bin could not put back (or the time cap) leaves the row open for another Undo."""
+        seq = done.seq
+        files = journal.read_list(seq)
+        if files is None:
+            return RowEnd(seq, KEY_TEMP, FAILED, NO_BACKUP, label, note="The list of what was moved is missing.")
+        doing = getattr(item, "doing", None)
+        since = float((doing.at if doing is not None and doing.at else done.at) - 5.0)
+        until = float(done.at + 60.0)
+        if not self._save(journal, line(DOING)):
+            return RowEnd(seq, KEY_TEMP, FAILED, NOT_SAVED, label)
+        restored = taken = gone = 0
+        stuck = False
+        began = time.monotonic()
+        for path, size in files:
+            if time.monotonic() - began > TEMP_RUN_SECONDS:
+                stuck = True
+                break
+            try:
+                result = backend.restore_temp_file(path, size, since, until)
+            except Exception as exc:  # noqa: BLE001 - this one could not be put back; the bin down stops the rest
+                stuck = True
+                if _bin_down(exc):
+                    break
+                continue
+            if result == settings_temp.RESTORED:
+                restored += 1
+            elif result == settings_temp.TAKEN:
+                taken += 1
+            else:
+                gone += 1
+        logger.info("settings: recipe=%s undo restored=%d taken=%d gone=%d of=%d", done.recipe or "-", restored, taken,
+                    gone, len(files))
+        parts = [f"Put back {restored} of {len(files)} from the Recycle Bin"]
+        if taken:
+            parts.append(f"{taken} already had a file there")
+        if gone:
+            parts.append(f"{gone} {'was' if gone == 1 else 'were'} no longer in the Recycle Bin")
+        note = ". ".join(parts) + "."
+        if restored + taken + gone == len(files) and not stuck:
+            if restored:
+                self._save(journal, line(J_UNDONE))
+                return RowEnd(seq, KEY_TEMP, UNDONE, "", label, note=note)
+            self._save(journal, line(J_UNDONE, reason_code=ALREADY_BACK))
+            return RowEnd(seq, KEY_TEMP, UNDONE, ALREADY_BACK, label, note=note)
+        self._save(journal, line(UNDO_REFUSED, reason_code=OS_ERROR))
+        return RowEnd(seq, KEY_TEMP, FAILED, OS_ERROR, label, note=note + " The rest stays in the Recycle Bin.")
 
     def _put_back_rdp(self, backend: SettingsBackend, journal: SettingsJournal, done: Record, label: str,
                       line: Callable[..., Record], refused: Callable[..., RowEnd]) -> RowEnd:
@@ -1765,6 +2325,112 @@ class SettingsControl:
     def last_run(self) -> SettingsRun | None:
         """The newest run within ``undo_days`` that still has a row Undo can put back, else None."""
         return next((run for run in self.runs() if run.undoable), None)
+
+
+def flag_text(flag: bytes | None) -> str:
+    """A startup flag's state as row text: "on", "off" or "unknown" (a form Jarvis doesn't know)."""
+    return settings_startup.flag_state(flag) or "unknown"
+
+
+def _bin_down(exc: BaseException) -> bool:
+    """The Recycle Bin can't be used at all (it is off, full, can't be reached, or Windows would delete for good), so the
+    rest of a batch is not tried. Any other refusal (a file in use, one that changed) only leaves that one file."""
+    from . import fileops as fo
+
+    return isinstance(exc, fo.RecycleUnavailable) and (exc.stop or exc.reason in (
+        fo.R_NO_BIN, fo.R_BIN_OFF, fo.R_BIN_UNKNOWN, fo.R_NO_BIN_HERE, fo.R_BIN_FULL))
+
+
+def _part5_rows(backend: SettingsBackend, recipe_id: str, value: str, now: float,
+                undo_days: int) -> tuple[list[SettingRow], dict[str, Any]]:
+    """The rows of part 5's recipes from what the PC says now, and the card's own extras (``untick``, ``extra``, ``info``,
+    ``page``)."""
+    if recipe_id == STARTUP_APPS:
+        return _startup_rows(backend, value)
+    if recipe_id == CLEAR_TEMP:
+        return _temp_rows(backend, now, undo_days)
+    return _brightness_rows(backend, value)
+
+
+def _startup_rank(entry: StartupEntry) -> int:
+    if entry.origin == settings_startup.ORIGIN_MACHINE or not entry.state:
+        return 2                                                 # not offered: last
+    return 0 if entry.state == "on" else 1
+
+
+def _startup_row(seq: int, entry: StartupEntry, turning_off: bool) -> SettingRow:
+    name = settings_startup.display_name(entry)
+    state = entry.state
+    ref = f"{entry.origin}|{entry.name}"
+    if entry.origin == settings_startup.ORIGIN_MACHINE:          # all-users: shown, never written (needs admin)
+        now = state or "on"
+        return SettingRow(seq, KEY_STARTUP, name, now, now, value_words(KEY_STARTUP, now), value_words(KEY_STARTUP, now),
+                          "", ref, STARTUP_LOCKED_WORDS)
+    if not state or (entry.flag is not None and len(entry.flag) > settings_startup.MAX_FLAG_BYTES):
+        return SettingRow(seq, KEY_STARTUP, name, "on", "on", "", "", "", ref, STARTUP_UNKNOWN_WORDS)
+    after = "off" if turning_off or state == "on" else "on"
+    before_words = value_words(KEY_STARTUP, state)
+    return SettingRow(seq, KEY_STARTUP, name, state, after, before_words, value_words(KEY_STARTUP, after),
+                      f"Undo sets it back to {before_words}" if state != after else "", ref)
+
+
+def _startup_rows(backend: SettingsBackend, value: str) -> tuple[list[SettingRow], dict[str, Any]]:
+    """The startup list: every entry (the list route; unticked, each flipped) or the ones that match the app the owner
+    named (``value`` "off:<name>": ticked to turn off). A name that matches nothing makes no rows and an ``info``
+    sentence. At most STARTUP_ROWS rows show: the ones Jarvis may switch first, the all-users ones last."""
+    entries = list(backend.startup_entries())
+    asked = value[len(STARTUP_OFF):] if value.startswith(STARTUP_OFF) else ""
+    if asked:
+        key = settings_startup.name_key(asked)
+        picked = [entry for entry in entries
+                  if key and key in (settings_startup.name_key(entry.name),
+                                     settings_startup.name_key(settings_startup.display_name(entry)))]
+        if not picked:                                           # no exact match: the name as whole words inside one
+            picked = [entry for entry in entries if key and f" {key} " in
+                      f" {settings_startup.name_key(settings_startup.display_name(entry))} "]
+        if not picked:
+            return [], {"info": f"I can't find {asked} in what starts with Windows."}
+    else:
+        picked = entries
+        if not picked:
+            return [], {"info": "Nothing is set to start with Windows for you."}
+    ordered = sorted(picked, key=lambda entry: (_startup_rank(entry), settings_startup.display_name(entry).casefold()))
+    rows = [_startup_row(number, entry, bool(asked)) for number, entry in enumerate(ordered[:STARTUP_ROWS], 1)]
+    extra = (f"Showing {STARTUP_ROWS} of {len(ordered)}. Name one and I'll turn it off." if len(ordered) > STARTUP_ROWS
+             else "")
+    return rows, {"untick": not asked or len(picked) > 1, "extra": extra}
+
+
+def _temp_rows(backend: SettingsBackend, now: float, undo_days: int) -> tuple[list[SettingRow], dict[str, Any]]:
+    """The one row of clear temp files: how many old files, how many bytes - and, once they are moved, "In the Recycle Bin"."""
+    scan = backend.temp_scan(now)
+    text = f"{scan.count}:{scan.size}:{1 if scan.capped else 0}"
+    after = TEMP_BIN if scan.count else text
+    row = SettingRow(1, KEY_TEMP, _LABELS[KEY_TEMP], text, after, temp_words(text), temp_words(after),
+                     f"Undo puts them back from the Recycle Bin (for {undo_days} days)" if scan.count else "")
+    extra = f"That's the first {scan.count} files. Ask again for more." if scan.capped else ""
+    return [row], {"extra": extra}
+
+
+def _brightness_rows(backend: SettingsBackend, value: str) -> tuple[list[SettingRow], dict[str, Any]]:
+    """One row per monitor: a monitor that answers goes from its level to its target (up or down by BRIGHTNESS_STEP, or the
+    percent asked; clamped to 0-100); one that doesn't is a row with its words. No monitor answering: the card's page is the
+    Display settings."""
+    levels = list(backend.monitor_levels())[:settings_display.MAX_MONITORS]
+    rows: list[SettingRow] = []
+    for number, level in enumerate(levels or [None], 1):
+        label = f"Monitor {number}"
+        if level is None or isinstance(level, bool) or not isinstance(level, int):
+            rows.append(SettingRow(number, KEY_BRIGHTNESS, label, "none", "none", "No answer", "No answer", "", str(number),
+                                   BRIGHTNESS_SILENT_WORDS))
+            continue
+        level = max(0, min(100, level))
+        target = (min(100, level + BRIGHTNESS_STEP) if value == "up" else
+                  max(0, level - BRIGHTNESS_STEP) if value == "down" else int(value))
+        rows.append(SettingRow(number, KEY_BRIGHTNESS, label, str(level), str(target), f"{level}%", f"{target}%",
+                               f"Undo sets it back to {level}%" if level != target else "", str(number)))
+    answered = any(level is not None for level in levels)
+    return rows, {"page": "" if answered else BRIGHTNESS_PAGE}
 
 
 def _simple_rows(backend: SettingsBackend, recipe_id: str, value: str, now: float) -> list[SettingRow]:

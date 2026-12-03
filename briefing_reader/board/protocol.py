@@ -164,6 +164,31 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                  Part 6: "guided" (the owner's click on open_page opens a Settings page from the app's own fixed list;
                  amber), "opened", "info" (a kind of ask with no recipe: steps, a page when it has one) and "off_limits"
                  (red; its one button closes it): the rows are "step" lines, and no state here changes a setting
+      The CODE screen (coder part 4, PLAN-coder sections 2, 3, 5 and 6; coder.frames builds it from the job's state):
+        frame    + the kind "code" {"state", "title", "project", "model", "ring", "blocks", "seconds", "turns", "max_turns",
+                 "asks", "files_total", "now", "log", "files", "diff", "ask", "end", "pick", "reason", "acts"}: the whole
+                 screen of a job Jarvis drives on the owner's Claude Code - the page lays it out round the canvas's own
+                 orb (it takes the stage: the board's other frames are out of sight meanwhile) and says every label
+                 itself. "state" CODE_STATES: pick (which project: "pick" holds the question and the candidates),
+                 working, waits (the amber card: "ask"), done / stopped / scrapped / backtracked / capped / failed (the
+                 end card: "end"). "title" (TITLE_CAP: the job's short title), "project" (the folder's name, META_CAP),
+                 "model" (META_CAP: "Opus leads · Sonnet codes"), "ring" (the 5 steps READ PLAN CHANGE TEST CHECK, each
+                 of CODE_RING), "blocks" (0 to CODE_BLOCKS: how many of the progress blocks are lit), "seconds" (the
+                 clock), "turns" / "max_turns" (0 to CODE_TURNS_MAX), "asks" and "files_total" (0 to CODE_COUNT_MAX),
+                 "now" (CODE_NOW_CAP: the lead's latest words), "log" (up to CODE_LOG_CAP rows {"verb" CODE_VERBS, "text"
+                 CODE_LINE_CAP, "agent" CODE_AGENTS, "tone" CODE_TONES}, oldest first), "files" (up to CODE_FILES_CAP
+                 {"name" CODE_PATH_CAP, "added", "removed", "new"}, oldest first: the page shows the newest 3 on beams
+                 and, on the end card, all), "diff" ({"file", "lines": up to CODE_DIFF_CAP {"sign" "+" or "-", "text"
+                 CODE_LINE_CAP}}: the latest change), "ask" (null, or while "waits" {"id", "what", "detail" CODE_DETAIL_CAP,
+                 "changes", "reason" CODE_REASON_CAP, "kind" CODE_ASK_KINDS, "agent"}: "reason" is Claude's own words,
+                 which the page labels as Claude's), "end" (null, or on an end state {"title", "summary" (TEXT_CAP), "tests"
+                 CODE_TESTS, "ran" / "passed" / "failed", "branch" (CODE_PATH_CAP), "git"}), "pick" (null, or on "pick"
+                 {"question" (TITLE_CAP), "heard" (WORDS_CAP: the owner's own words), "candidates": 1 to
+                 CODE_CANDIDATES_CAP {"key", "name", "where", "tags": up to CODE_TAGS_CAP {"words" (META_CAP), "tone"
+                 CODE_TAG_TONES}, "best"}, at most one "best"}), "reason" (CODE_REASONS: why a capped or failed job ended)
+                 and "acts" (up to CODE_ACTS_CAP {"key" CODE_ACTS, "disabled"}, each key once: the page's own words say
+                 what each does). Every key present; ask is there only in "waits", pick only in "pick", end only in an
+                 end state. Only the app changes anything: a press asks the "code" request; no word of the job is a link
       The briefing rundown (PLAN-briefing part 3: the board's Briefing group; rundown_ui builds it):
         frame    + the kind "briefing" {"style", "rows": [{"chip", "due", "title", "text", "lines", "acts", "waits",
                  "token", "host"}], "foot"}: "style" BRIEFING_STYLES (items - the top items; questions - the quick
@@ -229,6 +254,12 @@ Out (page -> app): check_request(kind, payload, known, retryable=()) -> Request
                           owner ticked it, required with a tick and refused with a button). The app looks the card up
                           in its own state and does nothing when the press is not one that card can take now (a stale
                           press); nothing of the card's words comes back. The page never changes a setting itself
+      The CODE screen:
+        code {"id", "key", "ask"?}  a press on a "code" frame: the frame (one the app sent) and the key - a button's own word
+                          (CODE_ACTS) or "pick:<candidate key>" (a project's "Use this one"). "ask" - the id of the card
+                          the owner answered - is required with allow and deny (a press on a card that has been answered
+                          or replaced since is stale: the app does nothing) and refused with any other key. The page never
+                          starts, allows, pushes or undoes anything itself; voice never sends this request
       The window brief:
         chrome {"w", "bar", "holes", "max"}     where the page's top band is, for Windows' hit-test: the view's width
                           the page measured, the band's height, the boxes in it that are the page's own controls
@@ -314,8 +345,9 @@ REC_CAP = 40                     # "REC 12:03 · No call audio"
 WAKE_CAP = 32                    # "Not listening: add-on missing" (wake_ui.SHORT_CAP: its few words, whole)
 APPROVALS_MAX = 999
 CANVAS_TONES = ("holo", "amber", "steel")
-CANVAS_BUTTONS = ("history", "board", "briefing", "approvals", "followups", "meetings", "agents", "documents", "live",
-                  "memory", "settings", "desktop", "minimize", "maximize", "close", "mute", "day", "now", "mic_settings")
+CANVAS_BUTTONS = ("history", "board", "briefing", "approvals", "followups", "meetings", "agents", "documents", "code",
+                  "live", "memory", "settings", "desktop", "minimize", "maximize", "close", "mute", "day", "now",
+                  "mic_settings")
 # The window brief: "Hey Jarvis" on the canvas (wake_ui.WakeController.hearing) and the can't-hear note's microphone.
 HEAR_STATES = ("", "listening", "paused", "cant_hear", "other", "hearing")
 SIDE_MAX = 4000                  # px: the side tile's box at most (canvas part 5B)
@@ -376,9 +408,38 @@ SETTING_WORDS_CAP = 60           # a row's words and its from / to
 SETTING_ACT_CAP = 40             # a button's words
 SETTING_ACTS_CAP = 3
 SETTING_TICK_RE = re.compile(r"tick:([1-9][0-9]?)")
+# The CODE screen (coder part 4): its states, its ring's steps, the log's words, the card's kinds, its buttons and caps.
+CODE_STATES = ("pick", "working", "waits", "done", "stopped", "scrapped", "backtracked", "capped", "failed")
+CODE_ENDED = ("done", "stopped", "scrapped", "backtracked", "capped", "failed")
+CODE_RING = ("", "done", "live", "wait")           # a step of the ring: not yet, passed, going on, waiting for the owner
+CODE_STEPS = 5                                     # READ PLAN CHANGE TEST CHECK (the page's own words)
+CODE_BLOCKS = 30                                   # the progress blocks
+CODE_VERBS = ("READ", "SEARCH", "EDIT", "WRITE", "RUN", "HAND", "ASK", "DENIED", "REFUSED", "NOTE")
+CODE_AGENTS = ("lead", "coder", "checker", "helper")
+CODE_TONES = ("", "ask", "bad", "good")
+CODE_TAG_TONES = ("", "ok", "warn")                # a project's tag: plain, good (git: undo works), a warning (no git)
+CODE_ASK_KINDS = ("install", "network", "push", "delete", "outside", "protected", "command", "secret", "unknown", "pr")
+CODE_REASONS = ("", "turns", "time", "start", "error")      # why a capped or failed job ended (the page's words)
+CODE_TESTS = ("", "ok", "bad")                     # none ran, all passed, some failed
+CODE_ACTS = ("allow", "deny", "stop", "open_project", "see_changes", "open_pr", "no_remote", "undo", "close", "cancel")
+CODE_ACTS_CAP = 4
+CODE_ASK_ACTS = ("allow", "deny")                  # the two that answer a card: they carry its id
+CODE_LOG_CAP = 8
+CODE_LINE_CAP = 160
+CODE_NOW_CAP = 90
+CODE_PATH_CAP = 80
+CODE_FILES_CAP = ROWS_CAP
+CODE_DIFF_CAP = 8
+CODE_CANDIDATES_CAP = 4
+CODE_TAGS_CAP = 4
+CODE_DETAIL_CAP = 300                              # the exact command or path of a card (the page cuts it long)
+CODE_REASON_CAP = 200                              # Claude's own words on a card
+CODE_COUNT_MAX = 99_999                            # files, asks, tests
+CODE_TURNS_MAX = 999
+CODE_PICK_RE = re.compile(r"pick:([A-Za-z0-9_-]{1,%d})" % ID_CAP)
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
-                 "retry", "briefing", "todo", "setting")
+                 "retry", "briefing", "todo", "setting", "code")
 _ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
@@ -450,7 +511,9 @@ class Request:
     act: str = ""                                    # ... the button's word (BRIEFING_ACTS) ...
     token: str = ""                                  # ... and the row's token as the page had it
     key: str = ""                                    # todo: the row's key as the page had it (``on``: ticked or not);
-                                                     # setting: a button's word or "tick:<n>" (``on``: ticked or not)
+                                                     # setting: a button's word or "tick:<n>" (``on``: ticked or not);
+                                                     # code: a button's word or "pick:<candidate key>"
+    ask: str = ""                                    # code: the id of the card an allow or deny answers
 
 
 def kind_word(kind: Any) -> str:
@@ -912,13 +975,137 @@ def _settings_body(body: Any) -> dict[str, Any]:
             "note": _text(fields["note"], TEXT_CAP), "acts": acts}
 
 
+def _code_id(value: Any) -> str:
+    """A card's or a candidate's id: 1 to ID_CAP letters, digits, "-" or "_"."""
+    if type(value) is not str or not _ID.fullmatch(value):
+        raise Refused(R_ID)
+    return value
+
+
+def _code_log_row(value: Any) -> dict[str, Any]:
+    keys = ("verb", "text", "agent", "tone")
+    fields = _fields(value, keys, keys)
+    return {"verb": _choice(fields["verb"], CODE_VERBS), "text": _text(fields["text"], CODE_LINE_CAP),
+            "agent": _choice(fields["agent"], CODE_AGENTS), "tone": _choice(fields["tone"], CODE_TONES)}
+
+
+def _code_file(value: Any) -> dict[str, Any]:
+    keys = ("name", "added", "removed", "new")
+    fields = _fields(value, keys, keys)
+    name = _text(fields["name"], CODE_PATH_CAP)
+    if not name:
+        raise Refused(R_SHAPE)
+    return {"name": name, "added": _number(fields["added"], 0, CODE_COUNT_MAX),
+            "removed": _number(fields["removed"], 0, CODE_COUNT_MAX), "new": _flag(fields["new"])}
+
+
+def _code_diff(value: Any) -> dict[str, Any]:
+    fields = _fields(value, ("file", "lines"), ("file", "lines"))
+    lines = []
+    for item in _list(fields["lines"], CODE_DIFF_CAP):
+        line = _fields(item, ("sign", "text"), ("sign", "text"))
+        lines.append({"sign": _choice(line["sign"], ("+", "-")), "text": _text(line["text"], CODE_LINE_CAP)})
+    return {"file": _text(fields["file"], CODE_PATH_CAP), "lines": lines}
+
+
+def _code_ask(value: Any) -> dict[str, Any]:
+    keys = ("id", "what", "detail", "changes", "reason", "kind", "agent")
+    fields = _fields(value, keys, keys)
+    what = _text(fields["what"], TITLE_CAP)
+    if not what:
+        raise Refused(R_SHAPE)
+    return {"id": _code_id(fields["id"]), "what": what, "detail": _text(fields["detail"], CODE_DETAIL_CAP),
+            "changes": _text(fields["changes"], WORDS_CAP), "reason": _text(fields["reason"], CODE_REASON_CAP),
+            "kind": _choice(fields["kind"], CODE_ASK_KINDS), "agent": _choice(fields["agent"], CODE_AGENTS)}
+
+
+def _code_end(value: Any) -> dict[str, Any]:
+    keys = ("title", "summary", "tests", "ran", "passed", "failed", "branch", "git")
+    fields = _fields(value, keys, keys)
+    ran = _number(fields["ran"], 0, CODE_COUNT_MAX)
+    passed = _number(fields["passed"], 0, CODE_COUNT_MAX)
+    failed = _number(fields["failed"], 0, CODE_COUNT_MAX)
+    tests = _choice(fields["tests"], CODE_TESTS)
+    if passed > ran or failed > ran or (tests == "" and ran):
+        raise Refused(R_SHAPE)
+    return {"title": _text(fields["title"], TITLE_CAP), "summary": _text(fields["summary"], TEXT_CAP), "tests": tests,
+            "ran": ran, "passed": passed, "failed": failed, "branch": _text(fields["branch"], CODE_PATH_CAP),
+            "git": _flag(fields["git"])}
+
+
+def _code_tag(value: Any) -> dict[str, Any]:
+    fields = _fields(value, ("words", "tone"), ("words", "tone"))
+    words = _text(fields["words"], META_CAP)
+    if not words:
+        raise Refused(R_SHAPE)
+    return {"words": words, "tone": _choice(fields["tone"], CODE_TAG_TONES)}
+
+
+def _code_candidate(value: Any) -> dict[str, Any]:
+    keys = ("key", "name", "where", "tags", "best")
+    fields = _fields(value, keys, keys)
+    name = _text(fields["name"], TITLE_CAP)
+    if not name:
+        raise Refused(R_SHAPE)
+    return {"key": _code_id(fields["key"]), "name": name, "where": _text(fields["where"], CODE_PATH_CAP),
+            "tags": [_code_tag(item) for item in _list(fields["tags"], CODE_TAGS_CAP)], "best": _flag(fields["best"])}
+
+
+def _code_pick(value: Any) -> dict[str, Any]:
+    fields = _fields(value, ("question", "heard", "candidates"), ("question", "heard", "candidates"))
+    candidates = [_code_candidate(item) for item in _some(fields["candidates"], CODE_CANDIDATES_CAP)]
+    keys = [item["key"] for item in candidates]
+    if len(set(keys)) != len(keys) or sum(1 for item in candidates if item["best"]) > 1:
+        raise Refused(R_SHAPE)
+    return {"question": _text(fields["question"], TITLE_CAP), "heard": _text(fields["heard"], WORDS_CAP),
+            "candidates": candidates}
+
+
+def _code_act(value: Any) -> dict[str, Any]:
+    fields = _fields(value, ("key", "disabled"), ("key", "disabled"))
+    return {"key": _choice(fields["key"], CODE_ACTS), "disabled": _flag(fields["disabled"])}
+
+
+def _code_body(body: Any) -> dict[str, Any]:
+    """The CODE screen (see the module doc): every key present; the card only while it waits, the project question only
+    while one is asked, the end card only once the job ended; the ring's five steps; each button's key once."""
+    keys = ("state", "title", "project", "model", "ring", "blocks", "seconds", "turns", "max_turns", "asks",
+            "files_total", "now", "log", "files", "diff", "ask", "end", "pick", "reason", "acts")
+    fields = _fields(body, keys, keys)
+    state = _choice(fields["state"], CODE_STATES)
+    ring = _list(fields["ring"], CODE_STEPS)
+    if len(ring) != CODE_STEPS:
+        raise Refused(R_SHAPE)
+    acts = [_code_act(item) for item in _list(fields["acts"], CODE_ACTS_CAP)]
+    if len({act["key"] for act in acts}) != len(acts):
+        raise Refused(R_SHAPE)
+    if ((fields["ask"] is None) != (state != "waits") or (fields["pick"] is None) != (state != "pick")
+            or (fields["end"] is None) != (state not in CODE_ENDED)):
+        raise Refused(R_SHAPE)
+    return {"state": state, "title": _text(fields["title"], TITLE_CAP), "project": _text(fields["project"], META_CAP),
+            "model": _text(fields["model"], META_CAP), "ring": [_choice(item, CODE_RING) for item in ring],
+            "blocks": _number(fields["blocks"], 0, CODE_BLOCKS),
+            "seconds": _number(fields["seconds"], 0, TASK_SECONDS_MAX),
+            "turns": _number(fields["turns"], 0, CODE_TURNS_MAX),
+            "max_turns": _number(fields["max_turns"], 0, CODE_TURNS_MAX),
+            "asks": _number(fields["asks"], 0, CODE_COUNT_MAX),
+            "files_total": _number(fields["files_total"], 0, CODE_COUNT_MAX), "now": _text(fields["now"], CODE_NOW_CAP),
+            "log": [_code_log_row(item) for item in _list(fields["log"], CODE_LOG_CAP)],
+            "files": [_code_file(item) for item in _list(fields["files"], CODE_FILES_CAP)],
+            "diff": _code_diff(fields["diff"]),
+            "ask": None if fields["ask"] is None else _code_ask(fields["ask"]),
+            "end": None if fields["end"] is None else _code_end(fields["end"]),
+            "pick": None if fields["pick"] is None else _code_pick(fields["pick"]),
+            "reason": _choice(fields["reason"], CODE_REASONS), "acts": acts}
+
+
 KINDS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "text": _text_body, "calendar": _calendar_body, "mail_thread": _mail_thread_body, "mail_list": _mail_list_body,
     "todos": _todos_body, "picture": _picture_body, "capture": _capture_body,
     "table": _table_body, "chart": _chart_body, "timeline": _timeline_body, "maths": _maths_body,
     "number": _number_body,
     "approvals": _approvals_body, "agents": _agents_body,
-    "briefing": _briefing_body, "settings": _settings_body,
+    "briefing": _briefing_body, "settings": _settings_body, "code": _code_body,
 }
 
 
@@ -1317,6 +1504,17 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
         else:
             raise Refused(R_FIELD)
         return Request("setting", _known_id(fields["id"], known), key=key, on=on)
+    if kind == "code":
+        fields = _fields(value, ("id", "key", "ask"), ("id", "key"))
+        key = fields["key"]
+        if type(key) is not str:
+            raise Refused(R_SHAPE)
+        ask = ""
+        if key in CODE_ASK_ACTS:
+            ask = _code_id(fields.get("ask", ""))          # a press on a card names the card it answers
+        elif "ask" in fields or not (key in CODE_ACTS or CODE_PICK_RE.fullmatch(key)):
+            raise Refused(R_FIELD)
+        return Request("code", _known_id(fields["id"], known), key=key, ask=ask)
     if kind not in _ID_KINDS:
         raise Refused(R_KIND)
     fields = _fields(value, ("id",), ("id",))

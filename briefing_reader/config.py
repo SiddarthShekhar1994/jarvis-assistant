@@ -124,7 +124,7 @@ _MISSING = object()
 _KNOWN_TABLES = ("voice", "prompt", "polling", "sections", "notion", "calendar", "actions",
                  "accounts", "schedule", "hotkey", "agenda", "display", "ask", "research", "assistant", "live",
                  "productivity", "ui", "meetings", "desktop", "agent", "talk", "instant", "standing", "look",
-                 "docs", "wake", "mcp", "microsoft", "local_model", "briefing", "todo")
+                 "docs", "wake", "mcp", "microsoft", "local_model", "briefing", "todo", "coder")
 # Library loggers kept at WARNING, also under --debug. The Google sign-in libraries log the
 # authorization code, the access token and the refresh token at DEBUG (requests_oauthlib),
 # before Jarvis could register them for redaction, so they never get DEBUG here.
@@ -704,6 +704,25 @@ class TodoConfig:
     notion_database: str = ""
 
 
+CODER_MODELS = ("opus", "sonnet", "haiku")
+CODER_TURNS_RANGE = (5, 200)
+DEFAULT_CODER_ROOTS = ("C:\\Projects",)
+
+
+@dataclass(frozen=True)
+class CoderConfig:
+    """``[coder]``: "Jarvis codes for you" (coder/, coder_ui.py; the table may be absent from config.toml: these defaults
+    hold). ``model`` leads a job and ``sub_model`` writes and checks the code (the owner's pick: Opus leads, Sonnet
+    codes); ``max_turns`` is the job's turn cap; ``roots`` are the folders whose sub-folders a project is looked for in
+    (one level deep). It needs [ask] on, for the owner's own Claude Code; every step it needs the owner for is a card
+    that only a click answers."""
+
+    model: str = "opus"
+    sub_model: str = "sonnet"
+    max_turns: int = 40
+    roots: tuple[str, ...] = DEFAULT_CODER_ROOTS
+
+
 @dataclass(frozen=True)
 class Config:
     notion_token: str = field(repr=False)   # "" when missing; NEVER logged
@@ -747,6 +766,7 @@ class Config:
     local_model: LocalModelConfig = field(default_factory=LocalModelConfig)
     briefing: BriefingConfig = field(default_factory=BriefingConfig)
     todo: TodoConfig = field(default_factory=TodoConfig)
+    coder: CoderConfig = field(default_factory=CoderConfig)
     # Settings changed in the app (overrides.py: settings.json in the data folder, merged before the parsers): the
     # "table.key" names in use here, and what config.toml alone gives each of them. hash=False keeps Config hashable.
     overridden: frozenset[str] = frozenset()
@@ -903,6 +923,7 @@ def load_config(project_root: Path | None = None, *,
         local_model=_parse_local_model(doc),
         briefing=_parse_briefing(doc),
         todo=_parse_todo(doc),
+        coder=_parse_coder(doc),
         overridden=overridden,
         toml_values=MappingProxyType(toml_values),
     )
@@ -1734,6 +1755,16 @@ def _parse_todo(doc: Mapping[str, Any]) -> TodoConfig:
     r = _TableReader(doc, "todo", _field_names(TodoConfig))
     return TodoConfig(rescan_hours=r.hours("rescan_hours", d.rescan_hours, *TODO_RESCAN_RANGE),
                       notion_database=_database_id(r.table.get("notion_database", "")))
+
+
+def _parse_coder(doc: Mapping[str, Any]) -> CoderConfig:
+    """``[coder]`` from config.toml, or the defaults when the table is absent. Bad values fall back with a warning."""
+    d = CoderConfig()
+    r = _TableReader(doc, "coder", _field_names(CoderConfig), echo=False)
+    return CoderConfig(model=r.choice("model", d.model, CODER_MODELS),
+                       sub_model=r.choice("sub_model", d.sub_model, CODER_MODELS),
+                       max_turns=r.integer("max_turns", d.max_turns, *CODER_TURNS_RANGE),
+                       roots=r.names("roots", d.roots, allow_empty=False))
 
 
 def _database_id(raw: object) -> str:

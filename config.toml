@@ -363,6 +363,19 @@ reserve_ask_runs = 3          # Ask runs kept free each hour for your own reques
 enabled = false
 device = "auto"               # writing a meeting down: "auto" (an NVIDIA GPU when it works, else the CPU) or "cpu"
 
+[coder]
+# "Jarvis codes for you": say or type "code: add dark mode to my planner app" (or "fix the login bug in my
+# planner project") and your own Claude Code does the job in that project's folder, on a new git branch, with
+# every risky step a card that only your click answers. A coding job uses your Claude plan like the same job typed
+# into Claude Code (far more than an Ask). Needs [ask] on.
+# model leads the job and plans; sub_model writes and checks the code ("opus", "sonnet" or "haiku").
+model = "opus"
+sub_model = "sonnet"
+# The most turns a job may take before it stops (5 to 200).
+max_turns = 40
+# Where Jarvis looks for a project: the folders inside these (one level down), matched by name.
+roots = ["C:\\Projects"]
+
 [desktop]
 # Jarvis on your desktop: he opens the files, apps, folders and sites you name, and (in later versions) tidies
 # files, sets the volume, music, timers and screenshots, and fills forms in the apps you allow. The Dock's Desktop

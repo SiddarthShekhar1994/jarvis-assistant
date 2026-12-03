@@ -32,7 +32,9 @@ its Recycler, it goes through desktop.recycle.RecycleBin, the app's own logic.
 P2.4: ``save_png`` writes a screenshot's new file with fileops' own raw call (CREATE_NEW) on the pretend disk, and
 ``FakePc`` is desktop.pcctl's seam: a pretend speaker, player (or none: winrt missing) and screen, and a chime counter.
 ``FakeSettings`` is desktop.settings_recipes' seam: pretend Windows settings in memory and pretend Remote Desktop files
-in a temporary folder, every call recorded (the broadcast too: it sends nothing).
+in a temporary folder, every call recorded (the broadcast too: it sends nothing). Part 5: a pretend startup list
+(``add_startup``), pretend monitors (``monitors``: a percent, or None for one that doesn't answer) and pretend temp files
+(``add_temp``) on a pretend disk and Recycle Bin of its own, run through the app's own settings_temp.TempCleaner.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ import ntpath
 import os
 import stat
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -50,9 +53,10 @@ from pathlib import Path
 from typing import Any
 
 from briefing_reader.desktop import backend as dbk
-from briefing_reader.desktop import fileops, guard
+from briefing_reader.desktop import fileops, guard, settings_startup, settings_temp
 
 OWNER = "C:\\Users\\Owner"
+TEMP_ROOT = OWNER + "\\AppData\\Local\\Temp"          # the pretend user's own Temp folder (FakeSettings' clear-temp files)
 WORD_EXE = "C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE"     # invented install paths
 EXCEL_EXE = "C:\\Program Files\\Microsoft Office\\root\\Office16\\EXCEL.EXE"
 EDGE_EXE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
@@ -480,7 +484,8 @@ class FakeSettings:
 
     def __init__(self, folder: str | Path | None = None, *, client: bool = False, minmax: bool = False,
                  visual_fx: int | None = 2, apps_light: int | None = 1, system_light: int | None = 1,
-                 hide_ext: int | None = 1, hidden: int | None = 2, awake: int | None = None) -> None:
+                 hide_ext: int | None = 1, hidden: int | None = 2, awake: int | None = None,
+                 monitors: list[int | None] | None = None) -> None:
         self.client, self.minmax, self.visual_fx = client, minmax, visual_fx
         self.apps_light, self.system_light, self.hide_ext, self.hidden, self.awake = (
             apps_light, system_light, hide_ext, hidden, awake)
@@ -497,6 +502,19 @@ class FakeSettings:
         self.opened: list[str] = []                    # the Settings pages the app asked to open (nothing is opened)
         self.dnd = "off"                               # Do Not Disturb as read back: "on", "off" or "unknown"
         self.dnd_after: list[str] = []                 # the values the next reads give, one each, then ``dnd`` stays
+        # Part 5: the startup list, the monitors and the temp files.
+        self.startup: list[settings_startup.StartupEntry] = []
+        self.monitors: list[int | None] = [60, None] if monitors is None else list(monitors)   # a percent; None: silent
+        self.in_use: set[str] = set()                  # pretend temp paths whose recycle fails as "in use"
+        self.clock: Callable[[], float] = time.time    # the pretend Recycle Bin's and the files' "now" (a test sets it)
+        self.disk: FakeDesktopBackend | None = None
+        self.bin: FakeRecycleBin | None = None
+        self.cleaner: settings_temp.TempCleaner | None = None
+        if folder is not None:
+            self.disk = FakeDesktopBackend(Path(folder) / "pc")
+            self.disk.make_dir(TEMP_ROOT)
+            self.bin = FakeRecycleBin(self.disk, clock=lambda: self.clock())
+            self.cleaner = settings_temp.TempCleaner(self.disk, self.bin, TEMP_ROOT, OWNER)
 
     def _call(self, method: str, argument: Any = None) -> None:
         self.calls.append((method, argument))
@@ -646,6 +664,67 @@ class FakeSettings:
         if self.dnd_after:
             self.dnd = self.dnd_after.pop(0)
         return self.dnd
+
+    # ---- part 5 -----------------------------------------------------------------------------------------
+
+    def add_startup(self, origin: str, name: str, flag: bytes | None = None) -> None:
+        """A pretend startup entry (``origin``: run, folder or machine; ``flag``: its on/off flag's bytes, None for none)."""
+        self.startup.append(settings_startup.StartupEntry(origin, name, flag))
+
+    def startup_entries(self) -> tuple[settings_startup.StartupEntry, ...]:
+        self._call("startup_entries")
+        return tuple(self.startup)
+
+    def set_startup_flag(self, origin: str, name: str, data: bytes | None) -> None:
+        """Like the real seam: only the user's own entries (never an all-users one), only a listed name, only real bytes."""
+        self._call("set_startup_flag", (origin, name))
+        if origin not in ("run", "folder") or (data is not None and (not isinstance(data, bytes) or not 1 <= len(data) <= 128)):
+            raise ValueError("refused by the last guard")
+        at = next((index for index, entry in enumerate(self.startup) if (entry.origin, entry.name) == (origin, name)), -1)
+        if at < 0:
+            raise ValueError("refused by the last guard")
+        if "set_startup_flag" not in self.stuck:
+            self.startup[at] = settings_startup.StartupEntry(origin, name, data)
+
+    def add_temp(self, relative: str, *, size: int = 10, age_days: float = 10.0, now: float | None = None) -> str:
+        """A pretend file in the pretend Temp folder (``relative``: "a.tmp", or one in a folder: "sub" and "b.tmp" joined by
+        a backslash), last modified ``age_days`` before ``now`` (default: ``self.clock()``). Its pretend path."""
+        assert self.disk is not None, "FakeSettings needs a folder for temp files"
+        path = TEMP_ROOT + "\\" + relative
+        self.disk.make_file(path, b"x" * size)
+        moment = (self.clock() if now is None else now) - age_days * 86_400
+        os.utime(self.disk.real(path), (moment, moment))
+        return path
+
+    def temp_scan(self, now: float) -> Any:
+        self._call("temp_scan", now)
+        assert self.cleaner is not None, "FakeSettings needs a folder for temp files"
+        return self.cleaner.scan(now)
+
+    def recycle_temp_file(self, path: str) -> None:
+        self._call("recycle_temp_file", path)
+        assert self.cleaner is not None, "FakeSettings needs a folder for temp files"
+        if path in self.in_use:
+            raise OSError(32, "in use", None, 32)
+        self.cleaner.recycle(path)
+
+    def restore_temp_file(self, path: str, size: int, since: float, until: float) -> str:
+        self._call("restore_temp_file", path)
+        assert self.cleaner is not None, "FakeSettings needs a folder for temp files"
+        return self.cleaner.restore(path, size, since, until)
+
+    def monitor_levels(self) -> tuple[int | None, ...]:
+        self._call("monitor_levels")
+        return tuple(self.monitors)
+
+    def set_monitor_level(self, number: int, percent: int) -> None:
+        self._call("set_monitor_level", (number, percent))
+        if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= len(self.monitors)                 or isinstance(percent, bool) or not isinstance(percent, int) or not 0 <= percent <= 100:
+            raise ValueError("refused by the last guard")
+        if self.monitors[number - 1] is None:
+            raise OSError(0, "the monitor does not answer")
+        if "set_monitor_level" not in self.stuck:
+            self.monitors[number - 1] = percent
 
 
 @dataclass
