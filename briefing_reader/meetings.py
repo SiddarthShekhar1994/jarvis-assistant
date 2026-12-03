@@ -338,6 +338,9 @@ class MeetingRecord:
     summary_asked_at: datetime | None = None
     kind: str = KIND_CALL                # in person: the microphone only ("Room"); on a call: "You" and "Others"
     linked: bool | None = None           # linked to a calendar meeting (None: by its event id or guests, as before)
+    live: bool = False                   # the live meeting helper wrote the transcript as the call went (meeting_live)
+    audio_kept: bool = True              # WAVs written (live without "Also keep the audio": none)
+    live_settings: dict[str, Any] = field(default_factory=dict)   # the live helper's settings used (no text)
 
     def __post_init__(self) -> None:
         self.kind = clean_kind(self.kind)
@@ -391,7 +394,8 @@ class MeetingRecord:
                 "invite": [{"name": name, "email": address} for name, address in self.invite],
                 "summary_error": self.summary_error,
                 "summary_request": {"asked": bool(self.summary_asked), "at": _iso(self.summary_asked_at)},
-                "kind": self.kind, "linked": bool(self.linked)}
+                "kind": self.kind, "linked": bool(self.linked),
+                "live": bool(self.live), "audio_kept": bool(self.audio_kept), "live_settings": dict(self.live_settings)}
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> MeetingRecord:
@@ -425,7 +429,17 @@ class MeetingRecord:
                    summary_asked=asked.get("asked") is True,
                    summary_asked_at=_parse(asked.get("at")) if asked.get("asked") is True else None,
                    kind=clean_kind(data.get("kind")),
-                   linked=data.get("linked") if isinstance(data.get("linked"), bool) else None)
+                   linked=data.get("linked") if isinstance(data.get("linked"), bool) else None,
+                   live=data.get("live") is True, audio_kept=data.get("audio_kept") is not False,
+                   live_settings=_clean_settings(data.get("live_settings")))
+
+
+def _clean_settings(data: Any) -> dict[str, Any]:
+    """The live helper's settings as saved: plain keys with a flag, a number or a short word each."""
+    if not isinstance(data, Mapping):
+        return {}
+    return {str(key)[:40]: value for key, value in list(data.items())[:20]
+            if isinstance(value, (bool, int, float)) or (isinstance(value, str) and len(value) <= 40)}
 
 
 # --------------------------------------------------------------------------
