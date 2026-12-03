@@ -8983,7 +8983,7 @@
     rec.mail.replaceChildren.apply(rec.mail, nodes);
   }
 
-  function fillCard(ms, rec, c) {
+  function fillMtCard(ms, rec, c) {
     var kept = c.status === 'kept', undone = c.status === 'undone', failed = c.status === 'failed';
     var kind = MT_WORDS.kinds[c.kind];
     rec.el.classList.toggle('kept', kept);
@@ -9049,7 +9049,7 @@
       }
       var open = c.status === 'waiting' || c.status === 'failed';
       waiting += open ? 1 : 0;
-      fillCard(ms, rec, c);
+      fillMtCard(ms, rec, c);
       if (isNew && open && ms.cardsSeen) {     // a card that has just come: its buttons are off, it glitches in
         born += 1;
         if (K > 0) {
