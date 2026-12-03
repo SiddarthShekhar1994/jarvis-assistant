@@ -14,7 +14,9 @@ Two steps, so Claude runs only when it is likely to find something (PLAN-meeting
 
 Each check is recorded in ask_usage.json as kind "meeting_live" (usage.KIND_MEETING_LIVE): counted, but never
 against Ask's own caps. With ``claude_on`` False (Local only) nothing about the call goes to Claude: the word rules
-only mark lines (``marks``).
+only mark lines (``marks``). With ``cards_on`` False (a plain recording on the same pipeline, meeting_pipeline) a
+word-rule mark runs nothing, only the running notes' trigger does, and any item a run finds is dropped
+(DROP_NO_CARDS): no card during the call.
 
 ``LiveChecker(job, ask_config=, data_dir=, ...)``: ``on_line(line)``, ``due() -> reason`` ("mark", "notes" or ""),
 ``maybe_run(cancel)`` -> CheckOutcome or None, ``run(reason, cancel)``, ``found`` (cards already found: part 3 adds
@@ -54,6 +56,8 @@ MAX_TURNS = 3                      # the answer, a schema retry and one spare
 REASON_MARK = "mark"
 REASON_NOTES = "notes"
 
+DROP_NO_CARDS = "no_cards"         # a plain recording's run found items: none becomes a card
+
 NOT_RUN_CAP = "cap"
 NOT_RUN_HELD = "held"
 
@@ -85,11 +89,13 @@ class LiveChecker:
                  environ: Mapping[str, str] | None = None, locate: Callable[..., Any] | None = None,
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], datetime] = datetime.now,
                  busy: Callable[[], Iterable[tuple[datetime, datetime]]] | None = None, claude_on: bool = True,
-                 model: str = mc.MODEL, timeout_s: float = TIMEOUT_S, engine: Any = None) -> None:
+                 model: str = mc.MODEL, timeout_s: float = TIMEOUT_S, engine: Any = None,
+                 cards_on: bool = True) -> None:
         self.job = job
         self.folder = Path(folder) if folder is not None else None
         self.usage = usage
         self.claude_on = claude_on is True
+        self.cards_on = cards_on is True       # False: a plain recording (no cards, only the running notes)
         self.model = model
         self._clock, self._wall = clock, wall
         self._busy = busy
@@ -165,7 +171,7 @@ class LiveChecker:
                     logger.info("Meeting live %s: live checks stopped at the cap (%d this call)", self.job.meeting_id,
                                 len(self.runs))
                 return ""
-            if self._marked_at is not None:
+            if self._marked_at is not None and self.cards_on:
                 return REASON_MARK
             if self.job.notes_on:
                 seconds, words = self._new_talk()
@@ -232,6 +238,9 @@ class LiveChecker:
             answer: mc.LiveAnswer = result.answer
             call_at = max((float(line.end) for line in lines), default=0.0)
             items, dropped = mc.check_items(answer, wall, self.job.guests, found=found, busy=busy, call_at=call_at)
+            if not self.cards_on and items:               # a plain recording: no cards during the call
+                dropped = {**dropped, DROP_NO_CARDS: len(items)}
+                items = []
             added = removed = 0
             if self.job.notes_on:
                 added, removed = self.notes.apply(answer, upto=call_at)
