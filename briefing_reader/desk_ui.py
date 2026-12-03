@@ -346,6 +346,9 @@ class DeskController(QObject):
         code = getattr(view, "codeRequested", None)
         if code is not None:
             code.connect(self._on_code)
+        meeting = getattr(view, "meetingRequested", None)
+        if meeting is not None:
+            meeting.connect(self._on_meeting)
         retry = getattr(view, "retryRequested", None)
         if retry is not None:
             retry.connect(self._on_retry)
@@ -804,6 +807,14 @@ class DeskController(QObject):
         handler = getattr(self.host, "on_code", None)
         taken = callable(handler) and bool(handler(frame_id, key, ask))
         self.counts["code:taken" if taken else "code:refused"] += 1
+
+    def _on_meeting(self, frame_id: str, key: str, card: str) -> None:
+        """A press on the MEETING screen (board.protocol's "meeting" request: the frame is one the app sent, the key a
+        button's word, a card's key with a card the frame names, or "open:<meeting>" of a row it lists): it goes to the app
+        (host.on_meeting: meeting_live_ui), which takes it only when it can now. Counted by word only; voice never gets here."""
+        handler = getattr(self.host, "on_meeting", None)
+        taken = callable(handler) and bool(handler(frame_id, key, card))
+        self.counts["meeting:taken" if taken else "meeting:refused"] += 1
 
     def _todo_refused(self, frame_id: str, key: str) -> None:
         """A box's press the app did not take (the frame has no such row, or the host said no): the page lets go of the

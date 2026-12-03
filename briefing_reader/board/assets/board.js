@@ -8909,7 +8909,11 @@
     rec.keep = mtButton(primary, '', 'allow', function (event) { cardPress(rec, primary, event); });
     rec.edit = mtButton('edit', MT_WORDS.edit, 'deny', function (event) { cardPress(rec, 'edit', event); });
     rec.not = mtButton('not_this', MT_WORDS.notThis, 'stop', function (event) { cardPress(rec, 'not_this', event); });
-    acts.append(rec.keep, rec.edit, rec.not);
+    if (c.kind === 'email') {                  // only the email card has an editor (the approval card's own)
+      acts.append(rec.keep, rec.edit, rec.not);
+    } else {
+      acts.append(rec.keep, rec.not);
+    }
     rec.novoice = make('p', 'cd-novoice mt-novoice', c.kind === 'email' ? MT_WORDS.sendNote : MT_WORDS.noVoice);
     fullIn.append(acts, rec.novoice);
     full.appendChild(fullIn);

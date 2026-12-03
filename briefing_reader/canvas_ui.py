@@ -343,6 +343,8 @@ class CanvasController(QObject):
             shown.add("desktop")
         if getattr(self.host, "coder_ui", None) is not None:
             shown.add("code")                    # "Jarvis codes for you": the CODE screen (coder_ui)
+        if getattr(self.host, "meeting_live", None) is not None:
+            shown.add("meeting")                 # [meetings] live: the MEETING screen (meeting_live_ui)
         if not reading.header.mute_button.isHidden():
             shown.add("mute")
         if reading.board_folded() and reading.board_count() > 0:
@@ -706,6 +708,8 @@ class CanvasController(QObject):
             reading.dock.activate(dock_mod.DESKTOP)
         elif word == "code":
             self.host.coder_ui.go_code()                   # the picker, the job or a plain line (coder_ui)
+        elif word == "meeting":
+            self.host.meeting_live.go_meeting()            # the call, its summary or the list of meetings (meeting_live_ui)
         elif word == "mute":
             window._on_holo_mute()  # noqa: SLF001 - the header's mute button's own path
         elif word == "undo":

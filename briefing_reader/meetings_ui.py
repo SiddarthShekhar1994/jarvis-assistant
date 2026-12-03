@@ -43,6 +43,13 @@ can be redone) is the owner's click on Summarise by the same path: the summary k
 new one is saved, and a run that fails or is cancelled leaves it (Summary ready with the failure: Retry);
 ``again_state`` tells the view while a run of it waits or runs. Nothing here sends, adds or keeps anything.
 
+Live helper (part 5, ``[meetings] live`` on; meeting_live_ui.MeetingLiveUi is ``self.live``): every recording is heard
+as it goes (the recorder's tap -> the live speech process -> transcript.json), so there is nothing to write down
+after Stop: the meeting is "Transcript ready" at once (the careful ``medium.en`` pass only when the owner ticked "Also
+keep the audio", on a worker, replacing the transcript quietly). The start card gets its three ticks; a start the live
+speech can't serve (add-on or model missing) is refused with a plain line on the card. With ``live`` off nothing here
+changes.
+
 Tests replace ``backend_factory``, ``process_factory``, ``downloader_factory``, ``audio_missing`` and
 ``speech_missing`` and set ``threaded = False`` (the recorder is then ticked by the test, the download runs inline).
 """
@@ -135,6 +142,8 @@ class MeetingsController(QObject):
         self.downloader_factory: Callable[..., Any] = (
             lambda target, progress, cancel: sp.ModelDownloader(target, progress=progress, cancel=cancel))
         self.threaded = True
+        # Live helper part 5 (None while [meetings] live is off): meeting_live_ui.MeetingLiveUi, set by the app.
+        self.live: Any = None
         # Part 2: the app's summary runner (job, origin) -> SUMMARY_STARTED | SUMMARY_BUSY | SUMMARY_OFF; None while
         # Ask Jarvis is off (no summaries; the list says so).
         self.summary_runner: Callable[[ms.MeetingJob, str], str] | None = None
@@ -209,10 +218,22 @@ class MeetingsController(QObject):
         self.cleanup()
         self._daily.start()
         for record in reversed(self.store.list()):
-            if record.status == mt.STATUS_RECORDED and record.audio_deleted_at is None:
+            if record.live and record.status == mt.STATUS_RECORDED:
+                self._settle_live(record)            # a live call a crash cut: its live transcript stands
+            elif record.status == mt.STATUS_RECORDED and record.audio_deleted_at is None:
                 self._enqueue(record.id)
         self.refresh()
         self._next_job()
+
+    def _settle_live(self, record: mt.MeetingRecord) -> None:
+        """A live meeting left "recorded" (a crash cut it): its live transcript, when it was written, is the transcript
+        (never written down again from audio that was not kept); with none, it failed."""
+        if self.store.transcript_path(record.id).is_file():
+            self.store.update(record.id, status=mt.STATUS_TRANSCRIBED, error="")
+        elif not record.audio_kept:
+            self.store.update(record.id, status=mt.STATUS_FAILED, error=sp.ERR_AUDIO)
+        else:
+            self._enqueue(record.id)
 
     def _active(self) -> list[str]:
         return [self.recorder.record.id] if self.recorder is not None and self.recorder.is_recording() else []
@@ -351,9 +372,23 @@ class MeetingsController(QObject):
         mic, call = self.device_choice(fresh=True)
         self.stage.show_list()                       # the card lives on the list page (a summary gives way)
         self.stage.card.open_card(info, mic, call, problem=self.card_problem(mic[0]), choices=candidates,
-                                  summaries=self.summaries_on(), kind=self.prefs.card_kind())
+                                  summaries=self.summaries_on(), kind=self.prefs.card_kind(), **self.live_card())
         logger.info("Meetings: start card opened (%s, linked: %s, %d calendar meeting(s) to link)",
                     self.prefs.card_kind(), info is not None, len(candidates) - (1 if info is not None else 0))
+
+    def live_on(self) -> bool:
+        """``[meetings] live`` is on and the live part is wired (meeting_live_ui)."""
+        live = self.live
+        try:
+            return live is not None and bool(live.on())
+        except Exception:  # noqa: BLE001 - unknown: off
+            return False
+
+    def live_card(self) -> dict[str, Any]:
+        """The start card's live arguments (open_card): empty while live is off - the card is as it was."""
+        if not self.live_on():
+            return {}
+        return {"live": True, "device": self.live.device_word(), "live_claude": self.live.claude_on()}
 
     def _link_choices(self, info: mt.MeetingInfo | None) -> list[mt.MeetingInfo]:
         """The calendar meetings the card may link (``info``, the one it is linked to, first)."""
@@ -385,25 +420,47 @@ class MeetingsController(QObject):
             return False
         linked = request.info if request.linked else None
         again = {"kind": request.kind, "title": request.title or "",     # a card opened again keeps his choices
-                 "choices": self._link_choices(linked)}
+                 "choices": self._link_choices(linked), **self.live_card()}
+        live = self.live if self.live_on() else None
+        if live is not None:
+            problem = live.start_problem(request)
+            if problem:                              # the live speech can't be served: no recording (nothing would be kept)
+                logger.info("Meetings: a live start was refused (%s)", live.problem_code(request))
+                mic, call = self.device_choice(fresh=True)
+                self.stage.card.open_card(linked, mic, call, problem=problem, summaries=self.summaries_on(), **again)
+                return False
         backend, missing = self.backend(fresh=True)
         if backend is None:
             self.stage.card.open_card(linked, ("", True), ("", True),
                                       problem=f"Recording needs the Python add-on {missing}.", **again)
             return False
         try:
-            record = self.store.create(request)
+            record = self.store.create(request, live_settings=live.settings_of(request) if live is not None else None)
         except (OSError, mt.ConsentMissing) as exc:
             logger.warning("Meetings: the meeting folder could not be made (%s)", type(exc).__name__)
             return False
+        tap = None
+        if live is not None:
+            try:
+                tap = live.begin(record, request)     # the pipeline for this call; its tap is the recorder's
+            except Exception as exc:  # noqa: BLE001 - nothing recorded: the card says so
+                logger.warning("Meeting %s: the live helper could not be made (%s)", record.id, type(exc).__name__)
+                self.store.delete(record.id)
+                mic, call = self.device_choice()
+                self.stage.card.open_card(linked, mic, call, problem="The live helper could not start. Nothing was "
+                                          "recorded.", summaries=self.summaries_on(), **again)
+                return False
         recorder = ma.Recorder(backend, self.store, record, mic_pick=self.prefs.microphone,
                                call_pick=self.prefs.call_audio, clock=self._mono, wall=self._now,
-                               on_stop=self._stopped.emit, on_change=self._devices_changed.emit)
+                               on_stop=self._stopped.emit, on_change=self._devices_changed.emit, tap=tap,
+                               keep_audio=record.audio_kept if live is not None else True)
         try:
             recorder.start()                         # on any failure it closed every stream and file it opened
         except (ma.RecorderError, OSError) as exc:
             code = getattr(exc, "code", type(exc).__name__)
             logger.warning("Meeting %s: could not start (%s)", record.id, code)
+            if live is not None:
+                live.abort(record.id)
             self.store.delete(record.id)
             mic, call = self.device_choice()
             problem = ("The microphone could not be opened. Check it, then try again."
@@ -415,6 +472,8 @@ class MeetingsController(QObject):
         self.recorder = recorder
         if self.threaded:
             recorder.run_thread()
+        if live is not None:
+            live.started(recorder, request)          # the worker, the MEETING screen (never raising the window)
         self._timer.start()
         self._sync_indicators()
         self.refresh()
@@ -457,6 +516,10 @@ class MeetingsController(QObject):
         if self._shut or recorder is None:
             return
         logger.info("Meeting %s: saved (%s)", recorder.record.id, reason)
+        if self.live is not None and self.live.owns(recorder.record.id):
+            self.live.on_stopped(reason)             # heard as it went: nothing is written down again
+            self.refresh()
+            return
         self._enqueue(recorder.record.id)
         self.refresh()
         self._next_job()
@@ -505,6 +568,8 @@ class MeetingsController(QObject):
             record = self.store.load(meeting_id)
             if record is None or record.status != mt.STATUS_RECORDED or record.audio_deleted_at is not None:
                 continue
+            if record.live and not record.audio_kept:
+                continue                                  # no audio was written: the live transcript is all there is
             self.store.update(meeting_id, status=mt.STATUS_TRANSCRIBING, progress=0, error="")
             self._saved_progress[meeting_id] = 0
             try:
@@ -897,6 +962,8 @@ class MeetingsController(QObject):
         if self.is_recording():
             assert self.recorder is not None
             self.recorder.stop(mt.STOP_CLOSING)
+        if self.live is not None:
+            self.live.shutdown()                     # the call's worker ends, its transcript is saved, Claude is let go
         backend, self._backend = self._backend, None    # the device library ends too (PortAudio let go)
         close = getattr(backend, "close", None)
         if callable(close):

@@ -388,7 +388,7 @@ def meeting_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
     report["press_keep"] = [list(item) for item in asked]
     report["keep_held"] = look()["cards"][-1]
     del asked[:]
-    click("#meeting .mt-card.waiting .cd-btn.deny")
+    click("#meeting .mt-card.waiting .cd-btn.stop")
     pump(0.2)
     report["press_while_held"] = [list(item) for item in asked]      # a second press is held until the app answers
     pump(3.3)                                                          # (the app never answered: the buttons come back)
@@ -399,11 +399,9 @@ def meeting_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
         show(live(cards=[todo_card("kept"), calendar_card("failed")]), 0.2)
         show(live(), 0.3)
 
-    del asked[:]
-    click("#meeting .mt-card.waiting .cd-btn.deny")
-    pump(0.2)
-    report["press_edit"] = [list(item) for item in asked]
-    release()
+    # only an email card has Edit (a to-do or event card has no editor): none on the calendar card
+    report["edit_on_calendar"] = page("return document.querySelectorAll('#meeting .mt-card.calendar .cd-btn.deny')"
+                                      ".length;")
     del asked[:]
     click("#meeting .mt-card.waiting .cd-btn.stop")
     pump(0.2)
@@ -436,14 +434,14 @@ def meeting_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
     release()
     del asked[:]
     main_world(board, "document.querySelector('#meeting .mt-card.waiting .cd-btn.allow').click(); "
-                      "document.querySelector('#meeting .mt-card.waiting .cd-btn.deny').dispatchEvent("
+                      "document.querySelector('#meeting .mt-card.waiting .cd-btn.stop').dispatchEvent("
                       "new MouseEvent('click', {bubbles: true})); document.querySelector('#meeting .mt-chk').click(); 1")
     pump(0.3)
     report["script_click"] = [list(item) for item in asked]
     report["script_invite"] = look()["cards"][-1]["chk"]
 
     # the keyboard: Enter on a focused button presses it, and its ring shows
-    main_world(board, "document.querySelector('#meeting .mt-card.waiting .cd-btn.deny').focus(); 1")
+    main_world(board, "document.querySelector('#meeting .mt-card.waiting .cd-btn.stop').focus(); 1")
     pump(0.2)
     QTest.keyClick(board.web_view().focusProxy(), Qt.Key.Key_Tab)    # (the keyboard now: the focus ring shows)
     QTest.keyClick(board.web_view().focusProxy(), Qt.Key.Key_Tab, Qt.KeyboardModifier.ShiftModifier)

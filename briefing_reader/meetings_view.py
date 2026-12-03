@@ -19,7 +19,10 @@ Public API
     meetings on now, then today's) - filling in its title only when the box is empty, its guests, event and times -
     and "Unlink" removes the link (both unticking). With ``summaries`` (Ask Jarvis on) a second unticked box asks
     for the summary: only then does the transcript go to the owner's Claude Code by itself once it is written down.
-    ``startClicked(StartRequest)`` (``consent_at`` = when the box was ticked), ``cancelled``; ``device_texts()``,
+    ``startClicked(StartRequest)`` (``consent_at`` = when the box was ticked), ``cancelled``; with ``live`` (``[meetings]
+    live`` on, live helper part 5) three ticks under the consent tick, ALL unticked every time the card opens - "Live
+    helper: captions and cards", "Summarise as we go" (the "summarise it" tick's place: the same meaning) and "Also
+    keep the audio for 7 days" - and the request carries ``live_helper`` / ``keep_audio``; off, the card is as it was; ``device_texts()``,
     ``info()`` / ``linked()``, ``link_choices()``, ``link_meeting(index)``, ``unlink()``, ``kind()`` /
     ``set_kind(kind)``.
 ``KindChoice``: the card's "In person" / "On a call" choice (``kind()``, ``set_kind()``, ``kindChanged(str)``).
@@ -85,6 +88,16 @@ SUMMARY_TICK_TEXT = ("When it is written down, summarise it with my Claude Code 
                      "names go to Claude (Anthropic)")
 SUMMARY_TICK_PLAIN = ("When it is written down, summarise it with my Claude Code - its title and transcript go to "
                       "Claude (Anthropic)")           # a meeting with no guests (not linked, or none invited)
+LIVE_NOTE = ("Jarvis records only after you click Start. Nothing is uploaded: the transcript stays on this PC for 30 "
+             "days; audio only if you tick it below. Headphones work best: without them the microphone also hears "
+             "the call.")
+LIVE_HELPER_TEXT = "Live helper: captions and cards"
+LIVE_HELPER_NOTE = "Speech is written down on this PC, on the {device}."
+LIVE_SUMMARY_TEXT = "Summarise as we go"
+LIVE_SUMMARY_NOTE = "Every few minutes the new lines go to Claude through your Claude Code."
+LIVE_SUMMARY_NOTE_LOCAL = "Cards come from the summary at the end; nothing goes to Claude during the call."
+LIVE_KEEP_TEXT = "Also keep the audio for 7 days"
+LIVE_KEEP_NOTE = "Off: no audio file is written."
 SUMMARY_NOTE = ("A summary is written only when you ask: this box, or Summarise on the meeting later. Without it "
                 "the transcript stays on this PC.")
 CONSENT_FRESH_S = 5 * 60          # the consent tick counts this long; then it unticks (tick it again)
@@ -341,6 +354,7 @@ class StartCard(QWidget):
         self._call: tuple[str, bool] = ("", True)
         self._problem = ""
         self._summaries = False
+        self._live = False                   # [meetings] live: the live helper's ticks show
         self._filled = ""                    # the title the link filled in (it goes with an Unlink while untouched)
         self._ticked_at: datetime | None = None
         self._summary_at: datetime | None = None
@@ -368,6 +382,13 @@ class StartCard(QWidget):
         self.summary_tick = ConsentTick(SUMMARY_TICK_TEXT)
         self.summary_tick.toggled.connect(self._on_summary_tick)
         self.note_label = body_label(CARD_NOTE, "body_sm", holo.INK_3)
+        self.helper_tick = ConsentTick(LIVE_HELPER_TEXT)
+        self.helper_note = body_label(LIVE_HELPER_NOTE.format(device="GPU"), "body_sm", holo.INK_3,
+                                      name="meetingCardHelperNote")
+        self.keep_tick = ConsentTick(LIVE_KEEP_TEXT)
+        self.keep_note = body_label(LIVE_KEEP_NOTE, "body_sm", holo.INK_3, name="meetingCardKeepNote")
+        for widget in (self.helper_tick, self.helper_note, self.keep_tick, self.keep_note):
+            widget.hide()
         self.summary_note = body_label(SUMMARY_NOTE, "body_sm", holo.INK_3, name="meetingCardSummaryNote")
         self.stale_label = body_label(CONSENT_STALE_TEXT, "body_sm", holo.AMBER_TX, name="meetingCardStale")
         self.stale_label.hide()
@@ -412,8 +433,12 @@ class StartCard(QWidget):
         column.addWidget(self.note_label)
         column.addWidget(self.stale_label)
         column.addSpacing(4)
+        column.addWidget(self.helper_tick)
+        column.addWidget(self.helper_note)
         column.addWidget(self.summary_tick)
         column.addWidget(self.summary_note)
+        column.addWidget(self.keep_tick)
+        column.addWidget(self.keep_note)
         column.addWidget(self.problem_label)
         column.addSpacing(6)
         column.addLayout(buttons)
@@ -426,14 +451,26 @@ class StartCard(QWidget):
 
     def open_card(self, info: mt.MeetingInfo | None, mic: tuple[str, bool], call: tuple[str, bool], *,
                   problem: str = "", choices: Sequence[mt.MeetingInfo] = (), summaries: bool = False,
-                  kind: str = mt.KIND_CALL, title: str = "") -> None:
+                  kind: str = mt.KIND_CALL, title: str = "", live: bool = False, device: str = "gpu",
+                  live_claude: bool = True) -> None:
         """Show the card linked to ``info`` (None: linked to no calendar meeting) with the devices it will use;
         ``choices`` the calendar meetings it may link instead; ``summaries``: the "summarise it" box shows (Ask
         Jarvis is on); ``kind`` the choice it starts on (the kind recorded last); ``title`` what the box holds.
-        Both ticks are ALWAYS unticked here: never remembered from an earlier meeting."""
+        ``live`` (``[meetings] live``): the live helper's ticks show (``device``: the speech runs on the "gpu" or the
+        "cpu"; ``live_claude`` False: nothing goes to Claude during the call). Every tick is ALWAYS unticked here:
+        never remembered from an earlier meeting."""
         self._mic, self._call = mic, call
         self._problem = problem
         self._summaries = bool(summaries)
+        self._live = bool(live)
+        for tick in (self.helper_tick, self.keep_tick):
+            tick.setChecked(False)
+        for widget in (self.helper_tick, self.helper_note, self.keep_tick, self.keep_note):
+            widget.setVisible(self._live)
+        self.note_label.setText(LIVE_NOTE if self._live else CARD_NOTE)
+        self.helper_note.setText(LIVE_HELPER_NOTE.format(device="CPU" if device == "cpu" else "GPU"))
+        self.summary_note.setText((LIVE_SUMMARY_NOTE if live_claude else LIVE_SUMMARY_NOTE_LOCAL) if self._live
+                                  else SUMMARY_NOTE)
         self._choices = [item for item in choices if isinstance(item, mt.MeetingInfo) and item.linked]
         self.problem_label.setText(problem)
         self.problem_label.setVisible(bool(problem))
@@ -464,6 +501,8 @@ class StartCard(QWidget):
         self._linked = info
         self.tick.setChecked(False)
         self.summary_tick.setChecked(False)
+        self.helper_tick.setChecked(False)
+        self.keep_tick.setChecked(False)
         self.stale_label.hide()
         typed = mt.clean_title(self.title_edit.text())
         if self._filled and typed == self._filled:
@@ -491,7 +530,10 @@ class StartCard(QWidget):
         self.title_label.setVisible(info is not None)
         self.unlink_button.setVisible(info is not None)
         self.link_button.setVisible(info is None and bool(self.link_choices()))
-        self.summary_tick.set_words(SUMMARY_TICK_TEXT if info is not None and info.guests else SUMMARY_TICK_PLAIN)
+        if self._live:
+            self.summary_tick.set_words(LIVE_SUMMARY_TEXT)
+        else:
+            self.summary_tick.set_words(SUMMARY_TICK_TEXT if info is not None and info.guests else SUMMARY_TICK_PLAIN)
         self._sync()
 
     def info(self) -> mt.MeetingInfo:
@@ -556,6 +598,8 @@ class StartCard(QWidget):
         try:
             self.tick.setChecked(False)
             self.summary_tick.setChecked(False)
+            self.helper_tick.setChecked(False)
+            self.keep_tick.setChecked(False)
             self.stale_label.hide()
             self.hide()
         finally:
@@ -607,7 +651,8 @@ class StartCard(QWidget):
         request = mt.StartRequest(self.info(), True, self._ticked_at, self._mic[0],
                                   self._call[0] if kind == mt.KIND_CALL else "", summarise=summarise,
                                   summarise_at=self._summary_at if summarise else None, title=self.title_text(),
-                                  kind=kind)
+                                  kind=kind, live_helper=self._live and self.helper_tick.isChecked(),
+                                  keep_audio=self._live and self.keep_tick.isChecked())
         self.close_card()                     # the ticks go back to unticked: never remembered
         self.startClicked.emit(request)
 

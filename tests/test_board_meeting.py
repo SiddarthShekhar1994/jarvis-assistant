@@ -120,7 +120,7 @@ class MeetingPageTests(unittest.TestCase):
         self.assertEqual(waiting["chk"], {"on": False, "checked": "false", "hidden": False, "text": "Invite Ana too"})
         acts = [b for b in waiting["buttons"] if b["key"] and not b["hidden"]]
         self.assertEqual([(b["key"], b["text"], b["box"][3]) for b in acts],
-                         [("keep", "Add to my calendar", 44), ("edit", "Edit", 44), ("not_this", "Not this", 44)])
+                         [("keep", "Add to my calendar", 44), ("not_this", "Not this", 44)])
         self.assertEqual(sum(1 for beam in report["live"]["beams"] if beam), 2)      # the amber beam: line to the orb to the card
         self.assertEqual(report["live_card_in"]["cards"][-1]["free"], waiting["free"])
 
@@ -134,7 +134,7 @@ class MeetingPageTests(unittest.TestCase):
         self.assertEqual(report["guard_first_press"], [])
         self.assertFalse(any(button["disabled"] for button in report["live"]["cards"][-1]["buttons"] if button["key"]))
         # (the old cards' buttons are off too while a card has just come: the list moved under the pointer)
-        self.assertEqual(report["guard_new"], [["c1", [True] * 4], ["c2", [True] * 5], ["c4", [True] * 4]])
+        self.assertEqual(report["guard_new"], [["c1", [True] * 3], ["c2", [True] * 4], ["c4", [True] * 3]])
         self.assertEqual(report["guard_new_press"], [])
         self.assertEqual(report["press_second"], [["meeting", "keep", "c4"]])
 
@@ -244,12 +244,12 @@ class MeetingPageTests(unittest.TestCase):
         self.assertIn("held", [b["cls"] for b in held["buttons"] if b["key"] == "keep"][0].split())
         self.assertEqual(report["press_while_held"], [])                               # a second press waits for the app
         self.assertFalse(any(b["disabled"] for b in report["released"] if b["key"] or b["text"].startswith("Invite")))
-        self.assertEqual(report["press_edit"], [["meeting", "edit", "c2"]])
+        self.assertEqual(report["edit_on_calendar"], 0)                               # no Edit without an editor
         self.assertEqual(report["press_not_this"], [["meeting", "not_this", "c2"]])
         self.assertEqual(report["press_undo"], [["meeting", "undo", "c1"]])
         self.assertEqual(report["press_stop_listening"], [["meeting", "stop_listening", ""]])
         self.assertEqual(report["press_end_call"], [["meeting", "end_call", ""]])
-        self.assertEqual(report["press_edit_key"], [["meeting", "edit", "c2"]])        # Enter on the focused button
+        self.assertEqual(report["press_edit_key"], [["meeting", "not_this", "c2"]])    # Enter on the focused button
         self.assertEqual((report["focus_ring"]["outline"], "keys" in report["focus_ring"]["root"]), ("solid 2px", True))
         self.assertEqual(report["press_done"], [["meeting", "open_transcript", ""], ["meeting", "delete_transcript", ""]])
         self.assertEqual(report["press_send"], [["meeting", "send", "c3"]])

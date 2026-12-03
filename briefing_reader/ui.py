@@ -6953,6 +6953,7 @@ class AppController(QObject):
         self.docs: Any = self._create_docs()            # build plan item 5: [docs] documents and datasheets, or None
         self.settings_ui: Any = self._create_settings()   # Windows settings by recipe: the card in Now (settings_ui)
         self.coder_ui: Any = self._create_coder()       # "Jarvis codes for you": the CODE screen's wiring (coder_ui)
+        self.meeting_live: Any = self._create_meeting_live()   # [meetings] live: the MEETING screen's call (meeting_live_ui)
         self.window.reading.set_find_actions(self.productivity is not None)   # offers' links in the Find list
         # Jarvis's own voice: silent unless injected; start() builds the real one ([assistant] speak).
         self._voice_injected = voice_factory is not None
@@ -17779,6 +17780,100 @@ class AppController(QObject):
             return False
         return bool(controller.on_code(frame_id, key, ask))
 
+    # ---- the live meeting helper (meeting_live_ui) -------------------------------------------------------------------
+
+    def _create_meeting_live(self) -> Any:
+        """meeting_live_ui.MeetingLiveUi while ``[meetings] enabled`` and ``live`` are on (the controller then hears every
+        recording as it goes and the canvas has its MEETING screen); None otherwise - nothing here is then wired."""
+        meetings = getattr(self, "meetings", None)
+        if meetings is None or not getattr(self.config.meetings, "live", False):
+            return None
+        from . import meeting_live_ui
+
+        controller = meeting_live_ui.MeetingLiveUi(self, meetings, now=self._now, parent=self)
+        meetings.live = controller
+        return controller
+
+    def on_meeting(self, frame_id: str, key: str, card: str) -> bool:
+        """A press on the MEETING screen (desk_ui, after the page's "meeting" request and its checks): the owner's own
+        click, taken only when it can be now (meeting_live_ui.MeetingLiveUi.on_meeting); True when it was."""
+        controller = getattr(self, "meeting_live", None)
+        if self.state == STATE_QUITTING or controller is None:
+            return False
+        return bool(controller.on_meeting(frame_id, key, card))
+
+    def meeting_own(self) -> frozenset[str]:
+        """The owner's own addresses the app knows (each account's bound address), casefolded; never logged."""
+        import types
+
+        from . import productivity_ui
+
+        sources = types.SimpleNamespace(senders=getattr(self, "_senders", {}), calendars=getattr(self, "_calendars", {}))
+        return productivity_ui._own_addresses(sources)  # noqa: SLF001 - the one place that reads them
+
+    def take_meeting_summary(self, meeting_id: str, summary: Any, actions: Sequence[ProposedAction]) -> None:
+        """A live call's final summary (meeting_live_ui): its follow-up email drafts go under ASK exactly as a meeting
+        summary's drafts do (nothing is sent without Send), its notes wait under MEMORY for Keep, one JARVIS entry with
+        Open the summary (never the title), one ACTIVITY row of counts."""
+        meetings = getattr(self, "meetings", None)
+        if meetings is None or self.state == STATE_QUITTING:
+            return
+        if actions:
+            self._take_ask_cards(list(actions))
+        notes = [self._meeting_note_offer(text) for text in summary.memory]
+        self._retire_meeting_cards(meeting_id, keep={card.id for card in actions}, keep_notes=set(notes))
+        self._meeting_cards[meeting_id] = tuple(card.id for card in actions)
+        self._meeting_notes[meeting_id] = notes
+        drafts = len(actions)
+        self._activity(hud.TAG_ASK, f"Meeting: summary ready, {_plural(drafts, 'follow-up draft')}", "live helper")
+        link = (MEETING_OPEN_TEXT, f"{MEETING_SUMMARY_LINK}{meeting_id}")
+        self._jarvis(MEETING_READY_ENTRY, tone=hud.TONE_DONE,
+                     sub=f"meeting summary {DOT} {_plural(drafts, 'follow-up draft')}" if drafts else "meeting summary",
+                     link=link)
+        logger.info("Meeting %s: %d follow-up card(s) shown under ASK, %d note(s) offered", meeting_id, drafts,
+                    sum(1 for item in notes if item))
+        if meetings.stage.showing_summary() == meeting_id:
+            self._render_meeting_summary(meeting_id)
+        self._refresh_actions_ui()
+
+    def send_meeting_email(self, action_id: str) -> str:
+        """Send on a live call's follow-up email card (the owner's click on the MEETING screen): the SAME approval as the
+        card under NEEDS YOUR OK (approve_action: the hidden hold, "Sent" with Undo). While a recipient is NEW and its
+        tick is not ticked nothing is sent: the Approvals screen opens where that tick is and the card says so. Returns
+        "needs_tick", "sent" (its hold began), "asked" (a sign-in or a review came first) or "" (nothing to send)."""
+        action = self._current(action_id)
+        if (self.state == STATE_QUITTING or action is None or not action.sends_mail or action_id in self._jobs
+                or self._store.is_decided(action_id)):
+            return ""
+        if self._mail_status(action).needs_edit:
+            self.window.reading.set_tab(SCREEN_APPROVALS)
+            self.approve_action(action_id)              # only its nudge: nothing is sent until the tick is ticked
+            return "needs_tick"
+        self.approve_action(action_id)
+        hold = self._send_hold
+        return "sent" if hold is not None and hold.action.id == action_id else "asked"
+
+    def meeting_email_state(self, action_id: str) -> tuple[str, bool, str]:
+        """A live call's follow-up email card as the MEETING screen shows it: (status waiting / kept / not this / failed,
+        Undo open - its hold runs -, tag emailed_before / new_recipient / "")."""
+        hold = self._send_hold
+        if hold is not None and hold.action.id == action_id:
+            return "kept", True, ""
+        saved = str((self._store.get(action_id) or {}).get("status") or "")
+        if saved == STATUS_SENT:
+            return "kept", False, ""
+        if saved == STATUS_DENIED:
+            return "not this", False, ""
+        if saved == STATUS_FAILED:
+            return "failed", False, ""
+        action = self._current(action_id)
+        review = self._mail_status(action).review if action is not None and action.sends_mail else None
+        if review is not None and review.unconfirmed:
+            return "waiting", False, "new_recipient"
+        if review is not None and review.recipients and not review.new:
+            return "waiting", False, "emailed_before"
+        return "waiting", False, ""
+
     def _on_tab_for_standing(self, index: int) -> None:
         if index == SCREEN_AGENTS and self.standing is not None and self._window_active():
             self.standing.on_screen_shown()
@@ -18363,6 +18458,8 @@ class AppController(QObject):
             self.settings_ui.shutdown()   # the watch stops; what is on the settings thread is not waited for
         if getattr(self, "coder_ui", None) is not None:
             self.coder_ui.shutdown()      # a coding job that runs is stopped (its files stay as they are)
+        if getattr(self, "meeting_live", None) is not None:
+            self.meeting_live.shutdown()  # a live call's transcript is saved, its Claude Code let go
         if getattr(self, "task_feed", None) is not None:
             self.task_feed.shutdown()  # the task's panel and cards: before the HUD's windows go
         if getattr(self, "desktop", None) is not None:

@@ -2717,7 +2717,8 @@ confirmation, not legal advice: ask everyone first.
 - **Kept on this PC**: everything is kept in
   `%LOCALAPPDATA%\briefing-reader\meetings\<id>\` (never a folder that syncs);
   the audio is deleted after 7 days, the transcript and the summary after 30
-  days (also after you turn meetings off), and **Delete** on a meeting removes
+  days (also after you turn meetings off; **Keep it** on a live call's recap
+  keeps its transcript and summary longer), and **Delete** on a meeting removes
   all of it at once (a file still in use keeps the meeting listed with "Delete
   again"). The audio is never uploaded; the transcript leaves this PC only for
   a summary you ask for (below).
@@ -2803,6 +2804,88 @@ meeting?" in the JARVIS tab and as Home's tile. Like every offer it never
 acts: its one link only opens the start card already linked to that meeting,
 unticked; it is never spoken, and it goes once the meeting is under way. No
 offer while a meeting records.
+
+**The live helper** (off: `[meetings] live = false`; `live = true` in
+`config.toml` turns it on for this PC, with Meetings on). The call is written
+down on this PC while it goes, captions show on the MEETING screen of the
+canvas (its button sits next to CODE), and a to-do or an event agreed in the
+call turns into a card. Nothing happens on its own: **a card does nothing until
+you click it**, and voice never clicks.
+
+- **Three ticks** on the start card, under the consent tick, all unticked every
+  time it opens (never remembered): **Live helper: captions and cards** ("Speech
+  is written down on this PC, on the GPU", or the CPU with `device = "cpu"`);
+  **Summarise as we go** (it takes the place of the "summarise it" tick: a
+  summary at the end, and every few minutes the new lines go to Claude through
+  your Claude Code, see below); **Also keep the audio for 7 days** ("Off: no
+  audio file is written"). Start still needs the consent tick and your click on
+  Start. With the helper unticked the call is a plain recording on the same
+  path: the same words are written down as it goes (so Stop is quick), but no
+  captions, no cards and no screen.
+- **What goes to Claude, and when.** Never the audio and never an address.
+  Only with `live_claude = true` (the default) and Ask Jarvis on: a check runs
+  your Claude Code on its small model (Haiku) only after a line that sounds like
+  a promise, a request, a plan, a day or a time (a word rule on this PC marks
+  it), and, with "Summarise as we go", every few minutes over the new lines for
+  the running notes. The words of the call go as text marked as data, never as
+  instructions; guests go by name only. Checks are spaced at least 45 seconds
+  apart, with a cap per hour and per call. At **End call** the summary runs on
+  your Claude Code (Sonnet) from the running notes and the last two minutes
+  only (the whole transcript when there are no notes), started a few minutes
+  before a booked meeting's end so it is ready; with the summary off it is
+  never started. `live_claude = false` keeps the call local: no check runs, the
+  start card says "Cards come from the summary at the end; nothing goes to
+  Claude during the call", and Claude sees the call only at the end, if you
+  asked for the summary.
+- **Cards and their clicks.** An amber card waits under NEEDS YOUR OK on the
+  screen, its buttons off for a moment so a click can't land by accident:
+  **Add to my to-dos** (your Notion To-do database), **Add to my calendar**
+  (your Google calendar; it shows your busy times for the next 14 days and says
+  when you are free or clash), **Edit** and **Not this** (the check is told not
+  to propose it again). A calendar card has an **Invite <name> too** tick, off
+  by default, that adds the guest to the event (only a guest of the invite,
+  never your own address). A kept card turns green with **Undo** for 10
+  minutes. At the end the follow-up emails are the ordinary approval cards in
+  NEEDS YOUR OK, also shown on the screen: **Send** is the same approval (Sent
+  with an Undo, a few hidden seconds before the real send). A NEW recipient
+  must be ticked on the approval card first: Send then sends nothing and opens
+  that card. The screen's **Edit** opens the same editor for an email card; a
+  to-do or event card has no Edit button yet (Not this, then say it again).
+- **Silence and the wake word.** A live call is a recording: Jarvis says
+  nothing aloud for the whole call (his lines show as text, a line at the end
+  too: "Kept", "Delete this meeting for good?"), "Hey Jarvis" is paused, and the
+  screen shows "text only during a call". Typing to Jarvis still works. The
+  screen never raises or focuses the window.
+- **End call** (or Stop listening, the pill, the header) stops the recording; the
+  transcript is ready at once, nothing is written down again from audio. With
+  "Also keep the audio" a careful pass over the audio runs afterwards on its
+  own worker and replaces the transcript only when it found words (a failed or
+  empty one leaves the live transcript). The summary then streams into the
+  screen, the overview first, then DECIDED, STILL OPEN and the ACTION ITEMS
+  (tagged "in your to-dos", "on your calendar" or "waiting for your click").
+- **Keep it / Delete it now.** Every meeting deletes itself 30 days after it
+  started (its audio after 7 days). **Keep it** on the recap keeps the
+  transcript and summary past 30 days (its audio still goes at 7); **Delete it
+  now** asks once more ("Delete this meeting for good?"): press it again
+  within 5 seconds, and the meeting goes at once, with its waiting drafts and
+  notes, as Delete on the meeting's row does. The recap says "Deletes itself on
+  <date> unless you keep it".
+- **A start the speech can't serve.** The live speech needs faster-whisper and
+  the speech model (`live_model`, default distil-large-v3) on this PC. Jarvis
+  never downloads either by itself (the Download click in Settings > Talk, the
+  add-on installed with your OK): when one is missing the start card says so
+  and nothing is recorded, because without the audio kept the call would be lost.
+- **The three keys** in `[meetings]`: `live` (the helper on or off, default
+  `false`), `live_model` (its speech model, default `"distil-large-v3"`),
+  `live_claude` (checks and running notes may use your Claude Code, default
+  `true`; `false` keeps the call local). `device` (`"auto"` or `"cpu"`) also
+  decides where the live speech runs.
+- **Logs** for a live call carry ids, counts, durations and statuses only, for
+  example `Meeting live <id>: begins (helper: .., summary: .., audio kept: ..)`,
+  a check's `n=` and its kinds, `Meeting <id>: stop -> transcript .. ms`,
+  `Meeting <id>: end -> first summary words .. ms, full summary .. ms` and
+  `Meeting live <id>: end call (..)`; never a caption, a title, a name, an
+  address or a date you said.
 
 **Logs** carry ids, kinds (in person or a call), counts, durations and statuses
 only - never the transcript, the summary, a title (typed or the calendar's), a
@@ -6099,6 +6182,9 @@ file to go back to `config.toml` for all of them.
 | `[talk] model` | `"small.en"` | The speech model on this PC: `"small.en"` (about 480 MB), `"base.en"` (about 145 MB, quicker, less sure), `"medium.en"` (about 1.5 GB, the meetings' model) or `"distil-large-v3"` (about 1.5 GB, the most accurate; for an NVIDIA card). Downloaded only when you click Download in Settings > Talk. |
 | `[talk] device` | `"auto"` | Where talk's speech runs: `"auto"` (an NVIDIA card when it works, see [Speech on an NVIDIA GPU](#speech-on-an-nvidia-gpu), else the processor) or `"cpu"`. |
 | `[meetings] device` | `"auto"` | Where a meeting is written down: `"auto"` (an NVIDIA card when it works, else the processor) or `"cpu"`. |
+| `[meetings] live` | `false` | The live meeting helper ([Meetings](#meetings-recording-and-summaries)): three more ticks on the start card, captions and cards on the MEETING screen, the call written down as it goes. Needs `[meetings] enabled`. |
+| `[meetings] live_model` | `"distil-large-v3"` | The helper's speech model (as `[talk] model`); never downloaded by the helper. |
+| `[meetings] live_claude` | `true` | Live checks and running notes may use your Claude Code (Haiku). `false`: nothing about the call goes to Claude during it. |
 | `[talk] keep_warm_minutes` | `10` | How long the speech model stays loaded after a talk, so the next starts at once (1..120). |
 | `[talk] quiet_ms` | `500` | How much quiet after you speak ends a talk, in milliseconds (300..2000). |
 | `[talk] live_captions` | `"auto"` | [Live captions](#talk-to-jarvis-the-talk-key) while you talk, on screen only: `"auto"` while talk's speech runs on the graphics card, `"on"` on the processor too (there a caption can take seconds and the final words wait for the one being made; after one slower than 1.5 s none more that talk), `"off"`. Not in the shipped `config.toml` (the code default holds); Settings > Talk's Change sets it too. |
