@@ -862,7 +862,8 @@ class GoogleCalendar:
         return None
 
     def create_event(self, action: ProposedAction, *, interactive: bool = True,
-                     on_request: RequestHook | None = None, footer: str = EVENT_FOOTER) -> EventResult:
+                     on_request: RequestHook | None = None, footer: str = EVENT_FOOTER,
+                     attendees: Sequence[str] = (), send_updates: str | None = None) -> EventResult:
         """Add ``action`` to the calendar unless a matching event is already there (its description
         ends with ``footer``: the card's event_footer).
 
@@ -871,9 +872,17 @@ class GoogleCalendar:
         retried: a 5xx answer or no answer after it went out raises
         CalendarUnknownOutcome (a retry the user asks for finds the event).
         Raises CalendarError (or a subclass) with a message that is safe to show.
+
+        ``attendees`` (plain addresses; only the live meeting helper's "Invite <guest> too" tick passes any) go
+        into the body as guests, and then ``send_updates`` ("all", "externalOnly" or "none"; "none" when not given)
+        is passed to the insert, so Google tells the guests only as the caller said. Without attendees and
+        without ``send_updates`` the insert is exactly what it always was (no guests, no sendUpdates).
         """
         with self._guarded():
             _require_actionable(action)
+            guests = _guest_addresses(attendees)
+            updates = _send_updates(send_updates if send_updates is not None else "none") \
+                if (guests or send_updates is not None) else None
             tz = self.timezone(interactive=interactive)
             existing = self._find_existing(action, tz, interactive=interactive)
             if existing is not None:
@@ -884,8 +893,13 @@ class GoogleCalendar:
             service = self._get_service(interactive=interactive)
             self._require_change_allowed()
             body = build_event_body(action, tz, footer=footer)
-            request = service.events().insert(calendarId=self._calendar_id, body=body)
-            _tell_request(on_request, "events.insert", {"calendarId": self._calendar_id, "body": body})
+            params: dict[str, Any] = {"calendarId": self._calendar_id}
+            if guests:
+                body["attendees"] = [{"email": address} for address in guests]
+            if updates is not None:
+                params["sendUpdates"] = updates
+            request = service.events().insert(body=body, **params)
+            _tell_request(on_request, "events.insert", {**params, "body": body})
             created = self._execute(request, "adding the event", mutation=True)
             created = created if isinstance(created, dict) else {}
             event_id = str(created.get("id") or "")
@@ -1309,6 +1323,20 @@ def _send_updates(value: str) -> str:
     if value not in SEND_UPDATES:
         raise CalendarError("Who to notify must be all, external or none")
     return value
+
+
+def _guest_addresses(attendees: Sequence[str]) -> list[str]:
+    """``attendees`` as plain addresses, each once; CalendarError when one is not exactly one address."""
+    from .actions import email_address
+
+    found: list[str] = []
+    for item in attendees or ():
+        address = email_address(item)
+        if not address:
+            raise CalendarError("A guest of this event has no usable email address")
+        if address.casefold() not in (seen.casefold() for seen in found):
+            found.append(address)
+    return found
 
 
 def _wall(moment: datetime) -> datetime:

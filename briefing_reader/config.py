@@ -454,6 +454,9 @@ class MeetingsConfig:
 
     enabled: bool = False
     device: str = "auto"            # writing a meeting down: one of SPEECH_DEVICES
+    live: bool = False              # the live meeting helper (meeting_live): off until the owner turns it on
+    live_model: str = "distil-large-v3"   # its speech model (one of TALK_MODELS)
+    live_claude: bool = True        # live checks and running notes may use Claude (False: local only)
 
 
 DEFAULT_HUD_KEY = "ctrl+alt+h"     # owner decision D1: the HUD key, separate from the window key ([hotkey] combo)
@@ -1522,7 +1525,9 @@ def _parse_meetings(doc: Mapping[str, Any], environ: Mapping[str, str] | None = 
     d = MeetingsConfig()
     r = _TableReader(doc, "meetings", _field_names(MeetingsConfig))
     enabled = _enabled_override(r.boolean("enabled", d.enabled), environ, MEETINGS_ENABLED_ENV, "meetings.enabled")
-    return MeetingsConfig(enabled=enabled, device=r.choice("device", d.device, SPEECH_DEVICES))
+    return MeetingsConfig(enabled=enabled, device=r.choice("device", d.device, SPEECH_DEVICES),
+                          live=r.boolean("live", d.live), live_model=r.choice("live_model", d.live_model, TALK_MODELS),
+                          live_claude=r.boolean("live_claude", d.live_claude))
 
 
 DESKTOP_ENABLED_ENV = "JARVIS_DESKTOP_ENABLED"

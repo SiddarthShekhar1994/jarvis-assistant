@@ -33,13 +33,20 @@ has ``read_available() -> bytes`` (16 kHz mono int16, never blocking) and ``clos
 ``load_backend(prefer=None)``; ``backend_missing()`` -> the add-on words, or "".
 ``WavWriter(path)``: ``write(bytes)``, ``frames``, ``seconds``, ``sync()``, ``close()``.
 ``repair_wav(path)``, ``wav_seconds(path)``.
-``Recorder(backend, store, record, mic_pick="", call_pick="", clock=, wall=, on_stop=, on_change=)``:
+``Recorder(backend, store, record, mic_pick="", call_pick="", clock=, wall=, on_stop=, on_change=, tap=,
+keep_audio=True)``:
 ``start()`` (opens the streams and files of the record's kind - both on a call, the microphone's only in person;
 raises ``RecorderError`` when the microphone cannot be opened, and any failure closes every stream and file it
 opened before it is raised), ``run_thread()``, ``tick()`` (one step: read, write, follow the defaults, check the
 stop rules), ``stop(reason)``, ``elapsed()``, ``is_recording()``, ``stop_reason``, ``device_names()``,
 ``call_audio_missing()`` (on a call, the call audio is not being recorded right now: its device could not be
 opened; never in person).
+
+The live meeting helper (meeting_live) adds two things, both off unless the app asks: ``tap(channel, data)`` is
+handed every channel's new audio each tick, exactly what the WAV gets (silence filled in included), so a listener
+sees the same timeline as the file; and ``keep_audio=False`` writes no WAV at all (the owner did not tick "Also keep
+the audio"): the channels still count their frames, so the clock, the silence fill and the stop rules work as
+before. A tap that fails never stops the recording (it is dropped after its first failure, logged by type).
 """
 
 from __future__ import annotations
@@ -174,6 +181,34 @@ class WavWriter:
         finally:
             self._fh.close()
             self._fh = None
+
+
+class NoFile:
+    """A channel with no WAV behind it (live mode without "Also keep the audio"): it counts the frames a WavWriter
+    would have written, and keeps nothing."""
+
+    path = None
+
+    def __init__(self, _path: Path | None = None) -> None:
+        self.frames = 0
+
+    @property
+    def seconds(self) -> float:
+        return self.frames / SAMPLE_RATE
+
+    def write(self, data: bytes) -> None:
+        if data:
+            self.frames += len(data) // BYTES_PER_SAMPLE
+
+    def silence(self, frames: int) -> None:
+        if frames > 0:
+            self.frames += frames
+
+    def sync(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
 
 
 def repair_wav(path: Path) -> bool:
@@ -506,7 +541,7 @@ def pick_device(choices: list[DeviceInfo], default: DeviceInfo | None, picked: s
 
 
 class _Channel:
-    def __init__(self, kind: str, writer: WavWriter) -> None:
+    def __init__(self, kind: str, writer: WavWriter | NoFile) -> None:
         self.kind = kind
         self.writer = writer
         self.stream: AudioStream | None = None
@@ -522,8 +557,11 @@ class Recorder:
     def __init__(self, backend: AudioBackend, store: mt.MeetingStore, record: mt.MeetingRecord, *,
                  mic_pick: str = "", call_pick: str = "", clock: Callable[[], float] = time.monotonic,
                  wall: Callable[[], datetime] = datetime.now,
-                 on_stop: Callable[[str], Any] | None = None, on_change: Callable[[], Any] | None = None) -> None:
+                 on_stop: Callable[[str], Any] | None = None, on_change: Callable[[], Any] | None = None,
+                 tap: Callable[[str, bytes], Any] | None = None, keep_audio: bool = True) -> None:
         self.backend = backend
+        self._tap = tap
+        self.keep_audio = keep_audio is not False
         self.store = store
         self.record = record
         self._clock = clock
@@ -554,7 +592,8 @@ class Recorder:
         meeting_id = self.record.id
         try:
             for kind in mt.channels(self.record.kind):
-                self._channels[kind] = _Channel(kind, WavWriter(self.store.audio_path(meeting_id, kind)))
+                path = self.store.audio_path(meeting_id, kind)
+                self._channels[kind] = _Channel(kind, WavWriter(path) if self.keep_audio else NoFile(path))
                 self._channels[kind].picked = self._picks[kind]
             try:
                 self._open(self._channels[mt.MIC], first=True)
@@ -741,9 +780,12 @@ class Recorder:
                     if peak(data) >= SILENCE_PEAK:
                         loud = True
                     channel.writer.write(data)
+                    self._hand_on(channel.kind, data)
                 behind = target - channel.writer.frames
                 if behind > LAG_FILL_S * SAMPLE_RATE:
-                    channel.writer.silence(behind - int(LAG_KEEP_S * SAMPLE_RATE))
+                    fill = behind - int(LAG_KEEP_S * SAMPLE_RATE)
+                    channel.writer.silence(fill)
+                    self._hand_on(channel.kind, bytes(fill * BYTES_PER_SAMPLE))
             if stopped and self._snapshot():
                 self._reset_devices()
             if loud:
@@ -758,6 +800,18 @@ class Recorder:
             reason = self._stop_rule(now, elapsed)
         if reason:
             self.stop(reason)
+
+    def _hand_on(self, kind: str, data: bytes) -> None:
+        """The tap gets what the channel's file got. A tap that fails is dropped: the recording goes on."""
+        tap = self._tap
+        if tap is None or not data:
+            return
+        try:
+            tap(kind, data)
+        except Exception as exc:  # noqa: BLE001 - the live part never stops a recording
+            self._tap = None
+            logger.warning("Meeting %s: the live tap failed (%s); recording goes on without it", self.record.id,
+                           type(exc).__name__)
 
     def _retry(self, channel: _Channel) -> None:
         try:

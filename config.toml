@@ -362,6 +362,12 @@ reserve_ask_runs = 3          # Ask runs kept free each hour for your own reques
 # turn it on for this PC with JARVIS_MEETINGS_ENABLED=true in .env.
 enabled = false
 device = "auto"               # writing a meeting down: "auto" (an NVIDIA GPU when it works, else the CPU) or "cpu"
+# The live meeting helper (being built; off): the call is written down on this PC as it goes, and agreed to-dos
+# and events become cards that only your click acts on. live_model is its speech model (as [talk] model).
+# live_claude = false keeps it local: nothing about the call goes to Claude during it.
+live = false
+live_model = "distil-large-v3"
+live_claude = true
 
 [coder]
 # "Jarvis codes for you": say or type "code: add dark mode to my planner app" (or "fix the login bug in my
