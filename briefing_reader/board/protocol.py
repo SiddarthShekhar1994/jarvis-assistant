@@ -189,6 +189,30 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                  and "acts" (up to CODE_ACTS_CAP {"key" CODE_ACTS, "disabled"}, each key once: the page's own words say
                  what each does). Every key present; ask is there only in "waits", pick only in "pick", end only in an
                  end state. Only the app changes anything: a press asks the "code" request; no word of the job is a link
+      The MEETING screen (live meeting helper part 4, PLAN-meeting "The cards" and "During the call"; meeting_frames builds it):
+        frame    + the kind "meeting" {"phase", "meeting", "title", "seconds", "booked", "listening", "lag_ms", "mic",
+                 "call", "device", "audio_kept", "lines", "cards", "markers", "notes", "summary", "kept", "delete_on",
+                 "recent", "acts"}: the whole screen of a call, laid out by the page round the canvas's own orb (the board's
+                 other frames are out of sight meanwhile) with every label its own. "phase" MEETING_PHASES: idle (the list of
+                 meetings and "Start a meeting"), live (captions, orb ring, running notes, the cards), ending / done (the
+                 summary streaming in, then whole: "summary"), saved (the list, the new row sliding in). "meeting" (the
+                 call's id, "" when none), "title" (TITLE_CAP), "seconds" / "booked" (the clock and the booked length),
+                 "listening" MEETING_LISTENING, "lag_ms", "mic" / "call" (levels, 0 to LEVEL_MAX), "device" gpu / cpu,
+                 "audio_kept" (the footer's words), "lines" (up to MEETING_LINES_CAP newest, oldest first, each once:
+                 {"n" its number, "who" you / others / room, "text" MEETING_LINE_CAP, "at" (call seconds), "flag" the kind
+                 of card it came from, "partial": still being said}), "cards" (up to MEETING_CARDS_CAP, each id once:
+                 {"id", "kind" todo / calendar / email, "status" MEETING_STATUSES, "title", "detail", "quote" (the words it
+                 came from), "line" (its source line's number, -1 none), "at", "undo" (Undo is open), "note" (the plain words
+                 of a problem), "cal" ({"day", "start", "end", "from", "to" (minutes of the day: the strip's range),
+                 "busy": [{"start", "end"}], "clash" ("" free), "guest" (first name: the invite tick), "invite"}: only on a
+                 calendar card), "mail" ({"to", "tag", "subject", "body", "name"}: only on an email card)}), "markers" (up to
+                 MEETING_MARKERS_CAP on the timeline: {"at", "kind", "status"}), "notes" ({"topics", "decided", "todos":
+                 [{"text", "kept"}], "open", "upto", "version"}), "summary" (null, or while ending / done {"overview" (the
+                 words so far), "decided", "actions": [{"text", "meta", "tag"}], "open", a "..._done" flag for each part,
+                 "since_ms", "first_ms", "full_ms"}), "kept" and "delete_on" (the transcript's keep state), "recent" (up to
+                 MEETING_RECENT_CAP: {"id", "day", "time", "title", "minutes", "tags": [{"words", "tone"}], "new"}, at most
+                 one new) and "acts" ({"key" MEETING_ACTS, "disabled"}, each key once). Every key present. Only the app
+                 changes anything: a press asks the "meeting" request; no word of the call is a link
       The briefing rundown (PLAN-briefing part 3: the board's Briefing group; rundown_ui builds it):
         frame    + the kind "briefing" {"style", "rows": [{"chip", "due", "title", "text", "lines", "acts", "waits",
                  "token", "host"}], "foot"}: "style" BRIEFING_STYLES (items - the top items; questions - the quick
@@ -205,7 +229,7 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
     The ids of lit, remove and picture must be frames the app sent (``known``), and a group's those of groups it sent
     (``groups``); a new frame past MAX_FRAMES is refused.
 
-Out (page -> app): check_request(kind, payload, known, retryable=()) -> Request
+Out (page -> app): check_request(kind, payload, known, retryable=(), meetings=None) -> Request
     kind one of REQUEST_KINDS; payload a small JSON object (at most PAYLOAD_CAP characters, no NaN or Infinity) of that
     kind's fields only; every frame id one the app sent (``known``):
         ready {"v"?} | layout {"frames": [{"id", "top", "height"}, ...], "scrolling"} | pin {"id", "on"}
@@ -260,6 +284,13 @@ Out (page -> app): check_request(kind, payload, known, retryable=()) -> Request
                           the owner answered - is required with allow and deny (a press on a card that has been answered
                           or replaced since is stale: the app does nothing) and refused with any other key. The page never
                           starts, allows, pushes or undoes anything itself; voice never sends this request
+      The MEETING screen:
+        meeting {"id", "key", "card"?}  a press on a "meeting" frame: the frame (one the app sent) and the key - a button's
+                          word (MEETING_ACTS), a card's key (MEETING_CARD_KEYS: keep, undo, not_this, edit, invite:on,
+                          invite:off, send: "card" names the card, which must be one of that frame's - a press on a card that
+                          is gone is stale and the app does nothing) or "open:<meeting id>" (a row of that frame's list).
+                          "card" is refused with any other key. The page never adds, sends, undoes or deletes anything itself;
+                          voice never sends this request
       The window brief:
         chrome {"w", "bar", "holes", "max"}     where the page's top band is, for Windows' hit-test: the view's width
                           the page measured, the band's height, the boxes in it that are the page's own controls
@@ -274,7 +305,7 @@ import binascii
 import json
 import math
 import re
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -346,8 +377,8 @@ WAKE_CAP = 32                    # "Not listening: add-on missing" (wake_ui.SHOR
 APPROVALS_MAX = 999
 CANVAS_TONES = ("holo", "amber", "steel")
 CANVAS_BUTTONS = ("history", "board", "briefing", "approvals", "followups", "meetings", "agents", "documents", "code",
-                  "live", "memory", "settings", "desktop", "minimize", "maximize", "close", "mute", "day", "now",
-                  "mic_settings")
+                  "meeting", "live", "memory", "settings", "desktop", "minimize", "maximize", "close", "mute", "day",
+                  "now", "mic_settings")
 # The window brief: "Hey Jarvis" on the canvas (wake_ui.WakeController.hearing) and the can't-hear note's microphone.
 HEAR_STATES = ("", "listening", "paused", "cant_hear", "other", "hearing")
 SIDE_MAX = 4000                  # px: the side tile's box at most (canvas part 5B)
@@ -437,9 +468,56 @@ CODE_REASON_CAP = 200                              # Claude's own words on a car
 CODE_COUNT_MAX = 99_999                            # files, asks, tests
 CODE_TURNS_MAX = 999
 CODE_PICK_RE = re.compile(r"pick:([A-Za-z0-9_-]{1,%d})" % ID_CAP)
+# The MEETING screen (live meeting helper part 4): its phases, words and caps.
+MEETING_PHASES = ("idle", "live", "ending", "done", "saved")
+MEETING_SUMMARY_PHASES = ("ending", "done")        # the summary frame replaces the captions and the notes
+MEETING_LISTENING = ("starting", "listening", "speech_missing", "failing")
+MEETING_DEVICES = ("gpu", "cpu")
+MEETING_WHO = ("you", "others", "room")
+MEETING_FLAGS = ("", "todo", "calendar", "email")  # a caption line a card came from
+MEETING_CARD_KINDS = ("todo", "calendar", "email")
+MEETING_STATUSES = ("waiting", "kept", "not this", "undone", "failed")     # meeting_cards.STATUSES, word for word
+MEETING_MARK_KINDS = ("todo", "calendar", "email", "notes")
+MEETING_MARK_STATUSES = ("", "waiting", "kept")
+MEETING_MAIL_TAGS = ("", "emailed_before", "new_recipient")
+MEETING_ACTION_TAGS = ("", "todo", "calendar", "waiting")      # a summary action item: in the to-dos, on the calendar, a card waits
+MEETING_TAG_TONES = ("", "ok", "am")
+MEETING_ACTS = ("end_call", "stop_listening", "open_transcript", "keep_transcript", "delete_transcript",
+                "open_meetings", "start")
+MEETING_CARD_KEYS = ("keep", "undo", "not_this", "edit", "invite:on", "invite:off", "send")   # these name a card
+MEETING_OPEN_RE = re.compile(r"open:([A-Za-z0-9_-]{1,%d})" % ID_CAP)
+MEETING_LINES_CAP = 12                             # the newest caption lines the page shows
+MEETING_LINE_CAP = 240
+MEETING_LINE_N_MAX = 999_999
+MEETING_CARDS_CAP = 6
+MEETING_DETAIL_CAP = 80
+MEETING_QUOTE_CAP = 160
+MEETING_NOTE_CAP = 160                             # a card's plain words of the last problem
+MEETING_BUSY_CAP = 6
+MEETING_GUEST_CAP = 24                             # a guest's first name
+MEETING_MAIL_TO_CAP = 80
+MEETING_MAIL_SUBJECT_CAP = 120
+MEETING_MAIL_BODY_CAP = 500
+MEETING_MARKERS_CAP = 16
+MEETING_NOTES_CAP = 6                              # notes of each kind the frame shows
+MEETING_NOTE_TEXT_CAP = 120
+MEETING_OVERVIEW_CAP = 900
+MEETING_ITEM_CAP = 140                             # a decided or open item
+MEETING_ACTIONS_CAP = 6
+MEETING_ACTION_CAP = 80
+MEETING_ACTION_META_CAP = 60
+MEETING_RECENT_CAP = 6
+MEETING_ROW_TAGS_CAP = 5
+MEETING_TAG_CAP = 24
+MEETING_DATE_CAP = 16
+MEETING_ACTS_CAP = len(MEETING_ACTS)
+MEETING_LAG_MAX = 60_000
+MEETING_MS_MAX = 600_000
+MEETING_VERSION_MAX = 99_999
+MEETING_MINUTES_MAX = 1_440
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
-                 "retry", "briefing", "todo", "setting", "code")
+                 "retry", "briefing", "todo", "setting", "code", "meeting")
 _ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
@@ -514,6 +592,9 @@ class Request:
                                                      # setting: a button's word or "tick:<n>" (``on``: ticked or not);
                                                      # code: a button's word or "pick:<candidate key>"
     ask: str = ""                                    # code: the id of the card an allow or deny answers
+    card: str = ""                                   # meeting: the id of the card a press is about ("" for a bare key);
+                                                     # meeting: key is a button's word, a card's key (MEETING_CARD_KEYS)
+                                                     # or "open:<meeting id>"
 
 
 def kind_word(kind: Any) -> str:
@@ -1099,13 +1180,183 @@ def _code_body(body: Any) -> dict[str, Any]:
             "reason": _choice(fields["reason"], CODE_REASONS), "acts": acts}
 
 
+def _meeting_id(value: Any, empty: bool = True) -> str:
+    """A meeting's id: 1 to ID_CAP letters, digits, "-" or "_" ("" when none yet and ``empty``)."""
+    if type(value) is str and value == "" and empty:
+        return ""
+    if type(value) is not str or not _ID.fullmatch(value):
+        raise Refused(R_ID)
+    return value
+
+
+def _meeting_line(value: Any) -> dict[str, Any]:
+    keys = ("n", "who", "text", "at", "flag", "partial")
+    fields = _fields(value, keys, keys)
+    return {"n": _number(fields["n"], 0, MEETING_LINE_N_MAX), "who": _choice(fields["who"], MEETING_WHO),
+            "text": _text(fields["text"], MEETING_LINE_CAP), "at": _number(fields["at"], 0, TASK_SECONDS_MAX),
+            "flag": _choice(fields["flag"], MEETING_FLAGS), "partial": _flag(fields["partial"])}
+
+
+def _meeting_busy(value: Any, first: int, last: int) -> dict[str, Any]:
+    fields = _fields(value, ("start", "end"), ("start", "end"))
+    start = _number(fields["start"], first, last)
+    return {"start": start, "end": _number(fields["end"], start, last)}
+
+
+def _meeting_cal(value: Any) -> dict[str, Any]:
+    """A calendar card's part: the day's words, its slot, the afternoon strip (``from`` to ``to``, minutes of the day, with
+    the busy times on it), what it clashes with ("" when the owner is free then) and the invite tick (a guest's first name)."""
+    keys = ("day", "start", "end", "from", "to", "busy", "clash", "guest", "invite")
+    fields = _fields(value, keys, keys)
+    first = _number(fields["from"], 0, DAY_MINUTES)
+    last = _number(fields["to"], first + 1, DAY_MINUTES)
+    start = _number(fields["start"], 0, DAY_MINUTES)
+    end = _number(fields["end"], start, DAY_MINUTES)
+    guest = _text(fields["guest"], MEETING_GUEST_CAP)
+    invite = _flag(fields["invite"])
+    if invite and not guest:
+        raise Refused(R_SHAPE)                       # a tick that is on with nobody to invite
+    return {"day": _text(fields["day"], WHEN_CAP), "start": start, "end": end, "from": first, "to": last,
+            "busy": [_meeting_busy(item, first, last) for item in _list(fields["busy"], MEETING_BUSY_CAP)],
+            "clash": _text(fields["clash"], TITLE_CAP), "guest": guest, "invite": invite}
+
+
+def _meeting_mail(value: Any) -> dict[str, Any]:
+    keys = ("to", "tag", "subject", "body", "name")
+    fields = _fields(value, keys, keys)
+    return {"to": _text(fields["to"], MEETING_MAIL_TO_CAP), "tag": _choice(fields["tag"], MEETING_MAIL_TAGS),
+            "subject": _text(fields["subject"], MEETING_MAIL_SUBJECT_CAP),
+            "body": _text(fields["body"], MEETING_MAIL_BODY_CAP), "name": _text(fields["name"], MEETING_GUEST_CAP)}
+
+
+def _meeting_card(value: Any) -> dict[str, Any]:
+    keys = ("id", "kind", "status", "title", "detail", "quote", "line", "at", "undo", "note", "cal", "mail")
+    fields = _fields(value, keys, keys)
+    kind = _choice(fields["kind"], MEETING_CARD_KINDS)
+    cal, mail = fields["cal"], fields["mail"]
+    if (cal is None) != (kind != "calendar") or (mail is None) != (kind != "email"):
+        raise Refused(R_SHAPE)                       # a calendar card's strip and an email's letter come with their kind
+    title = _text(fields["title"], TITLE_CAP)
+    if not title:
+        raise Refused(R_SHAPE)
+    return {"id": _meeting_id(fields["id"], False), "kind": kind, "status": _choice(fields["status"], MEETING_STATUSES),
+            "title": title, "detail": _text(fields["detail"], MEETING_DETAIL_CAP),
+            "quote": _text(fields["quote"], MEETING_QUOTE_CAP), "line": _number(fields["line"], -1, MEETING_LINE_N_MAX),
+            "at": _number(fields["at"], 0, TASK_SECONDS_MAX), "undo": _flag(fields["undo"]),
+            "note": _text(fields["note"], MEETING_NOTE_CAP),
+            "cal": None if cal is None else _meeting_cal(cal), "mail": None if mail is None else _meeting_mail(mail)}
+
+
+def _meeting_marker(value: Any) -> dict[str, Any]:
+    keys = ("at", "kind", "status")
+    fields = _fields(value, keys, keys)
+    return {"at": _number(fields["at"], 0, TASK_SECONDS_MAX), "kind": _choice(fields["kind"], MEETING_MARK_KINDS),
+            "status": _choice(fields["status"], MEETING_MARK_STATUSES)}
+
+
+def _meeting_words(value: Any, cap: int, size: int) -> list[str]:
+    return [_text(item, cap) for item in _list(value, size)]
+
+
+def _meeting_notes(value: Any) -> dict[str, Any]:
+    keys = ("topics", "decided", "todos", "open", "upto", "version")
+    fields = _fields(value, keys, keys)
+    todos = []
+    for item in _list(fields["todos"], MEETING_NOTES_CAP):
+        todo = _fields(item, ("text", "kept"), ("text", "kept"))
+        todos.append({"text": _text(todo["text"], MEETING_NOTE_TEXT_CAP), "kept": _flag(todo["kept"])})
+    return {"topics": _meeting_words(fields["topics"], MEETING_NOTE_TEXT_CAP, MEETING_NOTES_CAP),
+            "decided": _meeting_words(fields["decided"], MEETING_NOTE_TEXT_CAP, MEETING_NOTES_CAP), "todos": todos,
+            "open": _meeting_words(fields["open"], MEETING_NOTE_TEXT_CAP, MEETING_NOTES_CAP),
+            "upto": _number(fields["upto"], 0, TASK_SECONDS_MAX), "version": _number(fields["version"], 0, MEETING_VERSION_MAX)}
+
+
+def _meeting_action(value: Any) -> dict[str, Any]:
+    keys = ("text", "meta", "tag")
+    fields = _fields(value, keys, keys)
+    return {"text": _text(fields["text"], MEETING_ACTION_CAP), "meta": _text(fields["meta"], MEETING_ACTION_META_CAP),
+            "tag": _choice(fields["tag"], MEETING_ACTION_TAGS)}
+
+
+def _meeting_summary(value: Any) -> dict[str, Any]:
+    """The recap as it streams in: the overview's words so far, each other part once it is whole (the flags say so), and
+    the stopwatch's numbers (ms since End call; 0 until the first words / the whole summary came)."""
+    keys = ("overview", "overview_done", "decided", "decided_done", "actions", "actions_done", "open", "open_done",
+            "since_ms", "first_ms", "full_ms")
+    fields = _fields(value, keys, keys)
+    return {"overview": _text(fields["overview"], MEETING_OVERVIEW_CAP), "overview_done": _flag(fields["overview_done"]),
+            "decided": _meeting_words(fields["decided"], MEETING_ITEM_CAP, MEETING_NOTES_CAP),
+            "decided_done": _flag(fields["decided_done"]),
+            "actions": [_meeting_action(item) for item in _list(fields["actions"], MEETING_ACTIONS_CAP)],
+            "actions_done": _flag(fields["actions_done"]),
+            "open": _meeting_words(fields["open"], MEETING_ITEM_CAP, MEETING_NOTES_CAP),
+            "open_done": _flag(fields["open_done"]),
+            "since_ms": _number(fields["since_ms"], 0, MEETING_MS_MAX), "first_ms": _number(fields["first_ms"], 0, MEETING_MS_MAX),
+            "full_ms": _number(fields["full_ms"], 0, MEETING_MS_MAX)}
+
+
+def _meeting_recent(value: Any) -> dict[str, Any]:
+    keys = ("id", "day", "time", "title", "minutes", "tags", "new")
+    fields = _fields(value, keys, keys)
+    tags = []
+    for item in _list(fields["tags"], MEETING_ROW_TAGS_CAP):
+        tag = _fields(item, ("words", "tone"), ("words", "tone"))
+        words = _text(tag["words"], MEETING_TAG_CAP)
+        if not words:
+            raise Refused(R_SHAPE)
+        tags.append({"words": words, "tone": _choice(tag["tone"], MEETING_TAG_TONES)})
+    return {"id": _meeting_id(fields["id"], False), "day": _text(fields["day"], MEETING_DATE_CAP),
+            "time": _text(fields["time"], MEETING_DATE_CAP), "title": _text(fields["title"], TITLE_CAP),
+            "minutes": _number(fields["minutes"], 0, MEETING_MINUTES_MAX), "tags": tags, "new": _flag(fields["new"])}
+
+
+def _meeting_act(value: Any) -> dict[str, Any]:
+    fields = _fields(value, ("key", "disabled"), ("key", "disabled"))
+    return {"key": _choice(fields["key"], MEETING_ACTS), "disabled": _flag(fields["disabled"])}
+
+
+def _meeting_body(body: Any) -> dict[str, Any]:
+    """The MEETING screen (see the module doc): every key present; the summary only while the call is ending or done;
+    caption lines, cards, markers and rows each with their own id once; each button's key once."""
+    keys = ("phase", "meeting", "title", "seconds", "booked", "listening", "lag_ms", "mic", "call", "device",
+            "audio_kept", "lines", "cards", "markers", "notes", "summary", "kept", "delete_on", "recent", "acts")
+    fields = _fields(body, keys, keys)
+    phase = _choice(fields["phase"], MEETING_PHASES)
+    if (fields["summary"] is None) != (phase not in MEETING_SUMMARY_PHASES):
+        raise Refused(R_SHAPE)
+    lines = [_meeting_line(item) for item in _list(fields["lines"], MEETING_LINES_CAP)]
+    numbers = [line["n"] for line in lines]
+    if numbers != sorted(set(numbers)):
+        raise Refused(R_SHAPE)                       # oldest first, each once (the page tells a new line by its number)
+    cards = [_meeting_card(item) for item in _list(fields["cards"], MEETING_CARDS_CAP)]
+    if len({card["id"] for card in cards}) != len(cards):
+        raise Refused(R_SHAPE)
+    recent = [_meeting_recent(item) for item in _list(fields["recent"], MEETING_RECENT_CAP)]
+    if len({row["id"] for row in recent}) != len(recent) or sum(1 for row in recent if row["new"]) > 1:
+        raise Refused(R_SHAPE)
+    acts = [_meeting_act(item) for item in _list(fields["acts"], MEETING_ACTS_CAP)]
+    if len({act["key"] for act in acts}) != len(acts):
+        raise Refused(R_SHAPE)
+    return {"phase": phase, "meeting": _meeting_id(fields["meeting"]), "title": _text(fields["title"], TITLE_CAP),
+            "seconds": _number(fields["seconds"], 0, TASK_SECONDS_MAX), "booked": _number(fields["booked"], 0, TASK_SECONDS_MAX),
+            "listening": _choice(fields["listening"], MEETING_LISTENING),
+            "lag_ms": _number(fields["lag_ms"], 0, MEETING_LAG_MAX), "mic": _number(fields["mic"], 0, LEVEL_MAX),
+            "call": _number(fields["call"], 0, LEVEL_MAX), "device": _choice(fields["device"], MEETING_DEVICES),
+            "audio_kept": _flag(fields["audio_kept"]), "lines": lines, "cards": cards,
+            "markers": [_meeting_marker(item) for item in _list(fields["markers"], MEETING_MARKERS_CAP)],
+            "notes": _meeting_notes(fields["notes"]),
+            "summary": None if fields["summary"] is None else _meeting_summary(fields["summary"]),
+            "kept": _flag(fields["kept"]), "delete_on": _text(fields["delete_on"], MEETING_DATE_CAP), "recent": recent,
+            "acts": acts}
+
+
 KINDS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "text": _text_body, "calendar": _calendar_body, "mail_thread": _mail_thread_body, "mail_list": _mail_list_body,
     "todos": _todos_body, "picture": _picture_body, "capture": _capture_body,
     "table": _table_body, "chart": _chart_body, "timeline": _timeline_body, "maths": _maths_body,
     "number": _number_body,
     "approvals": _approvals_body, "agents": _agents_body,
-    "briefing": _briefing_body, "settings": _settings_body, "code": _code_body,
+    "briefing": _briefing_body, "settings": _settings_body, "code": _code_body, "meeting": _meeting_body,
 }
 
 
@@ -1421,9 +1672,46 @@ def _chrome_request(value: Any) -> Request:
     return Request("chrome", width=width, bar=bar, holes=tuple(_box(item) for item in holes), maximize=maximize)
 
 
-def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Collection[str] = ()) -> Request:
+def meeting_ids(body: Any) -> tuple[frozenset[str], frozenset[str]]:
+    """The ids a checked "meeting" body names: its cards' and its recent meetings' (what a press may be about)."""
+    if not isinstance(body, dict):
+        return frozenset(), frozenset()
+    cards = frozenset(card["id"] for card in body.get("cards") or () if isinstance(card, dict) and "id" in card)
+    rows = frozenset(row["id"] for row in body.get("recent") or () if isinstance(row, dict) and "id" in row)
+    return cards, rows
+
+
+def _meeting_request(value: Any, known: Collection[str],
+                     meetings: Mapping[str, tuple[Collection[str], Collection[str]]] | None) -> Request:
+    fields = _fields(value, ("id", "key", "card"), ("id", "key"))
+    key = fields["key"]
+    if type(key) is not str:
+        raise Refused(R_SHAPE)
+    frame_id = _known_id(fields["id"], known)
+    cards, rows = (meetings or {}).get(frame_id, ((), ()))
+    card = ""
+    if key in MEETING_CARD_KEYS:
+        card = _meeting_id(fields.get("card", ""), False)
+        if card not in cards:
+            raise Refused(R_ID)                      # a card the app did not put in that frame
+    elif "card" in fields:
+        raise Refused(R_FIELD)
+    elif key in MEETING_ACTS:
+        pass
+    else:
+        found = MEETING_OPEN_RE.fullmatch(key)
+        if found is None:
+            raise Refused(R_FIELD)
+        if found.group(1) not in rows:
+            raise Refused(R_ID)                      # a meeting that is not a row of that frame's list
+    return Request("meeting", frame_id, key=key, card=card)
+
+
+def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Collection[str] = (),
+                  meetings: Mapping[str, tuple[Collection[str], Collection[str]]] | None = None) -> Request:
     """The page's ``post(kind, payload)`` as a Request (see the module doc), or Refused. ``retryable``: the frames
-    whose Try again the app takes now (a retry about any other frame is refused)."""
+    whose Try again the app takes now (a retry about any other frame is refused). ``meetings``: for each "meeting" frame
+    the app sent, the ids of its cards and of its listed meetings (meeting_ids): a press about another is refused."""
     if type(kind) is not str or kind not in REQUEST_KINDS:
         raise Refused(R_KIND)
     if type(payload) is not str:
@@ -1515,6 +1803,8 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
         elif "ask" in fields or not (key in CODE_ACTS or CODE_PICK_RE.fullmatch(key)):
             raise Refused(R_FIELD)
         return Request("code", _known_id(fields["id"], known), key=key, ask=ask)
+    if kind == "meeting":
+        return _meeting_request(value, known, meetings)
     if kind not in _ID_KINDS:
         raise Refused(R_KIND)
     fields = _fields(value, ("id",), ("id",))

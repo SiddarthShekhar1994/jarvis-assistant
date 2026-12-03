@@ -12,7 +12,8 @@ its place when it can't be.
                           keyboard focus: its Bring back stays offered), retryRequested(id) (a failed frame's Try
                           again: only one the app sent with "retry", once per sending), todoRequested(id, key, done) (the
                           box of a to-do frame's row: ticked or not), settingRequested(id, key, on) (a settings frame's press: a row's
-                          box "tick:<n>" or a button's word), codeRequested(id, key, ask) (a code frame's press). When the web engine is missing (no
+                          box "tick:<n>" or a button's word), codeRequested(id, key, ask) (a code frame's press),
+                          meetingRequested(id, key, card) (a meeting frame's press). When the web engine is missing (no
                           QtWebEngine 6.8+, no scheme), refuses to start (a sandbox turned off, unsafe flags), the page
                           does not say it is ready within READY_TIMEOUT_MS, or its renderer stops more than
                           MAX_RESTARTS times, it shows
@@ -62,7 +63,7 @@ import json
 import logging
 import time
 from collections import Counter, deque
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -238,10 +239,12 @@ class BoardBridge(QObject):
     def __init__(self, parent: QObject | None = None, *, known: Callable[[], Collection[str]] = frozenset,
                  deliver: Callable[[protocol.Request], None] | None = None, counts: Counter[str] | None = None,
                  clock: Callable[[], float] = time.monotonic,
-                 retryable: Callable[[], Collection[str]] = frozenset) -> None:
+                 retryable: Callable[[], Collection[str]] = frozenset,
+                 meetings: Callable[[], Mapping[str, tuple[Collection[str], Collection[str]]]] | None = None) -> None:
         super().__init__(parent)
         self._known = known
         self._retryable = retryable
+        self._meetings = meetings
         self._retries: deque[float] = deque()
         self._deliver = deliver
         self._clock = clock
@@ -274,7 +277,8 @@ class BoardBridge(QObject):
                 self._drop(word, "rate")
                 return
             request = protocol.check_request(kind, payload, self._known(),
-                                             self._retryable() if kind == "retry" else ())
+                                             self._retryable() if kind == "retry" else (),
+                                             self._meetings() if kind == "meeting" and self._meetings else None)
         except protocol.Refused as refused:
             self._drop(word, refused.reason)
             return
@@ -524,6 +528,9 @@ class BoardView(QWidget):
     todoRequested = Signal(str, str, bool)           # a to-do frame's box: the frame, the row's key, ticked (True) or not
     settingRequested = Signal(str, str, bool)        # a settings frame's press: the frame, its key ("tick:<n>" or a
     #                                                  button's word: protocol.SETTING_ACTS), ticked (True) or not
+    meetingRequested = Signal(str, str, str)         # a meeting frame's press: the frame, its key (a button's word of
+    #                                                  protocol.MEETING_ACTS, a card's key of MEETING_CARD_KEYS or
+    #                                                  "open:<meeting id>") and, with a card's key, the card's id ("" otherwise)
     codeRequested = Signal(str, str, str)            # a code frame's press: the frame, its key (a button's word of
     #                                                  protocol.CODE_ACTS or "pick:<project key>") and, with an allow or
     #                                                  deny, the id of the card it answers ("" otherwise)
@@ -559,6 +566,8 @@ class BoardView(QWidget):
         self._reason = ""
         self._known: set[str] = set()
         self._retryable: set[str] = set()    # frames sent with "retry" whose Try again was not asked for since
+        # The ids a "meeting" frame names (its cards, its listed meetings): a press about any other is refused.
+        self._meeting_ids: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
         # The app's frames as the page has them, in the order they came: each frame's last message and its picture's
         # data: URL. The read-only tiles show them if the board falls back (also after messages were queued or sent).
         self._frames: dict[str, dict[str, Any]] = {}
@@ -732,6 +741,10 @@ class BoardView(QWidget):
                 self._retryable.add(frame_id)
             else:
                 self._retryable.discard(frame_id)
+            if self._frames[frame_id].get("kind") == "meeting":
+                self._meeting_ids[frame_id] = protocol.meeting_ids(self._frames[frame_id].get("body"))
+            else:
+                self._meeting_ids.pop(frame_id, None)
             if group_id:
                 self._frame_group.setdefault(frame_id, group_id)
         elif kind == "remove":
@@ -739,6 +752,7 @@ class BoardView(QWidget):
         elif kind == "clear":
             self._known.clear()
             self._retryable.clear()
+            self._meeting_ids.clear()
             self._frames.clear()
             self._pictures.clear()
             self._groups.clear()
@@ -761,6 +775,7 @@ class BoardView(QWidget):
     def _forget(self, frame_id: str) -> None:
         self._known.discard(frame_id)
         self._retryable.discard(frame_id)
+        self._meeting_ids.pop(frame_id, None)
         self._frames.pop(frame_id, None)
         self._pictures.pop(frame_id, None)
         self._frame_group.pop(frame_id, None)
@@ -970,7 +985,7 @@ class BoardView(QWidget):
         self._connect(page, profile)
         channel = QWebChannel(page)
         bridge = BoardBridge(page, known=lambda: self._known, deliver=self._on_request, counts=self._requests,
-                             retryable=lambda: self._retryable)
+                             retryable=lambda: self._retryable, meetings=lambda: self._meeting_ids)
         channel.registerObject("bridge", bridge)
         page.setWebChannel(channel, self._main_world)
         view.setPage(page)
@@ -1143,6 +1158,8 @@ class BoardView(QWidget):
             self.settingRequested.emit(request.frame_id, request.key, request.on)
         elif kind == "code":
             self.codeRequested.emit(request.frame_id, request.key, request.ask)
+        elif kind == "meeting":
+            self.meetingRequested.emit(request.frame_id, request.key, request.card)
 
     def _on_ready(self) -> None:
         if self._phase != _LOADING or self._load_pending:
