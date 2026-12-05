@@ -4,7 +4,10 @@ Owner decisions (2026-10-18, binding; SPEC "Meeting summaries"):
 
 * Recording starts ONLY from the owner's click on Start in the start card, after he ticked "Everyone in this
   meeting has agreed to be recorded" - every meeting, never remembered. ``StartRequest`` refuses to exist
-  without that tick, and the record keeps that he confirmed it and when (``consent_at``).
+  without that tick, and the record keeps that he confirmed it and when (``consent_at``). Under ``[autonomy]
+  meetings`` (less friction part 4) the tick and Start are one button, "Everyone knows - start": its click is the
+  consent (``consent_at`` is that click), still never remembered and never voice's; a consent older than five minutes
+  starts nothing (meetings_ui.start_recording).
 * Everything stays under ``%LOCALAPPDATA%\\briefing-reader\\meetings\\<id>\\`` (``meetings_root(config)``; a
   root inside a synced folder - OneDrive, Dropbox, Google Drive, iCloud, Downloads - is refused). Audio: 16 kHz
   mono WAV files - on a call two, ``mic.wav`` ("You") and ``loopback.wav`` ("Others"); in person
@@ -19,7 +22,8 @@ Owner decisions (2026-10-18, binding; SPEC "Meeting summaries"):
   before these fields loads as a call, linked when it has an event id or guests.
 * Retention (``MeetingStore.cleanup``, at start-up and daily - also while [meetings] is off: ``sweep(root)``):
   audio after ``AUDIO_DAYS`` (7) days, the transcript and summary - the whole folder - after ``TEXT_DAYS`` (30)
-  days. ``delete(id)`` removes one meeting at once (audio, text and summary); a file a dying worker still holds
+  days, except a meeting the owner kept (``MeetingRecord.kept``, his "Keep it" on the live helper's recap: its folder
+  stays until he deletes it; its audio still goes at 7 days). ``delete(id)`` removes one meeting at once (audio, text and summary); a file a dying worker still holds
   keeps the meeting listed as STATUS_DELETING ("Delete again") instead of vanishing with its audio left behind.
 * Logs carry ids, kinds, counts, durations and statuses only - never a title, a name, a device name or text.
 
@@ -30,9 +34,10 @@ Public API
 ``MeetingInfo(title, start, end, event_id, guests, alias, calendar_id, invite)``: the calendar meeting a
     recording is linked to (``MeetingInfo()``: none - not linked); ``invite`` the guests' (name, address) from the
     calendar invite (part 2: a follow-up draft only ever goes to one of them). ``repr`` carries no title or name.
-``StartRequest(info, consent, consent_at, mic, call_audio, summarise, summarise_at, title, kind)``: what the start
-    card hands over; ``consent`` must be True (``ConsentMissing`` otherwise) and ``consent_at`` is when the box was
-    ticked; ``summarise`` is the card's own unticked-by-default "summarise it" tick; ``title`` the card's title box
+``StartRequest(info, consent, consent_at, mic, call_audio, summarise, summarise_at, title, kind, live_helper,
+    keep_audio)``: what the start card hands over (``live_helper`` / ``keep_audio``: the live helper's two ticks,
+    only with ``[meetings] live``); ``consent`` must be True (``ConsentMissing`` otherwise) and ``consent_at`` is
+    when the box was ticked; ``summarise`` is the card's own unticked-by-default "summarise it" tick; ``title`` the card's title box
     (None: the linked meeting's title); ``kind`` KIND_CALL or KIND_IN_PERSON; ``linked``: ``info`` is a calendar
     meeting.
 ``MeetingRecord``: one meeting's ``meeting.json`` (``status`` one of STATUS_*; ``status_text()``; ``kind``,
@@ -239,7 +244,9 @@ class StartRequest:
     tick (required; ``consent_at`` is when he ticked it), the devices it showed, its own "summarise it" tick
     (``summarise``: only then does the transcript go to his Claude Code by itself once it is written down;
     unticked, a summary waits for Summarise), the title in its box (``title``; None: the linked meeting's title)
-    and the kind of meeting (``kind``: in person records only the microphone)."""
+    and the kind of meeting (``kind``: in person records only the microphone). With ``[meetings] live`` on the card has
+    two more ticks, both unticked every time it opens: ``live_helper`` (captions and cards during the call) and
+    ``keep_audio`` (the audio is also kept for 7 days; unticked, no audio file is written)."""
 
     info: MeetingInfo
     consent: bool
@@ -250,6 +257,8 @@ class StartRequest:
     summarise_at: datetime | None = None
     title: str | None = field(default=None, repr=False)
     kind: str = KIND_CALL
+    live_helper: bool = False             # the live helper's tick (captions and cards); only with [meetings] live
+    keep_audio: bool = False              # "Also keep the audio for 7 days" (only with [meetings] live)
 
     def __post_init__(self) -> None:
         if self.consent is not True:
@@ -257,6 +266,8 @@ class StartRequest:
         if self.summarise is not True:
             object.__setattr__(self, "summarise", False)
             object.__setattr__(self, "summarise_at", None)
+        object.__setattr__(self, "live_helper", self.live_helper is True)
+        object.__setattr__(self, "keep_audio", self.keep_audio is True)
         object.__setattr__(self, "kind", clean_kind(self.kind))
         if self.title is not None:
             object.__setattr__(self, "title", clean_title(self.title))
@@ -341,6 +352,8 @@ class MeetingRecord:
     live: bool = False                   # the live meeting helper wrote the transcript as the call went (meeting_live)
     audio_kept: bool = True              # WAVs written (live without "Also keep the audio": none)
     live_settings: dict[str, Any] = field(default_factory=dict)   # the live helper's settings used (no text)
+    kept: bool = False                   # the owner's Keep it: the transcript is out of the 30-day clean-up
+    kept_at: datetime | None = None
 
     def __post_init__(self) -> None:
         self.kind = clean_kind(self.kind)
@@ -395,7 +408,8 @@ class MeetingRecord:
                 "summary_error": self.summary_error,
                 "summary_request": {"asked": bool(self.summary_asked), "at": _iso(self.summary_asked_at)},
                 "kind": self.kind, "linked": bool(self.linked),
-                "live": bool(self.live), "audio_kept": bool(self.audio_kept), "live_settings": dict(self.live_settings)}
+                "live": bool(self.live), "audio_kept": bool(self.audio_kept), "live_settings": dict(self.live_settings),
+                "kept": bool(self.kept), "kept_at": _iso(self.kept_at)}
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> MeetingRecord:
@@ -431,7 +445,8 @@ class MeetingRecord:
                    kind=clean_kind(data.get("kind")),
                    linked=data.get("linked") if isinstance(data.get("linked"), bool) else None,
                    live=data.get("live") is True, audio_kept=data.get("audio_kept") is not False,
-                   live_settings=_clean_settings(data.get("live_settings")))
+                   live_settings=_clean_settings(data.get("live_settings")), kept=data.get("kept") is True,
+                   kept_at=_parse(data.get("kept_at")) if data.get("kept") is True else None)
 
 
 def _clean_settings(data: Any) -> dict[str, Any]:
@@ -497,10 +512,12 @@ class MeetingStore:
         except (OSError, ValueError):
             return None
 
-    def create(self, request: StartRequest, devices: Mapping[str, Any] | None = None) -> MeetingRecord:
+    def create(self, request: StartRequest, devices: Mapping[str, Any] | None = None, *,
+               live_settings: Mapping[str, Any] | None = None) -> MeetingRecord:
         """A new meeting folder and record (status RECORDING) for the owner's Start: the title in the card's box,
         the kind he chose, and the calendar meeting he linked (its times, account and invite) - nothing of a
-        calendar when he linked none."""
+        calendar when he linked none. ``live_settings`` (not None: ``[meetings] live`` is on): the meeting is
+        written down as it goes (``live``), its audio kept only when the card's tick said so."""
         if not isinstance(request, StartRequest) or request.consent is not True:
             raise ConsentMissing("the consent tick is required to record")
         problem = self.check_root()
@@ -520,6 +537,9 @@ class MeetingStore:
                                summary_asked=request.summarise is True,
                                summary_asked_at=(request.summarise_at or now) if request.summarise is True else None,
                                kind=request.kind, linked=linked)
+        if live_settings is not None:
+            record.live, record.audio_kept = True, request.keep_audio is True
+            record.live_settings = _clean_settings(live_settings)
         self.folder(meeting_id).mkdir(parents=True, exist_ok=False)
         self.save(record)
         logger.info("Meeting %s: created (%s, linked: %s, scheduled: %s, guests: %d, summary asked: %s)",
@@ -589,7 +609,8 @@ class MeetingStore:
 
     def cleanup(self, now: datetime | None = None, *, active: Iterable[str] = (),
                 on_removed: Callable[[str], Any] | None = None) -> tuple[int, int]:
-        """Retention: audio older than AUDIO_DAYS goes, a meeting older than TEXT_DAYS goes entirely. A meeting
+        """Retention: audio older than AUDIO_DAYS goes, a meeting older than TEXT_DAYS goes entirely (not one the
+        owner kept: its folder stays, its audio still goes). A meeting
         recording now (``active``) is never touched. ``on_removed(id)`` for each meeting that went entirely (the
         app then withdraws its waiting drafts and notes). Returns (audio files removed, meetings removed)."""
         now = now or self._now()
@@ -603,7 +624,7 @@ class MeetingStore:
             if started is None:
                 continue
             age = _age(now, started)
-            if age >= timedelta(days=TEXT_DAYS):
+            if age >= timedelta(days=TEXT_DAYS) and not (record is not None and record.kept):
                 shutil.rmtree(self.root / meeting_id, ignore_errors=True)
                 if not (self.root / meeting_id).exists():
                     meetings_removed += 1
@@ -732,13 +753,18 @@ def _age(now: datetime, then: datetime) -> timedelta:
 
 class DevicePrefs:
     """The microphone and the call-audio device the owner picked ("" follows the Windows default), and the kind of
-    meeting he recorded last (``kind``: the start card's choice the next time; "" before his first, a call)."""
+    meeting he recorded last (``kind``: the start card's choice the next time; "" before his first, a call). Under
+    ``[autonomy] meetings`` also the start card's three preference ticks as he left them (``helper``, ``summarise``,
+    ``keep_audio``; unticked before his first start): the consent tick is never remembered."""
 
     def __init__(self, root: Path) -> None:
         self.path = Path(root) / DEVICES_FILE
         self.microphone = ""
         self.call_audio = ""
         self.kind = ""
+        self.helper = False
+        self.summarise = False
+        self.keep_audio = False
         self._load()
 
     def _load(self) -> None:
@@ -750,23 +776,40 @@ class DevicePrefs:
             self.microphone = str(data.get("microphone") or "")[:200]
             self.call_audio = str(data.get("call_audio") or "")[:200]
             self.kind = data.get("kind") if data.get("kind") in KINDS else ""
+            ticks = data.get("ticks") if isinstance(data.get("ticks"), Mapping) else {}
+            self.helper = ticks.get("helper") is True
+            self.summarise = ticks.get("summarise") is True
+            self.keep_audio = ticks.get("keep_audio") is True
+
+    def ticks(self) -> tuple[bool, bool, bool]:
+        """The start card's preference ticks as he left them: (live helper, summarise, keep the audio)."""
+        return self.helper, self.summarise, self.keep_audio
 
     def card_kind(self) -> str:
         """The kind the start card starts on: the one recorded last, "On a call" the first time."""
         return self.kind or KIND_CALL
 
-    def set(self, *, microphone: str | None = None, call_audio: str | None = None, kind: str | None = None) -> None:
+    def set(self, *, microphone: str | None = None, call_audio: str | None = None, kind: str | None = None,
+            helper: bool | None = None, summarise: bool | None = None, keep_audio: bool | None = None) -> None:
         if microphone is not None:
             self.microphone = str(microphone)[:200]
         if call_audio is not None:
             self.call_audio = str(call_audio)[:200]
         if kind is not None:
             self.kind = clean_kind(kind)
+        if helper is not None:
+            self.helper = helper is True
+        if summarise is not None:
+            self.summarise = summarise is True
+        if keep_audio is not None:
+            self.keep_audio = keep_audio is True
         if unsafe_root(self.path.parent):
             return
-        data = {"microphone": self.microphone, "call_audio": self.call_audio}
+        data: dict[str, Any] = {"microphone": self.microphone, "call_audio": self.call_audio}
         if self.kind:
             data["kind"] = self.kind
+        if self.helper or self.summarise or self.keep_audio:
+            data["ticks"] = {"helper": self.helper, "summarise": self.summarise, "keep_audio": self.keep_audio}
         try:
             _write_json(self.path, data)
         except OSError as exc:

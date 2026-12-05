@@ -20,9 +20,13 @@ TICK     ``TodoNotionStore.tick`` marks a row Done (or, an un-tick, back to the 
          back; offline, a timeout, 409, 429 and 5xx keep it, and the row stays done with the badge NOT SAVED until it is
          sent (at the next rescan, or at the app's start). Only a page id the last read or the cache of THIS database
          holds is ever written (an outbox entry for any other is dropped when loaded and refused by ``sync``), and
-         nothing but its Status, and nothing without the owner's tick: never a page created, deleted or archived, never
-         another property. A row with a change still in the outbox stays in the list (open, or done) even when a read
-         no longer returns it (its Done write is on its way and the owner un-ticked), until the change is sent.
+         nothing but its Status, and nothing without the owner's tick: ``sync`` never creates, deletes or archives a
+         page and never writes another property. (Pages are created and archived elsewhere, never by this module's
+         sync: todo_auto.py adds a row for a to-do Jarvis proposes, at once and with an Undo that archives it - under
+         ``[autonomy] todos`` - and the live meeting helper adds one on the owner's click, meeting_cards.py. Both
+         then tell the store with ``add_row`` / ``drop_row``, so the new row shows and ticks like any other.) A row
+         with a change still in the outbox stays in the list (open, or done) even when a read no longer returns it
+         (its Done write is on its way and the owner un-ticked), until the change is sent.
 SOURCE   ``view_of(host)``: what the To-dos frame shows (board.frames.from_todos' ``notion``): the rows and a note code;
          ``replaces`` says the database stands in for the briefing page's and the calendar's deadlines in the FRAME (the
          DEADLINES panel, the day plan and Ask keep theirs). Not shared (401, 403 or 404 for the query): no rows, the
@@ -395,6 +399,27 @@ class TodoNotionStore:
         self.unshared = False
         self.failed &= set(self.pending)
         self._save_cache()
+
+    def add_row(self, row: NotionTodo) -> bool:
+        """A row Jarvis just created in this database (todo_auto): it joins the list at once, so the To-dos frame shows it
+        and its box ticks without waiting for the next rescan. Only once a read (or the cache) gave the list; False
+        (nothing changes) before that, for a row already there, or for one that is not open."""
+        if not self.has_data or self.knows(row.page_id) or row.done or len(self.rows) >= MAX_ROWS:
+            return False
+        self.rows.append(row)
+        self._save_cache()
+        return True
+
+    def drop_row(self, page_id: str) -> bool:
+        """A row Jarvis added and the owner undid (the page is archived): it leaves the list at once. True when it was
+        there."""
+        if not self.knows(page_id):
+            return False
+        self.rows = [row for row in self.rows if row.page_id != page_id]
+        self._drop(page_id)
+        self._save_cache()
+        self._save_outbox()
+        return True
 
     def tick(self, page_id: str, done: bool) -> str | None:
         """The owner's tick (``done``) or un-tick of a row: the row shows it now and the change joins the outbox. Returns the

@@ -68,7 +68,8 @@ GLYPHS = {"text": "read_all", "calendar": "calendar", "mail_thread": "mail", "ma
           "approvals": "approvals", "agents": "agents",            # part 3B: the resting frames
           "briefing": "todos",                                     # the briefing rundown's frames
           "settings": "settings",                                  # the settings card (Windows settings by recipe)
-          "code": "read_all"}                                      # the CODE screen's job (coder part 4)
+          "code": "read_all",                                      # the CODE screen's job (coder part 4)
+          "meeting": "read_all"}                                   # the MEETING screen's call (meeting part 4)
 # Part 3B: the resting frames' words on a plain tile (the page's own words, as board.js says them).
 AGENT_WORDS = {"on": "On", "paused": "Paused", "off": "Not on yet"}
 WAIT_WORDS = ("{count} waits for your OK", "{count} wait for your OK")
@@ -77,6 +78,8 @@ AGENTS_WORDS = ("{count} agent", "{count} agents")
 CODE_WORDS = {"pick": "Which project?", "working": "Claude Code is working", "waits": "Waits for your OK",
               "done": "Done", "stopped": "Stopped", "scrapped": "Scrapped", "backtracked": "Backed up one change",
               "capped": "Stopped at its limit", "failed": "Didn't finish"}      # the CODE screen's states, as a tile says them
+MEETING_WORDS = {"idle": "No call", "live": "Listening", "ending": "Writing the summary", "done": "Summary ready",
+                 "saved": "Saved on this PC"}                       # the MEETING screen's phases, as a tile says them
 SETTING_WORDS = {"ticked": "Will change", "unticked": "Left as it is", "already": "Already fine",
                  "checking": "Checking", "done": "Done", "failed": "Didn't stick", "back": "Put back"}
 TODAY_WORD = "Today"                                           # part 6: a timeline's TODAY marker (badge role: caps)
@@ -441,7 +444,8 @@ class _Builder:
                  "mail_list": self.mail_list, "todos": self.todos, "picture": self.picture_body,
                  "table": self.table, "chart": self.chart, "timeline": self.timeline, "maths": self.maths,
                  "number": self.number, "approvals": self.approvals, "agents": self.agents,
-                 "briefing": self.briefing, "settings": self.settings, "code": self.code}
+                 "briefing": self.briefing, "settings": self.settings, "code": self.code,
+                 "meeting": self.meeting}
         blocks = kinds.get(kind, self.text)(data)
         if self.waits:
             blocks.append(self.waits_chip())
@@ -542,6 +546,19 @@ class _Builder:
         rows = [] if self.private else [row for row in (data.get("log") or []) if isinstance(row, Mapping)]
         listed = [{"lead": str(row.get("verb", "")), "text": str(row.get("text", "")), "meta": ""} for row in rows[-6:]]
         return blocks + (self.text({"rows": listed}) if listed else [])
+
+    def meeting(self, data: Mapping[str, Any]) -> list[_Block]:
+        """The MEETING screen as a plain tile (read only: its buttons are the page's): its phase in the page's words (amber
+        while a card waits for the owner), then (not on the second screen) the waiting cards' titles. Never the captions,
+        the notes or the summary: those are the call's own words."""
+        cards = [card for card in (data.get("cards") or []) if isinstance(card, Mapping)]
+        waiting = [card for card in cards if card.get("status") in ("waiting", "failed")]
+        words = MEETING_WORDS.get(str(data.get("phase", "")), "")
+        blocks = [self.count_line(words, holo.AMBER_TX if waiting else holo.INK_2)]
+        if self.private or not waiting:
+            return blocks
+        listed = [{"lead": "", "text": str(card.get("title", "")), "meta": ""} for card in waiting[:6]]
+        return blocks + self.text({"rows": listed})
 
     def approvals(self, data: Mapping[str, Any]) -> list[_Block]:
         """Part 3B: "waits for your OK" as a plain tile - how many wait, then (not on the second screen) the first

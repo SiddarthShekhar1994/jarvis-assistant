@@ -1077,6 +1077,31 @@ def day_change_picture(action: Any, *, now: datetime, hour24: bool = False, chec
                    alt=_line(_day_alt(picture, affected, days, others, today), ALT_CAP), day=picture)
 
 
+# The card kinds whose change an Undo can take back on its board frame (undone_change).
+UNDONE_KINDS = (CALENDAR, TODO, MOVE, RSVP)
+UNDONE_PREFIX = "Undone"
+
+
+def undone_change(picture: Picture) -> Picture:
+    """A calendar card's change picture (day_change_picture) once the change was undone: the new block (an added event, a
+    block, a move's new time) left out, a moved event back where it was and an answered one without its chip (ordinary
+    events again); the headline "Undone: <title>". Any other picture is given back as it is."""
+    day = picture.day
+    if picture.kind != KIND_DAY or day is None or day.change == CHANGE_PLAN:
+        return picture
+    blocks = []
+    for block in day.blocks:
+        if block.role in (ROLE_NEW, ROLE_AFTER):
+            continue
+        if block.role in (ROLE_BEFORE, ROLE_RSVP, ROLE_CANCEL):
+            block = replace(block, role=ROLE_OTHER, chip="")
+        blocks.append(block)
+    title = day.headline.partition(": ")[2] or day.headline
+    headline = _line(f"{UNDONE_PREFIX}: {title}", 200)
+    return replace(picture, alt=_line(f"{headline}. {picture.alt}", ALT_CAP),
+                   day=replace(day, headline=headline, blocks=tuple(blocks)))
+
+
 def _day_alt(picture: DayPicture, affected: Sequence[tuple[_Spot, str, str]], days: Sequence[date],
              others: Sequence[DayBlock], today: date) -> str:
     def when(spot: _Spot, words: str) -> str:

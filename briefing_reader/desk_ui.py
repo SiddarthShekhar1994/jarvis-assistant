@@ -346,6 +346,9 @@ class DeskController(QObject):
         code = getattr(view, "codeRequested", None)
         if code is not None:
             code.connect(self._on_code)
+        meeting = getattr(view, "meetingRequested", None)
+        if meeting is not None:
+            meeting.connect(self._on_meeting)
         retry = getattr(view, "retryRequested", None)
         if retry is not None:
             retry.connect(self._on_retry)
@@ -805,6 +808,14 @@ class DeskController(QObject):
         taken = callable(handler) and bool(handler(frame_id, key, ask))
         self.counts["code:taken" if taken else "code:refused"] += 1
 
+    def _on_meeting(self, frame_id: str, key: str, card: str) -> None:
+        """A press on the MEETING screen (board.protocol's "meeting" request: the frame is one the app sent, the key a
+        button's word, a card's key with a card the frame names, or "open:<meeting>" of a row it lists): it goes to the app
+        (host.on_meeting: meeting_live_ui), which takes it only when it can now. Counted by word only; voice never gets here."""
+        handler = getattr(self.host, "on_meeting", None)
+        taken = callable(handler) and bool(handler(frame_id, key, card))
+        self.counts["meeting:taken" if taken else "meeting:refused"] += 1
+
     def _todo_refused(self, frame_id: str, key: str) -> None:
         """A box's press the app did not take (the frame has no such row, or the host said no): the page lets go of the
         owner's tick and shows the frame as the app last sent it ("todo_refused"), so the row is as it was. One log
@@ -1176,6 +1187,11 @@ class DeskController(QObject):
         self._sync_counts()
         logger.info("Board: a %s frame %s", key.partition(":")[0], "drawn again" if refresh else "went up")
         return made[0] if made else ""
+
+    def on_card(self, key: str, build: Any) -> str:
+        """An answer's calendar card frame ("card:<id>", _card_entries) drawn again in its place, only when it is on the
+        board (its change was undone: the fixes of 2026-12-03). Returns the frame's id ("" none)."""
+        return self.on_doc(key, build, refresh=True)
 
     def on_briefing(self, entries: list[tuple[str, Callable[[str], Any]]]) -> dict[str, str]:
         """The briefing rundown's group "Briefing" (PLAN-briefing part 3; rundown_ui builds the entries: each (source,

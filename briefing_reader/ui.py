@@ -126,7 +126,8 @@ from PySide6.QtWidgets import (
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_fx)
-from . import canvas_view, desk_view, overrides, todo_done, todo_notion, todo_rescan
+from . import (autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, overrides, todo_auto, todo_done, todo_notion,
+               todo_rescan, trust)
 from . import dock as dock_mod
 from . import holo, home, hud, window_chrome
 from .board import view as board_view
@@ -141,6 +142,7 @@ from .actions import (
     EMAIL,
     MAX_RECIPIENTS,
     MOVE,
+    OPEN,
     REPLY,
     RETRY_TEXT,
     RSVP,
@@ -5410,6 +5412,12 @@ _HOLD_TICK_MS = 200
 # A calendar change's Undo (delete the added event, put the answer back, move the event back) stays this
 # long, or until its card is cleared.
 UNDO_WINDOW_S = 600
+# A to-do Jarvis could not add now (offline, 5xx) is tried again after this; a refusal (401 / 403 / 404) ends it for the run.
+_TODO_AUTO_RETRY_S = 300.0
+# The one line a run says when to-dos can't go onto the Notion list by themselves (their cards stay, as before).
+TODO_AUTO_REFUSED_TEXT = ("To-dos stay as cards for now",
+                          "Notion said no. In Notion, give Jarvis \"Insert content\" on your to-do list")
+TODO_AUTO_UNSET_TEXT = ("To-dos stay as cards for now", "No Notion to-do list is set ([todo] notion_database)")
 _UNDO_TICK_MS = 1000
 UNDO_TEXT = hud.UNDO_TEXT
 HOLD_UNDONE_NOTE = "Not sent - undone."            # a Reply's / Email's Undo during its hold
@@ -5419,6 +5427,10 @@ UNDONE_NOTES = {CALENDAR: "Undone - the event was removed from your calendar.",
                 TODO: "Undone - the block was removed from your calendar.",
                 RSVP: "Undone - your answer is back as it was.",
                 MOVE: "Undone - the event is back at its old time."}
+# The LIVE step of a card Jarvis carried out by itself (a click's says "You approved"; the fixes of 2026-12-03).
+AUTO_APPROVED_STEP = "Done on my own"
+# A card Jarvis did by itself and the owner undid ends there (a decline): its result stamp.
+AUTO_UNDONE_TEXT = "Undone"
 UNDO_FAILED_NOTE = "Undo didn't go through: {reason} - Retry tries again"
 UNDO_UNKNOWN_NOTE = "Undo may or may not have gone through - Retry checks the event first"
 UNDO_GONE_SUB = {CALENDAR: "removed from your calendar", TODO: "removed from your calendar",
@@ -5727,6 +5739,7 @@ class _Bridge(QObject):
     agendaResult = Signal(int, object, str, str)      # request id, events | None, _PROBLEM_* or "", message
     todoRescan = Signal(int, object, object)          # rescan id, Briefing | None, NotionError | None (the quiet rescan)
     todoNotion = Signal(int, int, object)             # job id, rescan id (0: none), todo_notion.SyncResult (part 2)
+    todoAuto = Signal(str, str, object)               # "create" / "undo" / "batch", action id, todo_auto.Result (less friction 1)
     instantCalendar = Signal(int, object, object)     # request id, {alias: events}, {alias: _PROBLEM_*} (round 2)
     outlookMail = Signal(object)                      # {alias: unread messages | [] | None}: Outlook's unread headers
     accountConnect = Signal(str, str, str, str)       # alias, _CONNECT_* stage, failure message, PROBLEM_*
@@ -6906,6 +6919,27 @@ class AppController(QObject):
         self._tn_busy = False                      # a worker is sending ticks or reading the database
         self._tn_job = 0
         self._tn_want: int | None = None           # a rescan waits for the running worker to read after it (its id)
+        # Less friction part 1 (autonomy.py, todo_auto.py): a to-do Jarvis proposes goes onto that Notion list at once. None
+        # while no database is set (nothing of it exists then).
+        self._ta: todo_auto.Ledger | None = (
+            todo_auto.Ledger(Path(config.data_dir), self._tn_db) if self._tn_db else None)
+        self._ta_busy = False                      # a worker is adding rows
+        self._ta_flight: set[str] = set()          # card ids whose row is being added
+        self._ta_failed: dict[str, float] = {}     # card id -> time.monotonic() it may be tried again (its card shows)
+        self._ta_off = False                       # Notion refused a write this run (401 / 403 / 404): cards as before
+        self._ta_told = False                      # the one plain line about why to-dos stay cards was shown this run
+        # Less friction part 2 (autonomy_log.py, calendar_auto.py): Ask's and the briefing's own-calendar cards and RSVP
+        # answers are carried out at once, once each, ever. The log is the app data folder's autonomy_log.json.
+        self._al = autonomy_log.Log(Path(config.data_dir))
+        # The cards already shown when the page now on screen was taken (a run that brings only those says nothing more
+        # about them: not in the spoken "Needs your OK", not in the greeting's count).
+        self._al_quiet: frozenset[str] = frozenset(self._al.seen)
+        # Less friction part 5 (trust.py): what the owner approved, undid and declined, per kind group; the allowances
+        # they gave and the kinds Jarvis stopped suggesting. The data folder's trust.json.
+        self._trust = trust.Trust(Path(config.data_dir))
+        self._ca_pending = False                   # a scan of the cards for ones to carry out is queued
+        self._ca_inflight: dict[str, str] = {}     # card id -> the autonomy kind Jarvis is carrying it out under
+        self._ca_auto = ""                         # the card _ca_go is approving itself right now (its LIVE step says so)
         self._calendars: dict[str, Any]
         self._senders: dict[str, Any]
         self._google_accounts: dict[str, Any] = {}   # build_accounts' (no factories): shared by Ask's readers
@@ -6953,6 +6987,7 @@ class AppController(QObject):
         self.docs: Any = self._create_docs()            # build plan item 5: [docs] documents and datasheets, or None
         self.settings_ui: Any = self._create_settings()   # Windows settings by recipe: the card in Now (settings_ui)
         self.coder_ui: Any = self._create_coder()       # "Jarvis codes for you": the CODE screen's wiring (coder_ui)
+        self.meeting_live: Any = self._create_meeting_live()   # [meetings] live: the MEETING screen's call (meeting_live_ui)
         self.window.reading.set_find_actions(self.productivity is not None)   # offers' links in the Find list
         # Jarvis's own voice: silent unless injected; start() builds the real one ([assistant] speak).
         self._voice_injected = voice_factory is not None
@@ -7312,6 +7347,7 @@ class AppController(QObject):
         bridge.agendaResult.connect(self._on_agenda_result, queued)
         bridge.todoRescan.connect(self._on_todo_rescan_page, queued)
         bridge.todoNotion.connect(self._on_todo_notion, queued)
+        bridge.todoAuto.connect(self._on_todo_auto, queued)
         bridge.outlookMail.connect(self._on_outlook_mail, queued)
         bridge.instantCalendar.connect(self._on_instant_calendar, queued)
         bridge.accountConnect.connect(self._on_account_connect, queued)
@@ -7329,6 +7365,7 @@ class AppController(QObject):
         reading.approvals_stage.batchRequested.connect(self.request_batch)
         reading.approvals_stage.batchStopRequested.connect(self.stop_batch)
         reading.approvals_stage.overdueDoneRequested.connect(self.request_overdue_done)
+        reading.approvals_stage.ownRequested.connect(self.on_own_requested)
         reading.denyClicked.connect(self.deny_action)
         reading.lockedClicked.connect(self._on_locked_click)
         reading.openLink.connect(self.open_action_link)
@@ -8417,6 +8454,7 @@ class AppController(QObject):
         self._take_gen += 1   # a to-do rescan's page read that began before this is older than what is taken now
         key = briefing.content_key
         if key != self._actions_key:
+            self._al_quiet = frozenset(self._al.seen)   # what was shown before this page (see _fresh_page_actions)
             # Deadlines first, ending at a "Proposed actions" heading: either section may be
             # nested inside the other and both still land where they belong.
             headings = self.config.actions.headings
@@ -8446,6 +8484,7 @@ class AppController(QObject):
         cards shown are all sources merged (_merged_actions), so a briefing refresh keeps the Ask
         cards and an Ask keeps the briefing's."""
         self._source_lists[source] = list(actions)
+        self._ta_scan()    # to-dos Jarvis may add to the Notion list at once start now; their cards are left out below
         self._set_actions(self._merged_actions())
 
     def _merged_actions(self) -> list[ProposedAction]:
@@ -8453,19 +8492,48 @@ class AppController(QObject):
         card whose id the briefing
         also has is information only ("Already in your list under BRIEFING"): the briefing's card stays the one
         to decide (the same id is the same proposal and has one decision); a standing card whose id an Ask card
-        has already is left out."""
-        briefing = self._source_lists[SOURCE_BRIEFING]
+        has already is left out. A to-do Jarvis is adding to the Notion list, or added long ago, has no card
+        (_ta_visible)."""
+        briefing = self._open_current(self._tr_visible(self._ta_visible(self._source_lists[SOURCE_BRIEFING])))
         page_ids = {action.id for action in briefing}
         merged: list[ProposedAction] = []
         seen: set[str] = set()
         for source in (SOURCE_ASK, SOURCE_CAPTURE, SOURCE_STANDING):
-            for action in self._source_lists.get(source, ()):
+            for action in self._open_current(self._tr_visible(self._ta_visible(self._source_lists.get(source, ())))):
                 if action.id in page_ids and not action.error:
                     action = with_error(action, ALREADY_LISTED_TEXT)
                 if action.id not in seen and action.id not in page_ids:
                     seen.add(action.id)
                     merged.append(action)
         return merged + briefing
+
+    def _open_current(self, cards: Sequence[ProposedAction]) -> list[ProposedAction]:
+        """``cards`` without the "Open" hand-offs that retired: one first shown on the Approvals list more than a day ago
+        (autonomy_log.OPEN_RETIRE_AFTER) and still undecided is not shown any more (not marked done: the briefing
+        brings the same links every run and nothing of them is ever answered). A decided one keeps its row."""
+        now = self._now()
+        kept = [card for card in cards if not (card.kind == OPEN and not self._store.is_decided(card.id)
+                                               and self._al.retired(card.id, now))]
+        if len(kept) != len(cards):
+            logger.info("%d \"Open\" card(s) first shown over a day ago are no longer shown", len(cards) - len(kept))
+        return kept
+
+    def _seen_stamp(self) -> None:
+        """The cards waiting on the Approvals list while the window is up are remembered by id (autonomy_log), with the
+        time they were first shown: an "Open" card retires a day after it, and a later briefing that brings the same
+        cards says nothing more about them. Not while the window is not showing (a hidden run shows nothing)."""
+        if self.state != STATE_READING:
+            return
+        count = self._al.see((action.id for action in self._actions
+                              if action.decidable and not self._store.is_decided(action.id)), self._now())
+        if count:
+            logger.info("%d card(s) shown for the first time", count)
+
+    def _fresh_page_actions(self) -> list[ProposedAction]:
+        """The briefing's undecided cards that were not already shown before this page was taken: what the spoken and
+        written "Needs your OK" of the briefing names. A run whose undecided cards were all shown before has none, so
+        it says nothing about them again (the Approvals list, its chip and Ask still hold every card)."""
+        return [action for action in self._pending_page_actions() if action.id not in self._al_quiet]
 
     def _take_ask_cards(self, cards: Sequence[ProposedAction], replace_mode: str = "", window: Any = None,
                         thread: tuple[str, str] | None = None) -> None:
@@ -8679,6 +8747,8 @@ class AppController(QObject):
         self._sync_card_locks()
         self._refresh_actions_ui()
         self._request_peeks()
+        self._seen_stamp()
+        self._ca_schedule()
 
     def _show_card_state(self, action_id: str) -> None:
         """The card's status from its hold, the running job (an Undo included) or the saved decision.
@@ -8731,6 +8801,8 @@ class AppController(QObject):
             message = UNKNOWN_MAIL_CARD_TEXT if mail else UNKNOWN_CARD_TEXT
         elif status == STATUS_SENT:
             message = entry.get("message", "") or (result_text(action, status) if action is not None else "")
+        elif status == STATUS_DENIED and entry.get("message"):
+            message = entry.get("message", "")     # a card Jarvis did by itself, then undone: "Undone" (_ca_undone)
         else:
             message = result_text(action, status) if action is not None else ""
         shown = _CARD_FOR_STATUS.get(status, hud.CARD_PENDING)
@@ -9039,6 +9111,7 @@ class AppController(QObject):
         self._look_call("on_pending_silent" if self._rescan_quiet else "on_pending", pending)
         self._sync_mail_cards()
         self._sync_batch_bar()
+        self._sync_own()
         self._update_service_chips()
         self._render_followups()   # a row whose reply card waits reads "draft waiting" (R31)
 
@@ -9106,7 +9179,7 @@ class AppController(QObject):
         if not self._decision_click_too_soon() and not self._locked_out(action_id):
             logger.info(_LOCKED_MESSAGE)
 
-    # ---- Add all (mail extras, part 1): own-calendar adds, one confirm, one card at a time -----------------
+    # ---- Add all (mail extras, part 1): own-calendar adds, no confirm (less friction part 2), one card at a time ----
 
     def _batch_candidates(self) -> list[ProposedAction]:
         """The cards Add all would add now (batch.eligible), as their cards show them."""
@@ -9139,7 +9212,7 @@ class AppController(QObject):
                     or checking)   # a standing Reply read again may start its Send hold when it passes
 
     def _sync_batch_bar(self) -> None:
-        """Approvals' batch bar: "Add all N to calendar..." while N >= 2 cards could go together and nothing else
+        """Approvals' batch bar: "Add all N to calendar" while N >= 2 cards could go together and nothing else
         runs; "Adding 2 of 5..." with Stop while a batch runs; hidden else."""
         stage = getattr(self.window.reading, "approvals_stage", None)
         if stage is None:
@@ -9204,8 +9277,12 @@ class AppController(QObject):
         self._sync_batch_bar()
 
     def request_batch(self) -> None:
-        """The bar's "Add all N to calendar...": the confirm dialog lists exactly what each card adds. Only this
-        click opens it (never voice, Ask, the canvas or the HUD); nothing is added before its "Add N"."""
+        """The bar's "Add all N to calendar": adds the cards the bar counted, at once, one at a time. No confirm dialog
+        (the owner's rule of 2026-12-03: what touches only their own calendar and can be undone is done and said): each
+        card is an event or a to-do's block on the personal calendar with no guest, found first so nothing is added
+        twice, and keeps its own 10-minute Undo; the bar's Stop ends it after the card being added. Only this click
+        starts it (never voice, Ask, the canvas or the HUD); the list is the one the bar showed, and the batch ends
+        at the first card that is not exactly what the list said."""
         if self._decision_click_too_soon() or self._batch is not None or self._batch_blocked():
             return
         listed = self._batch_candidates()
@@ -9213,41 +9290,17 @@ class AppController(QObject):
             self._sync_batch_bar()
             return
         rows = batch.rows(listed, self._now().date())
-        others = max(0, len(self._pending_actions()) - len(listed))
-        dialog = hud.BatchConfirmDialog(rows, others, parent=self.window)
-        dialog.confirmed.connect(self._on_batch_confirmed)
-        dialog.finished.connect(self._on_batch_dialog_closed)
-        self._batch_dialog = dialog
-        logger.info("Add all: listing %d card(s) (%d other(s) wait for their own click)", len(rows), others)
-        self._sync_batch_bar()
-        dialog.open()
+        self._decision_clicked_at = self._click_now()   # a second click right after never decides a card
+        self._batch = _Batch(ids=[action.id for action in listed], rows={row.action_id: row for row in rows})
+        logger.info("Add all: adding %d card(s), one at a time", len(listed))
+        self._sync_card_locks()
+        self._batch_step()
 
     def _on_batch_dialog_closed(self, _result: int = 0) -> None:
         dialog, self._batch_dialog = self._batch_dialog, None
         if dialog is not None:
             dialog.deleteLater()
         self._sync_batch_bar()
-
-    def _on_batch_confirmed(self, shown: str) -> None:
-        """"Add N": the list is made again now; it goes only when it is exactly the one the dialog showed."""
-        self._batch_dialog = None
-        if self._batch is not None or self._batch_blocked():
-            logger.info("Add all: something else started before the confirm; nothing added")
-            self._activity(hud.TAG_WAIT, BATCH_CHANGED_TEXT, "ADD ALL")
-            self._sync_batch_bar()
-            return
-        listed = self._batch_candidates()
-        confirmed = batch.rows(listed, self._now().date())
-        if not listed or batch.digest(confirmed) != shown:
-            logger.info("Add all: the list changed before the confirm; nothing added")
-            self._activity(hud.TAG_WAIT, BATCH_CHANGED_TEXT, "ADD ALL")
-            self._sync_batch_bar()
-            return
-        self._decision_clicked_at = self._click_now()   # a second click right after never decides a card
-        self._batch = _Batch(ids=[action.id for action in listed], rows={row.action_id: row for row in confirmed})
-        logger.info("Add all: adding %d card(s), one at a time", len(listed))
-        self._sync_card_locks()
-        self._batch_step()
 
     def stop_batch(self) -> None:
         """The bar's Stop: the batch ends after the card being added now (each added card keeps its Undo)."""
@@ -9343,6 +9396,7 @@ class AppController(QObject):
                            f"ADD ALL {DOT} GOOGLE CALENDAR")
             self._sync_card_locks()
             self._refresh_actions_ui()
+            self._ca_schedule()
 
     # ---- the day plan's cards (the productivity bundle) -----------------------------------------
 
@@ -9435,7 +9489,7 @@ class AppController(QObject):
         logger.info("Plan: a served to-do was noted")
         self._show_card_state(todo_id)
 
-    def approve_action(self, action_id: str) -> None:
+    def approve_action(self, action_id: str, *, auto: bool = False) -> None:
         """The card's right-hand button.
 
         Approve (a Calendar event) and Add block (a Todo's block) go to the action
@@ -9452,29 +9506,39 @@ class AppController(QObject):
         A day plan's Add block is refused when the block's start has passed (nothing added), and a
         key press on a plan card within a second of Jarvis moving the focus there never approves
         it (R1 / R25).
+
+        ``auto``: Jarvis approves the card itself (calendar_auto.py: Ask's and the briefing's own-calendar cards and RSVP
+        answers, [autonomy]), through this very path. The two click guards are skipped (nothing was clicked) and the
+        lock is not: a running job holds it back. It does only what a click would do when nothing is in the way:
+        wherever a click would sign in, ask, open a dialog, ask for the event's check, answer a mismatch, note a passed
+        block or mark the card done, it returns, and says nothing.
         """
-        if self._plan_key_too_soon(action_id):
+        if not auto and self._plan_key_too_soon(action_id):
             return
-        if self._decision_click_too_soon() or self._locked_out(action_id):
+        if (not auto and self._decision_click_too_soon()) or self._locked_out(action_id):
             return
         action = self._current(action_id)
         if (action is None or not action.decidable or self.state == STATE_QUITTING
                 or action_id in self._jobs or self._store.is_decided(action_id)
                 or self._account_dialog is not None):
             return
+        if auto and calendar_auto.kind_of(action, self.config) is None and self._tr_kind(action) is None:
+            return
         if not action.actionable:
             self._mark_done(action)
             return
         if action.mode == MODE_PLAN and self._plan_block_passed(action):
             logger.info("Approve %s: a plan block whose time has passed; nothing added", action_id)
-            self._hint(action_id, PLAN_BLOCK_PASSED_NOTE)
+            if not auto:
+                self._hint(action_id, PLAN_BLOCK_PASSED_NOTE)
             return
         if action.changes_event:
             status = (self._store.get(action_id) or {}).get("status", "")
             if self._approve_text(action, status) == DONE_TEXT:   # what the button says
-                self._mark_done(action)
+                if not auto:
+                    self._mark_done(action)
                 return
-            self._approve_event(action)
+            self._approve_event(action, auto=auto)
             return
         if action.sends_mail:
             self._approve_mail(action)
@@ -9487,6 +9551,8 @@ class AppController(QObject):
         card = self.window.reading.action_card(action_id)
         worker = self._start_calendar()
         if worker is None or self._executor.readiness(action):
+            if auto:
+                return
             logger.info("Approve %s: Google Calendar is not set up", action_id)
             if card is not None:
                 card.set_note(CALENDAR_SETUP_NOTE)
@@ -9494,6 +9560,9 @@ class AppController(QObject):
             return
         alias = account_of(action)
         unknown = self._account_unknown(alias)
+        if auto and (unknown or not self._account_signed_in(alias) or self._account_unconfirmed(alias)
+                     or self._pending_account(alias)):
+            return   # a click would sign in or ask the account question: this waits for one
         if unknown or (not self._account_signed_in(alias) and self._account_unconfirmed(alias)):
             # Its sign-in binds a Google account to confirm first: sign in and ask before anything is
             # added, so nothing goes for an event that can't be added.
@@ -9602,15 +9671,18 @@ class AppController(QObject):
         cut = card is None or card.body_cut()
         return cut and self._reviewed.get(action.id) != _review_digest("", action.body)
 
-    def _approve_event(self, action: ProposedAction) -> None:
+    def _approve_event(self, action: ProposedAction, *, auto: bool = False) -> None:
         """Accept / Move / Cancel event / Retry: sign in or check first when needed, else carry it out (an
-        RSVP or Move at once; a Cancel after its hidden hold)."""
+        RSVP or Move at once; a Cancel after its hidden hold). ``auto`` (approve_action's): every step that would
+        sign in, ask, check, answer a mismatch or open a dialog returns instead, without a word."""
         action_id = action.id
         card = self.window.reading.action_card(action_id)
         button = card.approve_text() if card is not None else "Approve"
         reason = self._executor.readiness(action)
         if not reason and self._start_calendar() is None:
             reason = CALENDAR_SETUP_NOTE
+        if reason and auto:
+            return
         if reason:
             logger.info("Approve %s: Jarvis can't carry it out here (%s, %s)", action_id, action.kind,
                         logged_alias(action.account))
@@ -9619,6 +9691,8 @@ class AppController(QObject):
                            _short(reason))
             return
         unknown = self._account_unknown(action.account)
+        if auto and (unknown or not self._account_signed_in(action.account) or self._pending_account(action.account)):
+            return
         if unknown or not self._account_signed_in(action.account):
             logger.info("Approve %s: signing in to the %s account first%s", action_id, logged_alias(action.account),
                         " (Jarvis has no binding for its saved sign-in)" if unknown else "")
@@ -9630,6 +9704,9 @@ class AppController(QObject):
                         logged_alias(action.account))
             return
         check = self._checks.get(action_id)
+        if auto and (check is None or not check.allowed or check.mismatch or self._note_unread(action)
+                     or action.held or (action.kind == MOVE and not calendar_auto.alone(check))):
+            return   # the click's own steps (a check, a mismatch, the note's review) or a Move with guests: a click
         if check is None or not check.allowed:
             logger.info("Approve %s: checking the event with Google first", action_id)
             self._hint(action_id, CHECK_FIRST_NOTE.format(button=button))
@@ -9712,7 +9789,8 @@ class AppController(QObject):
 
     @_live.quiet(_live.NO_TASK)
     def _live_action_task(self, action: ProposedAction, *, hold_end: float | None = None) -> Any:
-        """An approved card's LIVE view task: "You approved", what it sends or changes exactly
+        """An approved card's LIVE view task: "You approved" ("Done on my own" when Jarvis approved it itself: _ca_go),
+        what it sends or changes exactly
         (Executor.preview: no network) and, for a Send / Cancel, its hidden hold ("SENDING": the truth,
         never a number)."""
         if not self.live.enabled:
@@ -9737,7 +9815,8 @@ class AppController(QObject):
             fields.append(("Google's event now", check.text))
         if retry:
             fields.append(("Retry", f"the last try ended {str(saved.get('status')).upper()}"))
-        task.step(_live.ACTION_APPROVED, "You approved", status=_live.STATUS_OK, fields=fields)
+        approved = AUTO_APPROVED_STEP if self._ca_auto == action.id else "You approved"
+        task.step(_live.ACTION_APPROVED, approved, status=_live.STATUS_OK, fields=fields)
         preview = self._executor.preview(action)
         if preview is not None:
             payload = task.step(_live.ACTION_PAYLOAD, preview.title, status_text="SENDING")
@@ -9850,6 +9929,9 @@ class AppController(QObject):
         if (now - offer.shown) * 1000 < QApplication.doubleClickInterval():
             logger.info("Ignored an Undo click right after the approval")
             return
+        if isinstance(offer.record, todo_auto.UndoRecord):   # a to-do Jarvis added to Notion: archive that row
+            self._ta_undo(action_id, offer)
+            return
         if self._jobs or self._connect_running or self._send_hold is not None or self._batch is not None:
             logger.info(_LOCKED_MESSAGE)
             return
@@ -9867,9 +9949,9 @@ class AppController(QObject):
         worker.undo(action, offer.record)
 
     def _on_undo_result(self, action_id: str, outcome: Any) -> None:
-        """A card's Undo came back: UNDONE (the card waits again and says so), UNDO_REFUSED (gone or changed
-        since: left as it is, the card says so in one sentence) or a failure (the card keeps its result and
-        its Undo reads Retry)."""
+        """A card's Undo came back: UNDONE (the card waits again and says so; a card Jarvis did by itself ends
+        instead: _ca_undone), UNDO_REFUSED (gone or changed since: left as it is, the card says so in one sentence)
+        or a failure (the card keeps its result and its Undo reads Retry)."""
         if self.state == STATE_QUITTING:
             return
         self._jobs.pop(action_id, None)
@@ -9881,6 +9963,8 @@ class AppController(QObject):
         if action is None:
             self._undos.pop(action_id, None)
         elif status == UNDONE:
+            done = self._al.get(action_id)
+            own = done is not None and not done.undone and not done.failed    # Jarvis did it by itself
             self._undos.pop(action_id, None)
             self._carried.pop(action_id, None)
             self._hints[action_id] = UNDONE_NOTES.get(action.kind, "Undone.")
@@ -9892,6 +9976,12 @@ class AppController(QObject):
                 self._show_card_state(action.serves)
             if account_of(action) == DEFAULT_ACCOUNT:
                 self._request_agenda()   # the agenda may show the change
+            if self._al.mark_undone(action_id):
+                logger.info("Action %s: undone; it is not done on its own again", action_id)
+            if own:
+                self._ca_undone(action)
+            else:
+                self._tr_note(action, "undo")
         elif status == UNDO_REFUSED:
             self._undos.pop(action_id, None)
             self._result_notes[action_id] = UNDO_CHANGED_TEXT
@@ -9909,6 +9999,7 @@ class AppController(QObject):
         self._show_card_state(action_id)
         self._sync_card_locks()
         self._refresh_actions_ui()
+        self._ca_schedule()          # the lock is free again: the next card that may go by itself goes
 
     def _offer_undo(self, action: ProposedAction, record: Any) -> None:
         """Jarvis's calendar change can be reversed: its card's Undo, for UNDO_WINDOW_S or until it is cleared."""
@@ -9929,6 +10020,7 @@ class AppController(QObject):
             logger.info("Undo of action %s is no longer offered (10 minutes passed)", action_id)
             self._show_card_state(action_id)
         self._sync_undo_timer()
+        self._sync_own()
 
     def _sync_undo_timer(self) -> None:
         if self._undos and self.state != STATE_QUITTING:
@@ -10033,6 +10125,7 @@ class AppController(QObject):
         self._hints.pop(action_id, None)
         self._store.set(action_id, STATUS_DENIED, kind=action.kind, account=action.account)
         self._show_card_state(action_id)
+        self._tr_note(action, "decline")
         if action.kind == CALENDAR:
             self._activity(hud.TAG_STOP, f"Denied {_activity_title(action)}", "nothing was created")
         elif action.kind == TODO:
@@ -10410,6 +10503,7 @@ class AppController(QObject):
         self._update_service_chips()
         self._request_peeks()
         self._refresh_ask()   # which accounts' mail Ask may read
+        self._ca_schedule()   # a sign-in that arrived may be what a card was waiting for
 
     def _request_peeks(self, actions: Sequence[ProposedAction] | None = None, *, force: bool = False) -> None:
         """Read the events of RSVP / Move / Cancel cards for their check lines: only signed-in
@@ -10469,6 +10563,7 @@ class AppController(QObject):
         self._refresh_editable_cards()
         if accounts_changed:
             self._update_service_chips()
+        self._ca_schedule()          # a check that came back may be what an RSVP or a Move was waiting for
 
     def _on_action_progress(self, action_id: str, stage: str) -> None:
         if self.state == STATE_QUITTING or action_id not in self._jobs:
@@ -10534,6 +10629,13 @@ class AppController(QObject):
             # changed): ask now, so the next click goes ahead.
             self._ask_account(account_of(action), card_id=action_id)
         self._batch_result(action_id, result, error, status)
+        own = self._ca_inflight.pop(action_id, None)
+        ok = result is not None and error is None and status in (STATUS_CREATED, STATUS_EXISTS, STATUS_SENT)
+        if own is not None:
+            self._ca_finished(action_id, action, status, ok)
+        elif ok and action is not None:
+            self._tr_note(action, "approve")         # the owner's click went through
+        self._ca_schedule()          # the next card that may go by itself goes now (one at a time)
 
     def _calendar_result(self, action_id: str, action: ProposedAction | None, result: ExecResult | None,
                          error: ExecError | None, status: str, *, saved: bool = False) -> None:
@@ -10822,6 +10924,7 @@ class AppController(QObject):
                 self._show_card_state(card_id)
             self._refresh_editable_cards()
             self._sync_card_locks()
+            self._ca_schedule()      # an account question that was answered (or closed) may free a card that waited
 
     def _on_account_connect(self, alias: str, stage: str, message: str, problem: str) -> None:
         if self.state == STATE_QUITTING or self._connect_alias != alias:
@@ -11276,6 +11379,485 @@ class AppController(QObject):
         elif any(page_id not in store.failed for page_id in store.pending):
             self._tn_request(query=False)              # the owner ticked again while the worker ran
 
+    # ---- to-dos that go onto the Notion list at once (less friction part 1: autonomy.py, todo_auto.py) --------------------
+
+    def _ta_context(self) -> tuple[frozenset[str], frozenset[str], datetime]:
+        """What ``todo_auto.decide`` needs besides the card: the open rows' titles, the ids whose adding fell back to
+        their card (for now), and the time."""
+        now = time.monotonic()
+        titles = todo_auto.open_titles(self._tn.rows) if self._tn is not None else frozenset()
+        failed = frozenset(key for key, until in self._ta_failed.items() if until > now)
+        return titles, failed, self._now()
+
+    def _ta_decision(self, action: ProposedAction, context: tuple[frozenset[str], frozenset[str], datetime]) -> str:
+        """What to do with this card (todo_auto.SHOW ... ADDED). SHOW - the card as it always was - while Notion is not
+        set up, ``[autonomy]`` says no, or Notion refused a write this run."""
+        ledger = self._ta
+        if ledger is None or not autonomy.allowed(self.config, autonomy.TODOS) or self.state == STATE_QUITTING:
+            return todo_auto.SHOW
+        titles, failed, now = context
+        decision = todo_auto.decide(action, ledger=ledger, open_titles=titles, now=now, in_flight=self._ta_flight,
+                                    failed=failed, decided=self._store.is_decided(action.id),
+                                    edited=action.id in self._edits)
+        if self._ta_off and decision in (todo_auto.CREATE, todo_auto.CREATE_KEEP):
+            return todo_auto.SHOW
+        return decision
+
+    def _ta_visible(self, cards: Sequence[ProposedAction]) -> list[ProposedAction]:
+        """``cards`` without the to-dos that have no card to show: one being added, one already on the list (an open
+        Notion row, or Jarvis's own past its Undo). One Jarvis added within 24 h stays, as its "Added to your to-dos"
+        line."""
+        if self._ta is None or not any(card.kind == TODO for card in cards):
+            return list(cards)
+        context = self._ta_context()
+        hidden = (todo_auto.CREATE, todo_auto.WAIT, todo_auto.HIDE)
+        return [card for card in cards if self._ta_decision(card, context) not in hidden]
+
+    def _ta_scan(self) -> None:
+        """Look at every source's to-do cards: start adding the new ones (one worker at a time, BATCH_MAX each) and make
+        sure a card Jarvis added within 24 h shows its line and Undo (also after a restart: the ledger remembers)."""
+        if self.state == STATE_QUITTING or self._closing.is_set() or not autonomy.allowed(self.config, autonomy.TODOS):
+            return
+        if self._ta is None:
+            if any(card.kind == TODO and todo_auto.eligible(card)
+                   for cards in self._source_lists.values() for card in cards):
+                self._ta_tell(TODO_AUTO_UNSET_TEXT)
+            return
+        context = self._ta_context()
+        fresh: list[ProposedAction] = []
+        ids: set[str] = set()
+        titles: set[str] = set()
+        for source in (SOURCE_ASK, SOURCE_CAPTURE, SOURCE_STANDING, SOURCE_BRIEFING):
+            for card in self._source_lists.get(source, ()):
+                if card.kind != TODO or card.id in ids:
+                    continue
+                decision = self._ta_decision(card, context)
+                if decision == todo_auto.ADDED:
+                    entry = self._ta.get(card.id)
+                    if entry is not None:
+                        self._ta_show_added(card, entry, fresh=False)
+                elif decision in (todo_auto.CREATE, todo_auto.CREATE_KEEP) and not self._ta_busy:
+                    key = todo_auto.title_key(card.title)
+                    if key not in titles and len(fresh) < todo_auto.BATCH_MAX:
+                        titles.add(key)
+                        ids.add(card.id)
+                        fresh.append(card)
+        if not fresh:
+            return
+        self._ta_busy = True
+        self._ta_flight.update(card.id for card in fresh)
+        jobs = [(card.id, card.title, todo_auto.due_of(card)) for card in fresh]
+        client, database, bridge, closing = self.client, self._tn_db, self._bridge, self._closing
+
+        def work() -> None:
+            refused = False
+            for action_id, title, due in jobs:
+                if refused:                     # Notion said no to the first: not asked again for the rest
+                    result = todo_auto.Result(todo_auto.REFUSED, kind="Skipped")
+                else:
+                    result = todo_auto.create(client, database, title, due)
+                    refused = result.outcome == todo_auto.REFUSED
+                _emit_from_worker(bridge, "todoAuto", closing, "create", action_id, result)
+            _emit_from_worker(bridge, "todoAuto", closing, "batch", "", None)
+
+        logger.info("Adding %d to-do(s) to the Notion list", len(jobs))
+        threading.Thread(target=work, name="todo-auto", daemon=True).start()
+
+    def _ta_tell(self, words: tuple[str, str]) -> None:
+        """Once a run, plainly, in ACTIVITY: why to-dos stay cards that wait for a click (Notion not set up, or it said no)."""
+        if self._ta_told:
+            return
+        self._ta_told = True
+        self._activity(hud.TAG_WAIT, *words)
+
+    def _ta_find(self, action_id: str) -> ProposedAction | None:
+        for source in (SOURCE_ASK, SOURCE_CAPTURE, SOURCE_STANDING, SOURCE_BRIEFING):
+            for card in self._source_lists.get(source, ()):
+                if card.id == action_id:
+                    return card
+        return None
+
+    def _ta_show_added(self, card: ProposedAction, entry: todo_auto.Entry, *, fresh: bool) -> None:
+        """The card says "Added to your to-dos" (the ADDED state) and offers Undo until the 24 hours are up."""
+        status = (self._store.get(card.id) or {}).get("status", "")
+        if status != STATUS_CREATED:
+            self._store.set(card.id, STATUS_CREATED, kind=TODO, account=card.account, message=todo_auto.TODO_ADDED_TEXT)
+        if card.id in self._undos:
+            return
+        left = entry.remaining(self._now())
+        if left <= 0:
+            return
+        mono = time.monotonic()
+        # (a line that comes back from the ledger after a restart has been there a while: no double-click guard)
+        self._undos[card.id] = _UndoOffer(card, todo_auto.UndoRecord(entry.page_id), until=mono + left,
+                                          shown=mono if fresh else mono - 10, at=entry.at)
+        self._sync_undo_timer()
+        if card.id in {action.id for action in self._actions}:
+            self._show_card_state(card.id)
+
+    def _on_todo_auto(self, what: str, action_id: str, result: todo_auto.Result | None) -> None:
+        """A worker's answer (GUI thread): a row added (or not), a row archived (the Undo), or the batch is done."""
+        if self.state == STATE_QUITTING:
+            return
+        if what == "batch":
+            self._ta_busy = False
+            self._ta_scan()                      # more were waiting, or cards came while it worked
+            self._set_actions(self._merged_actions())
+        elif what == "create" and result is not None:
+            self._ta_created(action_id, result)
+        elif what == "undo" and result is not None:
+            self._ta_undone(action_id, result)
+
+    def _ta_created(self, action_id: str, result: todo_auto.Result) -> None:
+        self._ta_flight.discard(action_id)
+        card = self._ta_find(action_id)
+        if result.outcome != todo_auto.CREATED:
+            if result.kind != "Skipped":
+                todo_auto.log_fallback(result)
+            if result.outcome == todo_auto.REFUSED:
+                self._ta_off = True              # 401 / 403 / 404 (or no token): nothing more is tried this run
+                if result.kind != "Skipped":
+                    self._ta_tell(TODO_AUTO_REFUSED_TEXT)
+            else:
+                self._ta_failed[action_id] = time.monotonic() + _TODO_AUTO_RETRY_S
+            self._set_actions(self._merged_actions())      # its card shows, exactly as before
+            return
+        ledger = self._ta
+        if ledger is None:
+            return
+        entry = ledger.record(action_id, result.page_id, result.title, self._now())
+        if self._tn is not None:                 # the To-dos frame shows the row now, and its box ticks
+            self._tn.add_row(todo_notion.NotionTodo(result.page_id, result.title, todo_notion.STATUS_NOT_STARTED,
+                                                    result.due, server=todo_notion.STATUS_NOT_STARTED))
+        block = card is not None and todo_auto.has_block(card)
+        logger.info("To-do %s added to the Notion list%s", action_id, " (its block card stays)" if block else "")
+        if card is not None:
+            self._activity(hud.TAG_DONE, f"Added to your to-dos: {_activity_title(card)}", "NOTION")
+        if card is not None and not block:
+            self._ta_show_added(card, entry, fresh=True)
+        self._set_actions(self._merged_actions())
+        self._refresh_actions_ui()
+
+    def _ta_undo(self, action_id: str, offer: _UndoOffer) -> None:
+        """The Undo of a to-do Jarvis added: archive its page (Notion's trash), on a thread of its own."""
+        if self._jobs.get(action_id) == _STAGE_UNDOING or self.client is None:
+            return
+        record = offer.record
+        self._decision_clicked_at = self._click_now()    # a second Space right after never re-applies it
+        self._jobs[action_id] = _STAGE_UNDOING
+        logger.info("Undo of to-do %s asked for", action_id)
+        self._show_card_state(action_id)
+        self._sync_card_locks()
+        client, bridge, closing = self.client, self._bridge, self._closing
+
+        def work() -> None:
+            _emit_from_worker(bridge, "todoAuto", closing, "undo", action_id, todo_auto.archive(client, record.page_id))
+
+        threading.Thread(target=work, name="todo-auto-undo", daemon=True).start()
+
+    def _ta_undone(self, action_id: str, result: todo_auto.Result) -> None:
+        self._jobs.pop(action_id, None)
+        offer = self._undos.get(action_id)
+        gone = result.outcome == todo_auto.REFUSED and result.status == 404     # the page is not there any more
+        if result.outcome == todo_auto.ARCHIVED or gone:
+            if self._ta is not None:
+                self._ta.mark_undone(action_id)  # never added again behind the owner's back
+            self._undos.pop(action_id, None)
+            self._store.forget(action_id, (STATUS_CREATED,))
+            if self._tn is not None and offer is not None and isinstance(offer.record, todo_auto.UndoRecord):
+                self._tn.drop_row(offer.record.page_id)
+            self._hints[action_id] = todo_auto.TODO_UNDONE_TEXT
+            logger.info("Undo of to-do %s done (the row is archived)", action_id)
+            card = offer.action if offer is not None else self._shown(action_id)
+            if card is not None:
+                self._activity(hud.TAG_STOP, f"Undone: {_activity_title(card)}", "removed from your to-dos")
+                # Jarvis added it by itself, so the Undo means "I didn't want it": the card ends as a decline, not a
+                # card that waits again (the fixes of 2026-12-03).
+                self._store.set(action_id, STATUS_DENIED, message=AUTO_UNDONE_TEXT, kind=card.kind,
+                                account=card.account)
+                self._tr_note(card, "decline")
+        elif offer is not None:
+            logger.info("Undo of to-do %s failed (%s, status %s)", action_id, result.kind or result.outcome,
+                        result.status if result.status is not None else "-")
+            reason = "offline" if result.outcome == todo_auto.FAILED else "Notion said no"
+            offer.note = todo_auto.TODO_UNDO_FAILED_TEXT.format(reason=reason)   # the Undo then reads Retry
+        self._sync_undo_timer()
+        self._show_card_state(action_id)
+        self._sync_card_locks()
+        self._refresh_actions_ui()
+
+    # ---- earned trust and the "on my own" lists (less friction part 5: trust.py) ----------------------------------------
+
+    def _tr_group(self, action: ProposedAction) -> trust.Group | None:
+        """The kind group of ``action`` (None: never counted, asked about, hidden or done by itself: a card of another
+        shape, trust switched off, or a card an [autonomy] switch already carries out)."""
+        if not trust.active(self.config):
+            return None
+        kind = calendar_auto.kind_of(action, self.config)
+        if kind is not None and autonomy.allowed(self.config, kind):
+            return None
+        job = None
+        if action.source == SOURCE_STANDING:
+            standing = getattr(self, "standing", None)
+            job = standing.job_of(action.id) if standing is not None else None
+        return trust.group(action, job)
+
+    def _tr_kind(self, action: ProposedAction) -> str | None:
+        """The kind word a card is carried out under on its own because the owner said "Yes, on my own" to its group."""
+        if not self._trust.any_allowed():
+            return None
+        grp = self._tr_group(action)
+        return grp.kind if grp is not None and self._trust.allowed(grp.key) else None
+
+    def _tr_visible(self, cards: Sequence[ProposedAction]) -> list[ProposedAction]:
+        """``cards`` without the undecided ones of a group Jarvis stopped suggesting (not marked, not declined: left out)."""
+        if not any(rec.state == trust.STOPPED for rec in self._trust.keys.values()) or not trust.active(self.config):
+            return list(cards)
+        kept = []
+        for card in cards:
+            grp = self._tr_group(card)
+            hidden = (grp is not None and self._trust.stopped(grp.key) and not self._store.is_decided(card.id)
+                      and card.id not in self._jobs and card.id not in self._undos)
+            if not hidden:
+                kept.append(card)
+        return kept
+
+    def _tr_note(self, action: ProposedAction, what: str) -> None:
+        """The owner approved (a click that went through), undid or declined ``action``: count it for its group; say so
+        once when it makes Jarvis ask, stop suggesting, or lose an allowance. Logs: the key's hash and counts only."""
+        grp = self._tr_group(action)
+        if grp is None:
+            return
+        now = self._now()
+        count = {"approve": self._trust.approved, "undo": self._trust.undone, "decline": self._trust.declined}[what]
+        event = count(grp, now)
+        if event:
+            logger.info("Trust %s: %s (%s declined in a row)", grp.key, event, self._trust.declines(grp.key))
+        if event == trust.ASK:
+            self._activity(hud.TAG_WAIT, f"{trust.QUESTION} {grp.what} from {grp.who}", "answer on Approvals")
+        elif event == trust.STOP:
+            self._activity(hud.TAG_STOP, f"I'll stop suggesting {grp.what} from {grp.who}",
+                           f"you said no {self._trust.declines(grp.key)} times")
+            self._set_actions(self._merged_actions())
+        elif event == trust.DROPPED:
+            self._activity(hud.TAG_WAIT, f"Back to asking about {grp.what} from {grp.who}", "you took one back")
+        self._sync_own()
+
+    def on_own_requested(self, what: str, key: str) -> None:
+        """A button of the Approvals "on my own" lists: the owner's click, never voice."""
+        if self.state == STATE_QUITTING:
+            return
+        now = self._now()
+        if what in (approvals_view.OWN_UNDO, approvals_view.OWN_RESTORE):
+            if what == approvals_view.OWN_RESTORE and key.startswith("docs:") and getattr(self, "docs", None) is not None:
+                self.docs.restore_auto()
+            elif what == approvals_view.OWN_UNDO:
+                self.undo_action(key)
+        elif what in (approvals_view.OWN_YES, approvals_view.OWN_KEEP):
+            if self._trust.answer(key, what == approvals_view.OWN_YES, now):
+                logger.info("Trust %s: %s", key, "allowed" if what == approvals_view.OWN_YES else "keep asking")
+                if what == approvals_view.OWN_YES:
+                    self._ca_schedule()          # the cards of that group that wait go now, each with its Undo
+        elif what in (approvals_view.OWN_STOP, approvals_view.OWN_AGAIN):
+            was_stopped = self._trust.stopped(key)
+            if self._trust.revoke(key, now):
+                logger.info("Trust %s: %s", key, "suggested again" if was_stopped else "allowance stopped")
+                if was_stopped:
+                    self._set_actions(self._merged_actions())
+        self._sync_own()
+
+    _OWN_WORDS = {autonomy.TODOS: "To-do", autonomy.CALENDAR: "Calendar", autonomy.RSVP: "Invitation",
+                  autonomy.SETTINGS: "PC setting", autonomy.MEETINGS: "Meeting", autonomy.CAPTURE: "Capture",
+                  autonomy.DOCS: "Document"}
+    _OWN_SWITCHES = ((autonomy.TODOS, "To-dos go onto your Notion list"),
+                     (autonomy.CALENDAR, "Calendar events and blocks from Ask and the briefing are added"),
+                     (autonomy.RSVP, "Invitation answers from Ask and the briefing are sent"),
+                     (autonomy.SETTINGS, "PC settings you ask for in words are changed"),
+                     (autonomy.MEETINGS, "A call's to-dos and calendar holds are kept"),
+                     (autonomy.CAPTURE, "What capture finds is added"),
+                     (autonomy.DOCS, "Changes in your documents are kept, with a saved version"))
+
+    def _own_undo(self, key: str, kind: str, now_mono: float) -> approvals_view.OwnButton | None:
+        """The button a "Done on my own today" line has while its window lasts (else None)."""
+        if kind == autonomy.DOCS:
+            docs = getattr(self, "docs", None)
+            item_id = key.split(":")[1] if key.startswith("docs:") and key.count(":") >= 2 else ""
+            if docs is not None and item_id and docs.can_restore(item_id):
+                return approvals_view.OwnButton(approvals_view.OWN_RESTORE, "Restore", "Restore the document")
+            return None
+        offer = self._undos.get(key)
+        if offer is not None and now_mono < offer.until:
+            return approvals_view.OwnButton(approvals_view.OWN_UNDO, "Undo", "Undo this change")
+        return None
+
+    def _own_items(self) -> tuple[list[approvals_view.OwnItem], list[approvals_view.OwnItem]]:
+        """"Done on my own today" (autonomy_log's entries and the to-do ledger's, newest first) and "What I do on my own"
+        (the question, the switches that are on, each allowance, each stopped kind)."""
+        now, mono = self._now(), time.monotonic()
+        rows: list[tuple[datetime, approvals_view.OwnItem]] = []
+        for entry in self._al.today(now):
+            if entry.undone:
+                continue
+            word = self._OWN_WORDS.get(entry.kind, "Done")
+            text = f"{word}: {entry.title}" if entry.title else word
+            button = self._own_undo(entry.key, entry.kind, mono)
+            rows.append((entry.at, approvals_view.OwnItem(entry.key, text, entry.at.strftime("%H:%M"),
+                                                          (button,) if button else ())))
+        ledger = self._ta
+        moment = now if now.utcoffset() is not None else now.astimezone()
+        start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+        for entry in (ledger.entries.values() if ledger is not None else ()):
+            at = entry.at if entry.at.utcoffset() is not None else entry.at.astimezone()
+            if entry.undone or at < start:
+                continue
+            button = self._own_undo(entry.key, autonomy.TODOS, mono)
+            text = f"To-do: {entry.title}" if entry.title else "To-do"
+            rows.append((at, approvals_view.OwnItem(entry.key, text, at.strftime("%H:%M"), (button,) if button else ())))
+        rows.sort(key=lambda row: row[0].timestamp(), reverse=True)
+        done = [item for _, item in rows]
+        rules: list[approvals_view.OwnItem] = []
+        if trust.active(self.config):
+            for key, what, who in self._trust.listed(trust.PENDING):
+                rules.append(approvals_view.OwnItem(
+                    f"{key}", f"{trust.QUESTION} {what} from {who}", "", (
+                        approvals_view.OwnButton(approvals_view.OWN_YES, trust.YES_TEXT,
+                                                 f"{trust.YES_TEXT}: do {what} from {who} on my own"),
+                        approvals_view.OwnButton(approvals_view.OWN_KEEP, trust.KEEP_TEXT,
+                                                 f"{trust.KEEP_TEXT} about {what} from {who}"))))
+        table = getattr(self.config, "autonomy", None)
+        if table is not None and not bool(getattr(table, "enabled", True)):
+            rules.append(approvals_view.OwnItem("", "Everything waits for your click"))
+        else:
+            rules += [approvals_view.OwnItem("", text) for kind, text in self._OWN_SWITCHES
+                      if autonomy.allowed(self.config, kind)]
+        if trust.active(self.config):
+            for key, what, who in self._trust.listed(trust.ALLOWED):
+                rules.append(approvals_view.OwnItem(key, f"{what} from {who}", "", (approvals_view.OwnButton(
+                    approvals_view.OWN_STOP, trust.STOP_TEXT, f"Stop doing {what} from {who} on my own"),)))
+            for key, what, who in self._trust.listed(trust.STOPPED):
+                rules.append(approvals_view.OwnItem(key, f"Not suggesting {what} from {who}", "", (
+                    approvals_view.OwnButton(approvals_view.OWN_AGAIN, trust.AGAIN_TEXT,
+                                             f"Suggest {what} from {who} again"),)))
+        path = getattr(self.config, "config_path", None)
+        if path is not None:
+            rules.append(approvals_view.OwnItem("", "Switches: [autonomy] in config.toml", tip=str(path)))
+        return done, rules
+
+    def _sync_own(self) -> None:
+        """The Approvals screen's two "on my own" lists, from what is true now (a list that did not change stays as it is)."""
+        stage = getattr(self.window.reading, "approvals_stage", None)
+        if stage is None or self.state == STATE_QUITTING:
+            return
+        stage.set_own(*self._own_items())
+
+    # ---- Ask's and the briefing's own-calendar cards and RSVPs, carried out at once (less friction part 2) ---------------
+    # calendar_auto.py says which cards may go; autonomy_log.py remembers each one carried out (once, ever; an Undo keeps
+    # it from going again). They go through approve_action(auto=True): the very path of a click, so the result card
+    # shows the same 10-minute Undo. Never a sign-in, a dialog or an answer to a mismatch: such a card waits for a click.
+
+    def _ca_schedule(self) -> None:
+        """Look at the cards for one to carry out, once the GUI thread is free (many changes, one look)."""
+        if self._ca_pending or self.state != STATE_READING:
+            return
+        if not any(autonomy.allowed(self.config, kind) for kind in
+                   (autonomy.CALENDAR, autonomy.RSVP, autonomy.CAPTURE, autonomy.MEETINGS)) and not (
+                       trust.active(self.config) and self._trust.any_allowed()):
+            return
+        self._ca_pending = True
+        QTimer.singleShot(0, self, self._ca_run)
+
+    def _ca_run(self) -> None:
+        self._ca_pending = False
+        self._ca_scan()
+
+    def _ca_blocked(self) -> bool:
+        """Something else runs or is open (a job, a hold, a sign-in, a dialog, Add all): the next card goes when it ends."""
+        return bool(self._jobs or self._ca_inflight or self._send_hold is not None or self._connect_running
+                    or self._batch is not None or self._dialog is not None or self._account_dialog is not None
+                    or self._batch_dialog is not None or self.state != STATE_READING or self._closing.is_set())
+
+    def _ca_scan(self) -> None:
+        """Carry out the first card (in card order) that may go by itself; one at a time, the next when its result is in."""
+        if self._ca_blocked():
+            return
+        for page_action in list(self._actions):
+            action = self._current(page_action.id)
+            kind = self._ca_kind(action) if action is not None else None
+            if action is not None and kind is not None and self._ca_go(action, kind):
+                return
+
+    def _ca_kind(self, action: ProposedAction) -> str | None:
+        """The ``[autonomy]`` kind this card may be carried out under now, or None: its shape (calendar_auto.kind_of),
+        the switches, not yet answered or edited, never done by Jarvis before (or undone), not a retry, and not in
+        the past."""
+        kind = calendar_auto.kind_of(action, self.config)
+        if kind is None or not autonomy.allowed(self.config, kind):
+            kind = self._tr_kind(action)             # ... or the owner's allowance for this kind (trust.py)
+        if kind is None:
+            return None
+        if (action.id in self._jobs or action.id in self._edits or self._store.is_decided(action.id)
+                or self._al.get(action.id) is not None):
+            return None
+        if (self._store.get(action.id) or {}).get("status") in (STATUS_FAILED, STATUS_UNKNOWN):
+            return None                      # a retry is the owner's click
+        if action.mode == MODE_PLAN:
+            return None if self._plan_block_passed(action) else kind
+        return None if calendar_auto.started(action, self._plan_now_wall()) else kind
+
+    def _ca_go(self, action: ProposedAction, kind: str) -> bool:
+        """Approve ``action`` itself. True when its call started (it is then in the log, once and for good); False when a
+        click's way was not clear (nothing was said or opened) and the card waits as before."""
+        self._ca_auto = action.id
+        try:
+            self.approve_action(action.id, auto=True)
+        finally:
+            self._ca_auto = ""
+        if action.id not in self._jobs:
+            return False
+        self._ca_inflight[action.id] = kind
+        self._al.record(action.id, kind, action.title, self._now())
+        logger.info("Action %s (%s): carrying it out on its own", action.id, action.kind)
+        return True
+
+    def _ca_finished(self, action_id: str, action: ProposedAction | None, status: str, ok: bool) -> None:
+        """The result of a card Jarvis carried out on its own is in: say so (ACTIVITY; the card shows it with Undo) or
+        note that it did not go (the card shows its error and waits for a click; it is not tried again)."""
+        if not ok or action is None:
+            self._al.mark_failed(action_id)
+            logger.info("Action %s: not done on its own (%s); it waits for a click", action_id, status or "failed")
+            return
+        logger.info("Action %s (%s): done on its own", action_id, action.kind)
+        self._activity(hud.TAG_DONE, f"{calendar_auto.words(action)}: {_activity_title(action)}", calendar_auto.UNDO_SUB)
+
+    def _ca_undone(self, action: ProposedAction) -> None:
+        """The owner undid a card Jarvis carried out by itself: "I didn't want it". The card ends as a decline (it leaves
+        NEEDS YOUR OK for Decided today, stamped UNDONE; the briefing never proposes a decided card again), it counts as
+        a decline for earned trust, and its change on the board (the answer's calendar frame) is drawn again without
+        it (the fixes of 2026-12-03; before, the card waited again with Approve / Deny)."""
+        self._store.set(action.id, STATUS_DENIED, message=AUTO_UNDONE_TEXT, kind=action.kind, account=action.account)
+        logger.info("Action %s: done on its own, then undone; it ends as declined", action.id)
+        self._tr_note(action, "decline")
+        self._ca_redraw(action)
+
+    def _ca_redraw(self, action: ProposedAction) -> None:
+        """The answer's frame of ``action``'s change ("card:<id>", desk_ui._card_entries), when it is on the board: drawn
+        again as undone (the event's new block left out, a moved one back where it was, its answer chip gone)."""
+        desk = getattr(getattr(self, "look", None), "desk", None)
+        if desk is None or action.kind not in _pictures.UNDONE_KINDS:
+            return
+        picture = self._live_day_picture(action)
+        if picture is None:
+            return
+        undone = _pictures.undone_change(picture)
+        hour24 = self.config.display.hour24
+
+        def build(frame_id: str) -> Any:
+            from .board import frames as board_frames
+
+            return board_frames.from_picture(undone, frame_id=frame_id, now=self._now(), hour24=hour24)
+
+        desk.on_card(f"card:{action.id}", build)
+
     def _rescan_start_page(self) -> None:
         """The briefing page, read on a thread of its own (the answer: todoRescan). Not while a fetch of the page is
         already on its way (a scheduled run's poll, a loading screen): it hands the page over itself."""
@@ -11316,7 +11898,8 @@ class AppController(QObject):
         now = time.monotonic()
         busy = (self._script is not None or self._dialog is not None or self._send_hold is not None
                 or self._batch is not None or bool(self._jobs) or self.fetching or self._pending_briefing is not None
-                or any(now < offer.until for offer in self._undos.values()))
+                or any(now < offer.until for offer in self._undos.values()
+                       if not isinstance(getattr(offer, "record", None), todo_auto.UndoRecord)))   # (a to-do's 24 h Undo holds nothing back)
         if busy:
             # A reading, an open Edit, a send, a fetch on its way, a newer briefing waiting or an Undo on offer: the
             # cards are left alone (a card must not change under a click, nor lose its Undo); the deadlines, which are
@@ -13664,8 +14247,11 @@ class AppController(QObject):
 
     def _on_meeting_add_block(self, meeting_id: str, index: int) -> None:
         """Add block on one of the owner's action items: a Calendar card (MEETING . CALENDAR) for the first free
-        half hour Jarvis sees on the agenda, under ASK and under the item - nothing is added until that card's own
-        Add (and Undo takes it back). Nothing at all happens without this click, and never for a meeting in person
+        half hour Jarvis sees on the agenda, under ASK and under the item. Under ``[autonomy] meetings`` this click is
+        the whole step: the block goes onto the owner's own calendar at once, through the very path of the card's own
+        Add (calendar_auto.py: no second confirm, no dialog), with the same 10-minute Undo; when that way is not clear
+        (a job running, Google not signed in, an account question) the card waits for its own Add as it always did, and
+        so it does with the switch off. Nothing at all happens without this click, and never for a meeting in person
         or not linked to a calendar meeting (meetings_ui.blocks_allowed)."""
         from .ask import meeting_summary as ms
         from .ask.context import ContextIndex
@@ -13710,6 +14296,7 @@ class AppController(QObject):
         logger.info("Meeting %s: a block was proposed for one of your action items", meeting_id)
         self._refresh_actions_ui()
         self._render_meeting_summary(meeting_id)
+        self._ca_schedule()          # [autonomy] meetings: the click was the one step (calendar_auto.kind_of)
 
     def _record_offer_info(self, offer: Any, link_id: str, question: str, entry: int) -> offer_view.OfferInfo:
         """Home's tile for a record offer (memory only): the meeting's time, title, account and guest count; its
@@ -16193,14 +16780,16 @@ class AppController(QObject):
         or an address ("Your next meeting is at 2 PM, and two replies are waiting."); proposals waiting alone
         keep "Two proposals are waiting for your OK." Only data already loaded; never waits for Google."""
         try:
-            return context_view.spoken_context(self._context_facts())
+            return context_view.spoken_context(self._context_facts(spoken=True))
         except Exception as exc:  # noqa: BLE001 - the greeting goes on without a fact
             logger.debug("No greeting fact (%s)", type(exc).__name__)
             return ""
 
-    def _context_facts(self) -> context_view.ContextFacts:
+    def _context_facts(self, *, spoken: bool = False) -> context_view.ContextFacts:
         """What Home's context tiles show (memory only, never logged): the next timed meeting today, the oldest
-        thread waiting on the owner (the bundle's follow-ups), the nearest deadline and the waiting proposals."""
+        thread waiting on the owner (the bundle's follow-ups), the nearest deadline and the waiting proposals.
+        ``spoken``: the facts for what is said aloud, whose proposals are only those not shown before the page now on
+        screen was taken (a run that brings the same ones says nothing more about them); the tiles show the true count."""
         now = self._now()
         meeting = None
         self._next_meeting_event = None
@@ -16239,8 +16828,10 @@ class AppController(QObject):
             break
         meetings = getattr(self, "meetings", None)        # Record on the tile: [meetings] on, nothing recording
         record = meetings is not None and not meetings.is_recording()
+        # What is said aloud names only cards not shown before this page; the tile shows the true count.
+        waiting = sum(1 for action in self._pending_actions() if not spoken or action.id not in self._al_quiet)
         return context_view.ContextFacts(meeting=meeting, thread=thread, deadline=deadline,
-                                         deadline_at=deadline_at, approvals=len(self._pending_actions()),
+                                         deadline_at=deadline_at, approvals=waiting,
                                          replies=replies, record=record)
 
     def _queue_context_tiles(self, spoken: bool) -> None:
@@ -16487,7 +17078,7 @@ class AppController(QObject):
             briefing, now=self._now(), expected_run=self.expected_run,
             freshness=self._freshness(briefing),
             include_note=include_note, ignore_names=self.config.sections.ignore,
-            announce=self.config.sections.announce, actions=self._pending_page_actions())
+            announce=self.config.sections.announce, actions=self._fresh_page_actions())
 
     def _refresh_prefetch(self) -> None:
         """Prepare audio for the briefing while the prompt shows (rebuilt when it changes); while the start-up line
@@ -16884,6 +17475,8 @@ class AppController(QObject):
             self._recheck_before_reading()
         else:
             self._begin_reading()
+        self._seen_stamp()           # the cards waiting are on screen now
+        self._ca_schedule()          # ... and those that may go by themselves go
 
     def _settle_reading(self) -> None:
         """This reading answers its scheduled slot (once): at Read now, or at the first Play of a
@@ -17554,6 +18147,7 @@ class AppController(QObject):
                 data_dir=self.config.data_dir, submit_mode=self.ask.submit_mode if self.ask is not None else None,
                 ask_enabled=lambda: self.ask is not None and bool(self.config.ask.enabled),
                 decided=self._store.is_decided, decided_at=self._capture_decided_at,
+                auto_read=lambda: autonomy.allowed(self.config, autonomy.CAPTURE),
                 take_cards=self._take_capture_cards, show_frame=self._show_capture_frame,
                 events=self._capture_events, zone=local_timezone, now=self._now, status=self._capture_status,
                 parent=self)
@@ -17628,7 +18222,8 @@ class AppController(QObject):
                 submit_mode=ask.submit_mode if ask is not None else None,
                 ask_on=lambda: self.ask is not None and bool(self.config.ask.enabled),
                 conversation=self._conversation_turns, tables=lambda: tuple(self._doc_tables_seen),
-                status=self._docs_status, board=self._docs_frame, parent=self)
+                status=self._docs_status, board=self._docs_frame,
+                auto=lambda: autonomy.allowed(self.config, autonomy.DOCS), auto_done=self._docs_auto_done, parent=self)
             planner = getattr(ask, "planner", None) if ask is not None else None
             if planner is not None:   # an Ask's first run may hand a request to a document or a sheet
                 planner.docs_allowed = lambda: not controller.store.read_only
@@ -17636,6 +18231,15 @@ class AppController(QObject):
         except Exception as exc:  # noqa: BLE001 - Jarvis runs on without documents
             logger.warning("Docs: not started (%s)", type(exc).__name__)
             return None
+
+    def _docs_auto_done(self, item_id: str, name: str, count: int) -> None:
+        """Changes Jarvis proposed in a document or sheet were kept on its own ([autonomy] docs; docs_ui.auto_keep): one
+        entry in the autonomy log (the name in the file and memory only, never logged) and an ACTIVITY line; the item's
+        notice offers Restore."""
+        now = self._now()
+        self._al.record(f"docs:{item_id}:{now:%Y%m%d%H%M%S%f}", autonomy.DOCS, name, now)
+        logger.info("Docs: %d change(s) of %s kept on my own", count, item_id)
+        self._activity(hud.TAG_DONE, f"Kept on my own: {_short(name, _ACTIVITY_TITLE_CHARS)}", "Restore on its notice")
 
     def _docs_frame(self, key: str, build: Any, refresh: bool) -> None:
         """A document's or sheet's frame on the board (desk_ui.on_doc), while the new look's board is there."""
@@ -17711,7 +18315,9 @@ class AppController(QObject):
 
     def _create_settings(self) -> Any:
         """settings_ui.SettingsUi: "turn animations back on" (typed or said; always on, never gated on [desktop]) shows a
-        card in Now that only a click on it carries out; Undo; the quiet card when Windows switched animations off again.
+        card in Now, carried out at once with Undo under ``[autonomy] settings`` (Startup apps and Clear Temp, or the
+        switch off: a click carries it out); animations Windows switched off again are put back by Jarvis himself (else
+        the quiet card).
         The real settings are used only outside the tests (a backend passed in stands in for them); the watch reads
         every 30 s only when they can be reached."""
         from . import settings_ui
@@ -17778,6 +18384,100 @@ class AppController(QObject):
         if self.state == STATE_QUITTING or controller is None:
             return False
         return bool(controller.on_code(frame_id, key, ask))
+
+    # ---- the live meeting helper (meeting_live_ui) -------------------------------------------------------------------
+
+    def _create_meeting_live(self) -> Any:
+        """meeting_live_ui.MeetingLiveUi while ``[meetings] enabled`` and ``live`` are on (the controller then hears every
+        recording as it goes and the canvas has its MEETING screen); None otherwise - nothing here is then wired."""
+        meetings = getattr(self, "meetings", None)
+        if meetings is None or not getattr(self.config.meetings, "live", False):
+            return None
+        from . import meeting_live_ui
+
+        controller = meeting_live_ui.MeetingLiveUi(self, meetings, now=self._now, parent=self)
+        meetings.live = controller
+        return controller
+
+    def on_meeting(self, frame_id: str, key: str, card: str) -> bool:
+        """A press on the MEETING screen (desk_ui, after the page's "meeting" request and its checks): the owner's own
+        click, taken only when it can be now (meeting_live_ui.MeetingLiveUi.on_meeting); True when it was."""
+        controller = getattr(self, "meeting_live", None)
+        if self.state == STATE_QUITTING or controller is None:
+            return False
+        return bool(controller.on_meeting(frame_id, key, card))
+
+    def meeting_own(self) -> frozenset[str]:
+        """The owner's own addresses the app knows (each account's bound address), casefolded; never logged."""
+        import types
+
+        from . import productivity_ui
+
+        sources = types.SimpleNamespace(senders=getattr(self, "_senders", {}), calendars=getattr(self, "_calendars", {}))
+        return productivity_ui._own_addresses(sources)  # noqa: SLF001 - the one place that reads them
+
+    def take_meeting_summary(self, meeting_id: str, summary: Any, actions: Sequence[ProposedAction]) -> None:
+        """A live call's final summary (meeting_live_ui): its follow-up email drafts go under ASK exactly as a meeting
+        summary's drafts do (nothing is sent without Send), its notes wait under MEMORY for Keep, one JARVIS entry with
+        Open the summary (never the title), one ACTIVITY row of counts."""
+        meetings = getattr(self, "meetings", None)
+        if meetings is None or self.state == STATE_QUITTING:
+            return
+        if actions:
+            self._take_ask_cards(list(actions))
+        notes = [self._meeting_note_offer(text) for text in summary.memory]
+        self._retire_meeting_cards(meeting_id, keep={card.id for card in actions}, keep_notes=set(notes))
+        self._meeting_cards[meeting_id] = tuple(card.id for card in actions)
+        self._meeting_notes[meeting_id] = notes
+        drafts = len(actions)
+        self._activity(hud.TAG_ASK, f"Meeting: summary ready, {_plural(drafts, 'follow-up draft')}", "live helper")
+        link = (MEETING_OPEN_TEXT, f"{MEETING_SUMMARY_LINK}{meeting_id}")
+        self._jarvis(MEETING_READY_ENTRY, tone=hud.TONE_DONE,
+                     sub=f"meeting summary {DOT} {_plural(drafts, 'follow-up draft')}" if drafts else "meeting summary",
+                     link=link)
+        logger.info("Meeting %s: %d follow-up card(s) shown under ASK, %d note(s) offered", meeting_id, drafts,
+                    sum(1 for item in notes if item))
+        if meetings.stage.showing_summary() == meeting_id:
+            self._render_meeting_summary(meeting_id)
+        self._refresh_actions_ui()
+
+    def send_meeting_email(self, action_id: str) -> str:
+        """Send on a live call's follow-up email card (the owner's click on the MEETING screen): the SAME approval as the
+        card under NEEDS YOUR OK (approve_action: the hidden hold, "Sent" with Undo). While a recipient is NEW and its
+        tick is not ticked nothing is sent: the Approvals screen opens where that tick is and the card says so. Returns
+        "needs_tick", "sent" (its hold began), "asked" (a sign-in or a review came first) or "" (nothing to send)."""
+        action = self._current(action_id)
+        if (self.state == STATE_QUITTING or action is None or not action.sends_mail or action_id in self._jobs
+                or self._store.is_decided(action_id)):
+            return ""
+        if self._mail_status(action).needs_edit:
+            self.window.reading.set_tab(SCREEN_APPROVALS)
+            self.approve_action(action_id)              # only its nudge: nothing is sent until the tick is ticked
+            return "needs_tick"
+        self.approve_action(action_id)
+        hold = self._send_hold
+        return "sent" if hold is not None and hold.action.id == action_id else "asked"
+
+    def meeting_email_state(self, action_id: str) -> tuple[str, bool, str]:
+        """A live call's follow-up email card as the MEETING screen shows it: (status waiting / kept / not this / failed,
+        Undo open - its hold runs -, tag emailed_before / new_recipient / "")."""
+        hold = self._send_hold
+        if hold is not None and hold.action.id == action_id:
+            return "kept", True, ""
+        saved = str((self._store.get(action_id) or {}).get("status") or "")
+        if saved == STATUS_SENT:
+            return "kept", False, ""
+        if saved == STATUS_DENIED:
+            return "not this", False, ""
+        if saved == STATUS_FAILED:
+            return "failed", False, ""
+        action = self._current(action_id)
+        review = self._mail_status(action).review if action is not None and action.sends_mail else None
+        if review is not None and review.unconfirmed:
+            return "waiting", False, "new_recipient"
+        if review is not None and review.recipients and not review.new:
+            return "waiting", False, "emailed_before"
+        return "waiting", False, ""
 
     def _on_tab_for_standing(self, index: int) -> None:
         if index == SCREEN_AGENTS and self.standing is not None and self._window_active():
@@ -18363,6 +19063,8 @@ class AppController(QObject):
             self.settings_ui.shutdown()   # the watch stops; what is on the settings thread is not waited for
         if getattr(self, "coder_ui", None) is not None:
             self.coder_ui.shutdown()      # a coding job that runs is stopped (its files stay as they are)
+        if getattr(self, "meeting_live", None) is not None:
+            self.meeting_live.shutdown()  # a live call's transcript is saved, its Claude Code let go
         if getattr(self, "task_feed", None) is not None:
             self.task_feed.shutdown()  # the task's panel and cards: before the HUD's windows go
         if getattr(self, "desktop", None) is not None:

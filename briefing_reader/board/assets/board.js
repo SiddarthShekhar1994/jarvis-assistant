@@ -2268,6 +2268,9 @@
     if (canvas) {                              // the orb's own moves: calm slower, off still
       orbMotionChanged();
     }
+    if (meetScreen && meetScreen.data) {       // the MEETING screen's bars and stopwatch run only with motion on
+      syncTimers(meetScreen);
+    }
   }
 
   function syncHidden() {                      // the page is not drawn (view hidden, window hidden or minimized): no loop runs
@@ -3184,6 +3187,9 @@
     if (message && message.kind === 'code') {
       return codeFrame(message);               // the CODE screen: a layer of its own, never a frame on the board
     }
+    if (message && message.kind === 'meeting') {
+      return meetingFrame(message);            // the MEETING screen: the same, a layer of its own
+    }
     if (!validFrame(message)) {
       return drop('shape');
     }
@@ -3275,6 +3281,10 @@
     }
     if (codeScreen && codeScreen.id === message.id) {
       removeCode();
+      return true;
+    }
+    if (meetScreen && meetScreen.id === message.id) {
+      removeMeeting();
       return true;
     }
     var rec = frames.get(message.id);
@@ -4059,8 +4069,8 @@
   var ORB_FORMS = ['rings', 'badge', 'corner'];
   var CANVAS_TONES = ['holo', 'amber', 'steel'];
   var CANVAS_BUTTONS = ['history', 'board', 'briefing', 'approvals', 'followups', 'meetings', 'agents', 'documents',
-                        'code', 'live', 'memory', 'settings', 'desktop', 'minimize', 'maximize', 'close', 'mute', 'day', 'now',
-                        'mic_settings'];
+                        'code', 'meeting', 'live', 'memory', 'settings', 'desktop', 'minimize', 'maximize', 'close', 'mute',
+                        'day', 'now', 'mic_settings'];
   var CANVAS_CAPS = {clock: 40, word: 40, hold: 24, rec: 40, wake: 32, approvals: 999, level: 100, mic: 60,
                      side: 4000};
   // The window brief: "Hey Jarvis" on the canvas - listening, paused, can't hear you (its mark and the page's own word),
@@ -4080,7 +4090,7 @@
   var CANVAS_WORDS = {
     name: 'JARVIS', wordmark: 'J.A.R.V.I.S.', history: 'History', clear: 'Clear view', board: 'Show board',
     briefing: 'Briefing', approvals: 'Approvals', followups: 'Follow-ups', meetings: 'Meetings', agents: 'Agents',
-    documents: 'Documents', code: 'Code', live: 'Live', memory: 'Memory', settings: 'Settings', desktop: 'Desktop', mute: 'Mute', unmute: 'Unmute',
+    documents: 'Documents', code: 'Code', meeting: 'Meeting', live: 'Live', memory: 'Memory', settings: 'Settings', desktop: 'Desktop', mute: 'Mute', unmute: 'Unmute',
     undo: 'Undo', stop: 'Stop', level: 'Lvl ', db: ' dB', micIdle: 'Mic idle',
     orb: 'Jarvis', minimize: 'Minimise the window', maximize: 'Maximise or restore the window',
     // part 5B: the window's close quits Jarvis - said where it is pressed (minimise keeps "Hey Jarvis" listening)
@@ -4094,17 +4104,17 @@
   // Part 3: the top right row is ONE line at every width (it never wraps into the frames, and the frames' area never
   // moves when a button comes or goes). While it would not fit, these fold under More, the least used first; Approvals
   // and the window's own buttons never fold. TOP_ROW is the row's order (More's list keeps it).
-  var TOP_FOLD = ['memory', 'live', 'meetings', 'followups', 'agents', 'code', 'documents', 'history', 'settings', 'briefing',
+  var TOP_FOLD = ['memory', 'live', 'meetings', 'followups', 'agents', 'meeting', 'code', 'documents', 'history', 'settings', 'briefing',
                   'desktop',
                   'pinned', 'tidy', 'now', 'board', 'clear'];
   var TOP_ROW = ['history', 'now', 'tidy', 'clear', 'pinned', 'board', 'briefing', 'approvals', 'followups', 'meetings',
-                 'agents', 'documents', 'code', 'live', 'memory', 'settings', 'desktop'];
+                 'agents', 'documents', 'code', 'meeting', 'live', 'memory', 'settings', 'desktop'];
   var BOARD_TOP = 64;                          // the frames' area starts here, whatever the row holds
   var TL_ROOM = 402, TL_ROOM_NARROW = 312;     // the top left corner's room (from the window's left edge) ...
   var STATE_ROOM = 112, ROW_GAP = 24;          // ... with this for its state word, and this between the corners
   // The screens' buttons, left to right (the mock's order; the others take their place only while they can work).
-  var SCREEN_BUTTONS = ['briefing', 'approvals', 'followups', 'meetings', 'agents', 'documents', 'code', 'live', 'memory',
-                        'settings'];
+  var SCREEN_BUTTONS = ['briefing', 'approvals', 'followups', 'meetings', 'agents', 'documents', 'code', 'meeting', 'live',
+                        'memory', 'settings'];
   var canvas = null;                           // the canvas's elements and state, made at the first orb / canvas message
   var deskOn = false;                          // the board is on the canvas (desk: enter) or away (leave, folded)
   var barFrames = 0;                           // the bar's count of frames (Clear view shows while there are some)
@@ -4225,7 +4235,8 @@
       return places.corner;
     }
     // (the CODE screen draws the orb smaller, so its step ring and labels fit between the columns: eased, codeOrbNow)
-    return codeOrbNow < 1 ? {x: 0, y: 0, s: codeOrbNow} : places.centre;
+    return codeOrbNow < 1 || codeOrbAt.x !== 0 || codeOrbAt.y !== 0 ? {x: codeOrbAt.x, y: codeOrbAt.y, s: codeOrbNow}
+      : places.centre;
   }
 
   function boxAround(points, fit) {            // the canvas's own box in the page: around every place the orb is drawn at
@@ -6995,6 +7006,7 @@
   };
   var codeScreen = null;                       // {id, el, p: its parts, data, ...}; null: the board, as before
   var codeOrbNow = 1, codeOrbTo = 1, codeEase = null;      // the orb's size on this screen: its scale (1: whole), eased
+  var codeOrbAt = {x: 0, y: 0}, codeOrbToAt = {x: 0, y: 0};   // ... and (the MEETING screen) where: px from its resting place
 
   function codeCands(items) {
     var seen = {};
@@ -7919,25 +7931,30 @@
     return !!codeScreen && !!codeScreen.data;
   }
 
-  function setCodeOrb(scale) {                 // the orb is smaller while this screen shows (eased): its scale, 1 at rest
-    if (codeEase && codeEase.to === scale) {
+  function setCodeOrb(scale, at, snap) {       // the orb is smaller while this screen shows (eased): its scale, 1 at rest
+    at = at || {x: 0, y: 0};                   // (the MEETING screen also moves it: ``at``, px from its resting place;
+    if (codeEase && codeEase.to === scale && codeEase.toAt.x === at.x && codeEase.toAt.y === at.y) {     // ``snap``: at once)
       return;                                  // (already on its way)
     }
     codeOrbTo = scale;
-    if (!canvas || !ORB || codeOrbNow === codeOrbTo) {
+    codeOrbToAt = {x: at.x, y: at.y};
+    if (!canvas || !ORB || (codeOrbNow === codeOrbTo && codeOrbAt.x === at.x && codeOrbAt.y === at.y)) {
       return;
     }
-    if (K === 0 || document.hidden) {
+    if (K === 0 || document.hidden || snap) {
       codeOrbNow = codeOrbTo;
+      codeOrbAt = {x: at.x, y: at.y};
       codeEase = null;
       placeCanvas();
       return;
     }
-    codeEase = {from: codeOrbNow, to: codeOrbTo, began: performance.now(), ms: CODE_ORB_MS * K};
+    codeEase = {from: codeOrbNow, to: codeOrbTo, fromAt: {x: codeOrbAt.x, y: codeOrbAt.y}, toAt: {x: at.x, y: at.y},
+                began: performance.now(), ms: CODE_ORB_MS * K};
     placeCanvas();
-    if (!ORB.trip) {                           // (its canvas is as large as the orb at full size, while it eases)
+    if (!ORB.trip) {                           // (its canvas is as large as the orb at full size, at both ends of the ease)
       var places = orbPlaces();
-      setOrbBox(boxAround([{x: places.rest.x + ORB.x, y: places.rest.y + ORB.y, s: 1}], ORB.fit));
+      setOrbBox(boxAround([{x: places.rest.x + codeEase.fromAt.x, y: places.rest.y + codeEase.fromAt.y, s: 1},
+                           {x: places.rest.x + at.x, y: places.rest.y + at.y, s: 1}], ORB.fit));
     }
     wake();
   }
@@ -7947,17 +7964,24 @@
     if (!codeEase) {
       return;
     }
-    var own = clamp((now - codeEase.began) / codeEase.ms, 0, 1);
-    codeOrbNow = codeEase.from + (codeEase.to - codeEase.from) * easeOutCubic(own);
+    var own = clamp((now - codeEase.began) / codeEase.ms, 0, 1), eased = easeOutCubic(own);
+    codeOrbNow = codeEase.from + (codeEase.to - codeEase.from) * eased;
+    codeOrbAt = {x: codeEase.fromAt.x + (codeEase.toAt.x - codeEase.fromAt.x) * eased,
+                 y: codeEase.fromAt.y + (codeEase.toAt.y - codeEase.fromAt.y) * eased};
     if (!o.trip) {
-      o.s = orbPlace(o.form).s;
+      var moved = orbPlace(o.form);
+      o.s = moved.s;
+      o.x = moved.x;
+      o.y = moved.y;
     }
     if (own >= 1) {
       codeOrbNow = codeEase.to;
+      codeOrbAt = {x: codeEase.toAt.x, y: codeEase.toAt.y};
       codeEase = null;
       placeCanvas();
     }
     placeCode();
+    placeMeeting();
   }
 
   function codeFrame(message) {                // a "code" frame: this screen (made at the first one), in place after
@@ -7970,8 +7994,8 @@
         || (message.retry !== undefined && message.retry !== false) || !checkCode(message.body)) {
       return drop('shape');
     }
-    if (codeScreen && codeScreen.id !== message.id) {
-      return drop('shape');                    // one screen at a time: its id stays
+    if ((codeScreen && codeScreen.id !== message.id) || meetScreen) {
+      return drop('shape');                    // one screen at a time: its id stays (and the MEETING screen's goes first)
     }
     var c = makeCanvas();
     var fresh = !codeScreen;
@@ -8061,6 +8085,1605 @@
     };
   }
 
+  // ---- the MEETING screen (live meeting helper part 4; PLAN-meeting; the owner-approved "full flow" mock) ----------------
+  // One frame kind, "meeting", is a whole screen, like "code": a layer of its own over the canvas, the board's frames out
+  // of sight meanwhile. Live: the captions on the left (lines rise in, the newest has its cursor, a line a card came from is
+  // flagged), the canvas's own orb at the top of the middle with a ring of bars round it (its left half the microphone, its
+  // right half the call), the running notes under it, and on the right the cards: the amber NEEDS YOUR OK card of a
+  // to-do, a calendar slot or (at the end) a follow-up email, which glitches in, keeps its buttons off for 700 ms, and turns
+  // green when the owner keeps it. After End call the summary replaces the captions and the notes and writes itself in word
+  // by word; then the list of meetings on this PC (the new one slides in). The page says every label itself and sets every
+  // word with textContent; a press asks the app ("meeting": the frame, a key, and with a card's key the card's id) and
+  // changes nothing here until the app's next frame (the invite tick shows at once and is the app's to confirm). Only a real
+  // click or key: a script's click is dropped, voice never has a button, and nothing here ever takes the focus. Motion is the
+  // CODE screen's house: every duration x --k, only under motion on, nothing endless on a hidden page; with motion off every
+  // state rests in its final look with nothing hidden and no timer or frame request running for the looks.
+  var MT = {
+    phases: ['idle', 'live', 'ending', 'done', 'saved'], listening: ['starting', 'listening', 'speech_missing', 'failing'],
+    devices: ['gpu', 'cpu'], who: ['you', 'others', 'room'], flags: ['', 'todo', 'calendar', 'email'],
+    kinds: ['todo', 'calendar', 'email'], statuses: ['waiting', 'kept', 'not this', 'undone', 'failed'],
+    markKinds: ['todo', 'calendar', 'email', 'notes'], markStatuses: ['', 'waiting', 'kept'],
+    mailTags: ['', 'emailed_before', 'new_recipient'], actionTags: ['', 'todo', 'calendar', 'waiting'], tones: ['', 'ok', 'am'],
+    acts: ['end_call', 'stop_listening', 'open_transcript', 'keep_transcript', 'delete_transcript', 'open_meetings', 'start']
+  };
+  var MT_CAPS = {lines: 12, line: 240, n: 999999, cards: 6, detail: 80, quote: 160, note: 160, busy: 6, guest: 24, to: 80,
+                 subject: 120, body: 500, markers: 16, notes: 6, noteText: 120, overview: 900, item: 140, actions: 6,
+                 action: 80, actionMeta: 60, recent: 6, rowTags: 5, tag: 24, date: 16, lag: 60000, ms: 600000,
+                 version: 99999, minutes: 1440, seconds: 86400, level: 100, day: 1440, when: 24};
+  var MT_GUARD_MS = 700;                       // a card that has just come keeps its buttons off this long (a fixed 700 ms,
+                                               // not x --k, motion off too): a click meant for the call must not land on it
+  var MT_HOLD_MS = 3000, MT_WORD_MS = 55, MT_ITEM_MS = 560, MT_SHOCK_MS = 1100, MT_SHOCKS = 6, MT_FLY_MS = 700;
+  var MT_BARS = 84, MT_BAR_MS = 90, MT_BEAM_MS = 2600, MT_CHUNKS = 11;
+  var MT_WORDS = {
+    screen: 'Meeting', where: 'Meeting // ', untitled: 'Meeting', minutes: ' min booked',
+    states: {idle: 'No call', live: 'Listening', ending: 'Call ended', done: 'Call ended', saved: 'Saved'},
+    listening: {starting: 'Starting', listening: 'Listening', speech_missing: 'Speech add-on missing',
+                failing: 'Not hearing the call'},
+    captions: 'Live captions', pc: 'This PC’s audio', device: {gpu: 'GPU', cpu: 'CPU'},
+    who: {you: 'You', others: 'Others', room: 'Room'}, flags: {todo: 'To-do', calendar: 'Calendar', email: 'Email'},
+    noAudio: 'No audio file. Words stay on this PC.', audio: 'Audio kept 7 days. Words stay on this PC.',
+    mic: 'Mic', call: 'Call', lag: 'Lag ', found: 'Found ', textOnly: 'Text only during a call',
+    notes: 'Running notes', upto: 'Up to ', starts: 'Starts after 3 min',
+    notesWait: 'Notes build in pieces while you talk, so the summary is mostly written before the call ends.',
+    groups: {topics: 'Topics', decided: 'Decided', todos: 'To do', open: 'Open'}, inTodos: 'In to-dos',
+    agreed: 'Agreed in this call', fromCall: 'From this call', waiting: ' waiting',
+    idle: 'Listening for things you agree on.', kinds: {todo: 'To-do', calendar: 'Calendar', email: 'Follow-up email'},
+    noClick: 'Nothing happens without your click',
+    needs: 'Needs your OK // ', kept: 'Kept // ', sent: 'Sent // ', undone: 'Undone // ', at: 'at ', fromSummary: 'from the summary',
+    stamp: 'Added', due: 'Due', goesTo: 'Goes to', notion: 'Notion · To-do’s', youSaid: 'You said', due2: ' · due ',
+    free: 'you’re free then', clash: 'clashes with ', invite: 'Invite ', inviteToo: ' too',
+    inviteNote: 'Google emails the invite. Tick to allow it.', to: 'To', before: 'Emailed before', newOne: 'New recipient',
+    mini: {todo: 'To-do added', calendar: 'On your calendar', email: 'Sent to '}, undone2: 'Undone',
+    noVoice: 'Voice can’t approve. Click to decide.', sendNote: 'Sends only on your click, with Undo for a few seconds.',
+    keep: {todo: 'Add to my to-dos', calendar: 'Add to my calendar', email: 'Send'}, send: 'Send to ',
+    edit: 'Edit', notThis: 'Not this', undo: 'Undo',
+    sum: 'Summary // Call ended · ', min: ' min', since: 'End call to summary', writing: 'Writing', done: 'Done', secs: 's',
+    decided: 'Decided', open: 'Still open', actions: 'Action items',
+    tags: {todo: 'In your to-dos', calendar: 'On your calendar', waiting: 'Waiting for your click'},
+    foot: 'Finished from the running notes and the last two minutes. Nothing was written down twice.',
+    list: 'Meetings // on this PC', weeks: 'Last 2 weeks', none: 'No meetings on this PC yet.',
+    openRow: 'Open', saved: 'Saved in briefing-reader\\meetings on this PC: transcript, notes, summary and cards. ',
+    noAudio2: 'No audio. ', audio2: 'Audio kept 7 days. ', deletes: 'Deletes itself on ', unless: ' unless you keep it.',
+    keptOn: 'Kept until you delete it.', idleFoot: 'Nothing is recorded until you start a meeting and everyone knows.',
+    mins: ' min', acts: {end_call: 'End call', stop_listening: 'Stop listening', open_transcript: 'Open transcript',
+                          keep_transcript: 'Keep it', delete_transcript: 'Delete it now', open_meetings: 'All meetings',
+                          start: 'Start a meeting'},
+    keptBtn: 'Kept'
+  };
+  var meetScreen = null;                       // {id, el, p: its parts, data, ...}; null: no MEETING screen
+
+  function mtLine(row) {                       // one caption line, as board.protocol._meeting_line checks it
+    return exactKeys(row, ['n', 'who', 'text', 'at', 'flag', 'partial']) && whole(row.n, 0, MT_CAPS.n)
+      && MT.who.indexOf(row.who) >= 0 && words(row.text, MT_CAPS.line) && whole(row.at, 0, MT_CAPS.seconds)
+      && MT.flags.indexOf(row.flag) >= 0 && typeof row.partial === 'boolean';
+  }
+
+  function mtCal(cal) {
+    if (!exactKeys(cal, ['day', 'start', 'end', 'from', 'to', 'busy', 'clash', 'guest', 'invite'])
+        || !words(cal.day, MT_CAPS.when) || !whole(cal.from, 0, MT_CAPS.day) || !whole(cal.to, cal.from + 1, MT_CAPS.day)
+        || !whole(cal.start, 0, MT_CAPS.day) || !whole(cal.end, cal.start, MT_CAPS.day) || !list(cal.busy, MT_CAPS.busy)
+        || !words(cal.clash, CAPS.title) || !words(cal.guest, MT_CAPS.guest) || typeof cal.invite !== 'boolean'
+        || (cal.invite && cal.guest === '')) {
+      return false;
+    }
+    return cal.busy.every(function (item) {
+      return exactKeys(item, ['start', 'end']) && whole(item.start, cal.from, cal.to) && whole(item.end, item.start, cal.to);
+    });
+  }
+
+  function mtMail(mail) {
+    return exactKeys(mail, ['to', 'tag', 'subject', 'body', 'name']) && words(mail.to, MT_CAPS.to)
+      && MT.mailTags.indexOf(mail.tag) >= 0 && words(mail.subject, MT_CAPS.subject) && words(mail.body, MT_CAPS.body)
+      && words(mail.name, MT_CAPS.guest);
+  }
+
+  function mtCard(card) {
+    var keys = ['id', 'kind', 'status', 'title', 'detail', 'quote', 'line', 'at', 'undo', 'note', 'cal', 'mail'];
+    return exactKeys(card, keys) && typeof card.id === 'string' && ID.test(card.id) && MT.kinds.indexOf(card.kind) >= 0
+      && MT.statuses.indexOf(card.status) >= 0 && words(card.title, CAPS.title) && card.title !== ''
+      && words(card.detail, MT_CAPS.detail) && words(card.quote, MT_CAPS.quote) && whole(card.line, -1, MT_CAPS.n)
+      && whole(card.at, 0, MT_CAPS.seconds) && typeof card.undo === 'boolean' && words(card.note, MT_CAPS.note)
+      && (card.cal === null) === (card.kind !== 'calendar') && (card.mail === null) === (card.kind !== 'email')
+      && (card.cal === null || mtCal(card.cal)) && (card.mail === null || mtMail(card.mail));
+  }
+
+  function mtWordList(value, cap) {
+    return list(value, MT_CAPS.notes) && value.every(function (item) { return words(item, cap); });
+  }
+
+  function mtSummary(sum) {
+    var keys = ['overview', 'overview_done', 'decided', 'decided_done', 'actions', 'actions_done', 'open', 'open_done',
+                'since_ms', 'first_ms', 'full_ms'];
+    return exactKeys(sum, keys) && words(sum.overview, MT_CAPS.overview) && typeof sum.overview_done === 'boolean'
+      && mtWordList(sum.decided, MT_CAPS.item) && typeof sum.decided_done === 'boolean' && list(sum.actions, MT_CAPS.actions)
+      && sum.actions.every(function (item) {
+        return exactKeys(item, ['text', 'meta', 'tag']) && words(item.text, MT_CAPS.action)
+          && words(item.meta, MT_CAPS.actionMeta) && MT.actionTags.indexOf(item.tag) >= 0;
+      }) && typeof sum.actions_done === 'boolean' && mtWordList(sum.open, MT_CAPS.item) && typeof sum.open_done === 'boolean'
+      && whole(sum.since_ms, 0, MT_CAPS.ms) && whole(sum.first_ms, 0, MT_CAPS.ms) && whole(sum.full_ms, 0, MT_CAPS.ms);
+  }
+
+  function checkMeeting(d) {                   // the body as board.protocol._meeting_body checks it; false: not shown
+    var keys = ['phase', 'meeting', 'title', 'seconds', 'booked', 'listening', 'lag_ms', 'mic', 'call', 'device',
+                'audio_kept', 'lines', 'cards', 'markers', 'notes', 'summary', 'kept', 'delete_on', 'recent', 'acts'];
+    if (!exactKeys(d, keys) || MT.phases.indexOf(d.phase) < 0
+        || !(d.meeting === '' || (typeof d.meeting === 'string' && ID.test(d.meeting))) || !words(d.title, CAPS.title)
+        || !whole(d.seconds, 0, MT_CAPS.seconds) || !whole(d.booked, 0, MT_CAPS.seconds)
+        || MT.listening.indexOf(d.listening) < 0 || !whole(d.lag_ms, 0, MT_CAPS.lag) || !whole(d.mic, 0, MT_CAPS.level)
+        || !whole(d.call, 0, MT_CAPS.level) || MT.devices.indexOf(d.device) < 0 || typeof d.audio_kept !== 'boolean'
+        || !list(d.lines, MT_CAPS.lines) || !list(d.cards, MT_CAPS.cards) || !list(d.markers, MT_CAPS.markers)
+        || !list(d.recent, MT_CAPS.recent) || !list(d.acts, MT.acts.length) || typeof d.kept !== 'boolean'
+        || !words(d.delete_on, MT_CAPS.date)
+        || (d.summary === null) !== (d.phase !== 'ending' && d.phase !== 'done')) {
+      return false;
+    }
+    var before = -1, ids = {}, rows = {}, acts = {}, news = 0;
+    var notes = d.notes;
+    return d.lines.every(function (row) {
+      var fine = mtLine(row) && row.n > before;
+      before = row.n;
+      return fine;
+    }) && d.cards.every(function (card) {
+      var fine = mtCard(card) && !ids[card.id];
+      ids[card.id] = true;
+      return fine;
+    }) && d.markers.every(function (mark) {
+      return exactKeys(mark, ['at', 'kind', 'status']) && whole(mark.at, 0, MT_CAPS.seconds)
+        && MT.markKinds.indexOf(mark.kind) >= 0 && MT.markStatuses.indexOf(mark.status) >= 0;
+    }) && exactKeys(notes, ['topics', 'decided', 'todos', 'open', 'upto', 'version']) && mtWordList(notes.topics, MT_CAPS.noteText)
+      && mtWordList(notes.decided, MT_CAPS.noteText) && mtWordList(notes.open, MT_CAPS.noteText) && list(notes.todos, MT_CAPS.notes)
+      && notes.todos.every(function (item) {
+        return exactKeys(item, ['text', 'kept']) && words(item.text, MT_CAPS.noteText) && typeof item.kept === 'boolean';
+      }) && whole(notes.upto, 0, MT_CAPS.seconds) && whole(notes.version, 0, MT_CAPS.version)
+      && (d.summary === null || mtSummary(d.summary)) && d.recent.every(function (row) {
+        var fine = exactKeys(row, ['id', 'day', 'time', 'title', 'minutes', 'tags', 'new']) && typeof row.id === 'string'
+          && ID.test(row.id) && !rows[row.id] && words(row.day, MT_CAPS.date) && words(row.time, MT_CAPS.date)
+          && words(row.title, CAPS.title) && whole(row.minutes, 0, MT_CAPS.minutes) && list(row.tags, MT_CAPS.rowTags)
+          && typeof row.new === 'boolean' && row.tags.every(function (tag) {
+            return exactKeys(tag, ['words', 'tone']) && words(tag.words, MT_CAPS.tag) && tag.words !== ''
+              && MT.tones.indexOf(tag.tone) >= 0;
+          });
+        rows[row.id] = true;
+        news += row.new ? 1 : 0;
+        return fine;
+      }) && news <= 1 && d.acts.every(function (act) {
+        var fine = exactKeys(act, ['key', 'disabled']) && MT.acts.indexOf(act.key) >= 0 && !acts[act.key]
+          && typeof act.disabled === 'boolean';
+        acts[act.key] = true;
+        return fine;
+      });
+  }
+
+  KINDS.meeting = function (body, frame) {    // (the screen is drawn by meetingFrame, a layer of its own: a "meeting" frame is
+    if (!checkMeeting(frame.body)) {           // never a card on the board - this only keeps the board's kinds list whole)
+      throw new TypeError('meeting');
+    }
+  };
+
+  // ---- small things the screen needs ----------------------------------------------------------------------------------
+
+  function mtGeom() {                          // where the columns and the orb are (the CSS says the same, in board.css)
+    var w = window.innerWidth, h = window.innerHeight;
+    var left = clamp(w * 0.299, 300, 430), right = clamp(w * 0.321, 320, 462);
+    var colH = Math.max(200, h - 116 - 186);
+    var notes = clamp(colH * 0.4582, 150, 274);
+    var area = colH - notes;
+    var gap = Math.max(200, w - 56 - left - right - 40);
+    return {w: w, h: h, left: left, right: right, colH: colH, notes: notes,
+            cx: (w + left - right) / 2, cy: 116 + area * 0.475, u: clamp(Math.min(area / 324, gap / 452), 0.5, 1.2)};
+  }
+
+  function mtTime(minute) {                    // 15 * 60 -> "3:00 PM"
+    var hour = Math.floor(minute / 60) % 24, rest = minute % 60;
+    return (hour % 12 === 0 ? 12 : hour % 12) + ':' + (rest < 10 ? '0' : '') + rest + (hour < 12 ? ' AM' : ' PM');
+  }
+
+  function mtRange(start, end) {               // "3:00 to 3:30 PM" ("11:30 AM to 12:30 PM" across noon)
+    var a = mtTime(start), b = mtTime(end);
+    return (a.slice(-2) === b.slice(-2) ? a.slice(0, -3) : a) + ' to ' + b;
+  }
+
+  function mtHour(minute) {
+    var hour = Math.floor(minute / 60) % 24;
+    return (hour % 12 === 0 ? 12 : hour % 12) + (hour < 12 ? ' AM' : ' PM');
+  }
+
+  function mtButton(key, label, cls, press) {  // the CODE screen's own button look (one place for the look)
+    var node = button('cd-btn mt-btn ' + cls, '', press);
+    node.textContent = label;
+    node.dataset.key = key;
+    return node;
+  }
+
+  function mtAfter(ms, delay, fn) {            // a timer of the screen: gone with it
+    var id = setTimeout(function () {
+      var at = ms.timers.indexOf(id);
+      if (at >= 0) {
+        ms.timers.splice(at, 1);
+      }
+      if (meetScreen === ms) {
+        fn();
+      }
+    }, delay);
+    ms.timers.push(id);
+    return id;
+  }
+
+  function mtGuarded(ms) {                     // a card's first MT_GUARD_MS: every card button is off
+    return performance.now() < ms.guardUntil;
+  }
+
+  function mtRect(ms, node) {                  // a node's box in the screen's own px
+    var box = ms.el.getBoundingClientRect(), r = node.getBoundingClientRect();
+    return {x: r.left - box.left, y: r.top - box.top, w: r.width, h: r.height};
+  }
+
+  function mtPanel(cls, head) {                // the CODE screen's panel: scan lines, a head, brackets
+    var panel = codePanel('mt-fr ' + cls, head);
+    return panel;
+  }
+
+  // ---- making it ------------------------------------------------------------------------------------------------------
+
+  function makeMeeting(id) {
+    var el = make('div', 'cd mt');
+    el.id = 'meeting';
+    el.setAttribute('role', 'region');
+    el.setAttribute('aria-label', MT_WORDS.screen);
+    var p = {};
+    var ms = {id: id, el: el, p: p, data: null, timers: [], guardUntil: 0, guardTimer: 0, held: {}, lineRecs: new Map(),
+              cardRecs: new Map(), markRecs: new Map(), rowRecs: new Map(), noteRecs: {}, ovWords: [], shown: {},
+              phase: '', cards: {}, notesVersion: -1, barTimer: 0, swTimer: 0, clockTimer: 0, base: 0, at: 0, levels: {mic: 0, call: 0},
+              tick: 0, beamD: ['', '', '', ''], beamKey: ['', '', '', ''], ghosts: 0, shocks: 0, raf: 0, sumSig: {},
+              revealAt: 0, newNotes: [], notesBeam: 0, pressed: null, geom: null, waiting: 0, visible: 0};
+    // the strip: where, the call's timeline, the clock, End call
+    p.strip = make('div', 'mt-strip');
+    p.where = make('span', 'c-mono mt-where');
+    p.where.setAttribute('aria-live', 'polite');
+    p.rec = make('i', 'mt-rec');
+    p.whereHead = make('span', '', MT_WORDS.where);
+    p.whereTitle = make('span', 'mt-title');
+    p.whereState = make('em', '');
+    p.where.append(p.rec, p.whereHead, p.whereTitle, p.whereState);
+    p.tl = make('div', 'mt-tl');
+    p.tl.setAttribute('aria-hidden', 'true');
+    p.trk = make('div', 'mt-trk');
+    p.fill = make('div', 'mt-fill');
+    p.head = make('div', 'mt-head');
+    p.ticks = make('div', 'mt-ticks');
+    p.marks = make('div', 'mt-marks');
+    p.tl.append(p.trk, p.fill, p.ticks, p.marks, p.head);
+    p.clock = make('span', 'mt-clock');
+    p.booked = make('span', 'c-mono mt-booked');
+    p.strip.append(p.where, p.tl, p.clock, p.booked);
+    // the ring round the orb, the beams, the pulses and the shock rings
+    p.rig = svgNode('svg', 'mt-rig');
+    p.rig.setAttribute('aria-hidden', 'true');
+    p.rig.setAttribute('focusable', 'false');
+    p.ring0 = svgNode('circle', 'mt-ring0');
+    p.ring1 = svgNode('circle', 'mt-ring0 dash');
+    p.rig.append(p.ring0, p.ring1);
+    p.bars = [];
+    for (var b = 0; b < MT_BARS; b += 1) {
+      var angle = b * 360 / MT_BARS - 90, side = angle > 90 && angle < 270 ? 'y' : 't';
+      var bar = svgNode('line', 'mt-bar ' + side);
+      p.rig.appendChild(bar);
+      p.bars.push({node: bar, c: Math.cos(angle * Math.PI / 180), s: Math.sin(angle * Math.PI / 180), side: side});
+    }
+    p.lblMic = svgNode('text', 'mt-lbl');
+    p.lblMic.textContent = MT_WORDS.mic;
+    p.lblCall = svgNode('text', 'mt-lbl');
+    p.lblCall.textContent = MT_WORDS.call;
+    p.rig.append(p.lblMic, p.lblCall);
+    p.beams = svgNode('svg', 'mt-beams');
+    p.beams.setAttribute('aria-hidden', 'true');
+    p.beams.setAttribute('focusable', 'false');
+    p.beam = [];
+    for (var m = 0; m < 4; m += 1) {           // amber: line to the orb, orb to the card; cyan: the same for the notes
+      var path = svgNode('path', 'mt-beam' + (m > 1 ? ' cy' : ''));
+      path.setAttribute('pathLength', '100');
+      p.beams.appendChild(path);
+      p.beam.push(path);
+    }
+    p.pulse = [make('i', 'mt-pulse'), make('i', 'mt-pulse'), make('i', 'mt-pulse cy'), make('i', 'mt-pulse cy')];
+    p.fx = make('div', 'mt-fx');
+    p.fx.setAttribute('aria-hidden', 'true');
+    p.lag = make('span', 'c-mono mt-chip mt-lag');
+    p.found = make('span', 'c-mono mt-chip mt-found');
+    p.sayTag = make('p', 'c-mono mt-saytag');
+    p.sayTag.append(make('i', ''), document.createTextNode(MT_WORDS.textOnly));
+    // the captions
+    var cap = mtPanel('mt-cap', MT_WORDS.captions);
+    p.cap = cap.el;
+    p.capTags = make('span', 'mt-tags');
+    p.pc = make('span', 'mt-tag', MT_WORDS.pc);
+    p.device = make('span', 'mt-tag');
+    p.capTags.append(p.pc, p.device);
+    cap.hd.appendChild(p.capTags);
+    cap.title.classList.add('mt-live');
+    p.lines = make('div', 'mt-lines');
+    p.lines.setAttribute('role', 'log');
+    p.lines.setAttribute('aria-live', 'off');
+    p.capFoot = make('div', 'mt-foot');
+    p.capText = make('span', 'mt-foottext');
+    p.capFoot.appendChild(p.capText);
+    cap.el.append(p.lines, p.capFoot);
+    // the running notes
+    var notes = mtPanel('mt-notes', MT_WORDS.notes);
+    p.notes = notes.el;
+    p.reach = make('span', 'c-mono');
+    notes.hd.appendChild(p.reach);
+    notes.title.classList.add('mt-live');
+    p.chunks = make('div', 'mt-chunks');
+    p.chunks.setAttribute('aria-hidden', 'true');
+    p.chunk = [];
+    for (var k = 0; k < MT_CHUNKS; k += 1) {
+      var chunk = make('i');
+      p.chunks.appendChild(chunk);
+      p.chunk.push(chunk);
+    }
+    p.nl = make('div', 'mt-nl');
+    p.group = {};
+    ['topics', 'decided', 'todos', 'open'].forEach(function (name) {
+      var row = make('div', 'mt-ng');
+      var ul = make('ul');
+      row.append(make('span', 'c-mono', MT_WORDS.groups[name]), ul);
+      row.hidden = true;
+      p.nl.appendChild(row);
+      p.group[name] = {row: row, ul: ul};
+    });
+    p.nwait = make('p', 'mt-nwait', MT_WORDS.notesWait);
+    notes.el.append(p.chunks, p.nl, p.nwait);
+    // the summary (after End call)
+    var sum = mtPanel('mt-sum', '');
+    p.sum = sum.el;
+    p.sumHead = sum.title;
+    p.sw = make('div', 'mt-sw');
+    p.swNum = make('span', '');
+    p.swUnit = make('small', '', MT_WORDS.secs);
+    var swT = make('div', 't');
+    swT.append(p.swNum, p.swUnit);
+    p.swState = make('div', 'st');
+    p.sw.append(make('span', 'c-mono', MT_WORDS.since), swT, p.swState);
+    p.sumTitle = make('h2', 'cd-h mt-sh');
+    p.ov = make('p', 'mt-ov');
+    p.cols = make('div', 'mt-cols');
+    var left = make('div'), right = make('div');
+    p.blk = {};
+    [['decided', left], ['open', left], ['actions', right]].forEach(function (pair) {
+      var block = make('div', 'mt-blk');
+      var holder = pair[0] === 'actions' ? make('div', 'mt-ais') : make('ul');
+      block.append(make('span', 'c-mono', MT_WORDS[pair[0]]), holder);
+      pair[1].appendChild(block);
+      p.blk[pair[0]] = {el: block, list: holder};
+    });
+    p.cols.append(left, right);
+    p.sumFoot = make('div', 'mt-sumfoot');
+    p.sumFoot.appendChild(make('p', '', MT_WORDS.foot));
+    sum.el.append(p.sw, p.sumTitle, p.ov, p.cols, p.sumFoot);
+    // the list of meetings (saved, and before any call)
+    var listing = mtPanel('mt-list', MT_WORDS.list);
+    p.list = listing.el;
+    p.listHead = listing.hd;
+    p.weeks = make('span', 'c-mono', MT_WORDS.weeks);
+    listing.hd.appendChild(p.weeks);
+    p.rows = make('div', 'mt-rows');
+    p.none = make('p', 'mt-none', MT_WORDS.none);
+    p.listFoot = make('div', 'mt-where');
+    p.listText = make('p', '');
+    p.listFoot.appendChild(p.listText);
+    listing.el.append(p.rows, p.none, p.listFoot);
+    // the cards' column
+    p.col = make('div', 'mt-col');
+    p.colHead = make('div', 'mt-colh');
+    p.colTitle = make('span', 'c-mono');
+    p.colCount = make('span', 'c-mono mt-n');
+    p.colHead.append(p.colTitle, p.colCount);
+    p.idle = make('div', 'mt-idle');
+    p.idle.append(make('p', '', MT_WORDS.idle));
+    var kinds = make('div', 'mt-kinds');
+    MT.kinds.forEach(function (kind) { kinds.appendChild(make('span', 'mt-tag', MT_WORDS.kinds[kind])); });
+    p.idle.append(kinds, make('span', 'c-mono', MT_WORDS.noClick));
+    p.cards = make('div', 'mt-cards');
+    p.cards.setAttribute('aria-live', 'polite');
+    p.col.append(p.colHead, p.idle, p.cards);
+    el.append(p.strip, p.rig, p.beams, p.fx, p.cap, p.notes, p.sum, p.list, p.col, p.lag, p.found, p.sayTag);
+    p.pulse.forEach(function (node) { p.fx.appendChild(node); });
+    // the page's buttons (kept between frames: the keyboard stays on the one it has), put where the phase wants them
+    p.btn = {};
+    var cls = {end_call: 'deny', stop_listening: 'stop', open_transcript: '', keep_transcript: '', delete_transcript: 'deny',
+               open_meetings: 'stop', start: 'open_project'};
+    MT.acts.forEach(function (key) {
+      p.btn[key] = mtButton(key, MT_WORDS.acts[key], cls[key], function (event) { meetPress(key, '', event); });
+    });
+    return ms;
+  }
+
+  // ---- presses ---------------------------------------------------------------------------------------------------------
+
+  function meetPress(key, card, event) {       // a real click or key only; the app decides (it may refuse a stale one)
+    var ms = meetScreen;
+    if (!ms || !ms.data || (event && event.isTrusted === false)) {
+      return;
+    }
+    if (event && event.currentTarget) {
+      ms.pressed = event.currentTarget;
+    }
+    var payload = {id: ms.id, key: key};
+    if (card) {
+      if (mtGuarded(ms) || ms.held[card]) {
+        return;                                // a card that has only just come: this press was aimed at the call
+      }
+      payload.card = card;
+    } else if (key.indexOf('open:') !== 0 && ms.held[key]) {
+      return;
+    }
+    post('meeting', payload);
+    holdMeeting(ms, card || key, key);
+  }
+
+  function holdMeeting(ms, name, key) {        // the press stands until the app's frame answers (or MT_HOLD_MS)
+    ms.held[name] = key;
+    mtAfter(ms, MT_HOLD_MS, function () {
+      delete ms.held[name];
+      if (ms.data) {
+        syncMeetButtons(ms);
+      }
+    });
+    var node = ms.pressed;
+    if (node && K > 0) {
+      node.classList.remove('press');
+      void node.offsetWidth;
+      node.classList.add('press');
+    }
+    syncMeetButtons(ms);
+  }
+
+  function cardPress(rec, key, event) {
+    var ms = meetScreen;
+    if (!ms || !ms.data) {
+      return;
+    }
+    if (key === 'invite:on' || key === 'invite:off') {      // the tick shows at once; the app's next frame confirms it
+      if (mtGuarded(ms) || ms.held[rec.id] || !event || event.isTrusted === false) {
+        return;
+      }
+      rec.invite = key === 'invite:on';
+      rec.inviteUntil = performance.now() + MT_HOLD_MS;
+      setInvite(rec, true);
+      post('meeting', {id: ms.id, key: key, card: rec.id});     // (a tick holds no button: the owner may go on to Add)
+      return;
+    }
+    meetPress(key, rec.id, event);
+  }
+
+  function syncMeetButtons(ms) {               // each card's buttons: off while guarded or held
+    var off = mtGuarded(ms);
+    ms.cardRecs.forEach(function (rec) {
+      var disabled = off || !!ms.held[rec.id];
+      Array.prototype.forEach.call(rec.el.querySelectorAll('button'), function (node) {
+        node.disabled = disabled;
+        node.classList.toggle('held', !!ms.held[rec.id] && node === ms.pressed);
+      });
+    });
+    var data = ms.data, p = ms.p;
+    if (!data) {
+      return;
+    }
+    var keys = [];
+    data.acts.forEach(function (act) {
+      var node = p.btn[act.key];
+      var host = {end_call: p.strip, stop_listening: p.capFoot, open_transcript: p.sumFoot, delete_transcript: p.sumFoot,
+                  keep_transcript: p.listFoot, open_meetings: p.listHead, start: p.listFoot}[act.key];
+      keys.push(act.key);
+      node.disabled = act.disabled || !!ms.held[act.key] || (act.key === 'keep_transcript' && data.kept);
+      node.textContent = act.key === 'keep_transcript' && data.kept ? MT_WORDS.keptBtn : MT_WORDS.acts[act.key];
+      if (node.parentNode !== host) {
+        host.appendChild(node);
+      }
+    });
+    MT.acts.forEach(function (key) {
+      if (keys.indexOf(key) < 0 && p.btn[key].parentNode) {
+        p.btn[key].remove();
+      }
+    });
+    p.strip.classList.toggle('has-end', keys.indexOf('end_call') >= 0);
+  }
+
+  // ---- the parts, in place ---------------------------------------------------------------------------------------------
+
+  function mtRestart(node, cls) {              // a class's animation plays again (motion on only)
+    if (K === 0) {
+      return;
+    }
+    node.classList.remove(cls);
+    void node.offsetWidth;
+    node.classList.add(cls);
+  }
+
+  function mtWordsIn(rec, text, animate) {     // a line's words: the ones already there stay, the rest fade in one by one
+    var parts = text.split(' ').filter(function (part) { return part !== ''; });
+    var old = rec.words;
+    var same = old.length <= parts.length && old.every(function (node, index) { return node.textContent === parts[index]; });
+    if (!same) {
+      rec.p.textContent = '';
+      old = rec.words = [];
+      animate = false;
+    }
+    var fresh = 0;
+    for (var index = old.length; index < parts.length; index += 1) {
+      var node = make('span', 'w', parts[index]);
+      if (animate && K > 0) {
+        node.style.setProperty('--wi', String(fresh));
+        node.classList.add('in');
+      }
+      fresh += 1;
+      if (index > 0) {
+        rec.p.appendChild(document.createTextNode(' '));
+      }
+      rec.p.appendChild(node);
+      old.push(node);
+    }
+    if (rec.fl && rec.fl.parentNode === rec.p) {
+      rec.p.appendChild(rec.fl);               // (the chip stays last)
+    }
+  }
+
+  function setCaptions(ms, data) {
+    var p = ms.p, rows = data.lines, live = data.phase === 'live';
+    var last = rows.length ? rows[rows.length - 1].n : -1;
+    var byLine = {};
+    data.cards.forEach(function (card) {
+      if (card.line >= 0 && card.status !== 'not this') {
+        byLine[card.line] = card;
+      }
+    });
+    var seen = {}, nodes = [];
+    rows.forEach(function (row) {
+      var rec = ms.lineRecs.get(row.n);
+      var isNew = !rec;
+      if (!rec) {
+        var el = make('div', 'mt-ln');
+        var who = make('span', 'who');
+        var text = make('p', '');
+        el.append(who, text);
+        rec = {n: row.n, el: el, who: who, p: text, words: [], fl: null, flag: ''};
+        ms.lineRecs.set(row.n, rec);
+        if (ms.linesSeen && K > 0) {
+          el.classList.add('new');
+        }
+      }
+      seen[row.n] = true;
+      nodes.push(rec.el);
+      var card = byLine[row.n];
+      var flag = row.flag || (card ? card.kind : '');
+      rec.el.classList.toggle('me', row.who === 'you');
+      setText(rec.who, MT_WORDS.who[row.who]);
+      mtWordsIn(rec, row.text, !isNew || ms.linesSeen);
+      var flagged = flag !== '';
+      var kept = !!card && card.status === 'kept';
+      rec.el.classList.toggle('flag', flagged);
+      rec.el.classList.toggle('kept', flagged && kept);
+      rec.el.classList.toggle('cur', live && row.n === last);
+      rec.el.classList.toggle('old', row.n !== last && !flagged);
+      rec.el.classList.toggle('partial', row.partial);
+      if (flagged && !rec.fl) {
+        rec.fl = make('span', 'fl');
+        rec.p.appendChild(rec.fl);
+      }
+      if (rec.fl) {
+        rec.fl.hidden = !flagged;
+        if (flagged) {
+          rec.fl.className = 'fl ' + flag;
+          setText(rec.fl, MT_WORDS.flags[flag]);
+        }
+      }
+      rec.flag = flag;
+    });
+    ms.lineRecs.forEach(function (rec, key) {
+      if (!seen[key]) {
+        ms.lineRecs.delete(key);
+      }
+    });
+    placeIn(p.lines, nodes);
+    ms.linesSeen = true;
+    setText(p.capText, data.audio_kept ? MT_WORDS.audio : MT_WORDS.noAudio);
+    setText(p.device, MT_WORDS.device[data.device]);
+  }
+
+  function noteItem(ms, name, item, key) {     // one line of the notes: new ones type in, the latest is bright
+    var recs = ms.noteRecs[name];
+    var rec = recs.get(key);
+    if (!rec) {
+      var li = make('li', 'nw' + (ms.notesSeen && K > 0 ? ' typed' : ''));
+      var text = make('span', '', item.text);
+      li.appendChild(text);
+      rec = {el: li, ck: null};
+      recs.set(key, rec);
+      ms.newNotes.push(li);
+    }
+    var kept = item.kept === true;
+    if (kept && !rec.ck) {
+      rec.ck = make('span', 'ck', MT_WORDS.inTodos);
+      rec.el.appendChild(rec.ck);
+    } else if (!kept && rec.ck) {
+      rec.ck.remove();
+      rec.ck = null;
+    }
+    return rec;
+  }
+
+  function setNotes(ms, data) {
+    var p = ms.p, notes = data.notes, groups = {topics: notes.topics.map(function (text) { return {text: text, kept: false}; }),
+                                                 decided: notes.decided.map(function (text) { return {text: text, kept: false}; }),
+                                                 todos: notes.todos, open: notes.open.map(function (text) { return {text: text, kept: false}; })};
+    var fresh = notes.version !== ms.notesVersion;
+    ms.newNotes = [];
+    var total = 0;
+    ['topics', 'decided', 'todos', 'open'].forEach(function (name) {
+      var recs = ms.noteRecs[name] || (ms.noteRecs[name] = new Map());
+      var items = groups[name], counts = {}, keep = {}, nodes = [];
+      items.forEach(function (item) {
+        counts[item.text] = (counts[item.text] || 0) + 1;
+        var key = item.text + '#' + counts[item.text];
+        keep[key] = true;
+        nodes.push(noteItem(ms, name, item, key).el);
+      });
+      recs.forEach(function (rec, key) {
+        if (!keep[key]) {
+          recs.delete(key);
+        }
+      });
+      placeIn(p.group[name].ul, nodes);
+      p.group[name].row.hidden = nodes.length === 0;
+      total += nodes.length;
+    });
+    if (fresh && ms.newNotes.length) {         // the latest update is the bright one; the older ones go back to plain
+      Array.prototype.forEach.call(p.nl.querySelectorAll('li.nw'), function (li) {
+        if (ms.newNotes.indexOf(li) < 0) {
+          li.classList.remove('nw');
+        }
+      });
+    }
+    p.nwait.hidden = total > 0;
+    var span = mtSpan(data);
+    var filled = data.phase === 'live' ? Math.min(MT_CHUNKS, Math.floor(notes.upto / span * MT_CHUNKS)) : MT_CHUNKS;
+    p.chunk.forEach(function (chunk, index) { chunk.classList.toggle('f', index < filled); });
+    setText(p.reach, total > 0 || notes.version > 0 ? MT_WORDS.upto + clockWords(notes.upto) : MT_WORDS.starts);
+    if (fresh && ms.notesSeen && data.phase === 'live') {
+      ms.notesBeam = performance.now() + MT_BEAM_MS * K;
+      mtShock(ms, 'cy', 1);
+      mtAfter(ms, MT_BEAM_MS * K + 60, function () { placeMeeting(); });
+    }
+    ms.notesVersion = notes.version;
+    ms.notesSeen = true;
+  }
+
+  function mtSpan(data) {                      // the timeline's length in seconds: the booked time, or a call without one
+    if (data.booked > 0) {
+      return Math.max(60, data.booked);
+    }
+    return Math.max(1800, Math.ceil(Math.max(1, data.seconds) / 300) * 300);
+  }
+
+  function setStrip(ms, data) {
+    var p = ms.p, phase = data.phase, live = phase === 'live';
+    setText(p.whereTitle, phase === 'idle' ? '' : (data.title || MT_WORDS.untitled).toUpperCase() + ' // ');
+    setText(p.whereState, live ? MT_WORDS.listening[data.listening] : MT_WORDS.states[phase]);
+    var span = mtSpan(data), sig = String(span);
+    if (ms.spanSig !== sig) {                  // the minute ticks again
+      ms.spanSig = sig;
+      var step = span <= 3600 ? 300 : (span <= 7200 ? 600 : 1800);
+      var nodes = [];
+      for (var at = step; at < span; at += step) {
+        var tick = make('span', 'tk', String(at / 60));
+        tick.style.left = (at / span * 100).toFixed(3) + '%';
+        nodes.push(tick);
+      }
+      p.ticks.replaceChildren.apply(p.ticks, nodes);
+      ms.markRecs.forEach(function (rec) { rec.el.style.left = (Math.min(rec.at, span) / span * 100).toFixed(3) + '%'; });
+    }
+    p.tl.hidden = phase === 'idle';
+    p.clock.hidden = phase === 'idle';
+    p.booked.hidden = phase === 'idle' || data.booked <= 0;
+    setText(p.booked, '/ ' + Math.round(data.booked / 60) + MT_WORDS.minutes);
+    setClock(ms);
+    // the markers: a diamond where something was found (amber waits, green kept), a small dot where the notes changed
+    var seen = {};
+    data.markers.forEach(function (mark) {
+      var key = mark.at + '|' + mark.kind;
+      seen[key] = true;
+      var rec = ms.markRecs.get(key);
+      if (!rec) {
+        var el = make('div', 'mt-mk');
+        el.style.left = (Math.min(mark.at, span) / span * 100).toFixed(3) + '%';
+        p.marks.appendChild(el);
+        rec = {el: el, at: mark.at};
+        ms.markRecs.set(key, rec);
+        if (K > 0 && ms.marksSeen) {
+          requestMeetFrame(ms, function () { el.classList.add('in'); });
+        } else {
+          el.classList.add('in');
+        }
+      }
+      rec.el.classList.toggle('n', mark.kind === 'notes');
+      rec.el.classList.toggle('ok', mark.status === 'kept');
+      rec.el.classList.toggle('wait', mark.status === 'waiting');
+    });
+    ms.markRecs.forEach(function (rec, key) {
+      if (!seen[key]) {
+        rec.el.remove();
+        ms.markRecs.delete(key);
+      }
+    });
+    ms.marksSeen = true;
+  }
+
+  function requestMeetFrame(ms, fn) {          // (a marker's pop: the class goes on a frame later, so the transition plays)
+    ms.raf += 1;
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        if (meetScreen === ms) {
+          fn();
+        }
+      });
+    });
+  }
+
+  function setClock(ms) {                      // the call's clock runs on from the app's seconds (only while live)
+    var data = ms.data, p = ms.p;
+    if (!data) {
+      return;
+    }
+    var seconds = data.seconds + (data.phase === 'live' ? Math.floor((performance.now() - ms.at) / 1000) : 0);
+    var span = mtSpan(data), f = Math.max(0, Math.min(1, seconds / span));
+    setText(p.clock, clockWords(seconds));
+    p.fill.style.transform = 'scaleX(' + f.toFixed(4) + ')';
+    p.head.style.left = (f * 100).toFixed(3) + '%';
+  }
+
+  // ---- the cards ----------------------------------------------------------------------------------------------------
+
+  function makeCard(ms, c) {
+    var el = make('section', 'cd-fr mt-card open ' + c.kind);
+    el.setAttribute('role', 'group');
+    var scan = make('div', 'cd-scan');
+    scan.setAttribute('aria-hidden', 'true');
+    var stamp = make('span', 'cd-stamp mt-stamp', MT_WORDS.stamp);
+    stamp.setAttribute('aria-hidden', 'true');
+    var hd = make('div', 'cd-hd');
+    var head = make('span', 'c-mono cd-hd-t'), at = make('span', 'c-mono mt-at');
+    hd.append(head, at);
+    var rec = {id: c.id, kind: c.kind, el: el, status: '', head: head, at: at, stamp: stamp, invite: false, inviteUntil: 0,
+               sig: '', mailSig: '', daySig: '', cal: null};
+    // kept: the small row (a tick, the title, Undo)
+    var mini = make('div', 'mt-fold mt-mini'), miniIn = make('div'), mrow = make('div', 'mt-mrow');
+    var tick = make('span', 'mt-tick');
+    tick.setAttribute('aria-hidden', 'true');
+    rec.miniTitle = make('b', '');
+    rec.miniSmall = make('small', '');
+    var mt = make('span', 'mt-mt');
+    mt.append(rec.miniTitle, rec.miniSmall);
+    rec.undo = mtButton('undo', MT_WORDS.undo, 'undo', function (event) { cardPress(rec, 'undo', event); });
+    mrow.append(tick, mt, rec.undo);
+    miniIn.appendChild(mrow);
+    mini.appendChild(miniIn);
+    // waiting: the whole card
+    var full = make('div', 'mt-fold mt-full'), fullIn = make('div');
+    rec.heading = make('h2', 'cd-h mt-ch');
+    fullIn.appendChild(rec.heading);
+    if (c.kind === 'todo') {
+      var why = make('div', 'mt-why');
+      rec.due = make('p', '');
+      rec.quote = make('p', 'quote');
+      rec.dueLabel = make('span', 'c-mono', MT_WORDS.due);
+      rec.quoteLabel = make('span', 'c-mono', MT_WORDS.youSaid);
+      why.append(rec.dueLabel, rec.due, make('span', 'c-mono', MT_WORDS.goesTo), make('p', '', MT_WORDS.notion),
+                 rec.quoteLabel, rec.quote);
+      fullIn.appendChild(why);
+    } else if (c.kind === 'calendar') {
+      rec.day = make('div', 'mt-day');
+      rec.free = make('div', 'mt-free');
+      rec.chk = button('mt-chk', '', function (event) { cardPress(rec, rec.invite ? 'invite:off' : 'invite:on', event); });
+      rec.chk.setAttribute('role', 'checkbox');
+      rec.chk.setAttribute('aria-checked', 'false');
+      rec.chkBox = make('i', '');
+      rec.chkText = make('span', '');
+      rec.chkName = make('b', '');
+      rec.chkNote = make('small', '', MT_WORDS.inviteNote);
+      rec.chkText.append(rec.chkName, rec.chkNote);
+      rec.chk.append(rec.chkBox, rec.chkText);
+      fullIn.append(rec.day, rec.free, rec.chk);
+    } else {
+      var to = make('div', 'mt-to');
+      rec.toName = make('span', 'who');
+      rec.toTag = make('span', 'mt-tag');
+      to.append(make('span', 'c-mono', MT_WORDS.to), rec.toName, rec.toTag);
+      rec.mail = make('div', 'mt-mail');
+      fullIn.append(to, rec.mail);
+    }
+    rec.note = make('p', 'mt-cnote');
+    fullIn.appendChild(rec.note);
+    var acts = make('div', 'cd-acts mt-acts');
+    var primary = c.kind === 'email' ? 'send' : 'keep';
+    rec.keep = mtButton(primary, '', 'allow', function (event) { cardPress(rec, primary, event); });
+    rec.edit = mtButton('edit', MT_WORDS.edit, 'deny', function (event) { cardPress(rec, 'edit', event); });
+    rec.not = mtButton('not_this', MT_WORDS.notThis, 'stop', function (event) { cardPress(rec, 'not_this', event); });
+    if (c.kind === 'email') {                  // only the email card has an editor (the approval card's own)
+      acts.append(rec.keep, rec.edit, rec.not);
+    } else {
+      acts.append(rec.keep, rec.not);
+    }
+    rec.novoice = make('p', 'cd-novoice mt-novoice', c.kind === 'email' ? MT_WORDS.sendNote : MT_WORDS.noVoice);
+    fullIn.append(acts, rec.novoice);
+    full.appendChild(fullIn);
+    el.append(scan, stamp, hd, mini, full);
+    return rec;
+  }
+
+  function setInvite(rec, pop) {               // the tick as the app says it, or as the owner just pressed it
+    if (!rec.chk) {
+      return;
+    }
+    var now = performance.now();
+    var value = now < rec.inviteUntil ? rec.invite : !!(rec.cal && rec.cal.invite);
+    if (now >= rec.inviteUntil) {
+      rec.invite = value;
+    }
+    rec.chk.setAttribute('aria-checked', value ? 'true' : 'false');
+    rec.chk.classList.toggle('on', value);
+    if (pop) {
+      mtRestart(rec.chk, 'pop');
+    }
+  }
+
+  function setDay(rec, cal) {                  // the afternoon: hours, busy times hatched, the new slot
+    var sig = JSON.stringify([cal.from, cal.to, cal.start, cal.end, cal.busy]);
+    if (sig === rec.daySig) {
+      return;
+    }
+    rec.daySig = sig;
+    var span = cal.to - cal.from, pct = function (minute) { return ((minute - cal.from) / span * 100).toFixed(3) + '%'; };
+    var nodes = [];
+    for (var hour = Math.ceil(cal.from / 60) * 60; hour < cal.to; hour += 60) {
+      var line = make('div', 'hr');
+      line.style.left = pct(hour);
+      line.appendChild(make('span', '', mtHour(hour)));
+      nodes.push(line);
+    }
+    cal.busy.forEach(function (item) {
+      var box = make('div', 'busy');
+      box.style.left = pct(item.start);
+      box.style.width = ((item.end - item.start) / span * 100).toFixed(3) + '%';
+      nodes.push(box);
+    });
+    var slot = make('div', 'new');
+    slot.style.left = pct(cal.start);
+    slot.style.width = Math.max(1.5, (cal.end - cal.start) / span * 100).toFixed(3) + '%';
+    nodes.push(slot);
+    rec.day.replaceChildren.apply(rec.day, nodes);
+  }
+
+  function setMail(rec, mail) {                // the letter, typed in line by line (new or changed lines only)
+    var sig = JSON.stringify([mail.subject, mail.body]);
+    if (sig === rec.mailSig) {
+      return;
+    }
+    var first = rec.mailSig === '';
+    rec.mailSig = sig;
+    var rows = ['Subject: ' + mail.subject].concat(mail.body.split(' ↵ ').filter(function (part) { return part !== ''; }));
+    var nodes = rows.map(function (text, index) {
+      var row = make('span', 'ml', text);
+      if (K > 0 && first) {
+        row.classList.add('typed');
+        row.style.setProperty('--li', String(index));
+      }
+      return row;
+    });
+    rec.mail.replaceChildren.apply(rec.mail, nodes);
+  }
+
+  function fillMtCard(ms, rec, c) {
+    var kept = c.status === 'kept', undone = c.status === 'undone', failed = c.status === 'failed';
+    var kind = MT_WORDS.kinds[c.kind];
+    rec.el.classList.toggle('kept', kept);
+    rec.el.classList.toggle('undone', undone);
+    rec.el.classList.toggle('failed', failed);
+    rec.el.classList.toggle('waiting', c.status === 'waiting' || failed);
+    setText(rec.head, (kept ? (c.kind === 'email' ? MT_WORDS.sent : MT_WORDS.kept) : (undone ? MT_WORDS.undone : MT_WORDS.needs))
+      + kind);
+    setText(rec.at, c.kind === 'email' && c.at === 0 ? MT_WORDS.fromSummary : MT_WORDS.at + clockWords(c.at));
+    setText(rec.heading, c.kind === 'calendar' && c.cal && c.cal.day ? c.title + ' · ' + c.cal.day : c.title);
+    setText(rec.miniTitle, c.title);
+    var small = '';
+    if (undone) {
+      small = MT_WORDS.undone2;
+    } else if (c.kind === 'todo') {
+      small = MT_WORDS.mini.todo + (c.detail ? MT_WORDS.due2 + c.detail : '');
+    } else if (c.kind === 'calendar' && c.cal) {
+      small = MT_WORDS.mini.calendar + (c.cal.day ? ' · ' + c.cal.day : '') + ' · ' + mtTime(c.cal.start);
+    } else if (c.mail) {
+      small = MT_WORDS.mini.email + (c.mail.to || c.mail.name);
+    }
+    setText(rec.miniSmall, small);
+    rec.undo.hidden = !(kept && c.undo);
+    var noteWords = c.note;
+    setText(rec.note, noteWords);
+    rec.note.hidden = noteWords === '';
+    if (c.kind === 'todo') {
+      setText(rec.due, c.detail);
+      setText(rec.quote, c.quote ? '“' + c.quote + '”' : '');
+      rec.dueLabel.hidden = rec.due.hidden = c.detail === '';
+      rec.quoteLabel.hidden = rec.quote.hidden = c.quote === '';
+      setText(rec.keep, MT_WORDS.keep.todo);
+    } else if (c.kind === 'calendar') {
+      rec.cal = c.cal;
+      setDay(rec, c.cal);
+      var when = mtRange(c.cal.start, c.cal.end);
+      setText(rec.free, when + ' · ' + (c.cal.clash ? MT_WORDS.clash + c.cal.clash : MT_WORDS.free));
+      rec.free.classList.toggle('clash', c.cal.clash !== '');
+      rec.chk.hidden = c.cal.guest === '';
+      setText(rec.chkName, MT_WORDS.invite + c.cal.guest + MT_WORDS.inviteToo);
+      setInvite(rec, false);
+      setText(rec.keep, MT_WORDS.keep.calendar);
+    } else if (c.mail) {
+      setText(rec.toName, c.mail.to);
+      rec.toTag.hidden = c.mail.tag === '';
+      rec.toTag.className = 'mt-tag' + (c.mail.tag === 'emailed_before' ? ' ok' : ' am');
+      setText(rec.toTag, c.mail.tag === 'emailed_before' ? MT_WORDS.before : MT_WORDS.newOne);
+      setMail(rec, c.mail);
+      setText(rec.keep, c.mail.name ? MT_WORDS.send + c.mail.name : MT_WORDS.keep.email);
+    }
+  }
+
+  function setCards(ms, data) {
+    var p = ms.p, live = data.phase === 'live', shown = data.cards.filter(function (card) { return card.status !== 'not this'; });
+    var seen = {}, nodes = [], waiting = 0, born = 0, keptNow = [];
+    shown.forEach(function (c) {
+      seen[c.id] = true;
+      var rec = ms.cardRecs.get(c.id);
+      var isNew = !rec;
+      if (!rec) {
+        rec = makeCard(ms, c);
+        ms.cardRecs.set(c.id, rec);
+      }
+      var open = c.status === 'waiting' || c.status === 'failed';
+      waiting += open ? 1 : 0;
+      fillMtCard(ms, rec, c);
+      if (isNew && open && ms.cardsSeen) {     // a card that has just come: its buttons are off, it glitches in
+        born += 1;
+        if (K > 0) {
+          rec.el.classList.add('boot');
+          mtAfter(ms, 650 * K, function () { rec.el.classList.remove('boot'); });
+        }
+      } else if (isNew && open) {
+        born += 1;                             // (the first frame's cards: the same guard, no glitch)
+      }
+      if (rec.status !== '' && rec.status !== c.status) {
+        delete ms.held[c.id];                  // the app answered: the card's buttons are free again
+        if (c.status === 'kept') {
+          keptNow.push(rec);
+        }
+      }
+      rec.status = c.status;
+      nodes.push(rec.el);
+    });
+    ms.cardRecs.forEach(function (rec, key) {
+      if (seen[key]) {
+        return;
+      }
+      ms.cardRecs.delete(key);
+      if (K > 0 && rec.el.isConnected) {       // gone: it fades, then leaves
+        rec.el.classList.add('leaving');
+        mtAfter(ms, 320 * K, function () { rec.el.remove(); });
+        nodes.push(rec.el);
+      }
+    });
+    placeIn(p.cards, nodes);
+    if (born > 0) {                            // every card button is off for a moment, the old cards' too (the list moved)
+      ms.guardUntil = performance.now() + MT_GUARD_MS;
+      clearTimeout(ms.guardTimer);
+      ms.guardTimer = setTimeout(function () { if (meetScreen === ms) { syncMeetButtons(ms); } }, MT_GUARD_MS + 20);
+      if (live && ms.cardsSeen) {
+        mtShock(ms, 'am', 2);
+      }
+      var newest = nodes[nodes.length - 1];
+      if (newest && newest.scrollIntoView && ms.cardsSeen) {
+        newest.scrollIntoView({block: 'nearest'});      // (the list shows it; nothing takes the focus)
+      }
+    }
+    keptNow.forEach(function (rec) {
+      if (live) {
+        mtShock(ms, 'ok', 1);
+        mtStamp(ms, rec);
+        if (rec.kind === 'todo') {
+          mtFly(ms, rec.el, p.group.todos.row.hidden ? p.notes : p.group.todos.ul, true);
+        }
+      }
+    });
+    ms.cardsSeen = true;
+    ms.waiting = waiting;
+    ms.visible = shown.length;
+    var show = data.phase !== 'idle' && (live || shown.length > 0);
+    p.col.hidden = !show;
+    setText(p.colTitle, live ? MT_WORDS.agreed : MT_WORDS.fromCall);
+    setText(p.colCount, waiting + MT_WORDS.waiting);
+    p.colCount.classList.toggle('am', waiting > 0);
+    p.idle.hidden = !(live && shown.length === 0);
+    setText(p.found, MT_WORDS.found + shown.length);
+    p.found.hidden = !(live && shown.length > 0);
+    p.found.classList.toggle('am', waiting > 0);
+    return shown;
+  }
+
+  function mtStamp(ms, rec) {                  // "Added" stamped on a card the owner kept
+    if (K === 0) {
+      return;
+    }
+    rec.stamp.classList.remove('on');
+    void rec.stamp.offsetWidth;
+    rec.stamp.classList.add('on');
+    mtAfter(ms, 1100 * K, function () { rec.stamp.classList.remove('on'); });
+  }
+
+  function mtShock(ms, kind, times) {          // a ring leaves the orb (not while motion is off)
+    if (K === 0 || document.hidden || !ms.geom) {
+      return;
+    }
+    for (var index = 0; index < times; index += 1) {
+      mtAfter(ms, index * 220 * K, function () {
+        if (ms.shocks >= MT_SHOCKS || K === 0 || !ms.geom) {
+          return;
+        }
+        ms.shocks += 1;
+        var ring = make('div', 'mt-shock' + (kind ? ' ' + kind : ''));
+        var size = 200 * ms.geom.u;
+        ring.style.width = ring.style.height = size + 'px';
+        ring.style.left = (ms.geom.ox - size / 2) + 'px';
+        ring.style.top = (ms.geom.oy - size / 2) + 'px';
+        ms.p.fx.appendChild(ring);
+        setTimeout(function () {
+          ms.shocks -= 1;
+          ring.remove();
+        }, MT_SHOCK_MS * K + 100);
+      });
+    }
+  }
+
+  function mtFly(ms, from, to, ok) {           // a glowing box flies from one place to another and fades
+    if (K === 0 || document.hidden || !from || !to || ms.ghosts >= 3 || !ms.el.animate) {
+      return;
+    }
+    var a = from.nodeType ? mtRect(ms, from) : from, b = mtRect(ms, to);
+    if (a.w < 2 || b.w < 2) {
+      return;
+    }
+    ms.ghosts += 1;
+    var ghost = make('div', 'mt-ghost' + (ok ? ' ok' : ''));
+    ghost.setAttribute('aria-hidden', 'true');
+    Object.assign(ghost.style, {left: a.x + 'px', top: a.y + 'px', width: a.w + 'px', height: a.h + 'px'});
+    ms.el.appendChild(ghost);
+    var move = ghost.animate([
+      {transform: 'none', opacity: 0.9},
+      {transform: 'translate(' + (b.x - a.x) + 'px,' + (b.y - a.y) + 'px) scale(' + (b.w / a.w) + ',' + (b.h / a.h) + ')',
+       opacity: 0.15}], {duration: MT_FLY_MS * K, easing: easeOut, fill: 'forwards'});
+    after(move, function () {
+      ms.ghosts -= 1;
+      ghost.remove();
+    });
+  }
+
+  // ---- the summary, the list of meetings ---------------------------------------------------------------------------------
+
+  function paintStopwatch(ms) {                // the stopwatch: counting while the summary is written, still when it is done
+    var data = ms.data;
+    if (!data || !data.summary) {
+      return;
+    }
+    var value = ms.swBase + (data.phase === 'done' || K === 0 ? 0 : performance.now() - ms.swAt);
+    setText(ms.p.swNum, (value / 1000).toFixed(1));
+  }
+
+  function sumItems(ms, name, items, done, make1) {     // a part of the summary once it is whole: its items come up one by one
+    var blk = ms.p.blk[name], sig = JSON.stringify(items);
+    blk.el.hidden = done && items.length === 0;
+    if (!done || sig === ms.sumSig[name]) {
+      return;
+    }
+    var first = ms.sumSig[name] === undefined;
+    ms.sumSig[name] = sig;
+    var nodes = items.map(function (item) {
+      var node = make1(item);
+      node.classList.add('si');
+      return node;
+    });
+    placeIn(blk.list, nodes);
+    nodes.forEach(function (node) {
+      if (K === 0 || !first) {
+        node.classList.add('on');
+        return;
+      }
+      var at = Math.max(ms.revealAt, performance.now()) + MT_ITEM_MS * K;
+      ms.revealAt = at;
+      mtAfter(ms, at - performance.now(), function () { node.classList.add('on'); });
+    });
+  }
+
+  function setSummary(ms, data) {
+    var p = ms.p, sum = data.summary;
+    if (!sum) {
+      return;
+    }
+    setText(p.sumHead, MT_WORDS.sum + Math.max(1, Math.round(data.seconds / 60)) + MT_WORDS.min);
+    setText(p.sumTitle, data.title || MT_WORDS.untitled);
+    var parts = sum.overview.split(' ').filter(function (part) { return part !== ''; });
+    var old = ms.ovWords;
+    var same = old.length <= parts.length && old.every(function (node, index) { return node.textContent === parts[index]; });
+    if (!same) {
+      p.ov.textContent = '';
+      old = ms.ovWords = [];
+    }
+    var fresh = 0;
+    for (var index = old.length; index < parts.length; index += 1) {   // the overview streams in word by word
+      var node = make('span', 'w', parts[index]);
+      if (K > 0 && ms.sumSeen) {
+        node.style.setProperty('--wi', String(fresh));
+        node.classList.add('in');
+      }
+      fresh += 1;
+      if (index > 0) {
+        p.ov.appendChild(document.createTextNode(' '));
+      }
+      p.ov.appendChild(node);
+      old.push(node);
+    }
+    ms.sumSeen = true;
+    sumItems(ms, 'decided', sum.decided, sum.decided_done, function (text) { return make('li', '', text); });
+    sumItems(ms, 'actions', sum.actions, sum.actions_done, function (item) {
+      var row = make('div', 'mt-ai'), what = make('span', '');
+      what.append(make('b', '', item.text), make('small', '', item.meta));
+      row.appendChild(what);
+      if (item.tag) {
+        row.appendChild(make('span', 'mt-chipt' + (item.tag === 'waiting' ? ' am' : ''), MT_WORDS.tags[item.tag]));
+      }
+      return row;
+    });
+    sumItems(ms, 'open', sum.open, sum.open_done, function (text) { return make('li', 'q', text); });
+    var done = data.phase === 'done';
+    ms.swBase = done && sum.full_ms > 0 ? sum.full_ms : sum.since_ms;
+    ms.swAt = performance.now();
+    p.sw.classList.toggle('done', done);
+    setText(p.swState, done ? MT_WORDS.done : MT_WORDS.writing);
+    paintStopwatch(ms);
+  }
+
+  function setList(ms, data) {
+    var p = ms.p, rows = data.recent, seen = {}, nodes = [], news = false;
+    rows.forEach(function (row) {
+      seen[row.id] = true;
+      var rec = ms.rowRecs.get(row.id);
+      if (!rec) {
+        var el = make('div', 'mt-row'), when = make('span', 'd'), day = make('span', ''), time = make('span', '');
+        when.append(day, time);
+        var mid = make('span', ''), title = make('b', ''), tags = make('span', 'mt-rtags');
+        mid.append(title, tags);
+        var id = row.id;
+        var open = mtButton('open:' + id, MT_WORDS.openRow, '', function (event) { meetPress('open:' + id, '', event); });
+        el.append(when, mid, open);
+        rec = {el: el, day: day, time: time, title: title, tags: tags, open: open, fresh: false};
+        ms.rowRecs.set(row.id, rec);
+        if (row.new && K > 0 && ms.listSeen) {
+          el.classList.add('slide');
+        }
+      }
+      setText(rec.day, row.day);
+      setText(rec.time, row.time);
+      setText(rec.title, row.title);
+      rec.open.setAttribute('aria-label', MT_WORDS.openRow + ' ' + row.title);
+      var sig = JSON.stringify(row.tags.concat([row.minutes]));
+      if (rec.sig !== sig) {
+        rec.sig = sig;
+        var chips = [make('span', 'mt-tag', row.minutes + MT_WORDS.mins)];
+        row.tags.forEach(function (tag) { chips.push(make('span', 'mt-tag' + (tag.tone ? ' ' + tag.tone : ''), tag.words)); });
+        rec.tags.replaceChildren.apply(rec.tags, chips);
+      }
+      rec.el.classList.toggle('newr', row.new);
+      news = news || row.new;
+      nodes.push(rec.el);
+    });
+    ms.rowRecs.forEach(function (rec, key) {
+      if (!seen[key]) {
+        rec.el.remove();
+        ms.rowRecs.delete(key);
+      }
+    });
+    placeIn(p.rows, nodes);
+    p.rows.classList.toggle('has-new', news);
+    p.none.hidden = rows.length > 0;
+    ms.listSeen = true;
+    var foot = '';
+    if (data.phase === 'saved') {
+      foot = MT_WORDS.saved + (data.audio_kept ? MT_WORDS.audio2 : MT_WORDS.noAudio2)
+        + (data.kept ? MT_WORDS.keptOn : (data.delete_on ? MT_WORDS.deletes + data.delete_on + MT_WORDS.unless : ''));
+    } else if (data.phase === 'idle') {
+      foot = MT_WORDS.idleFoot;
+    }
+    setText(p.listText, foot);
+    p.listFoot.hidden = foot === '' && data.acts.length === 0;
+  }
+
+  function mtOpen(ms, data) {                  // the panels this phase shows open (booting in once); the rest are shut
+    var p = ms.p, phase = data.phase;
+    var open = {cap: phase === 'live', notes: phase === 'live', sum: phase === 'ending' || phase === 'done',
+                list: phase === 'idle' || phase === 'saved'};
+    ms.opened = ms.opened || {};
+    Object.keys(open).forEach(function (name) {
+      var node = p[name], on = open[name];
+      node.classList.toggle('open', on);
+      if (on && !ms.opened[name] && K > 0) {
+        node.classList.remove('boot');
+        void node.offsetWidth;
+        node.classList.add('boot');
+        setTimeout(function () { node.classList.remove('boot'); }, 1300 * K);
+      }
+      ms.opened[name] = on;
+    });
+  }
+
+  function syncTimers(ms) {                    // the clock runs while live; the bars and the stopwatch only with motion on
+    var data = ms.data, live = data.phase === 'live';
+    if (live && !ms.clockTimer) {
+      ms.clockTimer = setInterval(function () { setClock(ms); }, 1000);
+    } else if (!live && ms.clockTimer) {
+      clearInterval(ms.clockTimer);
+      ms.clockTimer = 0;
+    }
+    var bars = live && K > 0;
+    if (bars && !ms.barTimer) {
+      ms.barTimer = setInterval(function () {
+        if (!document.hidden) {
+          ms.tick += 1;
+          drawBars(ms);
+        }
+      }, MT_BAR_MS);
+    } else if (!bars && ms.barTimer) {
+      clearInterval(ms.barTimer);
+      ms.barTimer = 0;
+    }
+    var watch = data.phase === 'ending' && K > 0;
+    if (watch && !ms.swTimer) {
+      ms.swTimer = setInterval(function () {
+        if (!document.hidden) {
+          paintStopwatch(ms);
+        }
+      }, 100);
+    } else if (!watch && ms.swTimer) {
+      clearInterval(ms.swTimer);
+      ms.swTimer = 0;
+    }
+  }
+
+  // ---- the orb's ring, the beams, the chips (placed again on each resize) ---------------------------------------------
+
+  function drawBars(ms) {                      // 84 short bars round the orb: the left half the mic, the right half the call
+    var g = ms.geom, p = ms.p;
+    if (!g || ms.data.phase !== 'live') {
+      return;
+    }
+    var R = 112 * g.u, lively = K > 0;
+    p.bars.forEach(function (bar, index) {
+      var level = bar.side === 'y' ? ms.levels.mic : ms.levels.call;
+      var len = 2 + (lively ? Math.random() * 2 : 0);
+      if (level > 0.03) {
+        len += lively ? 4 + 22 * level * Math.random() * Math.abs(Math.sin(index * 0.4 + ms.tick * 0.5)) : 3 + 14 * level;
+      }
+      len *= g.u;
+      bar.node.setAttribute('x1', (g.ox + R * bar.c).toFixed(1));
+      bar.node.setAttribute('y1', (g.oy + R * bar.s).toFixed(1));
+      bar.node.setAttribute('x2', (g.ox + (R + len) * bar.c).toFixed(1));
+      bar.node.setAttribute('y2', (g.oy + (R + len) * bar.s).toFixed(1));
+    });
+    p.lblMic.classList.toggle('on', ms.levels.mic > 0.15);
+    p.lblCall.classList.toggle('on', ms.levels.call > 0.15);
+  }
+
+  function setBeam(ms, index, d, key) {       // a beam (d: its path, '' none) drawn in once for what it is about (``key``:
+    var p = ms.p, path = p.beam[index], pulse = p.pulse[index];       // the card or the notes' update): it follows the
+    if (!d) {                                                         // lines as they rise without being drawn again
+      path.classList.remove('on', 'go');
+      pulse.classList.remove('on');
+      ms.beamKey[index] = '';
+      return;
+    }
+    path.setAttribute('d', d);
+    path.classList.add('on');
+    pulse.style.offsetPath = "path('" + d + "')";
+    if (ms.beamKey[index] !== key) {
+      ms.beamKey[index] = key;
+      path.classList.remove('go');
+      void path.getBoundingClientRect();
+      path.classList.add('go');
+    }
+    pulse.classList.toggle('on', K > 0);
+  }
+
+  function placeMeeting() {
+    var ms = meetScreen;
+    if (!ms || !canvas || !ms.data) {
+      return;
+    }
+    var p = ms.p, box = ms.el.getBoundingClientRect(), data = ms.data;
+    if (box.width < 2) {
+      return;
+    }
+    var g = mtGeom(), live = data.phase === 'live';
+    g.ox = g.cx - box.left;
+    g.oy = g.cy - box.top;
+    ms.geom = g;
+    ms.el.style.setProperty('--mt-l', g.left.toFixed(1) + 'px');
+    ms.el.style.setProperty('--mt-r', g.right.toFixed(1) + 'px');
+    ms.el.style.setProperty('--mt-nh', g.notes.toFixed(1) + 'px');
+    [p.rig, p.beams].forEach(function (svg) {
+      svg.setAttribute('width', String(Math.round(box.width)));
+      svg.setAttribute('height', String(Math.round(box.height)));
+      svg.setAttribute('viewBox', '0 0 ' + Math.round(box.width) + ' ' + Math.round(box.height));
+    });
+    var R = 112 * g.u;
+    p.ring0.setAttribute('cx', g.ox.toFixed(1));
+    p.ring0.setAttribute('cy', g.oy.toFixed(1));
+    p.ring0.setAttribute('r', (R - 5 * g.u).toFixed(1));
+    p.ring1.setAttribute('cx', g.ox.toFixed(1));
+    p.ring1.setAttribute('cy', g.oy.toFixed(1));
+    p.ring1.setAttribute('r', (R + 38 * g.u).toFixed(1));
+    p.lblMic.setAttribute('x', (g.ox - R - 48 * g.u).toFixed(1));
+    p.lblMic.setAttribute('y', (g.oy + 4).toFixed(1));
+    p.lblMic.setAttribute('text-anchor', 'end');
+    p.lblCall.setAttribute('x', (g.ox + R + 48 * g.u).toFixed(1));
+    p.lblCall.setAttribute('y', (g.oy + 4).toFixed(1));
+    drawBars(ms);
+    var chipTop = (g.oy + R + 18 * g.u).toFixed(1) + 'px';
+    p.lag.style.top = p.found.style.top = chipTop;
+    p.lag.style.left = (g.ox - 8).toFixed(1) + 'px';
+    p.found.style.left = (g.ox + 8).toFixed(1) + 'px';
+    // the beams: an amber one from the line a card came from, through the orb, to the card; a cyan one to the notes
+    var lineRect = function (n) {
+      var rec = ms.lineRecs.get(n);
+      if (!rec || !rec.el.isConnected) {
+        return null;
+      }
+      var r = mtRect(ms, rec.el), lines = mtRect(ms, p.lines);
+      return r.y >= lines.y - 10 && r.y + r.h <= lines.y + lines.h + 10 ? r : null;       // (a line rising in is 8 px low)
+    };
+    var card = null;
+    for (var index = data.cards.length - 1; index >= 0 && !card; index -= 1) {
+      if (data.cards[index].status === 'waiting') {
+        card = data.cards[index];
+      }
+    }
+    var cardRec = card ? ms.cardRecs.get(card.id) : null;
+    var wait = !!cardRec && live && !p.col.hidden && cardRec.el.isConnected;
+    var amber = null, cyan = null;
+    if (wait) {
+      var cb = mtRect(ms, cardRec.el), lr = card.line >= 0 ? lineRect(card.line) : null;
+      var x2 = cb.x, y2 = cb.y + Math.min(cb.h / 2, 56), x0 = g.ox + R, dx = x2 - x0;
+      amber = [lr ? 'M' + (lr.x + lr.w) + ' ' + (lr.y + lr.h / 2) + ' C' + (lr.x + lr.w + 82) + ' ' + (lr.y + lr.h / 2) + ' '
+        + (lr.x + lr.w + 102) + ' ' + g.oy + ' ' + (g.ox - R) + ' ' + g.oy : '',
+        'M' + x0 + ' ' + g.oy + ' C' + (x0 + dx * 0.4) + ' ' + g.oy + ' ' + (x2 - dx * 0.4) + ' ' + y2 + ' ' + x2 + ' ' + y2];
+    }
+    if (live && ms.notesBeam && performance.now() < ms.notesBeam && data.lines.length) {
+      var newest = lineRect(data.lines[data.lines.length - 1].n), nr = mtRect(ms, p.notes);
+      if (newest) {
+        var ny = newest.y + newest.h / 2;
+        cyan = ['M' + (newest.x + newest.w) + ' ' + ny + ' C' + (newest.x + newest.w + 62) + ' ' + ny + ' '
+          + (newest.x + newest.w + 102) + ' ' + (g.oy + 40 * g.u) + ' ' + (g.ox - R + 10) + ' ' + (g.oy + 40 * g.u),
+          'M' + g.ox + ' ' + (g.oy + R) + ' L' + g.ox + ' ' + nr.y];
+      }
+    }
+    var amberKey = card ? card.id + ':' + card.line : '', cyanKey = 'n' + data.notes.version;
+    setBeam(ms, 0, amber ? amber[0] : '', amberKey);
+    setBeam(ms, 1, amber ? amber[1] : '', amberKey);
+    setBeam(ms, 2, cyan ? cyan[0] : '', cyanKey);
+    setBeam(ms, 3, cyan ? cyan[1] : '', cyanKey);
+  }
+
+  function revealMeeting() {                   // the window changed: the card that asks stays in view in its list
+    var ms = meetScreen, last = null;
+    if (!ms || !ms.data) {
+      return;
+    }
+    ms.cardRecs.forEach(function (rec) {
+      if (rec.status === 'waiting' || rec.status === 'failed') {
+        last = rec;
+      }
+    });
+    if (last && last.el.isConnected && last.el.scrollIntoView) {
+      last.el.scrollIntoView({block: 'nearest'});       // (nothing takes the focus)
+    }
+  }
+
+  function orbMeeting(snap) {                  // the orb: up in the middle while the call is live, in its corner after
+    var ms = meetScreen;
+    if (!ms || !ms.data || !canvas || !ORB) {
+      return;
+    }
+    var places = orbPlaces(), g = mtGeom();
+    if (ms.data.phase === 'live') {
+      setCodeOrb(0.42 * g.u / places.fit, {x: g.cx - places.rest.x, y: g.cy - places.rest.y}, snap);
+    } else {
+      setCodeOrb(places.corner.s, {x: places.corner.x, y: places.corner.y}, snap);
+    }
+  }
+
+  // ---- the frame ---------------------------------------------------------------------------------------------------------
+
+  function fillMeeting(ms, data) {
+    var p = ms.p, was = ms.data, phase = data.phase;
+    var changed = !!was && was.phase !== phase;
+    var flyFrom = null, flyTo = null;
+    if (changed && K > 0 && !document.hidden) {          // the panel that goes flies to the one that comes
+      var gone = was.phase === 'live' ? p.notes : (was.phase === 'ending' || was.phase === 'done' ? p.sum : null);
+      flyFrom = gone ? mtRect(ms, gone) : null;
+    }
+    ms.data = data;
+    ms.base = data.seconds;
+    ms.at = performance.now();
+    if (changed) {
+      ms.held = {};                            // (a press on the old phase's buttons is answered by this one)
+    }
+    var entering = ms.el.classList.contains('entering');
+    ms.el.className = 'cd mt m-' + phase + (phase === 'live' && data.listening !== 'listening' ? ' m-trouble' : '')
+      + (entering ? ' entering' : '');
+    setStrip(ms, data);
+    ms.levels = {mic: data.mic / 100, call: data.call / 100};
+    setCards(ms, data);
+    setCaptions(ms, data);
+    setNotes(ms, data);
+    setSummary(ms, data);
+    setList(ms, data);
+    mtOpen(ms, data);
+    var live = phase === 'live';
+    p.sayTag.hidden = !live;
+    p.lag.hidden = !(live && data.lag_ms > 0);
+    setText(p.lag, MT_WORDS.lag + (data.lag_ms / 1000).toFixed(1) + ' s');
+    syncMeetButtons(ms);
+    orbMeeting(false);
+    placeMeeting();
+    syncTimers(ms);
+    if (flyFrom) {
+      flyTo = phase === 'ending' || phase === 'done' ? p.sum : (phase === 'saved' || phase === 'idle' ? p.list : null);
+      if (flyTo && flyFrom.w > 2) {
+        mtFly(ms, flyFrom, flyTo, true);
+      }
+    }
+    if (changed && (phase === 'ending' || phase === 'saved')) {
+      mtShock(ms, 'ok', 1);
+    }
+    ms.phase = phase;
+  }
+
+  function meetingFrame(message) {             // a "meeting" frame: this screen (made at the first one), in place after
+    if (!onlyKeys(message, FRAME_FIELDS) || typeof message.id !== 'string' || !ID.test(message.id)
+        || !words(message.title, CAPS.title) || !words(message.meta, CAPS.meta)
+        || !words(message.status_text, CAPS.status_text) || !words(message.status_meta, CAPS.status_meta)
+        || !words(message.waits, CAPS.waits) || STATUSES.indexOf(message.status) < 0
+        || typeof message.changed !== 'boolean' || typeof message.pinned !== 'boolean'
+        || typeof message.closed !== 'boolean' || message.group !== undefined || message.fact !== undefined
+        || (message.retry !== undefined && message.retry !== false) || !checkMeeting(message.body)) {
+      return drop('shape');
+    }
+    if ((meetScreen && meetScreen.id !== message.id) || codeScreen) {
+      return drop('shape');                    // one screen at a time: its id stays (and the CODE screen's goes first)
+    }
+    var c = makeCanvas();
+    var fresh = !meetScreen;
+    if (fresh) {
+      meetScreen = makeMeeting(message.id);
+      c.el.appendChild(meetScreen.el);
+      document.documentElement.classList.add('meeting-on');
+    }
+    fillMeeting(meetScreen, message.body);
+    if (fresh) {
+      meetScreen.el.classList.add('entering');
+      var ms = meetScreen;
+      setTimeout(function () { if (meetScreen === ms) { ms.el.classList.remove('entering'); } }, 900 * K + 60);
+      placeMeeting();
+    }
+    return true;
+  }
+
+  function removeMeeting() {                   // the app took the screen away: the board and the orb as they were
+    var ms = meetScreen;
+    if (!ms) {
+      return;
+    }
+    ms.timers.forEach(clearTimeout);
+    ms.timers = [];
+    clearInterval(ms.clockTimer);
+    clearInterval(ms.barTimer);
+    clearInterval(ms.swTimer);
+    clearTimeout(ms.guardTimer);
+    meetScreen = null;
+    ms.el.remove();
+    document.documentElement.classList.remove('meeting-on');
+    setCodeOrb(1);
+    schedulePack('full');
+  }
+
+  function meetingLook() {                     // the screen as it is now, in numbers and words (the probes' own word on it)
+    var ms = meetScreen;
+    if (!ms) {
+      return null;
+    }
+    var p = ms.p, data = ms.data;
+    var box = function (node) {
+      var r = node.getBoundingClientRect();
+      return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)];
+    };
+    var shown = function (node) {
+      return !node.hidden && node.getClientRects().length > 0 && getComputedStyle(node).visibility !== 'hidden';
+    };
+    var buttons = function (host) {
+      return Array.prototype.map.call(host.querySelectorAll('button'), function (node) {
+        return {key: node.dataset.key || '', text: node.textContent, disabled: node.disabled, hidden: !shown(node),
+                cls: node.className, box: box(node)};
+      });
+    };
+    var places = orbPlaces();
+    return {
+      phase: data ? data.phase : '', id: ms.id, root: ms.el.className, orb: [Math.round(places.rest.x), Math.round(places.rest.y)],
+      orb_place: orbPlace(ORB.form), fit: Math.round(places.fit * 1000) / 1000,
+      where: p.where.textContent, clock: p.clock.textContent, booked: p.booked.textContent, tl_hidden: p.tl.hidden,
+      ticks: Array.prototype.map.call(p.ticks.children, function (n) { return n.textContent; }),
+      marks: Array.prototype.map.call(p.marks.children, function (n) { return [n.className, n.style.left]; }),
+      fill: p.fill.style.transform, head: p.head.style.left, strip: box(p.strip),
+      cap: {open: p.cap.classList.contains('open'), box: box(p.cap), device: p.device.textContent, foot: p.capText.textContent,
+            lines: Array.prototype.map.call(p.lines.children, function (n) {
+              return {cls: n.className, who: n.children[0].textContent, text: n.children[1].textContent};
+            })},
+      notes: {open: p.notes.classList.contains('open'), box: box(p.notes), reach: p.reach.textContent,
+              chunks: p.chunk.filter(function (n) { return n.classList.contains('f'); }).length, wait: !p.nwait.hidden,
+              groups: Object.keys(p.group).reduce(function (all, name) {
+                all[name] = p.group[name].row.hidden ? null : Array.prototype.map.call(p.group[name].ul.children, function (n) {
+                  return {text: n.textContent, cls: n.className};
+                });
+                return all;
+              }, {})},
+      col: {hidden: p.col.hidden, title: p.colTitle.textContent, count: p.colCount.textContent, idle: shown(p.idle),
+            box: box(p.col)},
+      cards: Array.prototype.map.call(p.cards.children, function (n) {
+        var rec = null;
+        ms.cardRecs.forEach(function (r) { if (r.el === n) { rec = r; } });
+        return {id: rec ? rec.id : '', cls: n.className, head: n.querySelector('.cd-hd-t').textContent,
+                at: n.querySelector('.mt-at').textContent, title: n.querySelector('.mt-ch').textContent, box: box(n),
+                mini: n.querySelector('.mt-mt').textContent, buttons: buttons(n), free: rec && rec.free ? rec.free.textContent : '',
+                chk: rec && rec.chk ? {on: rec.chk.classList.contains('on'), checked: rec.chk.getAttribute('aria-checked'),
+                                       hidden: rec.chk.hidden, text: rec.chkName.textContent} : null,
+                mail: rec && rec.mail ? Array.prototype.map.call(rec.mail.children, function (r) { return r.textContent; }) : null,
+                to: rec && rec.toName ? rec.toName.textContent + '|' + rec.toTag.textContent + '|' + rec.toTag.hidden : null,
+                why: n.querySelector('.mt-why') ? n.querySelector('.mt-why').textContent : '',
+                note: rec ? rec.note.textContent : '', stamp: rec ? rec.stamp.className : ''};
+      }),
+      sum: {open: p.sum.classList.contains('open'), box: box(p.sum), head: p.sumHead.textContent, title: p.sumTitle.textContent,
+            ov: p.ov.textContent, sw: p.swNum.textContent, state: p.swState.textContent, done: p.sw.classList.contains('done'),
+            decided: Array.prototype.map.call(p.blk.decided.list.children, function (n) { return [n.textContent, n.className]; }),
+            open_q: Array.prototype.map.call(p.blk.open.list.children, function (n) { return [n.textContent, n.className]; }),
+            actions: Array.prototype.map.call(p.blk.actions.list.children, function (n) { return [n.textContent, n.className]; }),
+            blocks: Object.keys(p.blk).map(function (name) { return [name, p.blk[name].el.hidden]; })},
+      list: {open: p.list.classList.contains('open'), box: box(p.list), foot: p.listText.textContent, none: !p.none.hidden,
+             rows: Array.prototype.map.call(p.rows.children, function (n) {
+               return {cls: n.className, d: n.children[0].textContent, text: n.children[1].textContent};
+             })},
+      buttons: buttons(ms.el), say: shown(p.sayTag), lag: shown(p.lag) ? p.lag.textContent : '', found: shown(p.found) ? p.found.textContent : '',
+      beams: p.beam.map(function (n) { return n.classList.contains('on') ? n.getAttribute('class') : ''; }),
+      pulses: p.pulse.map(function (n) { return n.className; }), shocks: p.fx.querySelectorAll('.mt-shock').length,
+      running: {bars: !!ms.barTimer, stopwatch: !!ms.swTimer, clock: !!ms.clockTimer, raf: ms.raf, timers: ms.timers.length},
+      guarded: mtGuarded(ms), bar_lengths: p.bars.slice(0, 40).map(function (b) {
+        return Math.round(Math.hypot(+b.node.getAttribute('x2') - +b.node.getAttribute('x1'),
+                                     +b.node.getAttribute('y2') - +b.node.getAttribute('y1')));
+      })
+    };
+  }
+
   function apply(text) {
     try {
       if (typeof text !== 'string' || text.length > MESSAGE_CAP + PICTURE_CAP) {
@@ -8141,6 +9764,9 @@
       placeBig();                              // first: the board keeps its own box in a wide view (open big)
       placeCanvas();                           // the canvas: the orb's place and size, the board's top
       placeCode();                             // the CODE screen: its ring and beams follow the orb
+      orbMeeting(true);                        // the MEETING screen: the orb to its place at once, then its ring and beams
+      placeMeeting();
+      revealMeeting();
       var settling = document.hidden || performance.now() - lay.shownAt < SHOWN_QUIET_MS;
       lay.snap = lay.snap || settling;         // the page just came back: its frames take their places, they do not glide there
       schedulePack('full', settling ? SETTLE_MS : 0);    // ... and its frames packed for the new size
@@ -8175,6 +9801,9 @@
       },
       code: function () {                      // the CODE screen as it is now, in numbers and words (null: not showing)
         return codeLook();
+      },
+      meeting: function () {                   // the MEETING screen as it is now, in numbers and words (null: not showing)
+        return meetingLook();
       }
     }),
     writable: false, configurable: false, enumerable: false

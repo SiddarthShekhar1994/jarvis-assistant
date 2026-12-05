@@ -272,6 +272,10 @@ class EventDetails:
     organizer_email: str = ""      # the organizer's address ("" when unknown)
     stamp: str = ""                # the event's etag (else its updated time); an Undo compares it
     service: str = "Google"        # whose view it is: "Google", or "Outlook" (outlook.details_from)
+    # How many guests other than you the event has (a room counts as one; the organizer too when it is not you); None
+    # when it is not known (Google left the guests out, or this is Outlook's view). Not part of equality, never logged:
+    # an automatic Move needs exactly 0 (calendar_auto.py).
+    other_guests: int | None = field(default=None, compare=False)
 
     @property
     def account_email(self) -> str:
@@ -1375,7 +1379,19 @@ def _event_details(item: dict, event_id: str, calendar_id: str) -> EventDetails:
         series=bool(item.get("recurrence")), time_zone=str(start.get("timeZone") or ""),
         link=str(item.get("htmlLink") or ""), organizer=" ".join(str(name).split()),
         self_comment=str(me.get("comment") or ""), organizer_email=str(organizer.get("email") or ""),
-        stamp=_stamp(item))
+        stamp=_stamp(item), other_guests=_other_guests(item, attendees, organizer))
+
+
+def _other_guests(item: dict, attendees: list[dict], organizer: dict) -> int | None:
+    """The guests of an events.get answer other than you: None when Google left some out (``attendeesOmitted``), else
+    the attendees that are not your own entry, plus the organizer when it is someone else and not listed."""
+    if item.get("attendeesOmitted") is True:
+        return None
+    others = [entry for entry in attendees if entry.get("self") is not True]
+    listed = {str(entry.get("email") or "").casefold() for entry in attendees}
+    boss = str(organizer.get("email") or "").casefold()
+    extra = 1 if organizer and organizer.get("self") is not True and (not boss or boss not in listed) else 0
+    return len(others) + extra
 
 
 # --------------------------------------------------------------------------
