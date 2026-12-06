@@ -657,6 +657,14 @@ class AppHarness:
         test.addCleanup(tmp.cleanup)
         self.root = root = Path(tmp.name)
         self.clock = clock or HarnessClock()
+        # Less friction C3: Jarvis drafts the oldest waiting follow-up on his own; the older tests are about the click
+        # path (nothing runs until the owner clicks), so the harness switches it off (tests/test_followup_drafts.py
+        # patches followup_drafts.AUTO_DRAFTS back on).
+        from briefing_reader import followup_drafts
+
+        no_auto = mock.patch.object(followup_drafts, "AUTO_DRAFTS", False)
+        no_auto.start()
+        test.addCleanup(no_auto.stop)
         if productivity and "[productivity]" not in config_extra:
             config_extra = PRODUCTIVITY_ON + prod_extra + config_extra
         if "[briefing]" not in config_extra:

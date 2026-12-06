@@ -19,7 +19,9 @@ Public API
     until the owner opens or closes a row himself (a click, Enter or Space on its head; ``toggle(row_id)``).
     Its actions: Draft a reply / Draft a nudge (cyan go) - or Show the draft (ghost) while a draft for its
     thread waits - ``draftRequested(row_id)``; Tell Jarvis what to say... ``wordsRequested``; Hide (ghost)
-    ``hideRequested`` (the app asks for how long); Open in Gmail (an icon) ``openRequested``. A row whose
+    ``hideRequested`` (the app hides the row for 3 days at once, no question, and ``set_undo`` puts a fix-line style
+    "Hidden for 3 days" line with its Undo link under the header; ``followupsLinkClicked(UNDO_LINK)`` is that Undo);
+    Open in Gmail (an icon) ``openRequested``. A row whose
     thread is being checked after a reply (``REPLIED - CHECKING``) does not open. A row's whole menu (the
     right button, the Menu key or Shift+F10): ``followupActivated(row_id)``. Row tags are steel badges
     (``DRAFT WAITING``, ``REPLIED - CHECKING``); the age is a readout at the right (``20H``, ``3D``).
@@ -54,6 +56,7 @@ OPEN_TEXT = "Open in Gmail"
 MENU_NAME = "Follow-ups menu"
 MENU_TIP = "Follow-ups: rescan, hidden rows, turn off on this PC"
 CHECKING_TIP = "Checking the thread after your reply"
+UNDO_LINK = "fu-undo"                  # the link id of the Undo line's button (followupsLinkClicked)
 MORE_TEXT = "+{count} more"
 FEWER_TEXT = "Show fewer"
 _BAR = {hud.FOLLOWUP_WAITING: holo.AMBER, hud.FOLLOWUP_OWED: holo.HOLO}
@@ -346,6 +349,7 @@ class FollowupsStage(QScrollArea):
         layout.addWidget(self.followups_empty)
         layout.addStretch(1)
         self._info: hud.FollowupsInfo | None = None
+        self._undo: tuple[str, str] | None = None     # (text, link text) of the Undo line after a Hide
         self._expanded: str | None = None      # the row the owner opened
         self._auto = True                      # the oldest WAITING ON YOU row is the open one
         self.set_followups(None)
@@ -357,6 +361,7 @@ class FollowupsStage(QScrollArea):
         self._info = info
         self.panel.setVisible(info is not None)
         if info is None:
+            self._undo = None
             for kind in self._rows:
                 self._sync_rows(kind, ())
                 self._groups[kind].hide()
@@ -404,6 +409,16 @@ class FollowupsStage(QScrollArea):
 
     def followup_notes(self) -> list[str]:
         return [label.text() for label in self._note_labels()]
+
+    def set_undo(self, text: str, link_text: str) -> None:
+        """The line after a Hide: ``text`` with its Undo link (``followupsLinkClicked(UNDO_LINK)``), among the fix
+        lines. Empty ``text`` takes it away."""
+        self._undo = (text, link_text) if text and link_text else None
+        if self._info is not None:
+            self._sync_notes(self._info.notes)
+
+    def undo_shown(self) -> bool:
+        return self._undo is not None
 
     def followup_more(self, kind: str) -> holo.HoloButton:
         return self._more[kind]
@@ -501,6 +516,10 @@ class FollowupsStage(QScrollArea):
             if widget is not None:
                 widget.hide()
                 widget.deleteLater()
+        lines = list(notes)
+        if self._undo is not None:
+            lines.append((self._undo[0], self._undo[1], UNDO_LINK))
+        notes = tuple(lines)
         for text, link_text, link_id in notes:
             line = QWidget()
             row = QHBoxLayout(line)
@@ -509,6 +528,8 @@ class FollowupsStage(QScrollArea):
             row.addWidget(body_label(text, "body_sm", holo.INK_2), 1, Qt.AlignmentFlag.AlignVCenter)
             if link_text and link_id:
                 button = holo.HoloButton(link_text, holo.LINK_CYAN)
+                if link_id == UNDO_LINK:
+                    button.setAccessibleName(f"{link_text}: {text}")
                 button.clicked.connect(lambda _checked=False, target=link_id: self.followupsLinkClicked.emit(target))
                 row.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
             self._notes.addWidget(line)

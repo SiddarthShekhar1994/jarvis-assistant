@@ -12185,6 +12185,10 @@ class AppController(QObject):
         screen "tab" brings LIVE up (a "web:" request's WEB task as an Ask's), else Home comes up."""
         if self.state == STATE_QUITTING:
             return
+        if self._fu_drafts is not None and self._fu_drafts.starting:
+            # A follow-up draft Jarvis starts on his own (followup_drafts): no YOU entry, no tab change, no sound.
+            self._ask_task_id = self.ask.task_id if self.ask is not None else 0
+            return
         self._ask_t0 = None
         self._look_call("on_ask_started")       # the soft "thinking" if nothing is said within 400 ms
         if self.ask is None or self.ask.running_mode != MODE_MEETING:
@@ -14361,6 +14365,7 @@ class AppController(QObject):
         self._followup_menu: QMenu | None = None
         self._nudge_dialog: Any = None
         self._followups_shown: tuple[int, int] | None = None
+        self._fu_drafts: Any = None        # followup_drafts.FollowupDrafts: background drafts, Hide for 3 days (C3)
         self._prod_hint_checked = False    # assistant.json's prod_hint_shown was looked at (R34)
         productivity = getattr(self.config, "productivity", None)
         if self.ask is None or not getattr(productivity, "enabled", False):
@@ -14415,6 +14420,9 @@ class AppController(QObject):
         stage.wordsRequested.connect(self._words_row)
         stage.hideRequested.connect(self._on_followup_hide)
         stage.openRequested.connect(self._open_row)
+        from .followup_drafts import LEDGER_FILE, DraftLedger, FollowupDrafts
+
+        self._fu_drafts = FollowupDrafts(self, controller, DraftLedger(self.config.data_dir / LEDGER_FILE))
         self.window.visibilityChanged.connect(self._prod_sync)
         return controller
 
@@ -14936,17 +14944,12 @@ class AppController(QObject):
             self._draft_row(row_id)
 
     def _on_followup_hide(self, row_id: str) -> None:
-        """The open row's Hide: for how long (the row menu's two choices), under the button."""
-        controller = self.productivity
-        if controller is None or controller.item(row_id) is None or self.state == STATE_QUITTING:
+        """The open row's Hide: 3 days at once, no question; its Undo line is on the screen (followup_drafts). The
+        row menu still has both choices ("Hide for 3 days", "Hide until something new arrives")."""
+        drafts = self._fu_drafts
+        if drafts is None or self.state == STATE_QUITTING:
             return
-        menu = QMenu(self.window)
-        menu.addAction(FOLLOWUP_MENU_HIDE_DAYS).triggered.connect(
-            lambda _checked=False: self._prod_call("hide", row_id, days=3))
-        menu.addAction(FOLLOWUP_MENU_HIDE_NEW).triggered.connect(
-            lambda _checked=False: self._prod_call("hide", row_id, days=None))
-        row = self.window.reading.followups_stage.followup_row(row_id)
-        self._popup(menu, row.hide_button if row is not None else None)
+        drafts.hide(row_id)
 
     def _on_followups_link(self, link_id: str) -> None:
         """A fix line's link (also from the conversation): Turn on, Confirm (that account's Google account)
@@ -15114,6 +15117,7 @@ class AppController(QObject):
         draft replacing the unedited one, R31), its entry, a question's "Tell Jarvis what to say" (R46),
         one spoken sentence without the subject, one ACTIVITY row of counts."""
         running, self._nudge_running = self._nudge_running, None
+        auto = self._fu_drafts is not None and self._fu_drafts.take_outcome()   # a draft Jarvis made on his own: silent
         target = getattr(outcome, "target", None) or (running[0] if running is not None else None)
         row_id = running[1] if running is not None else ""
         subject = running[2] if running is not None else ""
@@ -15121,7 +15125,8 @@ class AppController(QObject):
         assistant = self.config.assistant
         address = assistant.address
         if not outcome.ok:
-            self._converse_ask(outcome)
+            if not auto:
+                self._converse_ask(outcome)
             self._plan_gives_way()
             if outcome.kind not in ("empty", "busy"):
                 self._activity(hud.TAG_STOP, "Nudge: nothing was proposed", _short(outcome.message or outcome.kind))
@@ -15129,7 +15134,8 @@ class AppController(QObject):
         if outcome.note_kind:
             self._jarvis(outcome.message, tone=hud.TONE_WARN, sub="no planner run")
             self._plan_gives_way()
-            self._prep_say(outcome.message)   # Jarvis's own fixed words: no subject, no name
+            if not auto:
+                self._prep_say(outcome.message)   # Jarvis's own fixed words: no subject, no name
             if outcome.note_kind in _NUDGE_GUARD_KINDS and row_id:
                 self._prod_call("refetch", row_id, "guard")
             self._activity(hud.TAG_ASK, f"Nudge: no run ({nudge_no_run_words(outcome.note_kind)})", "no planner run")
@@ -15168,9 +15174,9 @@ class AppController(QObject):
             self._jarvis(nudge_question_text(outcome.question), tone=hud.TONE_WARN,
                          link=(NUDGE_QUESTION_LINK, words_link))
         self._plan_gives_way()
-        if valid and not decided and assistant.speak_replies:
+        if valid and not decided and assistant.speak_replies and not auto:
             self._say(KIND_REPLY, nudge_result_speech(address))   # never the subject or the draft
-        else:
+        elif not auto:
             self._voice_call("cancel_key", ASK_ACK_KEY)
         message = f"Nudge: {_plural(len(valid), 'draft')}" + (f" ({outcome.refused} held back)" if outcome.refused
                                                                else "")

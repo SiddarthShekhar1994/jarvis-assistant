@@ -308,11 +308,14 @@ class FollowupsAppButtonTests(FollowupsAppCase):
             focal.open_button.click()
         self.assertEqual(len(opened), 1)
         self.assertIn("thrwait001", opened[0])                       # the thread link the app already builds
-        focal.hide_button.click()
-        menu = self.c._followup_menu
-        self.assertEqual([action.text() for action in menu.actions() if action.text()],
-                         [ui.FOLLOWUP_MENU_HIDE_DAYS, ui.FOLLOWUP_MENU_HIDE_NEW])
-        menu.close()
+        focal.hide_button.click()                                    # C3: 3 days at once, no question, with an Undo
+        self.assertEqual([row.kind for row in self.rows()], ["owed"])
+        self.assertTrue(stage.undo_shown())
+        stage.followupsLinkClicked.emit("fu-undo")
+        settle()
+        self.assertFalse(stage.undo_shown())
+        self.assertEqual([row.kind for row in self.rows()], ["waiting", "owed"])
+        focal = stage.followup_row(stage.expanded_id())
         stage.followups_menu_button.click()                          # only the actions that were there
         menu = self.c._followup_menu
         self.assertEqual([action.text() for action in menu.actions() if action.text()],
