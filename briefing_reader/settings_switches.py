@@ -81,6 +81,13 @@ SWITCHES: tuple[Switch, ...] = (
     _own("Earned trust", "trust"),
     _own("Follow-up drafts", "followups"),
     _own("Remembered sites", "web_sites"),
+    _own("Your own rules", "rules"),                       # (part E1: owner_rules.py)
+    _own("Needs-you digest", "digest"),
+    _own("Meeting prep ahead", "prep"),
+    _own("Morning inbox run", "inbox"),
+    _own("Morning filing", "inbox_file"),
+    _own("Morning reply drafts", "inbox_drafts"),
+    _own("Answers by default", "defaults"),
 )
 _DEFAULTS: dict[str, type] = {"meetings": cfg.MeetingsConfig, "desktop": cfg.DesktopConfig, "agent": cfg.AgentConfig,
                               "standing": cfg.StandingConfig, "talk": cfg.TalkConfig, "autonomy": cfg.AutonomyConfig,

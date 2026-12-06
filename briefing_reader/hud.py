@@ -4053,6 +4053,8 @@ COPIED_MS = 1500
 UNDO_TEXT = "Undo"
 RETRY_TEXT = "Retry"
 EDIT_TEXT = "Edit"
+WHY_TEXT = "Why? I'll remember"       # the one optional field under a declined card (``ActionCard.offer_why``)
+WHY_MAX = 200
 SIGN_IN_TEXT = "Sign in"
 OPEN_EVENT_TEXT = "Open event"
 # What the last place of an RSVP / Move / Cancel card's tools row shows (ActionCard.set_tool_slot).
@@ -5284,6 +5286,19 @@ class _LockVeil(QWidget):
             painter.end()
 
 
+class _WhyLine(QLineEdit):
+    """The "Why? I'll remember" field of a declined card: Esc puts it away (``escaped``), Enter is the line edit's own."""
+
+    escaped = Signal()
+
+    def keyPressEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
+        if event.key() == Qt.Key.Key_Escape:
+            self.escaped.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class ActionCard(QWidget):
     """An approval card: kind, title, detail, then one fixed-height slot with Deny / Approve or the result.
 
@@ -5336,10 +5351,15 @@ class ActionCard(QWidget):
     change in size, for example while another card's approval runs; a click
     on a locked button emits ``lockedClicked(action_id)`` instead of
     ``approveClicked`` / ``denyClicked``, so the caller can log it.
+
+    ``offer_why(True)`` (chief of staff part E2, after the owner's Deny / Skip / Not this): one small optional text field,
+    "Why? I'll remember", under the DENIED result line. Enter sends the words (``whyEntered(action_id, text)``) and puts the
+    field away; Esc, or Enter on an empty field, puts it away and does nothing. The decline is never touched.
     """
 
     approveClicked = Signal(str)
     denyClicked = Signal(str)
+    whyEntered = Signal(str, str)           # (action id, the owner's reason): Enter in the "Why?" field
     openClicked = Signal(str)
     lockedClicked = Signal(str)
     sourceClicked = Signal(str)
@@ -5469,6 +5489,17 @@ class ActionCard(QWidget):
         self.failure_label = _GrowOnlyLabel(holo.font("body_sm"), holo.ALERT_TX, Qt.AlignmentFlag.AlignLeft,
                                             max_lines=self._FAILURE_LINES)
         self.note_label = _GrowOnlyLabel(holo.font("body_sm"), holo.AMBER, Qt.AlignmentFlag.AlignLeft)
+        # "Why? I'll remember" (E2): shown only after the owner declined this card (offer_why); the memory page's own
+        # field look; named for a screen reader and reachable by Tab.
+        self.why_edit = _WhyLine()
+        self.why_edit.setFont(body_font(13))
+        self.why_edit.setPlaceholderText(WHY_TEXT)
+        self.why_edit.setMaxLength(WHY_MAX)
+        self.why_edit.setStyleSheet(_memory_edit_style())
+        self.why_edit.setAccessibleName(f"{WHY_TEXT} ({kind.upper()}: {title})")
+        self.why_edit.returnPressed.connect(self._on_why)
+        self.why_edit.escaped.connect(self._close_why)
+        self.why_edit.hide()
         self.deny_button.clicked.connect(self._on_deny)
         self.approve_button.clicked.connect(self._on_approve)
         self.deny_button.disabledClicked.connect(self._on_locked_click)
@@ -5784,6 +5815,7 @@ class ActionCard(QWidget):
         extra.setSpacing(4)
         extra.addWidget(self.failure_label)
         extra.addWidget(self.note_label)
+        extra.addWidget(self.why_edit)
         self._extra.hide()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(self._PAD_LEFT - ring, self._PAD_TOP, 0, 0)
@@ -5886,6 +5918,8 @@ class ActionCard(QWidget):
         self._texts.setContentsMargins(0, 0, self._PAD_RIGHT, 0 if slot else self._PAD_BOTTOM)
         if not retry:
             self.set_note("")
+        if self._status != CARD_DENIED:
+            self._close_why()                  # (a "Why?" field belongs to a declined card only)
         self._sync_extra()
         self._sync_look()
         name = f"{self.kind_label.full_text()}: {self._title}"
@@ -6030,8 +6064,42 @@ class ActionCard(QWidget):
         self._flashing = False
         self.update()
 
+    def offer_why(self, on: bool = True) -> None:
+        """Show (or put away) the optional "Why? I'll remember" field under the DENIED result of this card. Only a declined
+        actionable card offers it; the keyboard focus never moves to it by itself."""
+        on = bool(on) and self._actionable and self._status == CARD_DENIED
+        if on == self.why_visible():
+            return
+        if on:
+            self.why_edit.clear()
+            self.why_edit.show()
+            self._sync_extra()
+            self.changed.emit()
+        else:
+            self._close_why()
+
+    def why_visible(self) -> bool:
+        return not self.why_edit.isHidden()
+
+    def _close_why(self) -> None:
+        if self.why_edit.isHidden():
+            return
+        focus = QApplication.focusWidget()
+        if focus is self.why_edit:
+            self.setFocus(Qt.FocusReason.OtherFocusReason)    # never the next card's button
+        self.why_edit.clear()
+        self.why_edit.hide()
+        self._sync_extra()
+        self.changed.emit()
+
+    def _on_why(self) -> None:
+        words = " ".join(self.why_edit.text().split())
+        self._close_why()
+        if words:
+            self.whyEntered.emit(self.action_id, words)
+
     def _sync_extra(self) -> None:
-        self._extra.setVisible(self.failure_label.used() or self.note_label.used())
+        self._extra.setVisible(self.failure_label.used() or self.note_label.used() or self.why_visible())
 
     def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
         super().resizeEvent(event)

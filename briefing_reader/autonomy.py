@@ -27,6 +27,15 @@ says so, with an Undo. Anything that reaches other people, or cannot be undone, 
               ``trust.active(cfg)`` asks it. Reply, Email, Cancel, Unsubscribe, Share, Slack, held cards, a Move and
               anything with guests never take part.
 
+    The chief-of-staff build (part E) adds more lines to the same table, none of them a "kind" (so none is in ``KINDS``;
+    each is shown in Settings > On and off like the lines above and read by its own part):
+    rules     a sentence like "never book my mornings" becomes a saved rule at once (owner_rules.py; ``owner_rules.active``)
+    digest, digest_times        the one "needs you" digest, and the 1..6 times of day it is said
+    prep, prep_ahead_minutes, prep_ahead_per_day     a meeting's prep made ahead (60..240 minutes before; 0..10 a day)
+    inbox, inbox_file, inbox_drafts, inbox_time, inbox_max_file     the morning inbox run: the run, its filing, its reply
+              drafts, its time of day and the most it files in one run (0..200)
+    defaults, defaults_at       a card nobody answered is settled with its default, at that time of day
+
 ``allowed(cfg, "todos")`` is the one question every later part asks. A config without the section (a test's stub) is
 the defaults. Nothing here reads a file or logs.
 """

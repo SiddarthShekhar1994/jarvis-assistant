@@ -755,6 +755,25 @@ class AutonomyConfig:
     trust: bool = True
     web_sites: bool = True
     followups: bool = True               # false: follow-ups are not drafted before the owner opens them (followup_drafts.py)
+    # The chief-of-staff build (part E). ``rules``: a sentence like "never book my mornings" becomes a saved rule at once
+    # (owner_rules.py); ``digest`` / ``digest_times``: the one "needs you" digest, at these times (1..6 "HH:MM"); ``prep`` /
+    # ``prep_ahead_minutes`` / ``prep_ahead_per_day``: a meeting's prep is made this long before it, at most this many a
+    # day; ``inbox`` / ``inbox_file`` / ``inbox_drafts`` / ``inbox_time`` / ``inbox_max_file``: the morning inbox run, its
+    # filing, its reply drafts, its time, and the most it files in one run; ``defaults`` / ``defaults_at``: a card nobody
+    # answered is settled at that time, for owner-only cards.
+    rules: bool = True
+    digest: bool = True
+    digest_times: tuple[str, ...] = ("09:00", "13:00", "17:30")
+    prep: bool = True
+    prep_ahead_minutes: int = 120        # 60..240
+    prep_ahead_per_day: int = 4          # 0..10
+    inbox: bool = True
+    inbox_file: bool = True
+    inbox_drafts: bool = True
+    inbox_time: str = "05:00"
+    inbox_max_file: int = 60             # 0..200
+    defaults: bool = True
+    defaults_at: str = "17:00"
 
     def set_live(self, name: str, value: bool) -> None:
         """Settings > On and off (settings_switches.py): one switch changed in the running app, so the next decision of
@@ -766,7 +785,12 @@ class AutonomyConfig:
 
 
 AUTONOMY_FLAGS = ("enabled", "todos", "calendar", "rsvp", "settings", "meetings", "capture", "docs", "trust",
-                  "web_sites", "followups")
+                  "web_sites", "followups", "rules", "digest", "prep", "inbox", "inbox_file", "inbox_drafts",
+                  "defaults")
+AUTONOMY_DIGEST_TIMES = (1, 6)                  # how many "HH:MM" times digest_times may hold
+AUTONOMY_PREP_MINUTES = (60, 240)
+AUTONOMY_PREP_PER_DAY = (0, 10)
+AUTONOMY_INBOX_MAX_FILE = (0, 200)
 
 
 CODER_MODELS = ("opus", "sonnet", "haiku")
@@ -1216,6 +1240,33 @@ class _TableReader:
         except ValueError:
             self._invalid(key, value, "is not a 24-hour time like 10:12", default)
             return default
+
+    def times(self, key: str, default: tuple[str, ...], low: int, high: int) -> tuple[str, ...]:
+        """``low``..``high`` 24-hour "HH:MM" times, normalized, sorted and without repeats. An entry that is not a time
+        is skipped; none left, or not a list: ``default``; more than ``high``: the first ``high``."""
+        value = self._get(key)
+        if value is _MISSING:
+            return default
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            self._invalid(key, value, "is not a list of 24-hour times", default)
+            return default
+        found: set[str] = set()
+        for item in value:
+            try:
+                found.add(parse_time_of_day(item).strftime("%H:%M"))
+            except (ValueError, TypeError, AttributeError):
+                logger.warning("config.toml: %s.%s entry %s is not a 24-hour time like 10:12; skipped",
+                               self.name, key, _short_repr(item))
+        result = tuple(sorted(found))
+        if len(result) < low:
+            self._invalid(key, value, f"holds fewer than {low} valid time(s)", default)
+            return default
+        if len(result) > high:
+            self._invalid(key, value, f"holds more than {high} times", result[:high])
+            return result[:high]
+        return result
 
     def combo(self, key: str, default: str) -> str:
         """A hotkey such as "ctrl+alt+j", in its canonical spelling."""
@@ -1846,7 +1897,20 @@ def _parse_autonomy(doc: Mapping[str, Any]) -> AutonomyConfig:
                           settings=r.boolean("settings", d.settings), meetings=r.boolean("meetings", d.meetings),
                           capture=r.boolean("capture", d.capture), docs=r.boolean("docs", d.docs),
                           trust=r.boolean("trust", d.trust), web_sites=r.boolean("web_sites", d.web_sites),
-                          followups=r.boolean("followups", d.followups))
+                          followups=r.boolean("followups", d.followups), rules=r.boolean("rules", d.rules),
+                          digest=r.boolean("digest", d.digest),
+                          digest_times=r.times("digest_times", d.digest_times, *AUTONOMY_DIGEST_TIMES),
+                          prep=r.boolean("prep", d.prep),
+                          prep_ahead_minutes=r.integer("prep_ahead_minutes", d.prep_ahead_minutes,
+                                                       *AUTONOMY_PREP_MINUTES),
+                          prep_ahead_per_day=r.integer("prep_ahead_per_day", d.prep_ahead_per_day,
+                                                       *AUTONOMY_PREP_PER_DAY),
+                          inbox=r.boolean("inbox", d.inbox), inbox_file=r.boolean("inbox_file", d.inbox_file),
+                          inbox_drafts=r.boolean("inbox_drafts", d.inbox_drafts),
+                          inbox_time=r.time_of_day("inbox_time", d.inbox_time),
+                          inbox_max_file=r.integer("inbox_max_file", d.inbox_max_file, *AUTONOMY_INBOX_MAX_FILE),
+                          defaults=r.boolean("defaults", d.defaults),
+                          defaults_at=r.time_of_day("defaults_at", d.defaults_at))
 
 
 def _parse_coder(doc: Mapping[str, Any]) -> CoderConfig:
