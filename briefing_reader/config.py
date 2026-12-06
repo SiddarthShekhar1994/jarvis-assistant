@@ -741,6 +741,18 @@ class AutonomyConfig:
     web_sites: bool = True
     followups: bool = True               # false: follow-ups are not drafted before the owner opens them (followup_drafts.py)
 
+    def set_live(self, name: str, value: bool) -> None:
+        """Settings > On and off (settings_switches.py): one switch changed in the running app, so the next decision of
+        every part that asks ``autonomy.allowed`` (or reads this table) sees it without a restart. This is the one place
+        the table changes after load; the same value is written to config.toml first, so the next start agrees."""
+        if name not in AUTONOMY_FLAGS or not isinstance(value, bool):
+            raise ValueError("not an [autonomy] switch")
+        object.__setattr__(self, name, value)
+
+
+AUTONOMY_FLAGS = ("enabled", "todos", "calendar", "rsvp", "settings", "meetings", "capture", "docs", "trust",
+                  "web_sites", "followups")
+
 
 CODER_MODELS = ("opus", "sonnet", "haiku")
 CODER_TURNS_RANGE = (5, 200)
@@ -1473,6 +1485,16 @@ def _enabled_override(enabled: bool, environ: Mapping[str, str] | None, name: st
     if override:
         logger.warning("%s should be true or false; using config.toml %s", name, setting)
     return enabled
+
+
+def env_enabled(name: str, environ: Mapping[str, str] | None = None) -> bool | None:
+    """What the environment variable ``name`` (JARVIS_MEETINGS_ENABLED ...) forces: True, False, or None when it is not
+    set (or is not true / false), as ``_enabled_override`` reads it. Reads ``environ`` (default ``os.environ``, which
+    already holds what .env gave); never the .env file itself."""
+    override = _clean_value((os.environ if environ is None else environ).get(name)).lower()
+    if override in _ENV_TRUE:
+        return True
+    return False if override in _ENV_FALSE else None
 
 
 def _parse_ask(doc: Mapping[str, Any], environ: Mapping[str, str] | None = None) -> AskConfig:
