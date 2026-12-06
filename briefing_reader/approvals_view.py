@@ -33,7 +33,8 @@ Public API
     2026-12-03), each a toggle that opens on its rows: what Jarvis did by itself today (time, what, and Undo / Restore while
     it lasts; it opens by itself when it gets its first line of the day) and what it may do by itself (the [autonomy] switches that are on, each
     allowance with Stop, each kind it stopped suggesting with Suggest again, and the one question "Do these on your own
-    from now?" with Yes, on my own / Keep asking). ``ApprovalsStage.set_own(done, rules)`` sets them from ``OwnItem``s;
+    from now?" with Yes, on my own / Keep asking, and, from the agent web firewall's "Always allow this site", a line
+    "Open <site> during tasks" with Stop: ``site_items``). ``ApprovalsStage.set_own(done, rules)`` sets them from ``OwnItem``s;
     ``ownRequested(what, key)`` is a button's click (what: ``OWN_UNDO`` ...). The lists use the rows, fonts, colours and
     buttons of the rest of the screen and nothing moves or fades.
 
@@ -355,6 +356,17 @@ class OwnItem:
     stamp: str = ""
     buttons: tuple[OwnButton, ...] = ()
     tip: str = ""            # the full words for a tooltip and a screen reader, when the line shows less (a file's path)
+
+
+SITE_KEY = "site:"           # the key of a site a task may open with no card (agent.sites): "site:" + the site
+SITE_STOP_TEXT = "Stop"
+
+
+def site_items(sites: Sequence[str]) -> list[OwnItem]:
+    """"What I do on my own": one line for each site the owner chose "Always allow this site" for, with the Stop of the
+    allowances above it (an ordinary row and button: the click is ``ownRequested(OWN_STOP, SITE_KEY + site)``)."""
+    return [OwnItem(f"{SITE_KEY}{site}", f"Open {site} during tasks", "", (
+        OwnButton(OWN_STOP, SITE_STOP_TEXT, f"Stop opening {site} during tasks"),)) for site in sites]
 
 
 class OwnRow(QWidget):

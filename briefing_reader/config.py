@@ -504,8 +504,8 @@ class AgentConfig:
     enabled: bool = False
     model: str = "opus"            # judgement matters more than speed in a task; quick replies stay on [ask] model
     effort: str = ""               # one of AGENT_EFFORTS
-    max_turns: int = 60            # a task's budget: reaching it asks "Keep going?" (5..1000)
-    max_minutes: int = 20          # ... and so does this, in minutes of work (1..240)
+    max_turns: int = 150           # a task's budget: reaching it asks "Keep going?" (5..1000)
+    max_minutes: int = 45          # ... and so does this, in minutes of work (1..240)
     tasks_per_day: int = 20        # tasks started in the last 24 hours (1..200)
     search_engine: str = "duckduckgo"              # where web_search goes first; then the others (agent.web)
     workspace: str = field(default="", repr=False)   # "" = Jarvis\Workspace in your user folder; never under OneDrive
@@ -513,8 +513,8 @@ class AgentConfig:
     speak_private: bool = False    # true: a line that may hold something private is said too (agent_ui.spoken: off)
     # Filling in pages (build plan item 7): only once the owner's Turn on covers it (consent version 4, desktop_ui).
     drive: bool = True             # false: a task never types into a page, whatever the owner's OK
-    max_pages: int = 40            # pages a task opens before "Keep going?" (5..400)
-    max_actions: int = 150         # ... page actions: typing, choosing, clicking, scrolling, tabs (10..1000)
+    max_pages: int = 80            # pages a task opens before "Keep going?" (5..400)
+    max_actions: int = 300         # ... page actions: typing, choosing, clicking, scrolling, tabs (10..1000)
     max_sends: int = 5             # ... Send cards (1..50)
 
 
@@ -722,7 +722,9 @@ class AutonomyConfig:
     ``capture``: a dropped file or text is read at once and its own-calendar events are added (capture_ui.py);
     ``docs``: a change Jarvis proposes in a document or sheet is kept at once, after a version is saved, with Restore
     (docs_ui.py); ``trust``: after five approvals in a row of a kind that still waits for a click, Jarvis asks once whether
-    to do those on its own, and stops suggesting a kind the owner keeps declining (trust.py)."""
+    to do those on its own, and stops suggesting a kind the owner keeps declining (trust.py); ``web_sites``: a task's web
+    card that asks only where a call goes offers "Allow this site" (the rest of the task) and "Always allow this site"
+    (listed in Approvals, with Stop); false: every call asks as before and saved sites are ignored (agent/sites.py)."""
 
     enabled: bool = True
     todos: bool = True
@@ -733,6 +735,7 @@ class AutonomyConfig:
     capture: bool = True
     docs: bool = True
     trust: bool = True
+    web_sites: bool = True
 
 
 CODER_MODELS = ("opus", "sonnet", "haiku")
@@ -1800,7 +1803,7 @@ def _parse_autonomy(doc: Mapping[str, Any]) -> AutonomyConfig:
                           calendar=r.boolean("calendar", d.calendar), rsvp=r.boolean("rsvp", d.rsvp),
                           settings=r.boolean("settings", d.settings), meetings=r.boolean("meetings", d.meetings),
                           capture=r.boolean("capture", d.capture), docs=r.boolean("docs", d.docs),
-                          trust=r.boolean("trust", d.trust))
+                          trust=r.boolean("trust", d.trust), web_sites=r.boolean("web_sites", d.web_sites))
 
 
 def _parse_coder(doc: Mapping[str, Any]) -> CoderConfig:

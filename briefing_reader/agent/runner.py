@@ -17,8 +17,9 @@ The process keeps its stdin open and Jarvis feeds it messages: the first one hol
 and goes in once the process has connected to the endpoint (its init then shows the tools; connect_s at most).
 A wait ends the turn (D5): ask_owner returns at once with "end your turn", the ``result`` event means the model is idle
 (it uses nothing then), and the answer goes in as the next message; a choice clicked or words typed answer it. The
-firewall's card waits the same way (kind Q_WEB), but only a click answers it: answer(id, "Allow"), and so does "Keep
-going?" (Q_KEEP_GOING, Q_RESUME). What is typed meanwhile goes in as the owner's words and allows nothing (at the resume
+firewall's card waits the same way (kind Q_WEB), but only a click answers it: answer(id, "Allow") (a card that asks only
+where a call goes has "Allow this site" and "Always allow this site" as well: agent.firewall, agent.sites), and so does
+"Keep going?" (Q_KEEP_GOING, Q_RESUME). What is typed meanwhile goes in as the owner's words and allows nothing (at the resume
 card it waits for the click, with the pause), and the wait's end says so, never "no answer came"; no answer in time to
 the firewall's card is a refusal, and the task goes on. A file card waits too (Q_CARD: propose_files'; the card is the
 desktop's own), and only its own end says anything: card_at_work(id) gives its clock over to a watch on its rows when the
@@ -122,7 +123,10 @@ C_TEST_GUARD, C_INTERNAL, C_EXIT, C_GARBLED = "test_guard", "internal", "exit", 
 C_SERVER_BUSY = SERVER_BUSY            # Claude's server was limiting requests: not the plan's limit
 C_BATCH_QUIET = "batch_quiet"          # E_NOTICE's code: a batch at work has gone quiet
 HELD = "held"                          # a tool result's code: the call was not made, the model is told to end its turn
-WEB_ALLOW_WORD = "Allow"               # the one word on the firewall's card that allows anything
+WEB_ALLOW_WORD = "Allow"               # the word on the firewall's card that allows anything ...
+# ... and the two words of its card that asks only where a call goes (agent.firewall.WEB_SITE_CHOICES): each allows the
+# site as well, for this task or for every task. Only a click on a choice the card has answers (_web_allows).
+WEB_SITE_WORDS = ("Allow this site", "Always allow this site")
 SUBMIT_SEND_WORD, SUBMIT_DONT_WORD = "Send", "Don't"     # the Send card's; only the first, clicked, sends anything
 SUBMIT_CHOICES = (SUBMIT_SEND_WORD, SUBMIT_DONT_WORD)
 C_OWNER_PAUSED, C_OWNER_RESUMED = "owner_paused", "owner_resumed"      # E_NOTICE's codes: the owner's Pause, Resume
@@ -156,6 +160,8 @@ WRAP_UP_NO_CLICK = ("Jarvis: the owner's words came in, but only a click answers
                     "stops here. Call finish now with outcome partial: what you did, what you produced and what is "
                     "left. Call nothing else.")
 WEB_ALLOWED_TEXT = "Jarvis: the owner allowed that one call. Make it again now, exactly as it was."
+WEB_SITE_ALLOWED_TEXT = ("Jarvis: the owner allowed that call and that site. Make the call again now, exactly as it was; "
+                         "later calls to the same site need no card.")
 WEB_DECLINED_TEXT = ("Jarvis: the owner said no, so that call was not made. Do not try it again: carry on without "
                      "it, find another way, or say so in your report.")
 WEB_UNANSWERED_TEXT = ("Jarvis: the owner did not answer, so that call was not made. Do not try it again: carry on "
@@ -452,7 +458,8 @@ def _echoes(flat: str, said: set[str]) -> bool:
 class _Wait:
     question: OwnerQuestion
     deadline: float
-    on_answer: Callable[[bool], None] | None = None     # the firewall's card: told of the click, or of no answer
+    on_answer: Callable[[Any], None] | None = None      # the firewall's card: told of the click (True, or a site's
+                                                        # button's words), or of no answer (False)
     typed: bool = False                 # words came while it waited (only a click answers all but ask_owner's)
     at_work: bool = False               # a file card: the click came and its batch is at work: its clock has stopped
 
@@ -675,9 +682,10 @@ class AgentRun:
             self._emit(AgentEvent(E_QUESTION_GONE, question=question, text=_how_answered(question, text)))
             logger.info("Agent %s: question %s answered", self.run_id, question.kind)
             if question.kind == Q_WEB:
-                allowed = text == WEB_ALLOW_WORD
-                _tell(wait, allowed)
-                self._deliver(WEB_ALLOWED_TEXT if allowed else WEB_DECLINED_TEXT)
+                allowed = _web_allows(question, text)
+                site = allowed and text != WEB_ALLOW_WORD
+                _tell(wait, text if site else allowed)     # a site's card hears which button it was
+                self._deliver(WEB_SITE_ALLOWED_TEXT if site else WEB_ALLOWED_TEXT if allowed else WEB_DECLINED_TEXT)
                 self._let_go()
                 return True
             if question.kind == Q_SUBMIT:
@@ -1565,7 +1573,7 @@ class AgentRun:
 def _how_answered(question: OwnerQuestion, text: str) -> str:
     """Live's words for how a question went: its click, or that words answered it; never the words themselves."""
     if question.kind == Q_WEB:
-        return HOW_ALLOWED if text == WEB_ALLOW_WORD else HOW_DECLINED
+        return HOW_ALLOWED if _web_allows(question, text) else HOW_DECLINED
     if question.kind == Q_SUBMIT:
         return HOW_SENT if text == SUBMIT_SEND_WORD else HOW_NOT_SENT
     if question.kind == Q_TASK:
@@ -1575,7 +1583,12 @@ def _how_answered(question: OwnerQuestion, text: str) -> str:
     return HOW_CARRY_ON if question.kind == Q_RESUME else HOW_KEEP_GOING
 
 
-def _tell(wait: _Wait, allowed: bool) -> None:
+def _web_allows(question: OwnerQuestion, text: str) -> bool:
+    """The firewall's card is answered Yes by its Allow, or by a site's choice that this card really has."""
+    return text == WEB_ALLOW_WORD or (text in WEB_SITE_WORDS and text in question.choices)
+
+
+def _tell(wait: _Wait, allowed: bool | str) -> None:
     if wait.on_answer is not None:
         try:
             wait.on_answer(allowed)

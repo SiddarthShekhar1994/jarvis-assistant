@@ -17,6 +17,8 @@
                                said around them: stop_words).
                                While a card only a click answers waits, the bar says so (clickNeeded). Nothing runs: False
         answer(id, text)       the owner-question seam: a card's click and the tests answer through it
+        sites                  agent.sites.SiteAllowances, the sites a click on "Always allow this site" kept (Approvals
+                               lists them with Stop), or None while [autonomy] web_sites is off
         stop(reason)           ends the task at once (R8): the process is killed and anything late is dropped.
                                ``stopped_by`` says so until the next task: the voice says nothing more of it (the app)
         set_window_hidden(h), set_window_away(a), window_hidden(), window_rect(), keep_window_clear(), close_window()
@@ -109,6 +111,7 @@ from .agent import owner as agent_owner
 from .agent import drive as agent_drive
 from .agent import policy
 from .agent import runner as agent_runner
+from .agent import sites as agent_sites
 from .agent import web
 from .agent.browser import BrowserClient
 from .agent.fetch import Fetcher
@@ -523,7 +526,11 @@ class AgentController(QObject):
         self.hold_window = False          # a window that lingers stays until close_window (the result card's)
         self._away = False                # the Jarvis window is back: the watch window stays off the screen
         self.firewall: agent_firewall.WebFirewall | None = None
-        self._things = things             # the owner's things (AppThings; None: a task reaches none of them)
+        # The sites the owner let tasks reach with no card (agent.sites; Approvals lists them): none while
+        # [autonomy] web_sites (or the master switch) is off - every call asks, and nothing saved is read.
+        self.sites: agent_sites.SiteAllowances | None = (
+            agent_sites.SiteAllowances(config.data_dir) if agent_sites.sites_on(config) else None)
+        self._things = things            # the owner's things (AppThings; None: a task reaches none of them)
         self._owner: agent_owner.OwnerAccess | None = None
         if things is not None:
             things.listen(self._on_card_ended)
@@ -595,7 +602,8 @@ class AgentController(QObject):
         self._drive_run = drive
         session = self._new_session(drive)
         self.firewall = agent_firewall.WebFirewall(
-            session.book, link_of=session.link_address if isinstance(session, agent_drive.DriveSession) else None)
+            session.book, link_of=session.link_address if isinstance(session, agent_drive.DriveSession) else None,
+            sites=self.sites)
         if self._signins is not None:      # a page read signed in as the owner is private: strict before it is read
             session.use_signins(self._signins.hosts, self.firewall.go_strict)
         owner = None

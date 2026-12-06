@@ -203,7 +203,7 @@ class WholeTaskInTheAppTests(AgentApp):
         request = {item.label: item.value for item in task.steps[0].fields}
         self.assertEqual(request["You typed"], TYPED)
         self.assertEqual(request["Model"], "opus")
-        self.assertIn("60 turns and 20 minutes", request["Budget"])
+        self.assertIn("150 turns and 45 minutes", request["Budget"])
         last = {item.label: item.value for item in task.steps[-1].fields}
         self.assertEqual((last["Outcome"], last["Why"], last["Tool calls"]), ("done", "finished", "5"))
         self.assertEqual(task.steps[-1].summary, SUMMARY)
@@ -972,7 +972,7 @@ class ConfigTests(unittest.TestCase):
                               "workspace = 'relative\\Owner\\folder'\nother = 1\n")
         self.assertEqual((agent.enabled, agent.model, agent.effort, agent.max_turns, agent.max_minutes, agent.tasks_per_day,
                           agent.search_engine, agent.workspace),
-                         (False, "opus", "", 60, 20, 20, "duckduckgo", ""))
+                         (False, "opus", "", 150, 45, 20, "duckduckgo", ""))
         text = "\n".join(logs.output)
         for setting in ("agent.enabled", "agent.model", "agent.effort", "agent.max_turns", "agent.max_minutes",
                         "agent.tasks_per_day", "agent.search_engine", "agent.workspace", "other"):

@@ -188,7 +188,7 @@ class DriveConsentTests(DriveApp):
 class DriveConfigTests(unittest.TestCase):
     def test_defaults_and_ranges(self) -> None:
         agent = AgentConfig()
-        self.assertEqual((agent.drive, agent.max_pages, agent.max_actions, agent.max_sends), (True, 40, 150, 5))
+        self.assertEqual((agent.drive, agent.max_pages, agent.max_actions, agent.max_sends), (True, 80, 300, 5))
         for name in ("max_pages", "max_actions", "max_sends"):
             low, high = AGENT_RANGES[name]
             self.assertLessEqual(low, getattr(agent, name))
