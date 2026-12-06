@@ -15,6 +15,9 @@ with an amber note waits for its own look: none of them ever goes in Add all.
     overdue_todos(actions, *, decided, jobs, today)   the to-do hand-offs due before today that
         "Mark N overdue to-dos done..." would mark done (the walkthrough of 2026-11-28; Done only records)
     done_rows(actions, today)  what its confirm lists for each (title, the card's detail)
+    groupable(action, *, decided, jobs, tried)   a Reply / Email / Unsubscribe card "Send these N" / "Unsubscribe these N"
+        may take as far as the card itself goes (less friction C2; the app adds the account and recipient checks)
+    wait_line(waiting) / sent_line(count, waiting)   "1 waits for your tick" / "3 sent, 1 waits for your tick"
 
 Qt-free and pure: nothing here adds anything (the app steps through its own per-card path). Logs hold
 counts and reason words only, never a title, a time or an id list.
@@ -28,8 +31,8 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 
-from .actions import (CALENDAR, MODE_PLAN, STATUS_CREATED, STATUS_EXISTS, STATUS_FAILED, STATUS_UNKNOWN, TODO,
-                      ProposedAction, card_view)
+from .actions import (CALENDAR, EMAIL, MODE_PLAN, REPLY, STANDING_MODES, STATUS_CREATED, STATUS_EXISTS, STATUS_FAILED,
+                      STATUS_UNKNOWN, TODO, UNSUBSCRIBE, UNSUBSCRIBE_ONE_CLICK, ProposedAction, card_view)
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +180,38 @@ def done_rows(actions: Sequence[ProposedAction], today: date) -> tuple[Row, ...]
         view = card_view(action, today)
         out.append(Row(action.id, "To-do", view.title, view.detail))
     return tuple(out)
+
+
+MIN_GROUP = 2                    # "Send these N" / "Unsubscribe these N" show only while at least this many go together
+
+
+def groupable(action: ProposedAction, *, decided: Collection[str], jobs: Collection[str],
+              tried: Collection[str] = ()) -> bool:
+    """A card "Send these N" (a Reply / Email) or "Unsubscribe these N" (an Unsubscribe) may take, as far as the card
+    itself goes: decidable, not decided, not running (``jobs``), not tried before (``tried``: a failed or unknown result
+    waits for its own Retry), no amber note of its own (``warnings``), not a standing agent's or rule's Reply (its
+    thread is read again first, on its own click) and an Unsubscribe whose way is the one-click link. The app adds
+    what only it knows (the account, the recipients, a long message that was not read)."""
+    if action.kind not in (REPLY, EMAIL, UNSUBSCRIBE) or not action.decidable or not action.actionable:
+        return False
+    if action.id in decided or action.id in jobs or action.id in tried or action.warnings:
+        return False
+    if action.kind == REPLY and action.mode in STANDING_MODES:
+        return False
+    return action.kind != UNSUBSCRIBE or action.field("method") == UNSUBSCRIBE_ONE_CLICK
+
+
+def wait_line(waiting: int) -> str:
+    """"1 waits for your tick" / "2 wait for your tick" (a card with a NEW RECIPIENT not ticked is left out)."""
+    if waiting <= 0:
+        return ""
+    return f"{waiting} waits for your tick" if waiting == 1 else f"{waiting} wait for your tick"
+
+
+def sent_line(count: int, waiting: int) -> str:
+    """The activity row's title after "Send these N": "3 sent", "3 sent, 1 waits for your tick"."""
+    line = f"{count} sent"
+    return f"{line}, {wait_line(waiting)}" if waiting > 0 else line
 
 
 def stop_reason(status: str) -> str:

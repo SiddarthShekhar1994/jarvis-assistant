@@ -542,7 +542,7 @@ class EndCallTests(LiveBase):
         self.assertEqual(len(mail), 1)
         self.assertEqual(mail[0]["status"], "waiting")
         self.assertEqual(mail[0]["mail"]["to"], "Ana Lima")
-        self.assertEqual(mail[0]["mail"]["tag"], "new_recipient")
+        self.assertEqual(mail[0]["mail"]["tag"], "emailed_before")   # a guest of the invite: no NEW tick (C2)
         self.assertEqual(mail[0]["mail"]["subject"], "The deck")
         queued = [action for action in self.c._actions if action.id == mail[0]["id"]]
         self.assertEqual(len(queued), 1)
@@ -553,6 +553,20 @@ class EndCallTests(LiveBase):
             self.assertEqual(sender.sent, [], "nothing was sent")
         self.assertEqual(len(self.runner.started), 2, "one live check, one final pass")
 
+    def test_send_to_a_guest_of_the_invite_needs_no_tick_and_starts_the_hold(self) -> None:
+        self.make(stream("meeting_live_todo"), words_stream(SUMMARY))
+        self.start(summarise=True, info=self.info())
+        self.say(PROMISE)
+        self.quiet(3)
+        self.stop()
+        card = next(c for c in self.board.body()["cards"] if c["kind"] == "email")["id"]
+        self.reading.set_tab(ui.SCREEN_HOME)
+        self.assertTrue(self.press("send", card))
+        settle()
+        self.assertIn(card, self.c._send_holds)                  # on the invite: Send is the same approval at once
+        for sender in self.app.senders.values():
+            self.assertEqual(sender.sent, [], "the hidden hold: nothing yet")
+
     def test_send_with_a_new_recipient_does_not_send_and_opens_the_approvals_card(self) -> None:
         self.make(stream("meeting_live_todo"), words_stream(SUMMARY))
         self.start(summarise=True, info=self.info())
@@ -560,6 +574,11 @@ class EndCallTests(LiveBase):
         self.quiet(3)
         self.stop()
         card = next(c for c in self.board.body()["cards"] if c["kind"] == "email")["id"]
+        # An address that is not on the invite (an edit typed it): the card is NEW again and waits for its tick.
+        from dataclasses import replace
+        asked = self.c._source_lists[ui.SOURCE_ASK]
+        self.c._set_source(ui.SOURCE_ASK, [replace(a, invited=frozenset()) if a.id == card else a for a in asked])
+        settle()
         self.reading.set_tab(ui.SCREEN_HOME)
         self.assertTrue(self.press("send", card))
         settle()
