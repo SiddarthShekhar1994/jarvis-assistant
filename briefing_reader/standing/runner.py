@@ -19,8 +19,10 @@
            every gate (``_tidy``): the rule's own holds (orders in the batch, a yes rate far above the dry run's, a
            failed DMARC check, the owner's own or sent mail, starred or important mail for an archive), then Pause
            all read again, the account's gmail_tidy sign-in still the one saved and still the Google account Turn
-           on recorded, a filter that names a sender and a dry run of at most 90 matches, never archiving mail from
-           someone the owner has written to (recipients.json, read only), and the rule's tidy-ups a day. Each
+           on recorded, a filter that names a sender, and for an archive (not a star or a label, which Undo
+           takes back at once) a dry run of at most 90 matches and one sender address, or one exact non-public
+           domain (tidy.narrow_sender), never archiving mail from someone the owner has written to (recipients.json,
+           read only), and the rule's tidy-ups a day. Each
            change is journalled before the call (standing_tidy.jsonl) and its receipt says what happened.
            While a job's Claude run lasts a small mark says so (standing_running/<id>.json, standing.running: the pid,
            the start, the run's time limit); it goes when the run ends however it ends, and a check removes the
@@ -375,11 +377,16 @@ class _Check:
         if problem or not saved or binding is None or not recorded or getattr(binding, "sub", "") != recorded:
             return tidy_mod.HELD_ACCOUNT
         sender = outcome.ref.sender.email if outcome.ref.sender is not None else ""
-        if (not tidy_mod.sender_named(sender, filter_senders(rule.query)) or rule.dry_run is None
-                or rule.dry_run.matched > NARROW_FOR_TIDY):
+        named = filter_senders(rule.query)
+        if not tidy_mod.sender_named(sender, named) or rule.dry_run is None:
             return tidy_mod.HELD_BROAD                    # the mail's own address must be the filter's sender
-        if rule.tidy.kind == TIDY_ARCHIVE and self.written_to(rule.account, sender):
-            return tidy_mod.HELD_WRITTEN
+        if rule.tidy.kind == TIDY_ARCHIVE:
+            # A star or a label is owner-only and exactly undone: allowed for any filter that names a sender. An
+            # archive on its own needs a narrow one (few mails, one address or one exact non-public domain).
+            if rule.dry_run.matched > NARROW_FOR_TIDY or not tidy_mod.narrow_sender(sender, named):
+                return tidy_mod.HELD_BROAD
+            if self.written_to(rule.account, sender):
+                return tidy_mod.HELD_WRITTEN
         if self.usage.today().tidy_of(rule.id) >= self.cfg.tidy_per_day:
             return tidy_mod.HELD_CAP
         return ""

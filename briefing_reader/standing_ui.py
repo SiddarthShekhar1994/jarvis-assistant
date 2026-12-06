@@ -654,6 +654,7 @@ class StandingController(QObject):
         self._busy = ""                                      # "setup" or "dry:<rule id>" while one runs
         self._work_seq = 0
         self._consent_later = False
+        self._turn_on_after = ""                             # a rule's id: its Turn on waits for the dry run it began
         self.tidy_accounts: Callable[[], Mapping[str, Any]] = self._tidy_accounts
         self.tidy_for: Callable[[str], Any] = self._tidy_client
         self._tidy_built: dict[str, Any] | None = None
@@ -1220,7 +1221,7 @@ class StandingController(QObject):
         meta = [f"Watches {rule.account} mail"]           # which account, said on every row (live ones too)
         run = rule.dry_run
         if run is not None:
-            meta.append(f"Dry run: {run.yes} of {run.judged} yes")
+            meta.append(standing_setup.dry_words(rule))
         checks = today.checks_of(rule.id)
         if checks:
             meta.append(f"{_plural(checks, 'mail', 'mails')} checked today")
@@ -1228,14 +1229,12 @@ class StandingController(QObject):
             meta.append({"star": "Stars", "label": f"Labels {rule.tidy.label_name or ''}".rstrip(),
                          "archive": "Archives"}.get(rule.tidy.kind, "") + " what it matches")
         live_or_paused = rule.status in (STATUS_LIVE, STATUS_PAUSED) and self._busy != f"dry:{rule.id}"
-        if rule.status == STATUS_DRAFT:
-            meta.append("Try it with Dry run before it can go on")
         not_on = rule.status in (STATUS_DRAFT, STATUS_TRIED)
         problem = self._turn_on_problem(rule, edit=False) if not_on else ""
         line = ""
         if not_on:
-            # A draft's next step is its Dry run (its meta says so), which reads the account's mail: only a sign-in
-            # it waits for shows on its row; a tried rule's row says why Turn on waits.
+            # Turn on runs a draft's dry run itself, which reads the account's mail: only a sign-in it waits for
+            # shows on its row; a tried rule's row says why Turn on waits.
             missing = standing_setup.signed_out(rule, self._accounts())
             own = (problem if rule.status == STATUS_TRIED else
                    standing_setup.sign_in_first(missing, edit=False) if missing else "")
@@ -1248,8 +1247,8 @@ class StandingController(QObject):
                       meta=f" {DOT} ".join(part for part in meta if part),
                       status=rule.status, status_text=STATUS_WORDS.get(rule.status, ""), can_pause=live_or_paused,
                       paused=rule.status == STATUS_PAUSED, can_dry_run=not self._busy,
-                      can_turn_on=rule.status == STATUS_TRIED and self._busy != f"dry:{rule.id}",
-                      turn_on_tip=self._turn_on_tip(rule, problem) if rule.status == STATUS_TRIED else "",
+                      can_turn_on=not_on and self._busy != f"dry:{rule.id}",
+                      turn_on_tip=self._turn_on_tip(rule, problem) if not_on else "",
                       tooltip=rule.sentence, sign_ins=self._sign_in_buttons(rule) if not_on else (),
                       can_edit=not_on and not self._busy, running=rule.id in self._running_seen)
 
@@ -1936,7 +1935,7 @@ class StandingController(QObject):
 
     def setup_from_words(self, kind: str, words: str) -> None:
         """Set a job up from the owner's own sentence: one setup run on a worker, then a draft on the setup card (a
-        rule needs its dry run before it can go on). Never words a planner wrote."""
+        rule's Turn on runs its dry run first). Never words a planner wrote."""
         if self._closed:
             return
         if self._busy:
@@ -2042,6 +2041,8 @@ class StandingController(QObject):
         if seq != self._work_seq or self._closed:
             return
         self._busy = ""
+        turn_on = self._turn_on_after == rule_id
+        self._turn_on_after = ""
         draft = self._setup
         self.agents, self.rules = self.definitions.load()          # as it is now: a click may have come meanwhile
         current = next((item for item in self.rules if item.id == rule_id), None)
@@ -2057,10 +2058,14 @@ class StandingController(QObject):
         if draft is not None and draft.job is not None and draft.job.id == rule_id:
             self._setup = replace(draft, job=job, busy="", dry=outcome, note=outcome.refusal)
         self.reload(announce=False)
+        if turn_on and not outcome.refusal and current is not None and current.dry_run is not None:
+            self.turn_on(rule_id)
 
     def turn_on(self, job_id: str) -> None:
-        """Turn on a draft agent or a tried rule: consent given, a rule's dry run done, and each of its accounts'
-        Google account recorded (the background check refuses a changed one)."""
+        """Turn on a draft agent or rule: consent given, and each of its accounts' Google account recorded (the
+        background check refuses a changed one). A rule with no dry run yet gets it inside this one click: it goes on
+        when the dry run found nothing wrong (a refusal or a failure leaves it as it was, with the reason on its card);
+        what a reply or another card would do still waits for its own click."""
         job = self._jobs().get(job_id)
         if job is None or job.status not in (STATUS_DRAFT, STATUS_TRIED, STATUS_PAUSED):
             return
@@ -2076,6 +2081,14 @@ class StandingController(QObject):
                 self._show()
             else:
                 self._note(problem)
+            return
+        if isinstance(job, Rule) and job.dry_run is None:
+            # One Turn on: its dry run runs first, inside this click; when it finds nothing wrong the rule goes on
+            # (_on_dry_done calls this again), and its row says what the dry run found.
+            self._turn_on_after = job_id
+            self.dry_run(job_id)
+            if self._busy != f"dry:{job_id}":
+                self._turn_on_after = ""                  # it did not start (something else runs): said there
             return
         landed = self._make_lands(job)
         if isinstance(landed, str):
@@ -2097,7 +2110,9 @@ class StandingController(QObject):
         if self._setup is not None and self._setup.job is not None and self._setup.job.id == job_id:
             self._setup = None
         logger.info("Standing: %s %s turned on", job.kind, job_id)
-        self.host._jarvis(f"{job.name} is on.", link=(VIEW_TEXT, VIEW_LINK), context=False)
+        found = standing_setup.dry_words(on) if isinstance(on, Rule) else ""
+        self.host._jarvis(f"{job.name} is on." + (f" {found}." if found else ""), link=(VIEW_TEXT, VIEW_LINK),
+                          context=False)
         self.reload(announce=False)
 
     def _make_lands(self, job: Agent | Rule) -> Agent | Rule | str:

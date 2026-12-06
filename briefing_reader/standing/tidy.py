@@ -10,6 +10,8 @@ write-ahead journal and an exact Undo (the owner's choice of 2026-11-12).
                                  users.messages.modify on that one message: only STARRED, one user label (Label_...)
                                  and INBOX may be named (ValueError otherwise; never a conversation, never trash, spam,
                                  read or unread); its labels after
+    narrow_sender(address, senders) -> bool   an archive's own sender test: the address named exactly, or its exact
+                                 domain unless it is a big public one (PUBLIC_DOMAINS: gmail.com, outlook.com ...)
     change_for(rule) -> Change   star: add STARRED; label: add the rule's label; archive: remove INBOX
     TidyJournal(path)            one JSON line per step: "doing" written and flushed BEFORE the call, then "done"
                                  (with the labels after) or "failed". Read back, an entry left at "doing" is
@@ -45,6 +47,11 @@ UNDO_DAYS = 7
 STARRED, INBOX = "STARRED", "INBOX"
 _LABEL_RE_PREFIX = "Label_"
 MAX_JOURNAL_BYTES = 2_000_000
+# Big public mail domains: "from:gmail.com" names millions of people, so an archive never takes a whole domain of them.
+PUBLIC_DOMAINS = frozenset({
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com", "ymail.com",
+    "icloud.com", "me.com", "mac.com", "aol.com", "proton.me", "protonmail.com", "gmx.com", "mail.com", "zoho.com",
+    "yandex.com", "qq.com", "163.com"})
 DOING, DONE, FAILED, UNKNOWN = "doing", "done", "failed", "unknown"
 # Why a tidy-up did not happen at once (kept on the receipt; the Agents screen says it in words).
 HELD_BROAD, HELD_NOT_SET_UP, HELD_NOT_SIGNED_IN, HELD_ACCOUNT, HELD_WRITTEN, HELD_CAP, HELD_PAUSED, HELD_FAILED, \
@@ -78,6 +85,25 @@ def sender_named(address: str, senders: Iterable[str]) -> bool:
             continue
         value = value.lstrip("@")
         if "." in value and (domain == value or domain.endswith("." + value)):
+            return True
+    return False
+
+
+def narrow_sender(address: str, senders: Iterable[str]) -> bool:
+    """The mail's own address is one a rule's from: names exactly, or the exact domain it names when that domain is
+    not a big public mail domain (PUBLIC_DOMAINS): the senders an archive may take on its own. A subdomain of a named
+    domain never is (sender_named allows it, for a star or a label)."""
+    address = str(address or "").casefold()
+    if not plain_address(address):
+        return False
+    domain = address.rpartition("@")[2]
+    for value in senders:
+        value = str(value or "").casefold().strip()
+        if "@" in value and not value.startswith("@"):
+            if value == address:
+                return True
+            continue
+        if value.lstrip("@") == domain and "." in domain and domain not in PUBLIC_DOMAINS:
             return True
     return False
 

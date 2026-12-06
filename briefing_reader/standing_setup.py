@@ -13,7 +13,9 @@ Turn on's checks, and the words of the setup and consent cards.
         run, counted like any other. Nothing is proposed, starred, labelled or archived.
     turn_on_problem(job, config, accounts, consented, *, edit=True) -> str
         why Turn on can't happen yet ("" when it can): consent, then each account the job reads signed in (a rule's
-        dry run reads that mail too), then a rule's dry run; ``edit``: the setup card's words (a row has no Edit)
+        dry run reads that mail too); a rule's dry run runs inside Turn on itself (standing_ui.turn_on), so its
+        absence is no problem; ``edit``: the setup card's words (a row has no Edit)
+    dry_words(rule) -> str     what its dry run found, a row's words ("Would have starred 4 of the last 50")
     signed_out(job, accounts) -> tuple     the accounts the job reads that are not signed in to Jarvis: each gets
                                  its Sign in <alias> button on the job's row and setup card
     sign_in_first(aliases, *, edit=True) -> str  what to do while those accounts are not signed in to Jarvis
@@ -40,6 +42,7 @@ from typing import Any
 
 from .google_auth import PROBLEM_EXPIRED, PROBLEM_SIGNED_OUT
 from .standing import dryrun, radar, rules, setup
+from .standing import tidy as tidy_mod
 from .standing.engine import KIND_RULE, KIND_SETUP, StandingEngine
 from .standing.model import (ACTION_EVENT, ACTION_REPLY, ACTION_TELL, ACTION_TODO, PROPOSE_CALENDAR,
                              PROPOSE_REPLY, PROPOSE_TODO, REPORT_EVERY, STATUS_DRAFT, STATUS_TRIED, TIDY_ARCHIVE,
@@ -283,9 +286,6 @@ def bindings_of(job: Agent | Rule, accounts: Mapping[str, Any]) -> tuple[tuple[s
     return tuple(pairs)
 
 
-DRY_RUN_FIRST = "Try it first: Dry run shows what it would have done with your recent mail."
-
-
 def signed_in(account: Any) -> bool:
     """The app's Google account for an alias has a usable sign-in (files only; unknown: not signed in)."""
     try:
@@ -371,9 +371,7 @@ def turn_on_problem(job: Agent | Rule, config: Any, accounts: Mapping[str, Any],
     missing = signed_out(job, accounts)
     if missing:                                   # before a rule's dry run, which reads that account's mail too
         return sign_in_first(missing, edit=edit)
-    if isinstance(job, Rule) and job.dry_run is None:
-        return DRY_RUN_FIRST
-    return ""     # an older sign-in that names no Google account is let through: Turn on records what it can
+    return ""     # a rule with no dry run yet gets it inside Turn on (standing_ui.turn_on); an older sign-in that names no Google account is let through: Turn on records what it can
 
 
 def _joined(items: Sequence[str]) -> str:
@@ -450,6 +448,28 @@ def job_lines(job: Agent | Rule, config: Any, hour24: bool = False, *, does: str
     return tuple(lines)
 
 
+def _narrow_senders(rule: Rule) -> bool:
+    """Every sender the rule's filter names is one address, or one exact non-public domain (an archive's test)."""
+    from .standing.filters import senders
+
+    named = senders(rule.query)
+    return bool(named) and all(tidy_mod.narrow_sender(value if "@" in value and not value.startswith("@")
+                                                     else f"x@{value.lstrip('@')}", [value]) for value in named)
+
+
+def dry_words(rule: Rule) -> str:
+    """What the rule's dry run found, in a row's words: "Would have starred 4 of the last 50" ("" before one ran)."""
+    run = rule.dry_run
+    if run is None:
+        return ""
+    if not run.judged:
+        return f"No mail matched in the last {run.window_days} days"
+    verb = {TIDY_STAR: "starred", TIDY_LABEL: "labelled", TIDY_ARCHIVE: "archived"}.get(rule.tidy.kind) or {
+        ACTION_TODO: "lined up a to-do for", ACTION_EVENT: "lined up an event for",
+        ACTION_REPLY: "lined up a reply for"}.get(rule.action.kind, "reported")
+    return f"Would have {verb} {run.yes} of the last {run.judged}"
+
+
 def dry_lines(rule: Rule, outcome: DryOutcome, limit: int = 8) -> tuple[str, ...]:
     """A dry run's rows on its card: the count, then what a live rule would have done with each judged mail."""
     result = outcome.result
@@ -457,9 +477,12 @@ def dry_lines(rule: Rule, outcome: DryOutcome, limit: int = 8) -> tuple[str, ...
         return ()
     lines = [f"Dry run: about {result.matched} matching mails in {dryrun.WINDOW_DAYS} days; judged "
              f"{len(result.rows)}, {result.yes} yes."]
-    if rule.tidy.kind != TIDY_NONE and not result.narrow:
+    if rule.tidy.kind == TIDY_ARCHIVE and not result.narrow:
         lines.append(f"Its filter matches more than {dryrun.NARROW_FOR_TIDY} in {dryrun.WINDOW_DAYS} days: it would "
-                     "make cards only, never a tidy-up.")
+                     "make cards only, never archive.")
+    elif rule.tidy.kind == TIDY_ARCHIVE and not _narrow_senders(rule):
+        lines.append("Its filter names a whole mail domain or a bare word, not one sender: it would make cards only, "
+                     "never archive.")
     for row in result.rows[:limit]:
         ref = row.ref
         sender = getattr(ref.sender, "name", "") or getattr(ref.sender, "email", "") if ref.sender else ""
