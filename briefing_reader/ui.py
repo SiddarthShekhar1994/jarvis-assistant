@@ -15165,7 +15165,8 @@ class AppController(QObject):
                                      offer.guests, hour24=self.config.display.hour24)
         if offer.kind != "prep" or offer.start is None:
             return plan_offer_text(address)
-        if self._prep_ahead is not None and offer.event is not None and self._prep_ahead.ready(offer.event) is not None:
+        event = getattr(offer, "event", None)
+        if self._prep_ahead is not None and event is not None and self._prep_ahead.ready(event) is not None:
             from . import prep_ahead
 
             return prep_ahead.ready_text(offer.event_title, self._offer_wall(offer.start), self.config.display.hour24)
