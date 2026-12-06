@@ -231,10 +231,10 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(protocol.REQUEST_KINDS, ("ready", "layout", "focus", "open", "close", "pin", "bring_back",
                                                   "go_approvals", "clear", "restore", "show_new", "reading",
                                                   "focus_out", "landed", "big", "go", "chrome", "hold", "retry",
-                                                  "briefing", "todo", "setting", "code", "meeting"))
+                                                  "briefing", "todo", "setting", "code", "meeting", "send_these"))
         with self.assertRaises(protocol.Refused):
             protocol.check_request("retry", '{"id":"f1"}', self.known)     # f1 offers no Try again
-        for kind in ("focus", "open", "close", "bring_back", "go_approvals"):
+        for kind in ("focus", "open", "close", "bring_back", "go_approvals", "send_these"):
             self.assertEqual(protocol.check_request(kind, '{"id":"f1"}', self.known), protocol.Request(kind, "f1"))
         self.assertEqual(protocol.check_request("pin", '{"id":"f2","on":true}', self.known),
                          protocol.Request("pin", "f2", on=True))
@@ -757,16 +757,18 @@ class ViewTests(unittest.TestCase):
         for name in ("frameFocused", "openRequested", "closeRequested", "bringBackRequested", "approvalsRequested"):
             getattr(board, name).connect(lambda frame_id, n=name: seen.append((n, frame_id)))
         board.pinRequested.connect(lambda frame_id, on: seen.append(("pinRequested", frame_id, on)))
+        board.sendTheseRequested.connect(lambda frame_id: seen.append(("sendTheseRequested", frame_id)))
         board.layoutChanged.connect(lambda layout: seen.append(("layoutChanged", layout)))
         board.ready.connect(lambda: seen.append(("ready",)))
         for kind in ("focus", "open", "close", "bring_back", "go_approvals"):
             board._on_request(protocol.Request(kind, "f1"))              # noqa: SLF001 - as the bridge delivers
         board._on_request(protocol.Request("pin", "f1", on=True))        # noqa: SLF001
+        board._on_request(protocol.Request("send_these", "f1"))          # noqa: SLF001
         board._on_request(protocol.Request("layout", places=(("f1", 3, 4),), scrolling=True))  # noqa: SLF001
         board._on_request(protocol.Request("ready"))                     # noqa: SLF001 - not while it loads: dropped
         self.assertEqual(seen, [
             ("frameFocused", "f1"), ("openRequested", "f1"), ("closeRequested", "f1"), ("bringBackRequested", "f1"),
-            ("approvalsRequested", "f1"), ("pinRequested", "f1", True),
+            ("approvalsRequested", "f1"), ("pinRequested", "f1", True), ("sendTheseRequested", "f1"),
             ("layoutChanged", view.BoardLayout((("f1", 3, 4),), True))])
         self.assertEqual(board.counts()["dropped:ready_again"], 1)
 

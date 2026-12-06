@@ -553,6 +553,7 @@ class YesBarTests(YesBase):
         self.assertTrue(bar.yes_button.isVisibleTo(bar))
         self.assertEqual(bar.yes_button.text(), "Yes to these 4")
         self.assertEqual(bar.yes_button.accessibleName(), "Yes to these 4")
+        self.assertFalse(bar.button.isVisibleTo(bar))                                # one button for the set: no Add all beside it
         group = self.c._yes_group()
         self.assertEqual({action.kind for action in group}, {"calendar", "todo"})
         self.assertTrue(all(digest.yes_ok(action) for action in group))
@@ -609,6 +610,7 @@ class YesBarTests(YesBase):
         self.assertEqual(self.stage.batch_bar.yes_count(), 0)
         self.assertFalse(self.stage.batch_bar.yes_button.isVisibleTo(self.stage.batch_bar))
         self.assertEqual(self.stage.batch_bar.button.text(), "Add all 4 to calendar")
+        self.assertTrue(self.stage.batch_bar.button.isVisibleTo(self.stage.batch_bar))   # the digest off: Add all alone
 
 
 class YesOffTests(YesBase):
@@ -619,6 +621,7 @@ class YesOffTests(YesBase):
         self.assertEqual(bar.yes_count(), 0)
         self.assertFalse(bar.yes_button.isVisibleTo(bar))
         self.assertEqual(bar.button.text(), "Add all 4 to calendar")
+        self.assertTrue(bar.button.isVisibleTo(bar))
         self.assertEqual(self.c._yes_group(), [])
         self.c.request_yes_all()                                                      # does nothing with the digest off
         settle()

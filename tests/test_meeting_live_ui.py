@@ -42,6 +42,7 @@ from tests.ui_fakes import COMMAND, AppHarness, fonts, plan, settle, wait_for
 _app: QApplication | None = None
 LIVE_ON = "\n[meetings]\nenabled = true\nlive = true\n"
 MEETINGS_ON = "\n[meetings]\nenabled = true\n"
+MEMORY_ON = "\n[productivity]\nenabled = true\n"      # the memory store (a reason that is no rule is kept there)
 START = datetime(2026, 12, 2, 14, 0)            # a Wednesday (local, naive: the fake clock's wall time)
 MARKER = "zanzibarquokka"
 TITLE = "Zanzibarquokka Budget Review"
@@ -446,6 +447,59 @@ class CallTests(LiveBase):
         self.assertEqual(self.notion.calls, [])
         self.assertEqual([found.status for found in self.ui._call.checker.found], ["not this"])
         self.assertFalse(self.press("keep", card), "a card that is not wanted is not kept")
+
+    def test_a_reason_with_not_this_becomes_a_rule_exactly_as_the_approvals_field_does(self) -> None:
+        self.make(stream("meeting_live_todo"))
+        self.start()
+        self.say(PROMISE)
+        self.quiet(3)
+        card = self.card_ids()["todo"]
+        self.assertTrue(self.ui.on_meeting("meeting", "not_this", card, "never book my mornings"))
+        self.assertEqual(self.board.body()["cards"][0]["status"], "not this")     # the decline stands
+        self.assertEqual([rule.said for rule in self.c._rules.rules()],
+                         ["I won't put anything on your calendar before 12 PM."])
+        self.assertEqual(len(self.c._rule_undos), 1)                              # said back with its Undo, as on the HUD
+
+    def test_other_words_with_not_this_are_kept_as_a_note_and_no_words_keep_nothing(self) -> None:
+        self.make(stream("meeting_live_todo"), extra=MEMORY_ON)
+        self.start()
+        self.say(PROMISE)
+        self.quiet(3)
+        card = self.card_ids()["todo"]
+        self.assertTrue(self.ui.on_meeting("meeting", "not_this", card, "too far from my dorm"))
+        self.assertEqual([(note.text, note.source) for note in self.c.memory_store.entries()],
+                         [("too far from my dorm", "rule")])
+        self.assertEqual(self.c._rules.rules(), ())
+
+    def test_a_reason_on_a_press_that_was_not_taken_or_on_another_key_is_dropped(self) -> None:
+        self.make(stream("meeting_live_todo"), extra=MEMORY_ON)
+        self.start()
+        self.say(PROMISE)
+        self.quiet(3)
+        card = self.card_ids()["todo"]
+        self.assertFalse(self.ui.on_meeting("meeting", "not_this", "no-such-card", "never book my mornings"))
+        self.assertTrue(self.ui.on_meeting("meeting", "keep", card, "never book my mornings"))   # only a Not this takes one
+        self.assertEqual((self.c._rules.rules(), list(self.c.memory_store.entries())), ((), []))
+
+    def test_a_reason_is_ignored_while_rules_are_off(self) -> None:
+        self.make(stream("meeting_live_todo"), extra=MEMORY_ON)
+        self.start()
+        self.c.config.autonomy.set_live("rules", False)
+        self.say(PROMISE)
+        self.quiet(3)
+        card = self.card_ids()["todo"]
+        self.assertTrue(self.ui.on_meeting("meeting", "not_this", card, "never book my mornings"))
+        self.assertEqual((self.c._rules.rules(), list(self.c.memory_store.entries())), ((), []))
+
+    def test_the_reason_never_reaches_the_log(self) -> None:
+        self.make(stream("meeting_live_todo"))
+        self.start()
+        self.say(PROMISE)
+        self.quiet(3)
+        card = self.card_ids()["todo"]
+        with self.assertLogs(level="INFO") as logged:
+            self.ui.on_meeting("meeting", "not_this", card, "never book my zanzibarmornings")
+        self.assertNotIn("zanzibarmornings", " ".join(logged.output))
 
     def test_a_press_that_is_not_ours_is_not_taken(self) -> None:
         self.make(stream("meeting_live_todo"))

@@ -163,6 +163,23 @@ class SendTheseTests(GroupTestCase):
         self.wait_idle()
         self.assertEqual(sorted(mail.to[0] for mail in self.sender.sent), ["ana@example.edu", "cy@example.edu"])
 
+    def test_the_headers_undo_cancels_every_send_still_held_and_leaves_the_gone_one(self) -> None:
+        first, second, third = (self.mail("ana@example.edu"), self.mail("bo@example.edu"), self.mail("cy@example.edu"))
+        self.click_send_all()
+        for hold in self.c._send_holds.values():
+            hold.started -= 5                                                 # past the double-click guard
+        self.expire(first)                                                    # this one's hold ended: it is on its way
+        self.wait_idle_for(first)
+        self.assertEqual(self.c._send_holds.keys(), {second.id, third.id})
+        self.reading.holdUndo.emit()                                          # the header's Undo
+        settle()
+        self.assertEqual(self.c._send_holds, {})                              # every held one is cancelled, not just one
+        for action in (second, third):
+            self.assertEqual(self.card(action).status(), hud.CARD_PENDING)    # waits again
+            self.assertIsNone(self.app.store.get(action.id))
+        self.wait_idle()
+        self.assertEqual([mail.to[0] for mail in self.sender.sent], ["ana@example.edu"])   # the gone one stays sent
+
     def test_a_ticked_new_recipient_goes_in_it(self) -> None:
         new = self.mail(DANA)
         self.c.tick_recipient(new.id, DANA, True)
@@ -200,7 +217,9 @@ class SendTheseTests(GroupTestCase):
         users = sorted(str(path.relative_to(root)) for path in root.rglob("*.py")
                        if "request_send_all" in path.read_text(encoding="utf-8")
                        or "request_unsubscribe_all" in path.read_text(encoding="utf-8"))
-        self.assertEqual(users, ["ui.py"])                                    # a click's slot, wired in ui.py only
+        # A click's slot only: the bar's button (wired in ui.py) and the board's "Send these N" request (desk_ui.py, the owner's
+        # real click on the "waits for your OK" frame; a page script's click is dropped by the page). Never voice, Ask or the canvas.
+        self.assertEqual(users, ["desk_ui.py", "ui.py"])
 
 
 class LongEmailTests(GroupTestCase):
