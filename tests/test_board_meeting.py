@@ -235,6 +235,23 @@ class MeetingPageTests(unittest.TestCase):
         empty = report["idle_empty"]
         self.assertEqual((empty["none"], empty["rows"]), (True, []))
 
+    def test_the_optional_why_field_beside_not_this_goes_with_that_press_only(self) -> None:
+        report = self.report()
+        field = report["why_field"]
+        self.assertEqual((field["tag"], field["type"], field["placeholder"], field["label"]),
+                         ("INPUT", "text", "Why? I'll remember", "Why? I'll remember"))    # the HUD card's own words
+        self.assertEqual((field["max"], field["tab"], field["shown"], field["inside"], field["before"]),
+                         (protocol.WHY_CAP, 0, True, True, True))      # capped as the protocol caps it; Tab reaches it
+        self.assertEqual(field["count"], 1)                            # one card waits: one field, none on a kept card
+        self.assertEqual(field["sig"], ["off", False])
+        self.assertEqual(report["press_not_this_why"], [["not_this", ""]])         # nothing typed: no reason posted
+        self.assertEqual(report["why_typed"], "never book my mornings")
+        self.assertEqual(report["why_with_keep"], [["keep", ""]])                  # a Keep never carries the words
+        self.assertEqual(report["why_with_not_this"],
+                         [["meeting", "not_this", "c2"], ["not_this", "never book my mornings"]])
+        self.assertTrue(report["why_keys_typed"].endswith("p pin Delete"))         # typing is the field's, not the board's
+        self.assertEqual((report["why_after_escape"], report["why_escape_outs"]), ("", []))
+
     def test_a_real_click_posts_the_right_request_and_the_page_changes_nothing_itself(self) -> None:
         report = self.report()
         self.assertEqual(report["press_keep"], [["meeting", "keep", "c2"]])

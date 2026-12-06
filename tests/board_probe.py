@@ -1106,6 +1106,8 @@ def main(case: str) -> dict[str, Any]:
         report.update(canvas_fixes_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_resting":
         report.update(canvas_resting_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "send_these":
+        report.update(send_these_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_now":
         report.update(canvas_now_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_hear":
@@ -4970,6 +4972,111 @@ def canvas_resting_case(make: Any, wait_until: Any, pump: Any, main_world: Any, 
     counts = board.counts()
     report["blocked"] = counts.get("blocked", {})
     report["allowed"] = counts.get("allowed", {})
+    report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
+    report["console"] = {key: value for key, value in counts.items() if key.startswith("console:")}
+    settle_end(report, board)
+    return report
+
+
+SEND_LOOK = r"""JSON.stringify((function () {
+  var found = {};
+  Array.prototype.forEach.call(document.querySelectorAll('#board .frame'), function (el) {
+    var foot = el.querySelector('.rs-foot');
+    if (!foot) { return; }
+    var id = el.querySelector('.f-title').id.slice(6), send = foot.querySelector('.rs-send'), go = foot.querySelector('.rs-go');
+    var b = el.getBoundingClientRect(), g = send ? send.getBoundingClientRect() : null, o = go.getBoundingClientRect();
+    found[id] = {
+      send: send ? {text: send.textContent, name: send.getAttribute('aria-label') || send.textContent, type: send.type,
+                    tag: send.tagName, hidden: send.hidden, shown: send.getClientRects().length > 0,
+                    inside: g.left >= b.left && g.right <= b.right + 0.5 && g.top >= b.top && g.bottom <= b.bottom + 0.5,
+                    beside: g.right <= o.left + 0.5 || go.hidden, border: getComputedStyle(send).borderTopColor,
+                    cls: send.className.split(' ').filter(Boolean).sort(), height: Math.round(g.height)} : null,
+      go: {text: go.textContent, hidden: go.hidden, border: getComputedStyle(go).borderTopColor},
+      buttons: Array.prototype.filter.call(el.querySelectorAll('.f-body button'), function (n) {
+        return n.getClientRects().length > 0; }).map(function (n) { return n.textContent; })
+    };
+  });
+  return found;
+})())"""
+
+
+def send_these_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """The "waits for your OK" frame's "Send these N" in the real page at 1389x868: drawn only when the app sends its
+    number (never in a frame without it), inside its frame beside the frame's own Open Approvals, amber like it, a script's
+    click dropped and the owner's real click posting "send_these" with the frame only; hostile numbers refused."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from briefing_reader.board import resting
+
+    report: dict[str, Any] = {}
+    host, board = _canvas2_start(make, wait_until, pump, CANVAS3_SIZE)
+    report["ready"] = board.is_ready()
+    board.set_motion("off")
+    asked: list[str] = []
+    went: list[str] = []
+    board.sendTheseRequested.connect(asked.append)
+    board.goRequested.connect(went.append)
+
+    def look() -> dict[str, Any]:
+        return json.loads(main_world(board, SEND_LOOK))
+
+    def click(selector: str) -> None:
+        at = json.loads(main_world(board, "JSON.stringify((function () { var r = document.querySelector(%s)"
+                                          ".getBoundingClientRect(); return {x: r.left + r.width / 2, y: r.top + r.height / 2}; })())"
+                                   % json.dumps(selector)))
+        QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         QPoint(int(at["x"]), int(at["y"])))
+
+    board.apply({"type": "canvas", "clock": "Tue 17 Nov · 9:41 AM", "word": "Standby", "tone": "amber", "approvals": 5,
+                 "buttons": CANVAS_BUTTONS, "briefing_new": False, "hold": "", "rec": "", "wake": "", "meter": True})
+    cards = [("REPLY · WORK", "Re: Budget numbers"), ("EMAIL · WORK", "Lab schedule"), ("REPLY · WORK", "Room booking"),
+             ("EVENT · SCHOOL", "Club general meeting"), ("TO-DO", "Pay the invoice")]
+    with_send = resting.from_approvals(5, cards, frame_id="r1", send=3).messages[0]
+    without = resting.from_approvals(2, cards[3:], frame_id="r2").messages[0]
+    report["built"] = [dict(with_send), dict(without)]
+    _canvas2_put(board, [dict(with_send), dict(without)])
+    pump(0.6)
+    report["look"] = look()
+    # a script's click is dropped; the owner's real click posts the frame's id and nothing else
+    main_world(board, "document.querySelector('#board .rs-send').click(); 1")
+    pump(0.2)
+    report["script_click"] = list(asked)
+    click("#board .rs-send")
+    pump(0.3)
+    report["real_click"] = list(asked)
+    report["go_before"] = list(went)
+    click("#board .rs-go")                                                   # Open Approvals still posts its own word
+    pump(0.2)
+    report["go_after"] = list(went)
+    report["asked_after_go"] = list(asked)
+    # keyboard: focus it, Enter presses it (a real key)
+    main_world(board, "document.querySelector('#board .rs-send').focus(); 1")
+    pump(0.1)
+    QTest.keyClick(board.web_view().focusProxy(), Qt.Key.Key_Return)
+    pump(0.3)
+    report["enter"] = list(asked)
+    # the number changes: the same frame is sent again, its button follows (and goes with it under two)
+    with_two = resting.from_approvals(5, cards, frame_id="r1", send=2).messages[0]
+    board.apply(dict(with_two, group="g1"))
+    pump(0.4)
+    report["two"] = look()["r1"]["send"]["text"]
+    board.apply(dict(resting.from_approvals(5, cards, frame_id="r1").messages[0], group="g1"))
+    pump(0.4)
+    report["none_again"] = look()["r1"]
+    # hostile numbers straight into the page: refused, the frame as it was
+    base = {"type": "frame", "id": "r9", "kind": "approvals", "title": "T", "meta": "", "status": "ok", "status_text": "",
+            "status_meta": "", "waits": "", "changed": False, "pinned": False, "closed": False}
+    rows = [{"kind": "K", "title": "T"}] * 2
+    tries = {"one": {"count": 4, "rows": rows, "send": 1}, "over": {"count": 4, "rows": rows, "send": 5},
+             "text": {"count": 4, "rows": rows, "send": "3"}, "flag": {"count": 4, "rows": rows, "send": True},
+             "half": {"count": 4, "rows": rows, "send": 2.5}, "extra": {"count": 4, "rows": rows, "send": 2, "href": "x"},
+             "ok": {"count": 4, "rows": rows, "send": 2}}
+    hostile = [dict(base, body=body) for body in tries.values()]
+    report["page_refused"] = dict(zip(tries, json.loads(main_world(
+        board, "JSON.stringify(%s.map(function (m) { return board.apply(JSON.stringify(m)); }))" % json.dumps(hostile)))))
+    counts = board.counts()
+    report["blocked"] = counts.get("blocked", {})
     report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
     report["console"] = {key: value for key, value in counts.items() if key.startswith("console:")}
     settle_end(report, board)

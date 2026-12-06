@@ -9308,14 +9308,16 @@ class AppController(QObject):
             stage.set_group(0, 0)
             return
         blocked = self._batch_blocked()
-        count = 0 if blocked else len(self._batch_candidates())
+        yes = 0 if blocked else len(self._yes_group())
+        # "Yes to these N" and "Add all N to calendar" cover the same cards: with the digest on, only "Yes to these N" shows
+        # (while it does); with the digest off, "Add all N to calendar" as before.
+        count = 0 if blocked or yes >= batch.MIN_GROUP else len(self._batch_candidates())
         stage.set_batch(count, approvals_view.BATCH_IDLE if count >= batch.MIN_BATCH else approvals_view.BATCH_HIDDEN)
         overdue = 0 if blocked else len(self._overdue_candidates())
         stage.set_overdue(overdue if overdue >= batch.MIN_DONE else 0)
         ready, waiting = ([], 0) if blocked else self._send_group()
         unsubscribe = [] if blocked else self._unsubscribe_group()
         send = len(ready) if len(ready) >= batch.MIN_GROUP else 0
-        yes = 0 if blocked else len(self._yes_group())
         stage.set_group(send, len(unsubscribe) if len(unsubscribe) >= batch.MIN_GROUP else 0, waiting if send else 0,
                         yes if yes >= batch.MIN_GROUP else 0)
 
@@ -9430,15 +9432,25 @@ class AppController(QObject):
         return [action for action in self._group_pool()
                 if action.kind == UNSUBSCRIBE and not self._unsubscribe_problem(action)]
 
-    def request_send_all(self) -> None:
+    def send_these_count(self) -> int:
+        """How many cards "Send these N" would send now (0 below two, or while something else runs): what the Approvals
+        bar and the board's "waits for your OK" frame both offer."""
+        if self._batch is not None or self._batch_blocked():
+            return 0
+        ready, _waiting = self._send_group()
+        return len(ready) if len(ready) >= batch.MIN_GROUP else 0
+
+    def request_send_all(self, expected: int | None = None) -> None:
         """The bar's "Send these N": every Reply / Email card that is ready (a NEW RECIPIENT not ticked is left out and
         waits for its tick) shows Sent with its Undo at once and starts its own hidden hold; the holds run side by side,
         so all of them end about one hold after the click, and Undo on one card stops only that one. No dialog (the
-        cards were on screen). Only this click starts it (never voice, Ask, the canvas or the HUD). Logs: counts."""
+        cards were on screen). Only this click starts it (never voice, Ask, the canvas or the HUD). Logs: counts.
+        ``expected``: the N the board's frame showed - nothing starts when the group is not exactly that many now."""
         if self._decision_click_too_soon() or self._batch is not None or self._batch_blocked():
             return
         ready, waiting = self._send_group()
-        if len(ready) < batch.MIN_GROUP or self._start_calendar() is None:
+        if len(ready) < batch.MIN_GROUP or self._start_calendar() is None or (
+                expected is not None and len(ready) != expected):
             self._sync_batch_bar()
             return
         self._decision_clicked_at = self._click_now()   # a second click right after never decides a card
@@ -10103,9 +10115,11 @@ class AppController(QObject):
                        hold_end=True, done=done)
 
     def _undo_send_hold(self) -> None:
-        """The header's Undo: the held card is on another screen than Approvals."""
-        if self._send_hold is not None:
-            self.undo_action(self._send_hold.action.id)
+        """The header's Undo: the held card is on another screen than Approvals. After "Send these N" it cancels every
+        send still held from that batch (each through its own Undo); a send whose hold already ended is gone and is
+        left as it is."""
+        for action_id in list(self._send_holds):
+            self.undo_action(action_id)
 
     def undo_action(self, action_id: str) -> None:
         """A card's Undo (on Approvals, Home's plan block or brief reply card, or the header's): only ever the
@@ -19202,13 +19216,21 @@ class AppController(QObject):
         meetings.live = controller
         return controller
 
-    def on_meeting(self, frame_id: str, key: str, card: str) -> bool:
+    def on_meeting(self, frame_id: str, key: str, card: str, why: str = "") -> bool:
         """A press on the MEETING screen (desk_ui, after the page's "meeting" request and its checks): the owner's own
-        click, taken only when it can be now (meeting_live_ui.MeetingLiveUi.on_meeting); True when it was."""
+        click, taken only when it can be now (meeting_live_ui.MeetingLiveUi.on_meeting); True when it was. ``why``: the
+        reason typed beside a Not this (meeting_live_ui hands it to ``on_board_why`` once the card is declined)."""
         controller = getattr(self, "meeting_live", None)
         if self.state == STATE_QUITTING or controller is None:
             return False
-        return bool(controller.on_meeting(frame_id, key, card))
+        return bool(controller.on_meeting(frame_id, key, card, why))
+
+    def on_board_why(self, card_id: str, text: str) -> None:
+        """The reason typed on the board's meeting card beside its Not this, after that card was declined: kept exactly as
+        the Approvals card's "Why? I'll remember" field keeps it (a rule, or a note); nothing while rules are off (the
+        Approvals card offers no field then either)."""
+        if owner_rules.active(self.config):
+            self.on_why_entered(card_id, text)
 
     def meeting_own(self) -> frozenset[str]:
         """The owner's own addresses the app knows (each account's bound address), casefolded; never logged."""
