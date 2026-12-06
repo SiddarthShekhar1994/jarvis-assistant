@@ -789,7 +789,7 @@ class BriefingConfigTests(unittest.TestCase):
             return load_config(root, environ={"NOTION_TOKEN": "", "LOCALAPPDATA": str(root / "local")}).briefing
 
     def test_defaults(self) -> None:
-        self.assertEqual(self.load(None), BriefingConfig(rundown=True, max_items=5, max_questions=3, timeout_s=90))
+        self.assertEqual(self.load(None), BriefingConfig(rundown=True, max_items=5, max_questions=1, timeout_s=90))
 
     def test_values_and_clamps(self) -> None:
         loaded = self.load("[briefing]\nrundown = false\nmax_items = 3\nmax_questions = 0\ntimeout_s = 120\n")

@@ -407,7 +407,7 @@ class RundownController(QObject):
         settings = getattr(app.config, "briefing", None)
         self.enabled = bool(getattr(settings, "rundown", False))
         self.max_items = int(getattr(settings, "max_items", 5))
-        self.max_questions = int(getattr(settings, "max_questions", 3))
+        self.max_questions = int(getattr(settings, "max_questions", 1))
         self.timeout_s = float(getattr(settings, "timeout_s", 90))
         data_dir = app.config.data_dir
         self.prefs = BriefingPrefs(prefs_path(data_dir), clock=app._now)
@@ -509,7 +509,7 @@ class RundownController(QObject):
 
     def _keep(self, key: str, request: RundownRequest | None, rundown: Rundown, *, final: bool = True) -> Rundown:
         """``rundown`` (before the answers) shown for this page: the answers and this session's Done days applied."""
-        shown = self._session(apply_prefs(rundown, self.prefs.entries()))
+        shown = self._session(apply_prefs(rundown, self.prefs.entries(), max_questions=self.max_questions))
         self._made[key] = _Made(request, shown, final)
         while len(self._made) > 2:
             self._made.pop(next(iter(self._made)))
@@ -605,7 +605,8 @@ class RundownController(QObject):
         if rundown is None:
             rundown = Rundown(say=template_say((), (), (), request.run), page_stamp=request.page_stamp,
                               reason="error")
-        self._made[key] = _Made(request, self._session(apply_prefs(rundown, self.prefs.entries())))
+        self._made[key] = _Made(request, self._session(apply_prefs(rundown, self.prefs.entries(),
+                                                                   max_questions=self.max_questions)))
         while len(self._made) > 2:
             self._made.pop(next(iter(self._made)))
         logger.info("Rundown: ready (%s%s): %s", rundown.origin, f", {rundown.reason}" if rundown.reason else "",
@@ -649,7 +650,7 @@ class RundownController(QObject):
             base = self._raw(key) if from_raw else made.shown
             if base is None:
                 continue
-            shown = self._session(apply_prefs(base, entries))
+            shown = self._session(apply_prefs(base, entries, max_questions=self.max_questions))
             if shown != made.shown:
                 made.shown = shown
                 changed = True

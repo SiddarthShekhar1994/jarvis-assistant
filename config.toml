@@ -547,3 +547,5 @@ docs = true
 trust = true
 # When a task asks about a site (not about words it would send), the card offers Allow this site (for that task) and Always allow this site (listed on Approvals, with Stop). false: it asks every time.
 web_sites = true
+# false: follow-ups are not drafted before you open them.
+followups = true

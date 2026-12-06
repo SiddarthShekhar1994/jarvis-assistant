@@ -7,6 +7,9 @@
         verdict_for(text)             the verdict of the newest answer that matches ``text`` (an item's key or
                                       title), or None
         entry_for(text)               that answer itself (PrefEntry), or None
+        guess_for(text)               a verdict guessed for a new unsure item (never kept): "important" or "not_important"
+                                      when at least GUESS_AGREE answers about the same kind of thing (guess_from) all
+                                      say the same, else None (the owner is asked, at most once a run)
         entries()                     every answer still in force, newest first (an expired "done" is left out)
         forget(key) / clear()         remove one answer (True when there was one) / every answer
         prompt_lines(limit=60)        the answers as short lines for the rundown run's request (newest first)
@@ -74,6 +77,10 @@ VERDICT_DONE = "done"
 VERDICTS = (VERDICT_IMPORTANT, VERDICT_DONE, VERDICT_NOT_IMPORTANT)
 # The verdicts that take a thing off the briefing (an "important" one ranks it first instead).
 DROP_VERDICTS = frozenset({VERDICT_DONE, VERDICT_NOT_IMPORTANT})
+# The verdicts a guess is made from (a "done" answer belongs to one task), and how many agreeing answers make one.
+GUESS_VERDICTS = frozenset({VERDICT_IMPORTANT, VERDICT_NOT_IMPORTANT})
+GUESS_AGREE = 2
+GUESS_SHARED = 2             # match tokens two keys must share to be about the same kind of thing
 
 # Small words never kept in a key.
 STOP_WORDS = frozenset({
@@ -159,6 +166,27 @@ def tokens_match(answer: frozenset[str], item: frozenset[str]) -> bool:
 def keys_match(answer: str, item: str) -> bool:
     """True when an answer's key covers an item's key or title: tokens_match on their match tokens."""
     return tokens_match(match_tokens(answer), match_tokens(item))
+
+
+def related_tokens(first: frozenset[str], second: frozenset[str]) -> bool:
+    """Two token sets are about the same kind of thing (the same sender or organisation, the same sort of message):
+    they share at least 2 match tokens, and those are at least half of the smaller set."""
+    shared = len(first & second)
+    return shared >= GUESS_SHARED and shared * 2 >= min(len(first), len(second))
+
+
+def guess_from(entries: Iterable[PrefEntry], text: str) -> str | None:
+    """A verdict for ``text`` guessed from the owner's past answers, or None. Only "important" and "not important"
+    answers count ("done" belongs to one task). The answers about the same kind of thing (related_tokens) must number
+    at least GUESS_AGREE and all say the same; one that disagrees means no guess (the owner is asked instead)."""
+    tokens = match_tokens(text or "")
+    if not tokens:
+        return None
+    verdicts = [entry.verdict for entry in entries
+                if entry.verdict in GUESS_VERDICTS and related_tokens(entry.tokens, tokens)]
+    if len(verdicts) >= GUESS_AGREE and len(set(verdicts)) == 1:
+        return verdicts[0]
+    return None
 
 
 def answer_expired(entry: PrefEntry, now: datetime) -> bool:
@@ -288,6 +316,12 @@ class BriefingPrefs:
         """The verdict of the newest answer that matches ``text``, or None."""
         entry = self.entry_for(text)
         return entry.verdict if entry is not None else None
+
+    def guess_for(self, text: str) -> str | None:
+        """A verdict for ``text`` guessed from the answers kept (see guess_from), or None. Nothing is kept for it."""
+        with self._lock:
+            entries = self._live()
+        return guess_from(entries, text)
 
     def prompt_lines(self, limit: int = 60) -> tuple[str, ...]:
         """The answers for the rundown run's request, newest first: "<verdict>: <key> (<label>)"."""

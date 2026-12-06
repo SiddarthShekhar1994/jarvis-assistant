@@ -680,11 +680,12 @@ class BriefingConfig:
     absent from config.toml: these defaults hold). ``rundown``: Jarvis says only the top few things (rundown.py: one
     Claude run per new page, or a plain ranking of his own when Claude can't run) and puts the rest on the board;
     false reads the whole page as before. ``max_items`` top items (1..5), ``max_questions`` quick "is this important?"
-    questions (0..3) and ``timeout_s`` one rundown run's time (30..300 s)."""
+    questions (0..3; default 1: a briefing run asks at most one, the rest are decided from the owner's earlier answers
+    or left unasked; 0 never asks) and ``timeout_s`` one rundown run's time (30..300 s)."""
 
     rundown: bool = True
     max_items: int = 5
-    max_questions: int = 3
+    max_questions: int = 1
     timeout_s: int = 90
 
 
@@ -724,7 +725,9 @@ class AutonomyConfig:
     (docs_ui.py); ``trust``: after five approvals in a row of a kind that still waits for a click, Jarvis asks once whether
     to do those on its own, and stops suggesting a kind the owner keeps declining (trust.py); ``web_sites``: a task's web
     card that asks only where a call goes offers "Allow this site" (the rest of the task) and "Always allow this site"
-    (listed in Approvals, with Stop); false: every call asks as before and saved sites are ignored (agent/sites.py)."""
+    (listed in Approvals, with Stop); false: every call asks as before and saved sites are ignored (agent/sites.py);
+    ``followups``: the oldest waiting follow-up is drafted before the owner opens it (followup_drafts.py); false: none
+    is."""
 
     enabled: bool = True
     todos: bool = True
@@ -736,6 +739,7 @@ class AutonomyConfig:
     docs: bool = True
     trust: bool = True
     web_sites: bool = True
+    followups: bool = True               # false: follow-ups are not drafted before the owner opens them (followup_drafts.py)
 
 
 CODER_MODELS = ("opus", "sonnet", "haiku")
@@ -1803,7 +1807,8 @@ def _parse_autonomy(doc: Mapping[str, Any]) -> AutonomyConfig:
                           calendar=r.boolean("calendar", d.calendar), rsvp=r.boolean("rsvp", d.rsvp),
                           settings=r.boolean("settings", d.settings), meetings=r.boolean("meetings", d.meetings),
                           capture=r.boolean("capture", d.capture), docs=r.boolean("docs", d.docs),
-                          trust=r.boolean("trust", d.trust), web_sites=r.boolean("web_sites", d.web_sites))
+                          trust=r.boolean("trust", d.trust), web_sites=r.boolean("web_sites", d.web_sites),
+                          followups=r.boolean("followups", d.followups))
 
 
 def _parse_coder(doc: Mapping[str, Any]) -> CoderConfig:

@@ -408,7 +408,8 @@ class ConfigFileTests(ProjectTestCase):
         self.assertEqual(cfg.autonomy, config.AutonomyConfig(enabled=True, todos=True, calendar=True, rsvp=True,
                                                              settings=True, meetings=True, capture=True,
                                                              docs=True, trust=True,    # (part 5: trust)
-                                                             web_sites=True))          # (part B1: web_sites)
+                                                             web_sites=True,           # (part B1: web_sites)
+                                                             followups=True))          # (part B3: followups)
         self.assertEqual(cfg.polling, PollingConfig())
         self.assertEqual(cfg.sections.ignore, ("Ignore",))
         names = ["Work inbox", "Due", "Actionable", "Newsletters"]
@@ -1636,6 +1637,43 @@ class AskEnabledEnvTests(ProjectTestCase):
         self.write_config("[ask]\nenabled = false\n")
         cfg = self.load_warning("JARVIS_ASK_ENABLED", JARVIS_ASK_ENABLED="maybe")
         self.assertFalse(cfg.ask.enabled)
+
+
+class AutonomyFollowupsConfigTests(ProjectTestCase):
+    """[autonomy] followups (part B3): on by default; false stops the follow-up drafts made before the owner opens them."""
+
+    def test_default_is_on(self) -> None:
+        self.assertTrue(self.load_quietly().autonomy.followups)
+
+    def test_false_is_read_and_turns_the_drafts_off(self) -> None:
+        from briefing_reader import followup_drafts
+
+        self.write_config("[autonomy]\nfollowups = false\n")
+        cfg = self.load_quietly()
+        self.assertFalse(cfg.autonomy.followups)
+        self.assertTrue(cfg.autonomy.enabled)
+        with mock.patch.object(followup_drafts, "AUTO_DRAFTS", True):
+            self.assertFalse(followup_drafts.enabled(cfg))
+            self.write_config("[autonomy]\nfollowups = true\n")
+            self.assertTrue(followup_drafts.enabled(self.load_quietly()))
+
+    def test_a_bad_value_falls_back_to_on(self) -> None:
+        self.write_config('[autonomy]\nfollowups = "no"\n')
+        self.assertTrue(self.load_warning("autonomy.followups").autonomy.followups)
+
+
+class BriefingQuestionsConfigTests(ProjectTestCase):
+    """[briefing] max_questions (part B3): one "is this important?" question a run by default; 0 never asks."""
+
+    def test_default_is_one(self) -> None:
+        self.assertEqual(self.load_quietly().briefing.max_questions, 1)
+        self.assertEqual(config.BriefingConfig().max_questions, 1)
+
+    def test_zero_to_three_are_read(self) -> None:
+        for value in (0, 1, 2, 3):
+            with self.subTest(value=value):
+                self.write_config(f"[briefing]\nmax_questions = {value}\n")
+                self.assertEqual(self.load_quietly().briefing.max_questions, value)
 
 
 class ProductivityConfigTests(ProjectTestCase):
