@@ -3132,7 +3132,11 @@ and nothing opens until then:
   that is a document in your folders (the document opens, never the shortcut);
 - an app you didn't name exactly, a web address you didn't type (its site is
   shown) and a file whose name hides characters (spelled out on the card, such
-  as <U+202E>) get a cyan card with **Open**;
+  as <U+202E>) get a cyan card with **Open**. A site you call by its name
+  ("open example", "go to example news") opens at once in your own browser,
+  where you are signed in, as a typed `https://` address does; a task does the
+  same when your words ask it to open, go to or show a site, even after it read
+  your mail, as long as the address carries nothing of what it read;
 - so does a web address you typed without `https://` ("open youtube.com"),
   since a name such as "logo.ai" can be a file's: when a file of that very name
   is in your folders, Jarvis shows the file instead, and nothing goes to the
