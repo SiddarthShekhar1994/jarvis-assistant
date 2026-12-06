@@ -10,6 +10,9 @@ write-ahead journal and an exact Undo (the owner's choice of 2026-11-12).
                                  users.messages.modify on that one message: only STARRED, one user label (Label_...)
                                  and INBOX may be named (ValueError otherwise; never a conversation, never trash, spam,
                                  read or unread); its labels after
+        ensure_labels() -> {sort: label id}   the morning inbox run's three labels (JARVIS_LABELS: Jarvis/Newsletters,
+                                 Jarvis/Receipts, Jarvis/Alerts): each found by name, else made once (labels.create);
+                                 the ids are user labels, which modify() takes
     narrow_sender(address, senders) -> bool   an archive's own sender test: the address named exactly, or its exact
                                  domain unless it is a big public one (PUBLIC_DOMAINS: gmail.com, outlook.com ...)
     change_for(rule) -> Change   star: add STARRED; label: add the rule's label; archive: remove INBOX
@@ -46,6 +49,9 @@ TIDY_FEATURE = "gmail_tidy"
 UNDO_DAYS = 7
 STARRED, INBOX = "STARRED", "INBOX"
 _LABEL_RE_PREFIX = "Label_"
+_LABEL_ID_RE = re.compile(r"Label_[0-9A-Za-z_-]{1,64}")
+# The morning inbox run's labels (sort -> Gmail label name): the only labels Jarvis makes; ensure_labels() finds or makes them.
+JARVIS_LABELS = (("newsletter", "Jarvis/Newsletters"), ("receipt", "Jarvis/Receipts"), ("alert", "Jarvis/Alerts"))
 MAX_JOURNAL_BYTES = 2_000_000
 # Big public mail domains: "from:gmail.com" names millions of people, so an archive never takes a whole domain of them.
 PUBLIC_DOMAINS = frozenset({
@@ -222,6 +228,27 @@ class GmailTidy:
             answer = self._execute(service.users().messages().modify(
                 userId="me", id=message_id, body={"addLabelIds": list(add), "removeLabelIds": list(remove)}))
         return frozenset(str(label) for label in (answer or {}).get("labelIds") or ())
+
+    def ensure_labels(self) -> dict[str, str]:
+        """The Gmail label id of each of JARVIS_LABELS, made (labels.create) only when the account has none of that
+        name. ValueError when Gmail gives no usable user label id."""
+        found: dict[str, str] = {}
+        with self._lock:
+            service = self._get_service()
+            listed = self._execute(service.users().labels().list(userId="me", fields="labels(id,name)"))
+            have = {str(item.get("name")): str(item.get("id") or "")
+                    for item in (listed or {}).get("labels") or () if isinstance(item, dict)}
+            for sort, name in JARVIS_LABELS:
+                label_id = have.get(name, "")
+                if not label_id:
+                    answer = self._execute(service.users().labels().create(
+                        userId="me", body={"name": name, "labelListVisibility": "labelShow",
+                                           "messageListVisibility": "show"}, fields="id,name"))
+                    label_id = str((answer or {}).get("id") or "")
+                if not _LABEL_ID_RE.fullmatch(label_id):
+                    raise ValueError("Gmail gave no usable label id")
+                found[sort] = label_id
+        return found
 
 
 # --------------------------------------------------------------------------------------------------------------

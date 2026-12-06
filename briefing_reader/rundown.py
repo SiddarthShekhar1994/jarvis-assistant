@@ -8,11 +8,15 @@ deadlines and one line per newsletter on the board.
 Public API (no Qt; the UI wires it in):
 
     build_request(briefing, *, deadlines=(), actions=(), events=(), followups=(), notes=(), prefs=None, now=None,
-                  max_items=5, max_questions=3, ignore_names=("Ignore",)) -> RundownRequest
+                  max_items=5, max_questions=3, ignore_names=("Ignore",), inbox=None) -> RundownRequest
         Everything one rundown needs: the page (``briefing`` as ui._take_actions leaves it, every section including
         Ignore), the page's deadlines and proposed actions (agenda.Deadline, actions.ProposedAction), today's and
         tomorrow's calendar (CalendarEntry; calendar_entries(briefs) turns gcal.EventBrief into them), follow-ups
-        (followups.FollowupItem), the owner's memory notes and his saved answers (briefing_prefs.BriefingPrefs).
+        (followups.FollowupItem), the owner's memory notes and his saved answers (briefing_prefs.BriefingPrefs), and
+        today's morning inbox run (``inbox``: standing.inbox.InboxCounts from latest_inbox_counts(files, today), None
+        when it did not run): one fenced INBOX data line, and the say (the model's, and the fallback's) gets "While you
+        slept I filed 23 emails, drafted 3 replies and flagged 2 as urgent." as its second sentence (a part that is 0 is
+        left out; no sentence when all are 0).
         ``RundownRequest.prompt`` is the run's stdin: every piece of page, mail and calendar text fenced as data
         between markers that carry a random code.
     make_rundown(request, *, engine=None, ask_enabled=True, timeout_s=90, cancel=None, cache=None, force=False)
@@ -301,6 +305,7 @@ class RundownRequest:
     max_questions: int = MAX_QUESTIONS
     cache_key: str = ""                  # cache_key_of(the page, today): its stamp, a hash of its lines, the date
     link_sources: tuple[LinkSource, ...] = field(default=(), repr=False)
+    inbox_say: str = field(default="", repr=False)    # the morning inbox run's sentence for the say ("" none)
 
 
 @dataclass(frozen=True)
@@ -761,6 +766,53 @@ def _fence(name: str, rows: Sequence[str], nonce: str, *, cap: int = PAGE_CAP) -
     return f"<<<{name} {nonce}>>>\n{text}\n<<<END {name} {nonce}>>>"
 
 
+def _inbox_numbers(inbox: Any) -> tuple[dict[str, int], int, int]:
+    """(filed by sort, drafted, urgent) of an InboxCounts (standing.inbox; read as duck type: no import of the
+    standing code here); bad numbers are 0."""
+    def number(value: Any) -> int:
+        return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100_000 else 0
+
+    found = getattr(inbox, "filed", None)
+    filed = {str(sort): number(count) for sort, count in found.items()} if isinstance(found, Mapping) else {}
+    return filed, number(getattr(inbox, "drafted", 0)), number(getattr(inbox, "urgent", 0))
+
+
+def inbox_sentence(inbox: Any) -> str:
+    """"While you slept I filed 23 emails, drafted 3 replies and flagged 2 as urgent." (a part that is 0 is left out;
+    "" when there is nothing to say or no morning run today: ``inbox`` None)."""
+    if inbox is None:
+        return ""
+    filed, drafted, urgent = _inbox_numbers(inbox)
+    total = sum(filed.values())
+    parts = []
+    if total:
+        parts.append(f"filed {total} {'email' if total == 1 else 'emails'}")
+    if drafted:
+        parts.append(f"drafted {drafted} {'reply' if drafted == 1 else 'replies'}")
+    if urgent:
+        parts.append(f"flagged {urgent} as urgent")
+    if not parts:
+        return ""
+    joined = parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}"
+    return f"While you slept I {joined}."
+
+
+def _inbox_row(inbox: Any) -> str:
+    filed, drafted, urgent = _inbox_numbers(inbox)
+    kinds = ", ".join(f"{count} {sort}" for sort, count in sorted(filed.items()) if count)
+    return f"filed {sum(filed.values())}{f' ({kinds})' if kinds else ''} | drafted {drafted} | urgent {urgent}"
+
+
+def _with_inbox(say: str, sentence: str) -> str:
+    """``say`` with the inbox sentence as its second sentence (the first is the opener); never twice, and the rest of the
+    say is cut to leave it room."""
+    if not sentence or "slept" in say.casefold():
+        return say
+    room = max(10, SAY_WORD_CAP - len(sentence.split()))
+    sentences = _sentences(_trim_words(say, room))
+    return " ".join([*sentences[:1], sentence, *sentences[1:]])
+
+
 def _pref_entries(prefs: BriefingPrefs | Sequence[PrefEntry] | None) -> tuple[PrefEntry, ...]:
     if prefs is None:
         return ()
@@ -781,8 +833,9 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
                   events: Sequence[CalendarEntry] = (), followups: Sequence[Any] = (), notes: Sequence[str] = (),
                   prefs: BriefingPrefs | Sequence[PrefEntry] | None = None, now: datetime | None = None,
                   max_items: int = MAX_ITEMS, max_questions: int = MAX_QUESTIONS,
-                  ignore_names: Sequence[str] = DEFAULT_IGNORE) -> RundownRequest:
-    """Everything one rundown needs, and the run's stdin with every piece of data fenced (see the module docs)."""
+                  ignore_names: Sequence[str] = DEFAULT_IGNORE, inbox: Any = None) -> RundownRequest:
+    """Everything one rundown needs, and the run's stdin with every piece of data fenced (see the module docs).
+    ``inbox``: today's morning inbox run's InboxCounts (standing.inbox.latest_inbox_counts), None when it did not run."""
     aware_now = now
     wall = _wall(now)
     today = wall.date()
@@ -869,18 +922,24 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
         _fence("NOTES", note_rows, nonce, cap=8000),
         _fence("SAVED_ANSWERS", _pref_lines(entries), nonce, cap=6000),
     ]
+    inbox_say = inbox_sentence(inbox)
+    if inbox is not None:
+        blocks.append(_fence("INBOX", [_inbox_row(inbox)], nonce, cap=600))
     outro = ["", "PAGE is the Notion briefing, DEADLINES its deadline list, ACTIONS its proposed actions (use their ids "
                  "as action_ref), CALENDAR today's and tomorrow's events, FOLLOWUPS mail threads waiting on a reply, "
-                 "NOTES the owner's own notes, SAVED_ANSWERS what the owner said about earlier items. Answer with the "
-                 "JSON only."]
+                 "NOTES the owner's own notes, SAVED_ANSWERS what the owner said about earlier items."
+                 + (" INBOX what the morning inbox run did overnight (Jarvis adds that sentence to the say himself)."
+                    if inbox is not None else "")
+                 + " Answer with the JSON only."]
     prompt = "\n".join(intro) + "\n" + "\n\n".join(blocks) + "\n" + "\n".join(outro) + "\n"
     request = RundownRequest(prompt=prompt, nonce=nonce, page_stamp=stamp_of(header), run=run, now=wall,
                              sections=sections, deadlines=tuple(deadlines),
                              actions=usable_actions, events=soon, prefs=entries, links=frozenset(links),
                              action_ids=frozenset(action.id for action in usable_actions), max_items=max_items,
                              max_questions=max_questions,
-                             cache_key=cache_key_of(briefing, today, deadlines=deadlines, actions=actions),
-                             link_sources=_link_sources(sections, deadlines))
+                             cache_key=cache_key_of(briefing, today, deadlines=deadlines, actions=actions)
+                             + (f"|inbox:{hashlib.sha256(inbox_say.encode()).hexdigest()[:8]}" if inbox_say else ""),
+                             link_sources=_link_sources(sections, deadlines), inbox_say=inbox_say)
     logger.info("Rundown: request of %d page line(s), %d deadline(s), %d action(s), %d event(s), %d follow-up(s), "
                 "%d note(s), %d answer(s) (%d characters)", len(briefing.lines), len(deadlines), len(usable_actions),
                 len(soon), len(followup_rows), len(note_rows), len(entries), len(prompt))
@@ -1077,6 +1136,7 @@ def parse_answer(answer: str | Mapping[str, Any] | None, request: RundownRequest
     say = _clean_say(data["say"])
     if len(say.split()) < 3:
         say = template_say(items, opportunities, questions, request.run, request.now.date())
+    say = _with_inbox(say, request.inbox_say)
     return Rundown(say=say, items=tuple(items), opportunities=tuple(opportunities), newsletters=tuple(newsletters),
                    deadlines=deadline_rows(request), questions=tuple(questions), origin=ORIGIN_CLAUDE,
                    page_stamp=request.page_stamp, made_at=request.now, cache_key=request.cache_key)
@@ -1372,8 +1432,8 @@ def fallback_rundown(request: RundownRequest, *, reason: str = "") -> Rundown:
                       made_at=request.now, reason=reason, cache_key=request.cache_key)
     rundown = apply_prefs(rundown, request.prefs, say=False, max_questions=request.max_questions)
     kept =rundown.items[:request.max_items]
-    return replace(rundown, items=kept, say=template_say(kept, rundown.opportunities, rundown.questions, request.run,
-                                                         today))
+    return replace(rundown, items=kept, say=_with_inbox(template_say(kept, rundown.opportunities, rundown.questions,
+                                                                     request.run, today), request.inbox_say))
 
 
 # --------------------------------------------------------------------------
