@@ -18,6 +18,9 @@ topic "Now", built only from what the app already holds (no read, no run, no mod
   controller's ``changed`` signal with a new card) brings the group up at once and, if the owner had closed the frame,
   puts it up again;
 * "waits for your OK" (``approvals``): the Approvals screen's waiting cards (board.resting), only while some wait;
+* the meeting prep (``prep``, chief of staff E6): "Prep · 2:00 PM <meeting>" - who is coming and what is open - from the
+  brief Jarvis made on his own ahead of a meeting (``host._prep_ahead``, prep_ahead.PrepAhead), only while that meeting
+  is ahead or under way; the soonest one. The frame's Close puts the brief away (it is not offered again);
 * Agents (``agents``): the standing agents (standing_ui.StandingController.agent_lines), only while the owner has one;
 * mail (``mail-<account>``): one "Unread · <account>" frame per account whose unread mail the app holds - today the
   connected Outlook accounts' (``host._outlook_unread``: read with the agenda by the calendar worker, headers and
@@ -66,7 +69,7 @@ SYNC_MS = 1500                    # the group is compared with what the app hold
 AGENTS_FRESH_S = 30.0             # the agents' lines are read again this often (and whenever the standing agents change)
 TOPIC = "Now"
 DAY_TITLE = "Today"
-SOURCES = ("settings", "approvals", "day", "todos", "agents")     # the group's order (what waits on the owner first)
+SOURCES = ("settings", "approvals", "prep", "day", "todos", "agents")     # the group's order (what waits on the owner first)
 
 
 NOTHING_BOOKED = "Nothing booked today"
@@ -119,6 +122,7 @@ class NowController(QObject):
         self._agent_lines: list[Any] = []
         self._has_at: float | None = None               # whether anything could be in the group, and when it was asked
         self._has = False
+        self._prep_key = ""                             # the stored brief the prep frame shows (its Close drops it)
         standing = getattr(self.host, "standing", None)
         if standing is not None and hasattr(standing, "changed"):
             standing.changed.connect(self._agents_changed)
@@ -140,8 +144,8 @@ class NowController(QObject):
     def entries(self) -> dict[str, Callable[[str], Any]]:
         """source -> build(frame_id) -> Built | None, for each source that has something to show now."""
         found: dict[str, Callable[[str], Any]] = {}
-        builders = {"settings": self._settings, "approvals": self._approvals, "day": self._day, "todos": self._todos,
-                    "agents": self._agents}
+        builders = {"settings": self._settings, "approvals": self._approvals, "prep": self._prep, "day": self._day,
+                    "todos": self._todos, "agents": self._agents}
         for source in SOURCES:
             try:
                 build = builders[source]()
@@ -206,6 +210,30 @@ class NowController(QObject):
             return None
         rows = resting.approval_rows(reading.approvals.cards(), WAITING)
         return lambda frame_id: resting.from_approvals(count, rows, frame_id=frame_id)
+
+    def _prep(self) -> Callable[[str], Any] | None:
+        """The soonest stored meeting brief (prep_ahead.PrepAhead.ready_list: only meetings not over); None when there is
+        none or the app makes no prep ahead."""
+        from .persona import clock_text
+
+        prep = getattr(self.host, "_prep_ahead", None)
+        briefs = list(prep.ready_list()) if prep is not None else []
+        if not briefs:
+            self._prep_key = ""
+            return None
+        brief = briefs[0]
+        self._prep_key = brief.key
+        when = clock_text(brief.start, self._hour24()) if brief.start is not None else ""
+        return lambda frame_id: resting.from_prep(when, brief.title, brief.who, brief.open, brief.threads, brief.points,
+                                                  frame_id=frame_id, note=brief.note)
+
+    def _drop_prep(self) -> None:
+        """The owner closed the prep frame: its brief is put away (not offered again, not shown again)."""
+        prep = getattr(self.host, "_prep_ahead", None)
+        key, self._prep_key = self._prep_key, ""
+        if prep is not None and key:
+            prep.drop(key)
+            logger.info("Now: a prep frame was put away")
 
     def _day(self) -> Callable[[str], Any] | None:
         from .config import DEFAULT_ACCOUNT
@@ -365,6 +393,8 @@ class NowController(QObject):
         for source, frame_id in list(self._ids.items()):
             if frame_id not in on_board or feed.flags(frame_id).get("closed"):
                 # the owner closed it (or it left for room): it stays away until the group comes back
+                if source == "prep" and feed.flags(frame_id).get("closed"):
+                    self._drop_prep()                           # his Close on a prep frame puts that brief away
                 self._closed.add(source)
                 del self._ids[source]
         entries = {source: build for source, build in self.entries().items() if source not in self._closed}
