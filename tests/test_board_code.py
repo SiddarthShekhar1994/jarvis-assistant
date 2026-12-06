@@ -230,6 +230,11 @@ class CodePageTests(unittest.TestCase):
         self.assertFalse(any(act["disabled"] for act in report["released"]))    # (and the buttons come back if it never does)
         self.assertEqual(report["press_deny"], [["code", "deny", "ask1"]])
         self.assertEqual(report["press_stop_card"], [["code", "stop", ""]])
+        # a card that offers it has "Allow for this job" between Allow once and Deny, named by its own id
+        self.assertEqual(report["offer_acts"], [["allow", "Allow once", False], ["allow_job", "Allow for this job", False],
+                                                ["deny", "Deny", False], ["stop", "Stop the job", False]])
+        self.assertEqual(report["press_allow_job"], [["code", "allow_job", "ask1"]])
+        self.assertEqual(report["allow_job_stamp"], "Allowed for this job")
         self.assertEqual(report["press_allow_second"], [["code", "allow", "ask2"]])   # a new card, its own id
         self.assertEqual(report["press_stop"], [["code", "stop", ""]])
         self.assertEqual(report["press_pick"], [["code", "pick:po", ""]])

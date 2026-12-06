@@ -2074,8 +2074,8 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
 .cd-btn.open_project:hover:not([disabled]), .cd-btn.pick.on:hover:not([disabled]) { background: var(--holo-hi); border-color: var(--holo-hi); color: #001318; }
 .cd-btn.allow { background: var(--amber); border-color: var(--amber); color: #1a0f00; box-shadow: 0 0 16px rgba(var(--ga), .55); }
 .cd-btn.allow:hover:not([disabled]) { background: var(--amber-hi); border-color: var(--amber-hi); color: #1a0f00; }
-.cd-btn.deny, .cd-btn.undo { border-color: var(--amber); color: var(--amber-hi); background: rgba(var(--ga), .05); box-shadow: 0 0 8px rgba(var(--ga), .35); }
-.cd-btn.deny:hover:not([disabled]), .cd-btn.undo:hover:not([disabled]) { background: rgba(var(--ga), .16); border-color: var(--amber-tx); color: var(--amber-tx); }
+.cd-btn.deny, .cd-btn.undo, .cd-btn.allow_job, .cd-btn.allow_installs { border-color: var(--amber); color: var(--amber-hi); background: rgba(var(--ga), .05); box-shadow: 0 0 8px rgba(var(--ga), .35); }
+.cd-btn.deny:hover:not([disabled]), .cd-btn.undo:hover:not([disabled]), .cd-btn.allow_job:hover:not([disabled]), .cd-btn.allow_installs:hover:not([disabled]) { background: rgba(var(--ga), .16); border-color: var(--amber-tx); color: var(--amber-tx); }
 .cd-btn.stop, .cd-btn.close, .cd-btn.cancel { border-color: rgba(var(--g-hi), .34); box-shadow: none; color: var(--ink-3); background: transparent; }
 .cd-btn.stop:hover:not([disabled]), .cd-btn.close:hover:not([disabled]), .cd-btn.cancel:hover:not([disabled]) { color: #fff; }
 .cd-btn.no_remote { border-color: rgba(var(--g-hi), .24); box-shadow: none; color: var(--ink-3); background: transparent; }

@@ -281,7 +281,7 @@ Out (page -> app): check_request(kind, payload, known, retryable=(), meetings=No
       The CODE screen:
         code {"id", "key", "ask"?}  a press on a "code" frame: the frame (one the app sent) and the key - a button's own word
                           (CODE_ACTS) or "pick:<candidate key>" (a project's "Use this one"). "ask" - the id of the card
-                          the owner answered - is required with allow and deny (a press on a card that has been answered
+                          the owner answered - is required with allow, allow_job, allow_installs and deny (a press on a card that has been answered
                           or replaced since is stale: the app does nothing) and refused with any other key. The page never
                           starts, allows, pushes or undoes anything itself; voice never sends this request
       The MEETING screen:
@@ -452,9 +452,9 @@ CODE_TAG_TONES = ("", "ok", "warn")                # a project's tag: plain, goo
 CODE_ASK_KINDS = ("install", "network", "push", "delete", "outside", "protected", "command", "secret", "unknown", "pr")
 CODE_REASONS = ("", "turns", "time", "start", "error")      # why a capped or failed job ended (the page's words)
 CODE_TESTS = ("", "ok", "bad")                     # none ran, all passed, some failed
-CODE_ACTS = ("allow", "deny", "stop", "open_project", "see_changes", "open_pr", "no_remote", "undo", "close", "cancel")
+CODE_ACTS = ("allow", "allow_job", "allow_installs", "deny", "stop", "open_project", "see_changes", "open_pr", "no_remote", "undo", "close", "cancel")
 CODE_ACTS_CAP = 4
-CODE_ASK_ACTS = ("allow", "deny")                  # the two that answer a card: they carry its id
+CODE_ASK_ACTS = ("allow", "allow_job", "allow_installs", "deny")   # the ones that answer a card: they carry its id
 CODE_LOG_CAP = 8
 CODE_LINE_CAP = 160
 CODE_NOW_CAP = 90

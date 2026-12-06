@@ -154,7 +154,8 @@ class FakeJob:
         card = self.state.ask
         if card is None or card.ask_id != ask_id:
             return False
-        self.state.close_ask({"allow": "allowed", "deny": "denied", "stop": "stopped"}[choice])
+        self.state.close_ask({"allow": "allowed", "allow_job": "allowed_job", "allow_installs": "allowed_job",
+                              "deny": "denied", "stop": "stopped"}[choice])
         if choice == "stop":
             self.stop("stopped")
         self.notify()
@@ -181,9 +182,9 @@ class FakeJob:
         self.notify()
         return True
 
-    def ask(self, ask_id: str = "a1", what: str = "Install a package") -> None:
+    def ask(self, ask_id: str = "a1", what: str = "Install a package", offer: str = "") -> None:
         self.state.open_ask(cstate.AskCard(ask_id, what, "npm install left-pad", "adds a folder", policy.K_INSTALL,
-                                           reason="It needs the helper.", agent="coder"))
+                                           reason="It needs the helper.", agent="coder", offer=offer))
         self.notify()
 
     def finish_done(self, files: tuple[str, ...] = ("a.css", "b.js"),
@@ -278,7 +279,7 @@ class CoderCase(unittest.TestCase):
                         data_dir=self.base / "data", jarvis_dirs=[self.app_dir, self.base / "data"], environ=self.env,
                         job_factory=factory, find_exe=lambda: self.exe, opener=self.opener, pr_module=self.pr,
                         owner_emails=lambda: [OWNER], clock=lambda: self.clock_now, now=datetime.now, inline=True,
-                        tick=False)
+                        tick=False, auto_start=False)          # (the picker's own tests: AutoStartTests turn it on)
         settings.update(options)
         controller = coder_ui.CoderUi(self.host, **settings)
         self.addCleanup(controller.shutdown)
@@ -940,6 +941,112 @@ class WiringTests(unittest.TestCase):
         from briefing_reader import config as app_config
 
         self.assertIn("coder", app_config._KNOWN_TABLES)
+
+
+class AutoStartTests(CoderCase):
+    """Less friction B2: exactly one clear project match starts at once; two, or a weak match, ask as before."""
+
+    def make_ui(self, **options: Any) -> coder_ui.CoderUi:
+        return super().make_ui(**{"auto_start": True, **options})
+
+    def test_one_clear_match_starts_with_no_click_and_names_the_project(self) -> None:
+        self.ask_for("planner app")
+        self.assertEqual(len(self.jobs), 1)
+        job = self.jobs[0]
+        self.assertEqual(Path(job.options["folder"]), self.planner)
+        self.assertEqual(job.options["first_note"], "Picked planner-app.")
+        self.assertEqual(job.calls, [("start",)])
+        body = self.board.body
+        self.assertEqual((body["state"], body["project"]), ("working", "planner-app"))
+        self.assertEqual(self.keys(), ["stop"])                                  # Stop is there as ever
+        self.assertIsNone(body["pick"])
+        self.assertIn("On it, sir. I picked planner-app.", self.host.said)
+        self.assertEqual(self.ui.counts.get("pick:auto"), 1)
+
+    def test_the_rules_of_the_job_hold_the_projects_own_safe_scripts(self) -> None:
+        (self.planner / "package.json").write_text(json.dumps({"scripts": {"build": "tsc", "deploy": "node d.js"}}))
+        self.ask_for()
+        rules = self.jobs[0].options["rules"]
+        self.assertEqual(rules.scripts, ("build",))
+        self.assertTrue(rules.scripts_hash)
+        self.assertEqual((rules.shapes, rules.installs_ok, rules.checkpoint), (set(), False, False))
+
+    def test_two_matches_ask_as_before(self) -> None:
+        self.project("planner-notes")
+        self.ask_for()
+        self.assertEqual(self.jobs, [])
+        self.assertEqual(self.board.body["state"], "pick")
+        self.assertEqual(len(self.board.body["pick"]["candidates"]), 2)
+
+    def test_a_weak_match_asks_as_before(self) -> None:
+        self.ask_for("planner budget")                                           # only one of its two words is in a name
+        self.assertEqual(self.jobs, [])
+        self.assertEqual(self.board.body["state"], "pick")
+        self.assertFalse(self.board.body["pick"]["candidates"][0]["best"])
+
+    def test_no_name_asks_as_before(self) -> None:
+        self.ask_for("", "fix the crash")
+        self.assertEqual(self.jobs, [])
+        self.assertEqual(self.board.body["state"], "pick")
+
+    def test_one_clear_match_and_one_weak_one_still_ask(self) -> None:
+        self.project("planner-budget-tool")
+        self.ask_for("planner app")                                               # the second shares one word only
+        self.assertEqual(self.jobs, [])
+        self.assertEqual(self.board.body["state"], "pick")
+
+    def test_a_folder_jarvis_may_not_work_in_is_still_refused(self) -> None:
+        self.ui._jarvis_dirs = (*self.ui._jarvis_dirs, self.planner)
+        self.ask_for()
+        self.assertEqual(self.jobs, [])
+        self.assertIsNone(self.board.frame)
+
+    def test_a_job_running_means_no_second_one(self) -> None:
+        self.ask_for()
+        self.assertEqual(len(self.jobs), 1)
+        self.ask_for()
+        self.assertEqual(len(self.jobs), 1)
+        self.assertIn("still on", self.host.shown[-1])
+
+    def test_the_picker_still_needs_the_click_with_the_switch_off(self) -> None:
+        controller = self.make_ui(auto_start=False)
+        controller.on_route(TASK, "planner", TASK)
+        self.assertEqual(self.jobs, [])
+        self.assertEqual(self.board.body["state"], "pick")
+
+
+class AllowForThisJobInTheUiTests(CoderCase):
+    def test_a_card_that_offers_it_shows_the_second_button_and_the_click_reaches_the_job(self) -> None:
+        job = self.start_job()
+        job.ask("a1", "Run a command", offer="job")
+        self.assertEqual(self.keys(), ["allow", "allow_job", "deny", "stop"])
+        self.assertFalse(self.ui.on_code("code", "allow_job", "other-card"))             # a stale press does nothing
+        self.assertFalse(self.ui.on_code("code", "allow_job", ""))
+        self.assertEqual([call for call in job.calls if call[0] == "answer"], [])
+        self.assertTrue(self.ui.on_code("code", "allow_job", "a1"))
+        self.assertEqual(job.calls[-1], ("answer", "a1", "allow_job"))
+        self.assertEqual(self.board.body["state"], "working")
+        self.assertFalse(self.ui.on_code("code", "allow_job", "a1"))                     # answered already
+
+    def test_the_installs_button(self) -> None:
+        job = self.start_job()
+        job.ask("a1", offer="installs")
+        self.assertEqual(self.keys(), ["allow", "allow_installs", "deny", "stop"])
+        self.assertTrue(self.ui.on_code("code", "allow_installs", "a1"))
+        self.assertEqual(job.calls[-1], ("answer", "a1", "allow_installs"))
+
+    def test_a_card_that_does_not_offer_it_has_three_buttons(self) -> None:
+        job = self.start_job()
+        job.ask("a1")
+        self.assertEqual(self.keys(), ["allow", "deny", "stop"])
+
+    def test_voice_never_answers_a_card_not_even_with_the_new_button(self) -> None:
+        job = self.start_job()
+        job.ask("a1", "Run a command", offer="job")
+        for words in ("allow for this job", "yes", "allow", "approve", "go ahead"):
+            self.ui.take_spoken(words)
+        self.assertEqual([call for call in job.calls if call[0] == "answer"], [])
+        self.assertEqual(self.host.said[-1], "Click Allow or Deny on the card.")
 
 
 class NarrationInTheUiTests(CoderCase):

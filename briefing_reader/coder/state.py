@@ -87,7 +87,8 @@ class AskCard:
     kind: str                 # policy.K_*
     reason: str = ""          # Claude's own words, labelled as Claude's on the card
     agent: str = AGENT_LEAD
-    outcome: str = ""         # "" while it waits; allowed / denied / timed_out / stopped
+    outcome: str = ""         # "" while it waits; allowed / allowed_job / denied / timed_out / stopped
+    offer: str = ""           # "" / "job" / "installs": the card's second button ("Allow for this job")
 
     def __repr__(self) -> str:   # the id and the kind only: never the command, the path or Claude's words
         return f"AskCard({self.ask_id}, {self.kind}, {self.agent}, {self.outcome or 'open'})"
@@ -353,7 +354,7 @@ class JobState:
         if self.ask is None:
             return
         self.ask.outcome = outcome
-        if outcome != "allowed":
+        if not outcome.startswith("allowed"):
             self.denied += 1
             if self.log and self.log[-1].verb == "ASK":
                 self.log[-1].text = _cut(f"{self.log[-1].text} · {outcome.replace('_', ' ')}", LINE_CAP)

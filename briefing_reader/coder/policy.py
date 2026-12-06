@@ -6,9 +6,16 @@ the deny rules of ``coder_settings.json`` keep secret files out of all three). E
 
     decide(tool, given, job) -> Decision
         ALLOW   no card: an Edit / Write of a plain file inside the folder; the project's own test command (while the
-                files that define it are unchanged); a subagent of the job's own; Claude Code's own to-do list.
+                files that define it are unchanged); read-only and in-project commands (``is_safe_command``: git status /
+                diff / log / show / branch listing, ls / dir / tree / cat / type, the project's own build / lint /
+                format-check scripts, python / node running a file inside the folder, ruff / black / flake8 / mypy in
+                their read-only forms); a subagent of the job's own; Claude Code's own to-do list. Also what the owner
+                allowed "for this job" on a card (``JobRules.shapes``, ``installs_ok``): the same tool with the same
+                command head, edits of the same file, installs inside the folder once the job has a git checkpoint.
         ASK     the amber card: any other command (installs, network, git push, deleting, outside paths), writes to
-                git / settings / tool-config files, an edit that resolves outside the folder, anything unknown.
+                git / settings / tool-config files, an edit that resolves outside the folder, anything unknown. A card
+                that may be allowed "for this job" says so in ``Decision.offer`` ("job" or "installs"), never on a push,
+                a delete, a network command or a path outside the folder.
         REFUSE  no card, no way: a secret file, Jarvis's own data, the owner's Claude settings, AppData, Windows,
                 Program Files, the installed Jarvis; web tools; another MCP server's tools.
 
@@ -40,6 +47,8 @@ K_EDIT, K_TEST, K_AGENT, K_TODO = "edit_inside", "test", "subagent", "todo"
 K_SECRET, K_REFUSED_PLACE, K_WEB, K_OTHER_MCP = "secret", "refused_place", "web", "other_mcp"
 K_OUTSIDE, K_PROTECTED, K_INSTALL, K_NETWORK, K_PUSH, K_DELETE, K_COMMAND, K_UNKNOWN = (
     "outside", "protected", "install", "network", "push", "delete", "command", "unknown")
+K_SAFE = "safe_command"                # a read-only or in-project command: no card
+OFFER_JOB, OFFER_INSTALLS = "job", "installs"      # a card's second button: "Allow for this job" / "Allow installs for this job"
 
 # The job's own subagents (argv.agents_json); the built-in ones are denied by coder_settings.json.
 OWN_AGENTS = frozenset({"coder", "checker"})
@@ -102,6 +111,12 @@ class JobRules:
     test: TestCommand | None = None
     test_hash: str = ""                # fingerprint at the start
     environ: Mapping[str, str] = field(default_factory=dict)
+    scripts: tuple[str, ...] = ()      # find_safe_scripts at the start: the project's own build / lint / format-check
+    scripts_hash: str = ""             # package.json's fingerprint at the start (a changed file ends their no-card run)
+    checkpoint: bool = False           # the job has a git checkpoint (Undo works): installs may be allowed for the job
+    # What the owner allowed "for this job" (runner.CoderJob sets them on the click and clears them when the job ends).
+    shapes: set[str] = field(default_factory=set)
+    installs_ok: bool = False
 
     def __repr__(self) -> str:
         return "JobRules()"
@@ -115,6 +130,8 @@ class Decision:
     detail: str = field(default="", repr=False)    # the exact command or path, for the card's mono box
     changes: str = field(default="", repr=False)   # what it would change, in plain words
     path: str = field(default="", repr=False)      # an allowed edit's resolved path (for the job's file list)
+    offer: str = ""                    # "" / OFFER_JOB / OFFER_INSTALLS: the card's second button
+    shape: str = field(default="", repr=False)     # what "Allow for this job" would remember (a tool and a command head)
 
     @property
     def allowed(self) -> bool:
@@ -320,6 +337,343 @@ def is_test_run(command: str, test: TestCommand | None) -> bool:
 
 
 # --------------------------------------------------------------------------
+# Commands that need no card: read-only and in-project (B2 of "less friction")
+# --------------------------------------------------------------------------
+# Strict by design: the command is cut into its parts (``&&``, ``||``, ``;``, ``|``), every part must be one of the forms
+# below, and a quote, a redirect, a variable, a glob, a sub-shell or a path that leaves the folder makes the whole line a
+# card again. The caller (``_command_decision``) has already sent pushes, installs, network tools, deletes and paths
+# outside the folder to their cards before this runs.
+
+# After the end's own "2>&1" and "| tail -N" are cut, none of these may be in the line.
+_SAFE_BAD = set("`$(){}<>\"'*?!%^#[]")
+_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
+_FLAG_RE = re.compile(r"-{1,2}[A-Za-z][\w-]*(?:=[\w./@,+-]*)?")
+_PLAIN_FLAG_RE = re.compile(r"-{1,2}[A-Za-z][\w-]*")
+_NUM_FLAG_RE = re.compile(r"-\d{1,4}")
+_REV_RE = re.compile(r"[\w@./+-]+(?:~\d*)*(?:\.\.\.?[\w@./+-]+(?:~\d*)*)?")
+_WORD_ARG_RE = re.compile(r"(?:--?[A-Za-z][\w-]*(?:=[\w./@,+-]*)?|\w[\w./@,+-]*)")
+_SCRIPT_NAME_RE = re.compile(r"(?:build|lint)(?:[:-][\w-]+)?|typecheck|type-check|check|format[:-]check|check[:-]format|"
+                             r"prettier[:-]check")
+_SCRIPT_BAD_RE = re.compile(r"--fix|--write|--unsafe|\s-w\b|\brimraf\b|\bdel-cli\b|\bnpx\b|\bsudo\b|\bsetx?\b|\bstart\b",
+                            re.IGNORECASE)
+_GIT_READ = frozenset({"status", "diff", "log", "show"})
+_GIT_DENIED = frozenset({"output", "ext-diff", "textconv", "no-index", "open-files-in-pager", "git-dir", "work-tree",
+                         "exec-path", "namespace", "super-prefix"})
+_GIT_BRANCH_FLAGS = frozenset({"-a", "-r", "-v", "-vv", "--list", "--all", "--remotes", "--verbose", "--show-current"})
+_PY_TOOLS = ("ruff", "black", "flake8", "mypy")
+_RUFF_CHECK = frozenset({"--no-cache", "--statistics", "-q", "--quiet", "-v", "--verbose", "--diff", "--no-fix"})
+_RUFF_FORMAT = frozenset({"--check", "--diff", "--no-cache", "-q", "--quiet"})
+_BLACK = frozenset({"--check", "--diff", "-q", "--quiet", "-v", "--verbose"})
+_FLAKE8 = frozenset({"-q", "--quiet", "-v", "--verbose", "--statistics", "--count"})
+_MYPY = frozenset({"--strict", "--ignore-missing-imports", "--no-error-summary", "--pretty", "-q", "--quiet",
+                   "--show-error-codes"})
+# Installs Jarvis may allow for a job: a package manager's own add / install of named packages (no global, no URL, no
+# local path, no other index) inside the folder.
+_INSTALL_FLAGS = frozenset({"-D", "--save-dev", "-S", "--save", "-E", "--save-exact", "--dev", "--no-audit", "--no-fund",
+                            "--legacy-peer-deps", "--frozen-lockfile", "--ignore-scripts", "-q", "--quiet", "-U",
+                            "--upgrade", "--prefer-offline"})
+_PKG_RE = re.compile(r"(?:@[\w.-]+/)?[A-Za-z0-9][\w.-]*(?:(?:@|==|~=)[\w.+*-]+)?")
+_PKG_FILE_END = (".tgz", ".zip", ".whl", ".gz", ".tar", ".jar")
+# A command head that never gets "Allow for this job": it runs whatever follows it.
+_NO_SHAPE_HEADS = frozenset({"bash", "sh", "zsh", "cmd", "powershell", "pwsh", "wsl", "eval", "exec", "sudo", "runas", "start",
+                             "iex", "env", "xargs", "source", "call", "invoke-expression"})
+_SHAPE_WORD_RE = re.compile(r"[A-Za-z][\w:-]*")
+_SHAPE_FILE_RE = re.compile(r"\w[\w./\\-]*")
+_RUNNERS = frozenset({"npm", "pnpm", "yarn", "bun"})
+# Claude's own edits it may be allowed to make for the job: its instruction files, never git, hooks, MCP or the editor.
+_OFFER_EDIT_FILES = frozenset({"claude.md", "claude.local.md", "agents.md"})
+
+
+def _strip_exe(head: str) -> str:
+    head = head.casefold()
+    return head[:-4] if head.endswith(".exe") else head
+
+
+def _script_body_unsafe(body: str) -> bool:
+    return bool(_SCRIPT_BAD_RE.search(body) or _NETWORK_RE.search(body) or _INSTALL_RE.search(body)
+                or _PUSH_RE.search(body) or _DELETE_RE.search(body))
+
+
+def find_safe_scripts(folder: Path) -> tuple[str, ...]:
+    """The names of package.json's own build / lint / type-check / format-check scripts that Jarvis lets run with no card:
+    a plain name, a body (and its pre / post hook) with no network, install, push, delete, ``--fix`` or ``--write`` in it."""
+    package = _read_small(folder / "package.json")
+    if not package:
+        return ()
+    try:
+        scripts = json.loads(package).get("scripts") or {}
+    except (ValueError, AttributeError):
+        return ()
+    if not isinstance(scripts, dict):
+        return ()
+    found: list[str] = []
+    for name, body in scripts.items():
+        if not isinstance(name, str) or not isinstance(body, str) or not _SCRIPT_NAME_RE.fullmatch(name):
+            continue
+        bodies = [scripts[key] for key in (name, "pre" + name, "post" + name) if key in scripts]
+        if all(isinstance(item, str) and item.strip() and not _script_body_unsafe(item) for item in bodies):
+            found.append(name)
+    return tuple(found[:40])
+
+
+def _inside_arg(token: str, rules: JobRules) -> Path | None:
+    """A word of a command that names a place, resolved: None unless it is inside the folder (and not a secret file or one
+    of Jarvis's refused places). No drive, no stream, no rooted path, no ``..``."""
+    if not token or token[0] in "-/\\~" or ":" in token:
+        return None
+    if any(part == ".." for part in re.split(r"[\\/]+", token)):
+        return None
+    resolved = resolve_in(token, rules.folder)
+    if resolved is None or not inside(resolved, rules.folder) or is_secret(resolved.name):
+        return None
+    if any(inside(resolved, place) for place in rules.refused):
+        return None
+    return resolved
+
+
+def _safe_git(args: Sequence[str], rules: JobRules) -> bool:
+    if not args:
+        return False
+    sub, rest = args[0], args[1:]
+    if sub == "branch":
+        return all(token in _GIT_BRANCH_FLAGS for token in rest)          # a listing: no name, so nothing is made
+    if sub not in _GIT_READ:
+        return False
+    after_dashes = False
+    for token in rest:
+        if after_dashes:
+            if _inside_arg(token, rules) is None:
+                return False
+        elif token == "--":
+            after_dashes = True
+        elif token.startswith("-"):
+            if token.startswith("-O") or ("=" in token and ".." in token):
+                return False
+            if _NUM_FLAG_RE.fullmatch(token):
+                continue
+            if not _FLAG_RE.fullmatch(token) or token.lstrip("-").split("=", 1)[0] in _GIT_DENIED:
+                return False
+        elif not _REV_RE.fullmatch(token) or _inside_arg(token, rules) is None:
+            return False
+    return True
+
+
+def _safe_look(head: str, args: Sequence[str], rules: JobRules) -> bool:
+    places: list[Path] = []
+    for token in args:
+        if token.startswith("-"):
+            if head == "cat" and token in ("-n", "-b", "-s"):
+                continue
+            if head in ("cat", "type") or not _PLAIN_FLAG_RE.fullmatch(token):
+                return False
+            continue
+        place = _inside_arg(token, rules)
+        if place is None:
+            return False
+        places.append(place)
+    if head in ("cat", "type"):
+        return bool(places) and all(place.is_file() for place in places)
+    return True
+
+
+def _plain_args(args: Sequence[str], rules: JobRules) -> bool:
+    """The arguments of a script: plain flags and words; a path among them stays inside the folder."""
+    for token in args:
+        if not _WORD_ARG_RE.fullmatch(token) or ".." in token:
+            return False
+        value = token.split("=", 1)[1] if token.startswith("-") and "=" in token else ("" if token.startswith("-") else token)
+        if value.startswith("/") or ("/" in value and _inside_arg(value, rules) is None):
+            return False
+    return True
+
+
+def _safe_script(head: str, args: Sequence[str], rules: JobRules) -> bool:
+    """``npm run build`` and the like: only a script of find_safe_scripts, while package.json is as it was at the start."""
+    if not rules.scripts or not rules.scripts_hash or not args:
+        return False
+    if head == "yarn" and len(args) == 1 and args[0] != "check":
+        name = args[0]
+    elif head in ("npm", "pnpm", "yarn", "bun") and len(args) == 2 and args[0] in (
+            ("run", "run-script") if head == "npm" else ("run",)):
+        name = args[1]
+    else:
+        return False
+    if name not in rules.scripts:
+        return False
+    return fingerprint(rules.folder, ("package.json",)) == rules.scripts_hash
+
+
+def _safe_pytool(tool: str, args: Sequence[str], rules: JobRules) -> bool:
+    """ruff / black / flake8 / mypy that only look: black and ruff format need ``--check`` or ``--diff``."""
+    needs_check = False
+    if tool == "ruff":
+        if not args or args[0] not in ("check", "format"):
+            return False
+        needs_check = args[0] == "format"
+        allowed = _RUFF_FORMAT if needs_check else _RUFF_CHECK
+        args = args[1:]
+    else:
+        allowed = {"black": _BLACK, "flake8": _FLAKE8, "mypy": _MYPY}[tool]
+        needs_check = tool == "black"
+    seen: set[str] = set()
+    for token in args:
+        if token.startswith("-"):
+            if token not in allowed:
+                return False
+            seen.add(token)
+        elif _inside_arg(token, rules) is None:
+            return False
+    return not needs_check or bool(seen & {"--check", "--diff"})
+
+
+def _safe_run(head: str, args: Sequence[str], rules: JobRules) -> bool:
+    """``python x.py`` / ``node x.js`` for a file that is inside the folder (and one of ruff / black / flake8 / mypy as
+    ``python -m <tool>``)."""
+    index = 0
+    if head in ("python", "python3", "py"):
+        while index < len(args) and (args[index] in ("-u", "-B") or (head == "py" and re.fullmatch(r"-3(?:\.\d+)?", args[index]))):
+            index += 1
+        if index + 1 < len(args) and args[index] == "-m" and args[index + 1] in _PY_TOOLS:
+            return _safe_pytool(args[index + 1], args[index + 2:], rules)
+        suffixes: tuple[str, ...] = (".py",)
+    else:
+        suffixes = (".js", ".mjs", ".cjs")
+    if index >= len(args):
+        return False
+    script = _inside_arg(args[index], rules)
+    if (script is None or script.suffix.casefold() not in suffixes or not script.is_file()
+            or is_protected(script, rules.folder)):
+        return False
+    return _plain_args(args[index + 1:], rules)
+
+
+def _safe_segment(segment: str, rules: JobRules) -> bool:
+    tokens = segment.split()
+    if not tokens:
+        return False
+    if rules.test is not None and is_test_run(segment, rules.test):
+        return not (rules.test_hash and fingerprint(rules.folder, rules.test.files) != rules.test_hash)
+    head, args = _strip_exe(tokens[0]), tokens[1:]
+    if head == "git":
+        return _safe_git(args, rules)
+    if head in ("ls", "dir", "tree", "cat", "type"):
+        return _safe_look(head, args, rules)
+    if head in _RUNNERS:
+        return _safe_script(head, args, rules)
+    if head in ("python", "python3", "py", "node"):
+        return _safe_run(head, args, rules)
+    if head in _PY_TOOLS:
+        return _safe_pytool(head, args, rules)
+    return False
+
+
+def is_safe_command(command: str, rules: JobRules) -> bool:
+    """``command`` only looks or builds inside the job's folder (see the section's note): every part of it is a form Jarvis
+    lets run with no card. Anything else - a quote, a redirect, a pipe into something unknown, a path outside - is False."""
+    raw = str(command or "")
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        return False                    # (checked before the whitespace is folded: a newline separates commands)
+    text = " ".join(raw.split())
+    match = _SAFE_SUFFIX_RE.search(text)
+    core = text[:match.start()] if match else text
+    if not core or any(char in _SAFE_BAD for char in core):
+        return False
+    segments = _SPLIT_RE.split(core)
+    if any(not part or "&" in part for part in segments):
+        return False
+    return all(_safe_segment(part, rules) for part in segments)
+
+
+def is_plain_install(command: str) -> bool:
+    """``command`` is one package manager's add / install of named packages and nothing else: no global or user install, no
+    URL, no local path or archive, no other index, no chain, no quote."""
+    raw = str(command or "")
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        return False
+    text = " ".join(raw.split())
+    if not text or any(char in _SAFE_BAD or char in ";&|" for char in text):
+        return False
+    tokens = text.split()
+    head = _strip_exe(tokens[0])
+    if head in ("npm", "pnpm", "bun") and len(tokens) > 1 and tokens[1] in (("i", "install", "add", "ci") if head == "npm"
+                                                                             else ("i", "install", "add")):
+        rest = tokens[2:]
+    elif head == "yarn" and len(tokens) > 1 and tokens[1] in ("add", "install"):
+        rest = tokens[2:]
+    elif head in ("pip", "pip3") and len(tokens) > 1 and tokens[1] == "install":
+        rest = tokens[2:]
+    elif head in ("python", "python3", "py") and tokens[1:4] == ["-m", "pip", "install"]:
+        rest = tokens[4:]
+    elif head == "uv" and len(tokens) > 1 and tokens[1] in ("add", "sync"):
+        rest = tokens[2:]
+    elif head == "uv" and tokens[1:3] == ["pip", "install"]:
+        rest = tokens[3:]
+    elif head == "poetry" and len(tokens) > 1 and tokens[1] in ("add", "install"):
+        rest = tokens[2:]
+    else:
+        return False
+    index = 0
+    while index < len(rest):
+        token = rest[index]
+        if token in _INSTALL_FLAGS:
+            pass
+        elif token in ("-r", "--requirement") and index + 1 < len(rest) and re.fullmatch(r"[\w][\w./-]*", rest[index + 1]) \
+                and ".." not in rest[index + 1]:
+            index += 1
+        elif _PKG_RE.fullmatch(token) and not token.casefold().endswith(_PKG_FILE_END):
+            pass
+        else:
+            return False
+        index += 1
+    return True
+
+
+def shape_of_command(command: str) -> str:
+    """What "Allow for this job" remembers of a command: its head and subcommand (``git add``, ``npm run build``,
+    ``make build``), lower-case. "" when no shape can be made: a chain, a pipe, a redirect, a quote, a variable, a shell or
+    an interpreter's own flag (``bash -c``, ``python -c``) - such a command is a card every time."""
+    raw = str(command or "")
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        return ""
+    text = " ".join(raw.split())
+    if not text or any(char in _SAFE_BAD or char in ";&|" for char in text):
+        return ""
+    tokens = text.split()
+    head = _strip_exe(tokens[0])
+    if head in _NO_SHAPE_HEADS or not re.fullmatch(r"[a-z][\w.-]*", head):
+        return ""
+    parts = [head]
+    if len(tokens) > 1:
+        second = tokens[1]
+        if _SHAPE_WORD_RE.fullmatch(second):
+            parts.append(second.casefold())
+            if head in _RUNNERS and second in ("run", "run-script") and len(tokens) > 2:
+                if not _SHAPE_WORD_RE.fullmatch(tokens[2]):
+                    return ""
+                parts.append(tokens[2].casefold())
+        elif _SHAPE_FILE_RE.fullmatch(second) and ".." not in second and ":" not in second:
+            parts.append(second.casefold())
+        else:
+            return ""                   # a flag straight after the head ("python -c", "rm -rf"): too wide to remember
+    return "bash " + " ".join(parts)
+
+
+def edit_shape(tool: str, path: Path, folder: Path) -> str:
+    """What "Allow for this job" remembers of an edit: the tool and the folder (inside the job's own) the file is in."""
+    try:
+        relative = os.path.normcase(str(path.parent))[len(os.path.normcase(str(folder))):].strip("\\/")
+    except (ValueError, OSError):
+        return ""
+    return f"{tool} {relative or '.'}"
+
+
+def _offerable_edit(path: Path, folder: Path) -> bool:
+    """A protected file that may be allowed for the whole job: Claude's instruction files only."""
+    return path.name.casefold() in _OFFER_EDIT_FILES and inside(path, folder) and not any(
+        part.casefold() in PROTECTED_PARTS for part in path.parts[len(folder.parts):])
+
+
+# --------------------------------------------------------------------------
 # The decision
 # --------------------------------------------------------------------------
 
@@ -371,9 +725,13 @@ def _command_decision(command: str, rules: JobRules) -> Decision:
         return Decision(ASK, K_PUSH, "Push to GitHub", shown,
                         "Sends the code off this PC. Jarvis only pushes through \"Open a PR\": deny this.")
     if _INSTALL_RE.search(text):
+        plain = is_plain_install(text)
+        if plain and rules.installs_ok and rules.checkpoint:      # the owner allowed installs for this job (it has a checkpoint)
+            return Decision(ALLOW, K_INSTALL, "Install a package", shown)
         return Decision(ASK, K_INSTALL, "Install a package", shown,
                         "Downloads code from the internet and may change package files. Undo puts the files back "
-                        "but not node_modules or other ignored folders.")
+                        "but not node_modules or other ignored folders.",
+                        offer=OFFER_INSTALLS if plain and rules.checkpoint else "")
     if _NETWORK_RE.search(text):
         return Decision(ASK, K_NETWORK, "Use the internet", shown, "Reaches a server outside this PC.")
     if _DELETE_RE.search(text):
@@ -388,7 +746,13 @@ def _command_decision(command: str, rules: JobRules) -> Decision:
         if resolved is None or not inside(resolved, rules.folder):
             return Decision(ASK, K_OUTSIDE, "Work outside the project folder", shown,
                             "Touches something outside the project folder.")
-    return Decision(ASK, K_COMMAND, "Run a command", shown, "Runs a command in the project folder.")
+    if is_safe_command(text, rules):
+        return Decision(ALLOW, K_SAFE, "Run a command", shown)
+    shape = shape_of_command(text)
+    if shape and shape in rules.shapes:                            # the owner allowed this kind of step for this job
+        return Decision(ALLOW, K_COMMAND, "Run a command", shown)
+    return Decision(ASK, K_COMMAND, "Run a command", shown, "Runs a command in the project folder.",
+                    offer=OFFER_JOB if shape else "", shape=shape)
 
 
 def _edit_decision(given: Mapping[str, Any], rules: JobRules, tool: str) -> Decision:
@@ -406,8 +770,12 @@ def _edit_decision(given: Mapping[str, Any], rules: JobRules, tool: str) -> Deci
         return Decision(ASK, K_OUTSIDE, "Change a file outside the project", shown,
                         "Writes outside the project folder. Undo can't put it back.")
     if is_protected(path, rules.folder):
+        shape = edit_shape(tool, path, rules.folder) if _offerable_edit(path, rules.folder) else ""
+        if shape and shape in rules.shapes:                        # allowed for this job: this tool, this folder
+            return Decision(ALLOW, K_EDIT, "Change a file", shown, path=str(path))
         return Decision(ASK, K_PROTECTED, "Change git or tool settings", shown,
-                        "Changes how git, Claude Code or the editor behaves in this project.")
+                        "Changes how git, Claude Code or the editor behaves in this project.",
+                        offer=OFFER_JOB if shape else "", shape=shape)
     return Decision(ALLOW, K_EDIT, "Change a file", shown, path=str(path))
 
 
