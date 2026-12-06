@@ -549,3 +549,7 @@ trust = true
 web_sites = true
 # false: follow-ups are not drafted before you open them.
 followups = true
+
+[wake]
+# Saying "yes" approves the one card that waits, only when your recorded voice matches (Settings > Talk) and the card touches only your own things and can be undone (a to-do, a calendar block, an invitation answer, a PC setting, a document change). Mail, guests, cancel, unsubscribe, share and forms still need your click. false: voice never approves.
+approve_by_voice = true

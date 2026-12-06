@@ -113,11 +113,13 @@ class SetBoolTests(Case):
             old_doc.setdefault(item.table, {})[item.key] = not expected_old
             self.assertEqual(doc, old_doc, item.name)                    # nothing else differs in meaning
             old_lines, new_lines = before.split("\n"), after.split("\n")
-            if current is None:                                          # [meetings] live is there; the rest are
-                self.assertEqual(len(new_lines), len(old_lines) + 1, item.name)
-            else:
+            if current is not None:
                 self.assertEqual(len(new_lines), len(old_lines), item.name)
                 self.assertEqual(sum(a != b for a, b in zip(old_lines, new_lines)), 1, item.name)
+            elif f"[{item.table}]" not in before:                        # D1: [wake] is not in the fixture: added whole
+                self.assertIn(len(new_lines) - len(old_lines), (2, 3), item.name)
+            else:                                                        # the table is there, the key is not: one line
+                self.assertEqual(len(new_lines), len(old_lines) + 1, item.name)
 
     def test_value_swapped_in_place_keeping_comment_and_indent(self) -> None:
         self.write(OWNER)

@@ -93,8 +93,9 @@ class SwitchRowTests(Case):
             after = self.path.read_bytes()
             self.assertIs(config_edit.read_bool(self.path, item.table, item.key), not was, item.name)
             old_lines, new_lines = before.decode().split("\n"), after.decode().split("\n")
-            self.assertLessEqual(abs(len(new_lines) - len(old_lines)), 1, item.name)
-            self.assertLessEqual(len([line for line in new_lines if line not in old_lines]), 1, item.name)
+            room = 3 if f"[{item.table}]" not in before.decode() else 1   # a table the file lacks is added whole (D1: [wake])
+            self.assertLessEqual(abs(len(new_lines) - len(old_lines)), room, item.name)
+            self.assertLessEqual(len([line for line in new_lines if line not in old_lines]), room, item.name)
             self.assertLessEqual(len([line for line in old_lines if line not in new_lines]), 1, item.name)
             button = stage.switch_buttons[item.label]                                  # the screen follows the file
             self.assertIs(button.isChecked(), not was, item.name)
@@ -154,6 +155,20 @@ class WhenItAppliesTests(Case):
         stage.switch_buttons["Capture on its own"].click()
         settle()
         self.assertTrue(autonomy.allowed(self.config, autonomy.CAPTURE))
+
+    def test_approve_by_voice_holds_at_once(self) -> None:
+        stage = self.stage()
+        self.assertTrue(self.config.wake.approve_by_voice)
+        self.assertTrue(stage.switch_buttons["Approve by voice"].isChecked())
+        stage.switch_buttons["Approve by voice"].click()
+        settle()
+        self.assertFalse(self.config.wake.approve_by_voice)                          # the voice path reads it at decision time
+        self.assertIs(config_edit.read_bool(self.path, "wake", "approve_by_voice"), False)
+        self.assertNotIn(settings_switches.NEXT_OPEN, self.notes(stage))
+        self.assertTrue(self.config.wake.only_my_voice)                              # the other [wake] key is not touched
+        stage.switch_buttons["Approve by voice"].click()
+        settle()
+        self.assertTrue(self.config.wake.approve_by_voice)
 
     def test_the_others_say_on_next_open_and_leave_the_running_app_alone(self) -> None:
         stage = self.stage()
