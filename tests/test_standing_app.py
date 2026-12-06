@@ -174,7 +174,7 @@ class ScreenTests(_Base):
         self.assertIn("Every day at 7:30 AM", agent.detail_label.text())
         self.assertFalse(agent.run_button.isHidden())
         self.assertEqual(rule.detail_label.text(), SENTENCE)
-        self.assertIn("DRY RUN: 3 OF 12 YES", rule.meta_label.text())
+        self.assertIn("WOULD HAVE LINED UP A TO-DO FOR 3 OF THE LAST 12", rule.meta_label.text())
         self.assertTrue(rule.run_button.isHidden())                       # a rule runs on new mail only
 
     def test_a_rule_row_says_which_account_it_watches_and_a_live_row_has_no_edit(self) -> None:

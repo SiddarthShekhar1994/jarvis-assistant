@@ -154,8 +154,8 @@ class SetupTests(_Base):
         texts = card.line_texts()
         self.assertTrue(any("from:billing@example.org subject:invoice" in line for line in texts))
         self.assertTrue(any("goes to your Claude plan" in line for line in texts))
-        self.assertFalse(card.button("on").isEnabled())                    # a rule needs its dry run first
-        self.assertIn("Dry run", card.note_label.text())
+        self.assertTrue(card.button("on").isEnabled())                     # Turn on runs the dry run itself
+        self.assertEqual(card.note_label.text(), "")
         self.assertEqual(self.c.window.reading.current_tab(), ui.SCREEN_AGENTS)
         self.assertEqual(Usage(files_of(self.app.config), clock=lambda: NOW).peek().runs, 1)   # counted
 
@@ -310,7 +310,7 @@ class DryRunAndTurnOnTests(_Base):
         self.c._google_accounts = {"work": Account("sub-work-1")}      # signed in since, from the Day view
         self.s.reload()
         self.assertNotIn("Sign the work account in first", self.card().note_label.text())   # never stale
-        self.assertIn("Dry run", self.card().note_label.text())                            # what comes next
+        self.assertTrue(self.card().button("on").isEnabled())                              # what comes next
 
     def test_a_sign_in_made_elsewhere_shows_when_the_agents_screen_comes_up(self) -> None:
         self.engine.answers.append(RuleAnswer({1: Result(False), 2: Result(True, {"amount": "$40.00"})}))
@@ -375,14 +375,14 @@ class DryRunAndTurnOnTests(_Base):
         rule_id = Definitions(files_of(self.app.config)).load()[1][0].id
         row = self.c.window.reading.agents_stage.job_row(rule_id)
         self.assertIn("Sign the work account in first: click Sign in work.", row.detail_label.text())
-        self.assertEqual([button.text() for button in row.buttons()], ["Sign in work", "Dry run", "Edit", "Delete"])
+        self.assertEqual([button.text() for button in row.buttons()], ["Sign in work", "Dry run", "Turn on", "Edit", "Delete"])
         done = hold_sign_in(work)
         row.sign_in_button("work").click()
         settle()
         done.set()
         self.assertTrue(wait_for(lambda: not self.c._signing_in(), 5.0))
         settle()
-        signed = "The work account is signed in. " + standing_setup.DRY_RUN_FIRST     # what comes next
+        signed = "The work account is signed in. " + standing_ui.TURN_ON_READY        # what comes next
         self.assertEqual(self.card().note_label.text(), signed)
         self.assertIn(signed, self.c.window.reading.agents_stage.job_row(rule_id).detail_label.text())
         self.assertIn(("sign_in",), work.calls)
