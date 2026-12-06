@@ -56,8 +56,11 @@ class PresetTests(unittest.TestCase):
                                   runs_per_day=5)
 
     def test_the_four_presets_pass_setups_own_checks(self) -> None:
-        self.assertEqual([p.key for p in radar.PRESETS], ["internships", "hackathons", "deadlines", "subscriptions"])
+        self.assertEqual([p.key for p in radar.PRESETS],
+                         ["internships", "hackathons", "deadlines", "subscriptions", "inbox"])
         for preset in radar.PRESETS:
+            if preset.key == "inbox":                 # no sheet, one fixed filter: its own test below
+                continue
             with self.subTest(preset=preset.key):
                 self.assertEqual(setup.check_words(preset.words), preset.words)
                 for term in preset.terms:
@@ -121,7 +124,8 @@ class PresetTests(unittest.TestCase):
     def test_missing(self) -> None:
         self.assertEqual(radar.missing([]), radar.PRESETS)
         agent = self.make(radar.preset_of("hackathons"))
-        self.assertEqual([p.key for p in radar.missing([agent])], ["internships", "deadlines", "subscriptions"])
+        self.assertEqual([p.key for p in radar.missing([agent])],
+                         ["internships", "deadlines", "subscriptions", "inbox"])
         other = model.agent_from(agent_data(name="hackathons RADAR"))
         self.assertNotIn(radar.preset_of("hackathons"), radar.missing([other]))
 
@@ -307,11 +311,11 @@ class AppTests(unittest.TestCase):
         tile.button(key).click()
 
     def test_the_card_add_consent_turn_on(self) -> None:
-        self.assertEqual(self.offered(), ["internships", "hackathons", "deadlines", "subscriptions", "hide"])
+        self.assertEqual(self.offered(), ["internships", "hackathons", "deadlines", "subscriptions", "inbox", "hide"])
         card = self.radar()
         self.assertEqual(card.kicker, "Radar · ready-made agents")
         self.assertEqual([b.text for b in card.buttons],
-                         ["Internships", "Hackathons", "Deadlines", "Subscriptions", "Hide"])
+                         ["Internships", "Hackathons", "Deadlines", "Subscriptions", "Morning inbox", "Hide"])
         self.s._show()
         before = self.docs_files()
         with self.assertLogs("briefing_reader", level="INFO") as logs:
@@ -347,7 +351,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual([c.name for c in sheet.columns], ["Company", "Role", "Deadline", "Link", "Status"])
         self.assertEqual(sheet.keys, [sheet.columns[0].id, sheet.columns[1].id])
         self.assertEqual(sheet.rows, [])
-        self.assertEqual(self.offered(), ["hackathons", "deadlines", "subscriptions", "hide"])
+        self.assertEqual(self.offered(), ["hackathons", "deadlines", "subscriptions", "inbox", "hide"])
         self.assertEqual(self.engine.runs, [])
 
         self.s.toggle_pause_all()                                                    # Pause all stops it
@@ -423,10 +427,10 @@ class AppTests(unittest.TestCase):
         sheet = self.c.docs.store.read_sheet(sheet_id)
         self.assertEqual(([c.name for c in sheet.columns], sheet.rows), (["Company"], []))
 
-    def test_all_four_added_no_card(self) -> None:
-        for key in ("internships", "hackathons", "deadlines", "subscriptions"):
+    def test_all_five_added_no_card(self) -> None:
+        for key in ("internships", "hackathons", "deadlines", "subscriptions", "inbox"):
             self.s.add_preset_card(key)
-        self.assertEqual(len(self.s.agents), 4)
+        self.assertEqual(len(self.s.agents), 5)
         self.assertIsNone(self.radar())
         self.assertTrue(all(agent.status == model.STATUS_DRAFT for agent in self.s.agents))
         self.assertEqual(model.live(self.s.agents), [])
@@ -439,7 +443,7 @@ class DocsOffTests(AppTests):
     test_discard_offers_it_again_and_edit_puts_the_words_in_the_bar = None  # type: ignore[assignment]
     test_hide_persists_and_the_link_brings_it_back = None  # type: ignore[assignment]
     test_hidden_while_a_setup_runs = None  # type: ignore[assignment]
-    test_all_four_added_no_card = None  # type: ignore[assignment]
+    test_all_five_added_no_card = None  # type: ignore[assignment]
     test_hidden_while_a_setup_card_shows = None  # type: ignore[assignment]
     test_turn_on_uses_a_sheet_of_that_name_made_since_add = None  # type: ignore[assignment]
 
