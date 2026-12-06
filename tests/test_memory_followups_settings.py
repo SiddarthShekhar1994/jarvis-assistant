@@ -308,11 +308,14 @@ class FollowupsAppButtonTests(FollowupsAppCase):
             focal.open_button.click()
         self.assertEqual(len(opened), 1)
         self.assertIn("thrwait001", opened[0])                       # the thread link the app already builds
-        focal.hide_button.click()
-        menu = self.c._followup_menu
-        self.assertEqual([action.text() for action in menu.actions() if action.text()],
-                         [ui.FOLLOWUP_MENU_HIDE_DAYS, ui.FOLLOWUP_MENU_HIDE_NEW])
-        menu.close()
+        focal.hide_button.click()                                    # C3: 3 days at once, no question, with an Undo
+        self.assertEqual([row.kind for row in self.rows()], ["owed"])
+        self.assertTrue(stage.undo_shown())
+        stage.followupsLinkClicked.emit("fu-undo")
+        settle()
+        self.assertFalse(stage.undo_shown())
+        self.assertEqual([row.kind for row in self.rows()], ["waiting", "owed"])
+        focal = stage.followup_row(stage.expanded_id())
         stage.followups_menu_button.click()                          # only the actions that were there
         menu = self.c._followup_menu
         self.assertEqual([action.text() for action in menu.actions() if action.text()],
@@ -347,12 +350,12 @@ class SettingsStageTests(unittest.TestCase):
         stage = self.reading.settings_page
         self.assertIsInstance(stage, settings_view.SettingsStage)
         self.assertEqual([key for key, _text in settings_view.GROUPS],
-                         ["voice", "times", "ask", "accounts", "quiet", "live"])
-        # The six built-in groups, then the ones features add while they are on (instant answers and the new look's
-        # Settings > Look are on by default).
+                         ["voice", "times", "ask", "accounts", "quiet", "live", "switches"])
+        # The seven built-in groups (the last, On and off, has switches that write config.toml: its own tests), then
+        # the ones features add while they are on (instant answers and the new look's Settings > Look are on by default).
         self.assertEqual([button.text() for button in stage.group_buttons.values()],
                          ["Voice", "Briefing times", "Ask", "Accounts", "Quiet hours", "LIVE and privacy",
-                          "Instant answers", "Look"])
+                          "On and off", "Instant answers", "Look"])
         config_path = Path(app.root) / "config.toml"
         before = config_path.read_bytes()
         self.reading.set_tab(ui.SCREEN_SETTINGS)

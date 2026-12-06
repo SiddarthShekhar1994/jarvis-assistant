@@ -61,6 +61,11 @@ Route.payload is the task as typed, Route.part the project's name words ("planne
 none). The app shows its project picker and starts nothing until the owner's click; nothing here reads a folder.
 "add milk to my shopping list" and "put it on my calendar" are not coding (no app, project, repo, site or website).
 
+RULE (chief of staff part E1; only while ``[autonomy] rules`` is on: RouteFlags.rules): a sentence owner_rules.parse reads as a
+rule or a refusal - "never book my mornings", "always file mail from Shopfast", "don't suggest gym blocks", "always reply yes
+to Sam" (refused). Route.payload is the sentence as typed. Questions, "never mind" and every sentence parse() returns None
+for stay normal Asks.
+
 Pure; nothing is logged (Route's repr names its kind only).
 """
 
@@ -85,7 +90,11 @@ ROUTE_CODE = "code"
 VERBS_CODE = ("add", "fix", "change", "make", "build", "update", "write", "refactor", "rename", "remove", "implement",
               "create")
 STANDING_AGENT, STANDING_RULE, STANDING_RUN = "agent", "rule", "run"
-MEMORY_ROUTES = frozenset({ROUTE_MEMORY_SAVE, ROUTE_MEMORY_FORGET, ROUTE_MEMORY_SHOW})
+# Chief of staff part E1: a sentence that teaches Jarvis a rule ("never book my mornings"); Route.payload is the sentence as
+# typed. The app parses it again (owner_rules.parse is deterministic) and says what it understood, with Undo. It is taken
+# through the same signal as the memory shortcuts (ask_ui's ``memoryRequested``): a rule is kept in the app, never asked.
+ROUTE_RULE = "rule"
+MEMORY_ROUTES = frozenset({ROUTE_MEMORY_SAVE, ROUTE_MEMORY_FORGET, ROUTE_MEMORY_SHOW, ROUTE_RULE})
 # The parts of a day a plan route names (the same words as ask.dayplan.PART_*).
 PART_DAY, PART_MORNING, PART_AFTERNOON, PART_EVENING, PART_TOMORROW = (
     "day", "morning", "afternoon", "evening", "tomorrow")
@@ -101,6 +110,7 @@ class RouteFlags:
     standing: bool = False     # [standing] enabled: "agent:" / "rule:" set a job up, "run <name>" runs one
     standing_names: tuple[str, ...] = ()   # the live agents' names ("run <name>")
     briefing: bool = False     # "pull up my briefing" and its kin start the rundown reading with its blocks
+    rules: bool = False        # [autonomy] rules: "never book my mornings" and its kin are rules (owner_rules.parse)
 
 
 @dataclass(frozen=True)
@@ -182,6 +192,11 @@ def route(text: str, flags: RouteFlags) -> Route:
         found = _memory_route(text)
         if found is not NO_ROUTE:
             return found
+    if flags.rules:
+        from .. import owner_rules
+
+        if owner_rules.parse(text) is not None:     # a rule, or a refusal to make one; anything else goes on to Ask
+            return Route(ROUTE_RULE, text)
     if flags.plan:
         match = _PLAN_RE.fullmatch(text)
         if match:

@@ -190,7 +190,8 @@ class TidyRunnerTests(unittest.TestCase):
         for held, change in (("account", lambda: setattr(self.tidy.account, "problem", ("identity", "x"))),
                              ("account", lambda: setattr(self.tidy.account, "sub", "sub-another")),
                              ("account", lambda: self.save_rule(bindings=[])),
-                             ("broad", lambda: self.save_rule(dry_run=dict(RULE["dry_run"], matched=120)))):
+                             ("broad", lambda: self.save_rule(tidy={"kind": "archive"},        # a star has no such cap
+                                                              dry_run=dict(RULE["dry_run"], matched=120)))):
             with self.subTest(held=held):
                 self.setUp()
                 change()
@@ -299,6 +300,56 @@ class TidyRunnerTests(unittest.TestCase):
         self.tidy.labels["m0000001"] = {"INBOX", "STARRED"}
         self.assertEqual(self.tidy_of(self.run_with(self.invoice()))["held"], tidy.HELD_ALREADY)
         self.assertEqual(self.tidy.calls, [])
+
+    def test_a_star_or_a_label_needs_no_narrow_filter_only_a_named_sender(self) -> None:
+        self.save_rule(dry_run=dict(RULE["dry_run"], matched=250))     # far above an archive's 90
+        made = self.tidy_of(self.run_with(self.invoice()))
+        self.assertEqual((made["kind"], made["held"], made["done"]), ("star", "", True))
+        self.assertEqual(self.tidy.calls, [("m0000001", ("STARRED",), ())])
+        self.setUp()
+        self.save_rule(tidy={"kind": "label", "label_id": "Label_77", "label_name": "Bills"},
+                       dry_run=dict(RULE["dry_run"], matched=250))
+        made = self.tidy_of(self.run_with(self.invoice()))
+        self.assertEqual((made["kind"], made["held"], made["done"]), ("label", "", True))
+        self.assertEqual(self.tidy.calls, [("m0000001", ("Label_77",), ())])
+        self.setUp()
+        self.save_rule(query="subject:invoice", dry_run=dict(RULE["dry_run"], matched=250))   # no sender named
+        self.assertEqual(self.tidy_of(self.run_with(self.invoice()))["held"], tidy.HELD_BROAD)
+
+    def test_an_archive_on_its_own_needs_one_sender_or_one_exact_non_public_domain(self) -> None:
+        archive = {"kind": "archive"}
+        self.save_rule(tidy=archive)                                   # one address
+        made = self.tidy_of(self.run_with(self.invoice()))
+        self.assertEqual((made["held"], made["done"], made["remove"]), ("", True, ["INBOX"]))
+        self.setUp()
+        self.save_rule(tidy=archive, query="from:acme.example subject:invoice")      # one exact domain
+        self.assertTrue(self.tidy_of(self.run_with(self.invoice()))["done"])
+        self.setUp()
+        self.save_rule(tidy=archive, query="from:acme.example subject:invoice")      # a subdomain is not that domain
+        lookalike = self.invoice(sender="Acme Billing <billing@mail.acme.example>")
+        self.assertEqual(self.tidy_of(self.run_with(lookalike))["held"], tidy.HELD_BROAD)
+        self.assertEqual(self.tidy.calls, [])
+        for domain in ("gmail.com", "outlook.com", "yahoo.com", "icloud.com", "hotmail.com"):
+            with self.subTest(domain=domain):
+                self.setUp()
+                self.save_rule(tidy=archive, query=f"from:{domain} subject:invoice")
+                public = self.invoice(sender=f"Someone <someone@{domain}>")
+                self.assertEqual(self.tidy_of(self.run_with(public))["held"], tidy.HELD_BROAD)
+                self.assertEqual(self.tidy.calls, [])
+        self.setUp()
+        self.save_rule(tidy=archive, query="from:someone@gmail.com subject:invoice")  # one address at a public domain
+        self.assertTrue(self.tidy_of(self.run_with(self.invoice(sender="Someone <someone@gmail.com>")))["done"])
+        self.setUp()
+        self.save_rule(tidy=archive, dry_run=dict(RULE["dry_run"], matched=120))      # a broad count holds an archive
+        self.assertEqual(self.tidy_of(self.run_with(self.invoice()))["held"], tidy.HELD_BROAD)
+
+    def test_narrow_sender_words(self) -> None:
+        self.assertTrue(tidy.narrow_sender("a@acme.example", ["a@acme.example"]))
+        self.assertTrue(tidy.narrow_sender("a@acme.example", ["@acme.example"]))
+        self.assertFalse(tidy.narrow_sender("a@mail.acme.example", ["acme.example"]))
+        self.assertFalse(tidy.narrow_sender("a@gmail.com", ["gmail.com"]))
+        self.assertFalse(tidy.narrow_sender("a@acme.example", ["acme"]))
+        self.assertFalse(tidy.narrow_sender("b@acme.example", ["a@acme.example"]))
 
 
 class JournalAndClientTests(unittest.TestCase):
@@ -411,6 +462,19 @@ class AppUndoTests(unittest.TestCase):
         self.assertTrue(AppState(files_of(self.app.config)).is_undone(f"{run_id}:{GMID}-0:tidy"))
         self.assertEqual(self.tidy_row().info().state_text, "Undone")
         self.assertFalse(self.tidy_row().info().can_undo)
+
+    def test_undo_puts_an_archived_mail_back_in_the_inbox(self) -> None:
+        receipt = self.receipt(at=NOW - timedelta(days=6))
+        receipt["tidy"].update(kind="archive", add=[], remove=["INBOX"], before=["INBOX"], after=[])
+        write_run(self.app.config, started=NOW - timedelta(days=6), receipts=[receipt])
+        self.s.reload()
+        self.client.labels[GMID] = set()                               # archived: out of the inbox
+        row = self.tidy_row()
+        self.assertEqual(row.info().state_text, "Archived")
+        self.assertTrue(row.info().can_undo)                           # still within the 7 days
+        row.undo_button.click()
+        settle()
+        self.assertEqual(self.client.calls, [(GMID, ("INBOX",), ())])
 
     def test_labels_changed_since_leave_it_alone(self) -> None:
         write_run(self.app.config, receipts=[self.receipt()])

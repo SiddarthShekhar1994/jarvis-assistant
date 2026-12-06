@@ -79,6 +79,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -179,6 +180,8 @@ from .recipients import (
     RECIPIENTS_FILE,
     RecipientHistory,
     RecipientReview,
+    address_key,
+    check_sent,
     own_recipients,
     review,
 )
@@ -696,17 +699,27 @@ class GmailBackend:
     the card's text is sendable (actions.mail_problem), no recipient is the sending account itself
     (checked on the card's recipients, on the message and once more right before the send) and
     every NEW RECIPIENT was ticked on its card. After a send the recipients are remembered
-    (recipients.json), so they need no tick next time.
+    (recipients.json), so they need no tick next time. A recipient also needs no tick when the
+    account's own Sent mail has a message to it (``check_recipients``: one read-only lookup per
+    address through the alias's GmailReader, run on a worker thread the first time a card shows
+    it) or when it was on the same invite as you (ProposedAction.invited). A lookup that fails
+    changes nothing: the recipient stays NEW.
     """
 
     name = BACKEND_GOOGLE
     KINDS = MAIL_KINDS
 
     def __init__(self, senders: Mapping[str, Any], *, history: RecipientHistory | None = None,
-                 trusted_domains: Sequence[str] = ()) -> None:
+                 trusted_domains: Sequence[str] = (), readers: Mapping[str, Any] | None = None,
+                 spawn: Callable[[Callable[[], None]], None] | None = None) -> None:
         self._senders = dict(senders)
         self._history = history
         self._trusted = tuple(trusted_domains)
+        self._readers = dict(readers or {})          # alias -> GmailReader (or a fake): the Sent lookup
+        self._spawn = spawn or _run_in_thread
+        self._lookup_lock = threading.Lock()
+        self._looking: set[tuple[str, str]] = set()    # (alias, address key) with a lookup under way
+        self._on_learned: list[Callable[[], None]] = []
 
     def handles(self, action: ProposedAction) -> bool:
         return action.kind in self.KINDS
@@ -737,7 +750,73 @@ class GmailBackend:
         own = _call_text(sender, "from_address") if sender is not None else ""
         return review(action.recipients(), action.cc(), own=own, account=action.account,
                       confirmed=action.confirmed, trusted_domains=self._trusted, history=self._history,
-                      unverified=action.unverified)
+                      unverified=action.unverified, invited=action.invited)
+
+    # ---- who the owner has written to: the Sent-mail lookup ---------------------------------------
+
+    def on_recipients_learned(self, callback: Callable[[], None]) -> None:
+        """``callback()`` is called (on the lookup's worker thread) after a lookup found recipients the
+        account's Sent mail has a message to: a card showing one of them may drop its NEW tick."""
+        self._on_learned.append(callback)
+
+    def check_recipients(self, action: ProposedAction) -> int:
+        """Look the card's NEW recipients up in the account's Sent mail (blocking, read only, never signs in;
+        a worker thread runs it). Returns how many are now known by it. A failed lookup learns nothing."""
+        reader = self._reader(action.account)
+        if reader is None or self._history is None:
+            return 0
+        recipients = self.review(action)
+        if not recipients.unconfirmed:
+            return 0
+        sender = self._senders.get(action.account)
+        own = _call_text(sender, "from_address") if sender is not None else ""
+        found = check_sent(self._history, reader, action.account, recipients.unconfirmed, own=own).known
+        if found:
+            for callback in list(self._on_learned):
+                try:
+                    callback()
+                except Exception as exc:  # noqa: BLE001 - only a card's repaint
+                    logger.debug("A recipient listener failed (%s)", type(exc).__name__)
+        return found
+
+    def _reader(self, alias: str) -> Any | None:
+        """The alias's GmailReader: the one given, else one for the sender's own Google account."""
+        with self._lookup_lock:
+            reader = self._readers.get(alias)
+            if reader is None:
+                account = getattr(self._senders.get(alias), "account", None)
+                if isinstance(account, GoogleAccount):
+                    reader = self._readers[alias] = GmailReader(account)
+            return reader
+
+    def _look_up_later(self, action: ProposedAction, addresses: Sequence[str]) -> None:
+        """Start the Sent lookup of the card's NEW ``addresses`` on a worker thread, once per address."""
+        history = self._history
+        alias = action.account
+        if history is None or self._reader(alias) is None:
+            return
+        keys = {(alias, address_key(address)) for address in addresses if history.needs_check(address, alias)}
+        with self._lookup_lock:
+            keys -= self._looking
+            if not keys:
+                return
+            self._looking |= keys
+
+        def run() -> None:
+            try:
+                self.check_recipients(action)
+            except Exception as exc:  # noqa: BLE001 - the recipients just stay NEW
+                logger.info("A recipient lookup failed (%s)", type(exc).__name__)
+            finally:
+                with self._lookup_lock:
+                    self._looking -= keys
+
+        try:
+            self._spawn(run)
+        except Exception as exc:  # noqa: BLE001 - no thread: the recipients stay NEW
+            logger.info("Could not start a recipient lookup (%s)", type(exc).__name__)
+            with self._lookup_lock:
+                self._looking -= keys
 
     def status(self, action: ProposedAction, reason: str = "") -> MailStatus:
         """See MailStatus; ``reason`` is the Executor's readiness answer (not set up: a hand-off)."""
@@ -746,6 +825,8 @@ class GmailBackend:
         address = _call_text(sender, "from_address") if sender is not None else ""
         from_text = f"From: {alias} ({address or UNCONFIRMED_FROM})"
         recipients = self.review(action)
+        if recipients.unconfirmed and not reason:
+            self._look_up_later(action, recipients.unconfirmed)   # no network here: the answer shows at the card's next sync
         if reason:
             return MailStatus(alias, address, from_text, PROBLEM_SETUP, reason, hand_off=True, review=recipients)
         problem, message = _sender_ready(sender)
@@ -785,8 +866,10 @@ class GmailBackend:
             logger.info("Action %s (%s, %s) not sent: a recipient is the sending account itself", action.id,
                         action.kind, logged_alias(action.account))
             raise ExecError(OWN_RECIPIENT_MESSAGE.format(alias=action.account))
-        logger.info("Sending action %s (%s, %s) to %d recipient(s)", action.id, action.kind,
-                    logged_alias(action.account), mail.recipient_count)
+        known = self.review(action).known_counts()   # counts of how each was known, never an address
+        logger.info("Sending action %s (%s, %s) to %d recipient(s) (known by list %d, sent %d, invite %d)",
+                    action.id, action.kind, logged_alias(action.account), mail.recipient_count,
+                    known.get("list", 0), known.get("sent", 0), known.get("invite", 0))
         on_stage(STAGE_WORKING)
         task = live or NO_TASK
         payload = _show_mail(task, mail) if live is not None else NO_STEP
@@ -867,6 +950,11 @@ class GmailBackend:
 
 
 NEW_RECIPIENT_NOTE = "New recipient: tick it on the card before Send"
+
+
+def _run_in_thread(task: Callable[[], None]) -> None:
+    """GmailBackend's default way to run a Sent lookup: one short-lived daemon thread."""
+    threading.Thread(target=task, name="recipient-lookup", daemon=True).start()
 
 
 def _sender_ready(sender: Any) -> tuple[str, str]:
@@ -1094,6 +1182,21 @@ class Executor:
             return MailStatus(alias, "", f"From: {alias} ({UNCONFIRMED_FROM})", PROBLEM_SETUP,
                               reason or NOTHING_TO_DO, hand_off=True)
         return status(action, reason)
+
+    def on_recipients_learned(self, callback: Callable[[], None]) -> None:
+        """``callback()`` runs (on a worker thread) after a Sent-mail lookup made a card's recipient known:
+        the card may then drop its NEW RECIPIENT tick at its next sync."""
+        for backend in self._backends:
+            add = getattr(backend, "on_recipients_learned", None)
+            if callable(add):
+                add(callback)
+
+    def check_recipients(self, action: ProposedAction) -> int:
+        """Look a Reply / Email card's NEW recipients up in the account's Sent mail (blocking, read only);
+        how many are now known by it. 0 for any other card or when the lookup is not possible."""
+        backend = self.backend_for(action) if action.sends_mail else None
+        check = getattr(backend, "check_recipients", None)
+        return check(action) if callable(check) else 0
 
     def sign_in(self, action: ProposedAction, *, on_stage: OnStage = _no_stage) -> None:
         """The browser sign-in of the account that acts for ``action`` (only after a click on
@@ -1928,15 +2031,18 @@ def build_executor(config: Config, calendars: Mapping[str, Any], senders: Mappin
                    history: RecipientHistory | None = None,
                    now: Callable[[], datetime] | None = None,
                    outlook_calendars: Mapping[str, Any] | None = None,
-                   outlook_senders: Mapping[str, Any] | None = None) -> Executor:
-    """The Executor of the app: Google Calendar for ``calendars`` and Gmail for ``senders``,
+                   outlook_senders: Mapping[str, Any] | None = None,
+                   readers: Mapping[str, Any] | None = None) -> Executor:
+    """The Executor of the app: Google Calendar for ``calendars`` and Gmail for ``senders`` (``readers``:
+    the GmailReaders of the Sent lookup; default one per sender's own Google account),
     ``[actions] trusted_domains`` and the recipient history (default: recipient_history(config)), an Unsubscribe
     card's one POST (UnsubscribeBackend), and, when there is an Outlook account, Outlook's calendar and mail for
     ``outlook_calendars`` / ``outlook_senders`` (outlook_actions; the same history and trusted domains)."""
     if history is None:
         history = recipient_history(config)
     backends: list[Any] = [CalendarBackend(calendars, now=now)]
-    backends.append(GmailBackend(senders or {}, history=history, trusted_domains=config.actions.trusted_domains))
+    backends.append(GmailBackend(senders or {}, history=history, trusted_domains=config.actions.trusted_domains,
+                                 readers=readers))
     backends.append(UnsubscribeBackend())
     if outlook_calendars is not None or outlook_senders is not None:
         from .outlook_actions import OutlookCalendarBackend, OutlookMailBackend

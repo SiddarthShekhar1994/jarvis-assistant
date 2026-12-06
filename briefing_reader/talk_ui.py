@@ -13,7 +13,13 @@ Settings > Meetings' - else the Windows default); the orb listens (``set_look``)
 (``set_level``) and the bar says so (``show_status``). When it ends, the microphone closes at once; the audio
 (memory only) goes to the warm speech process (talk_speech.SpeechClient) on a worker thread, and the words go in
 through ``submit`` (AskController.submit_spoken: the same routes and gates as typed words, so cards still need a
-click - voice never approves or undoes). Logs hold kinds, counts and times only: never what was said.
+click - voice approves nothing but the one narrow case below, and never undoes). Logs hold kinds, counts and times
+only: never what was said.
+
+A "yes" (less friction part D1, voice_approve.py): when the words heard only say yes, the clip they came from (memory
+only, dropped at once) goes to ``yes_check(clip, done)`` - the app's voiceprint check - and ``done()`` hands the words in
+once its verdict is known; without a ``yes_check`` the words go in at once. The verdict is the app's to keep for that one
+submit; talk_ui never decides anything from it.
 
 Live captions (smaller items part 9, owner decisions 2026-11-24): while the owner talks, the words heard so far
 (talk.CaptionPump over SpeechClient.peek; [talk] live_captions "auto" / "on" / "off") show on the bar's status line -
@@ -254,6 +260,9 @@ class TalkController(QObject):
         self._global_esc.connect(self.cancel, Qt.ConnectionType.QueuedConnection)
         self._chime = chime or (lambda: None)       # "Hey Jarvis": the soft sound as he starts listening (wake_ui)
         self.extra_rows: Callable[[], list[tuple[str, str]]] | None = None    # Settings > Talk's "Hey Jarvis" rows
+        # Part D1: the app's voiceprint check of a "yes" (``yes_check(clip, done)``; ``done()`` once, on the Qt thread).
+        self.yes_check: Callable[[bytes, Callable[[], Any]], Any] | None = None
+        self._heard_clip = b""                      # the clip being understood (memory only; dropped when it is heard)
         # Canvas part 5B: Settings > Talk's Microphone row - the app saves a pick (``mic_picker``; else the saved pick
         # is written here) and says which microphones were heard silent this session (``silent_mics``)
         self.mic_picker: Callable[[str], Any] | None = None
@@ -568,6 +577,7 @@ class TalkController(QObject):
 
     def _understand(self, clip: bytes) -> None:
         client = self._ensure_client()
+        self._heard_clip = bytes(clip) if self.yes_check is not None else b""
 
         def work() -> None:
             from .talk_speech import ERR_FAILED, Heard
@@ -590,6 +600,7 @@ class TalkController(QObject):
             work()
 
     def _on_heard(self, heard: Any, took_ms: int) -> None:
+        clip, self._heard_clip = self._heard_clip, b""      # the audio never outlives this call
         if self._state != UNDERSTANDING:
             return                                  # shut down meanwhile
         self._set_state(IDLE)
@@ -619,9 +630,33 @@ class TalkController(QObject):
         if not text:
             self._show(NOT_CAUGHT, hud.TONE_WARN)
             return
-        self._submit(text)
-        if wake_talk:
-            self.wakeTalkEnded.emit(WAKE_REQUEST)
+        self._hand_in(text, clip, wake_talk)
+
+    def _hand_in(self, text: str, clip: bytes, wake_talk: bool) -> None:
+        """What was heard goes in (once). Words that only say yes wait for the app's voiceprint check of their clip first
+        (``yes_check``); a check that fails lets them in with no match, which approves nothing."""
+        from .voice_approve import is_yes
+
+        handed = False
+
+        def go() -> None:
+            nonlocal handed
+            if handed:
+                return
+            handed = True
+            self._submit(text)
+            if wake_talk:
+                self.wakeTalkEnded.emit(WAKE_REQUEST)
+
+        check = self.yes_check
+        if check is None or not clip or not is_yes(text):
+            go()
+            return
+        try:
+            check(clip, go)
+        except Exception as exc:  # noqa: BLE001 - the words still go in; the app then has no verdict, so nothing is approved
+            logger.warning("Talk: the voiceprint check of a yes failed (%s)", type(exc).__name__)
+            go()
 
     def _close_backend(self, backend: Any) -> None:
         close = getattr(backend, "close", None)
@@ -807,6 +842,7 @@ class TalkController(QObject):
         if self._session is not None:
             self._finish(talk.END_CANCEL)
         self._state = IDLE
+        self._heard_clip = b""
         self._wake_talk = False
         client, self._client = self._client, None
         if client is not None:

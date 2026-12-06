@@ -595,7 +595,7 @@ class InstantConfig:
 class TalkConfig:
     """``[talk]``: talking to Jarvis (off by default; JARVIS_TALK_ENABLED overrides ``enabled``). The talk key
     opens the microphone for one request: it closes after ``quiet_ms`` of quiet, a second tap or Esc, and what
-    was heard goes in as if typed (cards still need a click: voice never approves or undoes). Speech is turned
+    was heard goes in as if typed (cards still need a click: voice never undoes, and approves only what [wake] approve_by_voice allows). Speech is turned
     into text on this PC (``model``, downloaded only on the owner's click); audio is never written to disk and no
     log holds what was said. ``key`` is never the window key ([hotkey] combo) nor the HUD key ([desktop] hud_key):
     such a key is refused at load with a warning."""
@@ -615,9 +615,24 @@ class WakeConfig:
     """``[wake]``: "Hey Jarvis" (turned on in Settings > Talk, kept in wake.json, never here). ``only_my_voice``: once
     the owner's voice is recorded (Settings > Talk > Recognise my voice: voiceprint_ui), only a voice that sounds like
     it wakes Jarvis with "Hey Jarvis" - the default; it does nothing without that recording. It only filters wakes:
-    the talk key is never checked, and voice never approves anything."""
+    the talk key is never checked. ``approve_by_voice`` (less friction part D1, owner decision 2026-12-03): a spoken
+    "yes" approves the ONE card that waits when the voiceprint matches the owner and the card only touches the owner's
+    own things and can be undone (voice_approve.py); never a message, an invitation to guests, a Cancel, an Unsubscribe,
+    a share, a form, the coder's cards or the recording consent. False: voice never approves anything. Changing it in
+    Settings > On and off takes effect at once (``set_live``)."""
 
     only_my_voice: bool = True
+    approve_by_voice: bool = True
+
+    def set_live(self, name: str, value: bool) -> None:
+        """Settings > On and off (settings_switches.py): ``approve_by_voice`` changed in the running app; the same value
+        is written to config.toml first, so the next start agrees."""
+        if name not in WAKE_FLAGS or not isinstance(value, bool):
+            raise ValueError("not a [wake] switch")
+        object.__setattr__(self, name, value)
+
+
+WAKE_FLAGS = ("approve_by_voice",)
 
 
 @dataclass(frozen=True)
@@ -680,11 +695,12 @@ class BriefingConfig:
     absent from config.toml: these defaults hold). ``rundown``: Jarvis says only the top few things (rundown.py: one
     Claude run per new page, or a plain ranking of his own when Claude can't run) and puts the rest on the board;
     false reads the whole page as before. ``max_items`` top items (1..5), ``max_questions`` quick "is this important?"
-    questions (0..3) and ``timeout_s`` one rundown run's time (30..300 s)."""
+    questions (0..3; default 1: a briefing run asks at most one, the rest are decided from the owner's earlier answers
+    or left unasked; 0 never asks) and ``timeout_s`` one rundown run's time (30..300 s)."""
 
     rundown: bool = True
     max_items: int = 5
-    max_questions: int = 3
+    max_questions: int = 1
     timeout_s: int = 90
 
 
@@ -724,7 +740,9 @@ class AutonomyConfig:
     (docs_ui.py); ``trust``: after five approvals in a row of a kind that still waits for a click, Jarvis asks once whether
     to do those on its own, and stops suggesting a kind the owner keeps declining (trust.py); ``web_sites``: a task's web
     card that asks only where a call goes offers "Allow this site" (the rest of the task) and "Always allow this site"
-    (listed in Approvals, with Stop); false: every call asks as before and saved sites are ignored (agent/sites.py)."""
+    (listed in Approvals, with Stop); false: every call asks as before and saved sites are ignored (agent/sites.py);
+    ``followups``: the oldest waiting follow-up is drafted before the owner opens it (followup_drafts.py); false: none
+    is."""
 
     enabled: bool = True
     todos: bool = True
@@ -736,6 +754,43 @@ class AutonomyConfig:
     docs: bool = True
     trust: bool = True
     web_sites: bool = True
+    followups: bool = True               # false: follow-ups are not drafted before the owner opens them (followup_drafts.py)
+    # The chief-of-staff build (part E). ``rules``: a sentence like "never book my mornings" becomes a saved rule at once
+    # (owner_rules.py); ``digest`` / ``digest_times``: the one "needs you" digest, at these times (1..6 "HH:MM"); ``prep`` /
+    # ``prep_ahead_minutes`` / ``prep_ahead_per_day``: a meeting's prep is made this long before it, at most this many a
+    # day; ``inbox`` / ``inbox_file`` / ``inbox_drafts`` / ``inbox_time`` / ``inbox_max_file``: the morning inbox run, its
+    # filing, its reply drafts, its time, and the most it files in one run; ``defaults`` / ``defaults_at``: a card nobody
+    # answered is settled at that time, for owner-only cards.
+    rules: bool = True
+    digest: bool = True
+    digest_times: tuple[str, ...] = ("09:00", "13:00", "17:30")
+    prep: bool = True
+    prep_ahead_minutes: int = 120        # 60..240
+    prep_ahead_per_day: int = 4          # 0..10
+    inbox: bool = True
+    inbox_file: bool = True
+    inbox_drafts: bool = True
+    inbox_time: str = "05:00"
+    inbox_max_file: int = 60             # 0..200
+    defaults: bool = True
+    defaults_at: str = "17:00"
+
+    def set_live(self, name: str, value: bool) -> None:
+        """Settings > On and off (settings_switches.py): one switch changed in the running app, so the next decision of
+        every part that asks ``autonomy.allowed`` (or reads this table) sees it without a restart. This is the one place
+        the table changes after load; the same value is written to config.toml first, so the next start agrees."""
+        if name not in AUTONOMY_FLAGS or not isinstance(value, bool):
+            raise ValueError("not an [autonomy] switch")
+        object.__setattr__(self, name, value)
+
+
+AUTONOMY_FLAGS = ("enabled", "todos", "calendar", "rsvp", "settings", "meetings", "capture", "docs", "trust",
+                  "web_sites", "followups", "rules", "digest", "prep", "inbox", "inbox_file", "inbox_drafts",
+                  "defaults")
+AUTONOMY_DIGEST_TIMES = (1, 6)                  # how many "HH:MM" times digest_times may hold
+AUTONOMY_PREP_MINUTES = (60, 240)
+AUTONOMY_PREP_PER_DAY = (0, 10)
+AUTONOMY_INBOX_MAX_FILE = (0, 200)
 
 
 CODER_MODELS = ("opus", "sonnet", "haiku")
@@ -1186,6 +1241,33 @@ class _TableReader:
             self._invalid(key, value, "is not a 24-hour time like 10:12", default)
             return default
 
+    def times(self, key: str, default: tuple[str, ...], low: int, high: int) -> tuple[str, ...]:
+        """``low``..``high`` 24-hour "HH:MM" times, normalized, sorted and without repeats. An entry that is not a time
+        is skipped; none left, or not a list: ``default``; more than ``high``: the first ``high``."""
+        value = self._get(key)
+        if value is _MISSING:
+            return default
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            self._invalid(key, value, "is not a list of 24-hour times", default)
+            return default
+        found: set[str] = set()
+        for item in value:
+            try:
+                found.add(parse_time_of_day(item).strftime("%H:%M"))
+            except (ValueError, TypeError, AttributeError):
+                logger.warning("config.toml: %s.%s entry %s is not a 24-hour time like 10:12; skipped",
+                               self.name, key, _short_repr(item))
+        result = tuple(sorted(found))
+        if len(result) < low:
+            self._invalid(key, value, f"holds fewer than {low} valid time(s)", default)
+            return default
+        if len(result) > high:
+            self._invalid(key, value, f"holds more than {high} times", result[:high])
+            return result[:high]
+        return result
+
     def combo(self, key: str, default: str) -> str:
         """A hotkey such as "ctrl+alt+j", in its canonical spelling."""
         value = self._get(key)
@@ -1469,6 +1551,16 @@ def _enabled_override(enabled: bool, environ: Mapping[str, str] | None, name: st
     if override:
         logger.warning("%s should be true or false; using config.toml %s", name, setting)
     return enabled
+
+
+def env_enabled(name: str, environ: Mapping[str, str] | None = None) -> bool | None:
+    """What the environment variable ``name`` (JARVIS_MEETINGS_ENABLED ...) forces: True, False, or None when it is not
+    set (or is not true / false), as ``_enabled_override`` reads it. Reads ``environ`` (default ``os.environ``, which
+    already holds what .env gave); never the .env file itself."""
+    override = _clean_value((os.environ if environ is None else environ).get(name)).lower()
+    if override in _ENV_TRUE:
+        return True
+    return False if override in _ENV_FALSE else None
 
 
 def _parse_ask(doc: Mapping[str, Any], environ: Mapping[str, str] | None = None) -> AskConfig:
@@ -1766,7 +1858,8 @@ def _parse_wake(doc: Mapping[str, Any]) -> WakeConfig:
     """``[wake]`` from config.toml, or the defaults when the table is absent (the repo's config.toml has none)."""
     d = WakeConfig()
     r = _TableReader(doc, "wake", _field_names(WakeConfig))
-    return WakeConfig(only_my_voice=r.boolean("only_my_voice", d.only_my_voice))
+    return WakeConfig(only_my_voice=r.boolean("only_my_voice", d.only_my_voice),
+                      approve_by_voice=r.boolean("approve_by_voice", d.approve_by_voice))
 
 
 def _parse_local_model(doc: Mapping[str, Any]) -> LocalModelConfig:
@@ -1803,7 +1896,21 @@ def _parse_autonomy(doc: Mapping[str, Any]) -> AutonomyConfig:
                           calendar=r.boolean("calendar", d.calendar), rsvp=r.boolean("rsvp", d.rsvp),
                           settings=r.boolean("settings", d.settings), meetings=r.boolean("meetings", d.meetings),
                           capture=r.boolean("capture", d.capture), docs=r.boolean("docs", d.docs),
-                          trust=r.boolean("trust", d.trust), web_sites=r.boolean("web_sites", d.web_sites))
+                          trust=r.boolean("trust", d.trust), web_sites=r.boolean("web_sites", d.web_sites),
+                          followups=r.boolean("followups", d.followups), rules=r.boolean("rules", d.rules),
+                          digest=r.boolean("digest", d.digest),
+                          digest_times=r.times("digest_times", d.digest_times, *AUTONOMY_DIGEST_TIMES),
+                          prep=r.boolean("prep", d.prep),
+                          prep_ahead_minutes=r.integer("prep_ahead_minutes", d.prep_ahead_minutes,
+                                                       *AUTONOMY_PREP_MINUTES),
+                          prep_ahead_per_day=r.integer("prep_ahead_per_day", d.prep_ahead_per_day,
+                                                       *AUTONOMY_PREP_PER_DAY),
+                          inbox=r.boolean("inbox", d.inbox), inbox_file=r.boolean("inbox_file", d.inbox_file),
+                          inbox_drafts=r.boolean("inbox_drafts", d.inbox_drafts),
+                          inbox_time=r.time_of_day("inbox_time", d.inbox_time),
+                          inbox_max_file=r.integer("inbox_max_file", d.inbox_max_file, *AUTONOMY_INBOX_MAX_FILE),
+                          defaults=r.boolean("defaults", d.defaults),
+                          defaults_at=r.time_of_day("defaults_at", d.defaults_at))
 
 
 def _parse_coder(doc: Mapping[str, Any]) -> CoderConfig:

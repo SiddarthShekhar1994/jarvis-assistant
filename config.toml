@@ -547,3 +547,35 @@ docs = true
 trust = true
 # When a task asks about a site (not about words it would send), the card offers Allow this site (for that task) and Always allow this site (listed on Approvals, with Stop). false: it asks every time.
 web_sites = true
+# false: follow-ups are not drafted before you open them.
+followups = true
+# A sentence like "never book my mornings" or "always file mail from Shopfast" becomes a saved rule at once, with Undo; it is listed on Approvals (Remove). A rule only narrows what Jarvis does on its own.
+rules = true
+# One list of what needs you, said at the times below, instead of many separate nudges.
+digest = true
+# 1 to 6 times a day, 24-hour HH:MM.
+digest_times = ["09:00", "13:00", "17:30"]
+# A meeting's prep is made ahead of it, before you open it.
+prep = true
+# How long before a meeting its prep is made (60..240 minutes).
+prep_ahead_minutes = 120
+# The most meeting preps made ahead in one day (0..10; 0 = none).
+prep_ahead_per_day = 4
+# Every morning Jarvis sorts the mail that came in overnight (it reads headers and the first lines only).
+inbox = true
+# The morning run files newsletters, receipts and alerts out of the inbox, with Undo for 7 days. false: it sorts and flags only.
+inbox_file = true
+# The morning run drafts replies for mail that needs one (they wait as cards; nothing is sent).
+inbox_drafts = true
+# When the morning inbox run starts, 24-hour HH:MM.
+inbox_time = "05:00"
+# The most mail the morning run files in one run (0..200; 0 = none).
+inbox_max_file = 60
+# A card of your own things that nobody answered is settled with its default at this time of day, with Undo.
+defaults = true
+# When that happens, 24-hour HH:MM.
+defaults_at = "17:00"
+
+[wake]
+# Saying "yes" approves the one card that waits, only when your recorded voice matches (Settings > Talk) and the card touches only your own things and can be undone (a to-do, a calendar block, an invitation answer, a PC setting, a document change). Mail, guests, cancel, unsubscribe, share and forms still need your click. false: voice never approves.
+approve_by_voice = true

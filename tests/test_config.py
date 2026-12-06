@@ -393,6 +393,8 @@ class ConfigFileTests(ProjectTestCase):
             "coder": {f.name for f in dataclasses.fields(config.CoderConfig)},
             # Less friction: [autonomy] (the master switch and one per kind) is listed, at its defaults (on).
             "autonomy": {f.name for f in dataclasses.fields(config.AutonomyConfig)},
+            # Less friction part D1: [wake] lists only approve_by_voice (only_my_voice is kept in settings.json).
+            "wake": {f.name for f in dataclasses.fields(config.WakeConfig)} - {"only_my_voice"},
         }
         self.assertEqual(set(doc), set(expected_keys))
         for table, keys in expected_keys.items():
@@ -408,7 +410,9 @@ class ConfigFileTests(ProjectTestCase):
         self.assertEqual(cfg.autonomy, config.AutonomyConfig(enabled=True, todos=True, calendar=True, rsvp=True,
                                                              settings=True, meetings=True, capture=True,
                                                              docs=True, trust=True,    # (part 5: trust)
-                                                             web_sites=True))          # (part B1: web_sites)
+                                                             web_sites=True,           # (part B1: web_sites)
+                                                             followups=True))          # (part B3: followups)
+        self.assertEqual(cfg.wake, config.WakeConfig(only_my_voice=True, approve_by_voice=True))   # (part D1)
         self.assertEqual(cfg.polling, PollingConfig())
         self.assertEqual(cfg.sections.ignore, ("Ignore",))
         names = ["Work inbox", "Due", "Actionable", "Newsletters"]
@@ -1636,6 +1640,150 @@ class AskEnabledEnvTests(ProjectTestCase):
         self.write_config("[ask]\nenabled = false\n")
         cfg = self.load_warning("JARVIS_ASK_ENABLED", JARVIS_ASK_ENABLED="maybe")
         self.assertFalse(cfg.ask.enabled)
+
+
+class AutonomyFollowupsConfigTests(ProjectTestCase):
+    """[autonomy] followups (part B3): on by default; false stops the follow-up drafts made before the owner opens them."""
+
+    def test_default_is_on(self) -> None:
+        self.assertTrue(self.load_quietly().autonomy.followups)
+
+    def test_false_is_read_and_turns_the_drafts_off(self) -> None:
+        from briefing_reader import followup_drafts
+
+        self.write_config("[autonomy]\nfollowups = false\n")
+        cfg = self.load_quietly()
+        self.assertFalse(cfg.autonomy.followups)
+        self.assertTrue(cfg.autonomy.enabled)
+        with mock.patch.object(followup_drafts, "AUTO_DRAFTS", True):
+            self.assertFalse(followup_drafts.enabled(cfg))
+            self.write_config("[autonomy]\nfollowups = true\n")
+            self.assertTrue(followup_drafts.enabled(self.load_quietly()))
+
+    def test_a_bad_value_falls_back_to_on(self) -> None:
+        self.write_config('[autonomy]\nfollowups = "no"\n')
+        self.assertTrue(self.load_warning("autonomy.followups").autonomy.followups)
+
+
+class AutonomyChiefConfigTests(ProjectTestCase):
+    """[autonomy] keys of the chief-of-staff build (part E1): rules, digest, digest_times, prep, prep_ahead_minutes,
+    prep_ahead_per_day, inbox, inbox_file, inbox_drafts, inbox_time, inbox_max_file, defaults, defaults_at."""
+
+    BOOLS = ("rules", "digest", "prep", "inbox", "inbox_file", "inbox_drafts", "defaults")
+
+    def test_defaults(self) -> None:
+        for cfg in (config.AutonomyConfig(), self.load_quietly()):
+            a = cfg.autonomy if hasattr(cfg, "autonomy") else cfg
+            self.assertTrue(all(getattr(a, name) for name in self.BOOLS))
+            self.assertEqual(a.digest_times, ("09:00", "13:00", "17:30"))
+            self.assertEqual((a.prep_ahead_minutes, a.prep_ahead_per_day, a.inbox_max_file), (120, 4, 60))
+            self.assertEqual((a.inbox_time, a.defaults_at), ("05:00", "17:00"))
+
+    def test_the_shipped_file_lists_every_key_at_its_default(self) -> None:
+        shipped = tomllib.loads((config.PROJECT_ROOT / "config.toml").read_text(encoding="utf-8"))["autonomy"]
+        defaults = config.AutonomyConfig()
+        for name in (*self.BOOLS, "digest_times", "prep_ahead_minutes", "prep_ahead_per_day", "inbox_time",
+                     "inbox_max_file", "defaults_at"):
+            with self.subTest(key=name):
+                self.assertIn(name, shipped)
+                value = shipped[name]
+                self.assertEqual(tuple(value) if isinstance(value, list) else value, getattr(defaults, name))
+
+    def test_every_boolean_is_read_and_is_a_live_switch(self) -> None:
+        for name in self.BOOLS:
+            with self.subTest(key=name):
+                self.write_config(f"[autonomy]\n{name} = false\n")
+                cfg = self.load_quietly().autonomy
+                self.assertFalse(getattr(cfg, name))
+                self.assertTrue(cfg.enabled)
+                self.assertIn(name, config.AUTONOMY_FLAGS)
+                cfg.set_live(name, True)
+                self.assertTrue(getattr(cfg, name))
+                self.write_config(f'[autonomy]\n{name} = "no"\n')
+                self.assertTrue(getattr(self.load_warning(f"autonomy.{name}").autonomy, name))
+
+    def test_the_numbers_are_read_and_held_inside_their_ranges(self) -> None:
+        self.write_config("[autonomy]\nprep_ahead_minutes = 90\nprep_ahead_per_day = 0\ninbox_max_file = 200\n")
+        a = self.load_quietly().autonomy
+        self.assertEqual((a.prep_ahead_minutes, a.prep_ahead_per_day, a.inbox_max_file), (90, 0, 200))
+        self.write_config("[autonomy]\nprep_ahead_minutes = 10\nprep_ahead_per_day = 99\ninbox_max_file = 900\n")
+        a = self.load_warning("autonomy.prep_ahead_minutes", "autonomy.prep_ahead_per_day",
+                              "autonomy.inbox_max_file").autonomy
+        self.assertEqual((a.prep_ahead_minutes, a.prep_ahead_per_day, a.inbox_max_file), (60, 10, 200))
+        self.write_config('[autonomy]\nprep_ahead_minutes = "soon"\n')
+        self.assertEqual(self.load_warning("autonomy.prep_ahead_minutes").autonomy.prep_ahead_minutes, 120)
+
+    def test_the_times_of_day_are_normalized_and_a_bad_one_falls_back(self) -> None:
+        self.write_config('[autonomy]\ninbox_time = "6:30"\ndefaults_at = "18:05"\n')
+        a = self.load_quietly().autonomy
+        self.assertEqual((a.inbox_time, a.defaults_at), ("06:30", "18:05"))
+        self.write_config('[autonomy]\ninbox_time = "dawn"\ndefaults_at = 5\n')
+        a = self.load_warning("autonomy.inbox_time", "autonomy.defaults_at").autonomy
+        self.assertEqual((a.inbox_time, a.defaults_at), ("05:00", "17:00"))
+
+    def test_digest_times_are_one_to_six_sorted_unique_times(self) -> None:
+        self.write_config('[autonomy]\ndigest_times = ["17:30", "9:00", "09:00", "13:00"]\n')
+        self.assertEqual(self.load_quietly().autonomy.digest_times, ("09:00", "13:00", "17:30"))
+        self.write_config('[autonomy]\ndigest_times = ["08:15"]\n')
+        self.assertEqual(self.load_quietly().autonomy.digest_times, ("08:15",))
+        self.write_config('[autonomy]\ndigest_times = ["07:00", "late", 5]\n')
+        self.assertEqual(self.load_warning("autonomy.digest_times").autonomy.digest_times, ("07:00",))
+        for bad in ("[]", '["never", "x"]', "true", "5"):
+            with self.subTest(value=bad):
+                self.write_config(f"[autonomy]\ndigest_times = {bad}\n")
+                self.assertEqual(self.load_warning("autonomy.digest_times").autonomy.digest_times,
+                                 ("09:00", "13:00", "17:30"))
+        self.write_config('[autonomy]\ndigest_times = ["01:00", "02:00", "03:00", "04:00", "05:00", "06:00", "07:00"]\n')
+        self.assertEqual(self.load_warning("autonomy.digest_times").autonomy.digest_times,
+                         ("01:00", "02:00", "03:00", "04:00", "05:00", "06:00"))
+
+    def test_the_switches_screen_lists_each_boolean(self) -> None:
+        from briefing_reader import settings_switches
+
+        listed = {item.key for item in settings_switches.SWITCHES if item.table == "autonomy"}
+        self.assertLessEqual(set(self.BOOLS), listed)
+
+
+class WakeApproveByVoiceConfigTests(ProjectTestCase):
+    """[wake] approve_by_voice (part D1): on by default; false means a spoken yes never approves a card."""
+
+    def test_default_is_on(self) -> None:
+        self.assertTrue(self.load_quietly().wake.approve_by_voice)
+        self.assertTrue(config.WakeConfig().approve_by_voice)
+
+    def test_false_is_read_and_leaves_the_other_key_alone(self) -> None:
+        self.write_config("[wake]\napprove_by_voice = false\n")
+        cfg = self.load_quietly()
+        self.assertFalse(cfg.wake.approve_by_voice)
+        self.assertTrue(cfg.wake.only_my_voice)
+
+    def test_a_bad_value_falls_back_to_on(self) -> None:
+        self.write_config('[wake]\napprove_by_voice = "no"\n')
+        self.assertTrue(self.load_warning("wake.approve_by_voice").wake.approve_by_voice)
+
+    def test_set_live_changes_only_that_switch(self) -> None:
+        wake = config.WakeConfig()
+        wake.set_live("approve_by_voice", False)
+        self.assertFalse(wake.approve_by_voice)
+        self.assertTrue(wake.only_my_voice)
+        with self.assertRaises(ValueError):
+            wake.set_live("only_my_voice", False)
+        with self.assertRaises(ValueError):
+            wake.set_live("approve_by_voice", "no")  # type: ignore[arg-type]
+
+
+class BriefingQuestionsConfigTests(ProjectTestCase):
+    """[briefing] max_questions (part B3): one "is this important?" question a run by default; 0 never asks."""
+
+    def test_default_is_one(self) -> None:
+        self.assertEqual(self.load_quietly().briefing.max_questions, 1)
+        self.assertEqual(config.BriefingConfig().max_questions, 1)
+
+    def test_zero_to_three_are_read(self) -> None:
+        for value in (0, 1, 2, 3):
+            with self.subTest(value=value):
+                self.write_config(f"[briefing]\nmax_questions = {value}\n")
+                self.assertEqual(self.load_quietly().briefing.max_questions, value)
 
 
 class ProductivityConfigTests(ProjectTestCase):

@@ -638,8 +638,8 @@ def followup_lines(summary: MeetingSummary, alias: str) -> list[str]:
 def followup_index(labels: Mapping[str, MeetingGuest], aliases: Collection[str],
                    own: Collection[str] = ()) -> ContextIndex:
     """What the follow-up cards are checked against: the accounts and the invite's guests (SOURCE_GUEST, with
-    their names). No address is typed by the owner here: every recipient is NEW until its tick on the card,
-    unless Jarvis sent to it before (recipients.review)."""
+    their names). No address is typed by the owner here; a guest is on the same invite as the owner, which
+    followup_cards records on each card (``invited``: no NEW RECIPIENT tick)."""
     index = ContextIndex(aliases=frozenset(aliases), own_addresses=frozenset(str(item).casefold() for item in own))
     for label, guest in labels.items():
         index.add_address(guest.address, SOURCE_GUEST, label)
@@ -696,6 +696,7 @@ def followup_cards(summary: MeetingSummary, labels: Mapping[str, MeetingGuest], 
     for line in followup_lines(summary, alias)[:FOLLOWUPS_MAX]:
         made = to_cards([line], index, now=now, link_hosts=link_hosts, page_ids=page_ids, max_cards=1,
                         kinds=frozenset({EMAIL}), mode=MODE_MEETING, extra=check)
+        made = replace(made, cards=tuple(_on_the_invite(card) for card in made.cards))
         if meeting_id:
             ids = {card.id: meeting_card_id(meeting_id, card.id) for card in made.cards}
             cards += [replace(card, id=ids[card.id]) for card in made.cards]
@@ -704,6 +705,18 @@ def followup_cards(summary: MeetingSummary, labels: Mapping[str, MeetingGuest], 
         cards += made.cards
         report += made.report
     return Cards(tuple(cards), 0, sum(1 for card in cards if card.error), tuple(report))
+
+
+def _on_the_invite(card: ProposedAction) -> ProposedAction:
+    """A follow-up card that passed FollowupCheck writes only to guests of the invite (the invite's own addresses, never
+    the owner's): they are on the same invite as the owner, so they need no NEW RECIPIENT tick (ProposedAction.invited;
+    an address the planner picked is no longer ``unverified`` for that). A card the checks refused is left as it is."""
+    if card.error:
+        return card
+    from dataclasses import replace
+
+    addresses = frozenset(address.strip().casefold() for address in card.mail_recipients())
+    return replace(card, invited=addresses, unverified=card.unverified - addresses)
 
 
 def meeting_card_id(meeting_id: str, card_id: str) -> str:

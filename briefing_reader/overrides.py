@@ -4,7 +4,8 @@
 (Change on a row). config.load_config merges them into the parsed config.toml before the parsers run, so every value
 goes through the same checks, and every process (the app, the hotkey agent, a standing run) sees the same values. The
 order is config.toml < settings.json; ``.env``'s JARVIS_*_ENABLED stay as they are (no ``enabled`` is editable here).
-Changes are used after a restart. config.toml itself is never written.
+Changes are used after a restart. This module never writes config.toml (config_edit.py writes the On / Off lines of
+Settings > On and off).
 
 Public API
 ==========

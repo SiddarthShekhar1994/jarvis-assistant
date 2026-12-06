@@ -33,6 +33,10 @@ the question: only a click on its button does (the app never speaks it).
 "at"}}}, written whole and atomically (LF, ascii). ``who`` holds an agent's name; the file is the owner's own. Logs hold
 key hashes, kinds and counts only, never a name, a title or an address. ``[autonomy] trust`` (and the master switch)
 off: no question, no hiding, nothing by itself (``active``).
+
+The owner's own rules (owner_rules.py, ``[autonomy] rules``) sit above all of this and only narrow it: a calendar rule
+("never book my mornings") stops an allowance carrying out a card it blocks (``rule_blocks``), and a "don't suggest ..."
+rule leaves a matching card out of the shown list like a STOPPED group does (``rule_stops``).
 """
 
 from __future__ import annotations
@@ -129,8 +133,25 @@ def group(action: Any, job: tuple[str, str] | None = None) -> Group | None:
     return Group(f"{source}:{shape}:{scope}", what, who, shape)
 
 
+def rule_blocks(action: Any, rules: Any) -> Any:
+    """The owner's calendar rule (owner_rules.py) a card runs into, else None. An allowance ("Yes, on my own") never
+    carries out such a card: it waits for a click, with the rule's line (calendar_auto.blocked_by)."""
+    from . import calendar_auto
+
+    return calendar_auto.blocked_by(action, rules)
+
+
+def rule_stops(action: Any, rules: Any) -> Any:
+    """The owner's "don't suggest ..." rule a card of a covered shape (a calendar block or an invitation answer) matches
+    by its title, else None. Such a card is left out of the shown list exactly like one of a STOPPED group: not marked,
+    not declined."""
+    if rules is None or _shape(action) is None:
+        return None
+    return rules.stops(getattr(action, "title", ""))
+
+
 class _Rec:
-    __slots__ = ("what", "who", "streak", "declines", "state", "at")
+    __slots__ =("what", "who", "streak", "declines", "state", "at")
 
     def __init__(self, what: str, who: str) -> None:
         self.what, self.who = what, who

@@ -108,8 +108,9 @@ EVENT_KINDS = frozenset({RSVP, MOVE, CANCEL})
 # Sent from the line's account through Gmail (gmail.send only); recipients are checked first.
 MAIL_KINDS = frozenset({REPLY, EMAIL})
 MAX_RECIPIENTS = 5    # to= plus cc= of a Reply or Email (not configurable)
-# Body lines a Reply / Email card shows; a longer body is reviewed in the Edit dialog before Send.
-MAIL_PREVIEW_LINES = 10
+# Body lines a Reply / Email card shows (less friction C2: the whole message of any usual email, so it is read and sent
+# without pressing Edit; the card grows and the column scrolls); a longer body is reviewed in the Edit dialog before Send.
+MAIL_PREVIEW_LINES = 60
 # The https hosts a card's Open may open, besides [actions] link_hosts. Calendar's own
 # "https://www.google.com/calendar/..." links are a separate, path-checked rule.
 BUILTIN_LINK_HOSTS = ("mail.google.com", "docs.google.com", "drive.google.com",
@@ -208,6 +209,10 @@ class ProposedAction:
     ``unverified`` holds the recipients of an Ask Reply / Email that you did not
     type yourself (casefolded; memory only): each counts as NEW, even in a
     trusted domain, unless Jarvis sent to it before (recipients.review).
+    ``invited`` holds the recipients of a Reply / Email that were on the same
+    calendar invite as you (the meeting the card came from; casefolded; memory
+    only): each is known, so it needs no NEW RECIPIENT tick (a typed one; an
+    ``unverified`` one never counts as invited). Set by whatever built the card.
     ``web`` marks a web research card (an Open card for a source, a Todo with a
     source's link): its link is checked with the web rule (web_link_allowed:
     any public https host) instead of the Open allowlist, when it is read and
@@ -242,6 +247,7 @@ class ProposedAction:
     confirmed: frozenset[str] = frozenset()    # new recipients ticked on the card (casefolded; memory only)
     source: str = "briefing"                   # SOURCE_BRIEFING, SOURCE_ASK or SOURCE_STANDING; never in the id
     unverified: frozenset[str] = frozenset()   # Ask recipients you did not type (casefolded; memory only)
+    invited: frozenset[str] = frozenset()      # recipients on the same invite as you (casefolded; memory only)
     web: bool = False                          # a web research card: its link follows the web rule
     mode: str = ""                             # MODE_PLAN ("plan"), STANDING_MODES, ...; "" for others; not in the id
     serves: str = ""                           # a plan block: the id of the Todo card it serves (memory only)

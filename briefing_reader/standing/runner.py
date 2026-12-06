@@ -19,9 +19,15 @@
            every gate (``_tidy``): the rule's own holds (orders in the batch, a yes rate far above the dry run's, a
            failed DMARC check, the owner's own or sent mail, starred or important mail for an archive), then Pause
            all read again, the account's gmail_tidy sign-in still the one saved and still the Google account Turn
-           on recorded, a filter that names a sender and a dry run of at most 90 matches, never archiving mail from
-           someone the owner has written to (recipients.json, read only), and the rule's tidy-ups a day. Each
+           on recorded, a filter that names a sender, and for an archive (not a star or a label, which Undo
+           takes back at once) a dry run of at most 90 matches and one sender address, or one exact non-public
+           domain (tidy.narrow_sender), never archiving mail from someone the owner has written to (recipients.json,
+           read only), and the rule's tidy-ups a day. Each
            change is journalled before the call (standing_tidy.jsonl) and its receipt says what happened.
+           The "Morning inbox" Radar preset's agent (radar.is_inbox) is run by standing.inbox instead of the plain
+           card path (one Claude run sorts the batch; filing, stars and reply drafts through Jarvis's own gates, the
+           same account gates as a rule's: ``tidy_account_held``); nothing of it is read while [autonomy] enabled or
+           inbox is off.
            While a job's Claude run lasts a small mark says so (standing_running/<id>.json, standing.running: the pid,
            the start, the run's time limit); it goes when the run ends however it ends, and a check removes the
            marks of runs that died (the app never believes a stale one).
@@ -53,7 +59,8 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from ..ask import stream
-from . import agents, rules, schedule
+from . import agents, radar, rules, schedule
+from . import inbox as inbox_mod
 from .mailwatch import Batch, anything_new, new_mail, read_message
 from .model import (KIND_AGENT, KIND_RULE, TRIGGER_EVERY, TRIGGER_MAIL, TRIGGER_MANUAL, TRIGGER_TIME, Agent, Rule,
                     live)
@@ -345,23 +352,23 @@ class _Check:
         logger.info("Standing: rule %s checked %d mail(s): %d yes, %d card(s)%s", rule.id, len(items), checked.yes,
                     len(cards), " (a flood: more than one check takes)" if found.full else "")
 
-    def _tidy_held(self, rule: Rule, outcome: Any) -> str:
-        """Why this "yes" gets no tidy-up now ("" when every gate passes; see the module docstring)."""
-        if outcome.tidy_held:
-            return outcome.tidy_held
+    def tidy_account_held(self, job: Agent | Rule, alias: str) -> str:
+        """Why ``job`` may not change mail of ``alias`` now ("" when every account gate passes): Pause all read again,
+        the job still live, the owner's addresses known, gmail_tidy set up, the tidy-up sign-in present and consented,
+        still the one saved and still the Google account Turn on recorded for the job."""
         if AppState(self.files).paused_all:
             return tidy_mod.HELD_PAUSED
-        current = next((job for job in Definitions(self.files, min_every=self.cfg.min_every_minutes).load()[1]
-                        if job.id == rule.id), None)
+        loaded = Definitions(self.files, min_every=self.cfg.min_every_minutes).load()
+        current = next((item for item in loaded[0 if isinstance(job, Agent) else 1] if item.id == job.id), None)
         if current is None or current.status != STATUS_LIVE:
             return tidy_mod.HELD_PAUSED                   # paused or deleted since this check began
         if self._own_failed:
             return HELD_OWN
-        account = (getattr(self.config, "accounts", None) or {}).get(rule.account)
+        account = (getattr(self.config, "accounts", None) or {}).get(alias)
         if tidy_mod.TIDY_FEATURE not in tuple(getattr(account, "features", ()) or ()):
             return tidy_mod.HELD_NOT_SET_UP
-        client = self.deps.tidy.get(rule.account)
-        if client is None or not AppState(self.files).tidy_consented(rule.account):
+        client = self.deps.tidy.get(alias)
+        if client is None or not AppState(self.files).tidy_consented(alias):
             return tidy_mod.HELD_NOT_SIGNED_IN
         google = client.account
         try:
@@ -371,15 +378,29 @@ class _Check:
             binding = google.binding()
         except Exception:  # noqa: BLE001 - unknown: no change
             return tidy_mod.HELD_ACCOUNT
-        recorded = dict(rule.bindings).get(rule.account)
+        recorded = dict(job.bindings).get(alias)
         if problem or not saved or binding is None or not recorded or getattr(binding, "sub", "") != recorded:
             return tidy_mod.HELD_ACCOUNT
+        return ""
+
+    def _tidy_held(self, rule: Rule, outcome: Any) -> str:
+        """Why this "yes" gets no tidy-up now ("" when every gate passes; see the module docstring)."""
+        if outcome.tidy_held:
+            return outcome.tidy_held
+        held = self.tidy_account_held(rule, rule.account)
+        if held:
+            return held
         sender = outcome.ref.sender.email if outcome.ref.sender is not None else ""
-        if (not tidy_mod.sender_named(sender, filter_senders(rule.query)) or rule.dry_run is None
-                or rule.dry_run.matched > NARROW_FOR_TIDY):
+        named = filter_senders(rule.query)
+        if not tidy_mod.sender_named(sender, named) or rule.dry_run is None:
             return tidy_mod.HELD_BROAD                    # the mail's own address must be the filter's sender
-        if rule.tidy.kind == TIDY_ARCHIVE and self.written_to(rule.account, sender):
-            return tidy_mod.HELD_WRITTEN
+        if rule.tidy.kind == TIDY_ARCHIVE:
+            # A star or a label is owner-only and exactly undone: allowed for any filter that names a sender. An
+            # archive on its own needs a narrow one (few mails, one address or one exact non-public domain).
+            if rule.dry_run.matched > NARROW_FOR_TIDY or not tidy_mod.narrow_sender(sender, named):
+                return tidy_mod.HELD_BROAD
+            if self.written_to(rule.account, sender):
+                return tidy_mod.HELD_WRITTEN
         if self.usage.today().tidy_of(rule.id) >= self.cfg.tidy_per_day:
             return tidy_mod.HELD_CAP
         return ""
@@ -470,6 +491,11 @@ class _Check:
     def agent(self, agent: Agent, *, forced: bool = False) -> None:
         entry = self.state.job(agent.id)
         trigger = agent.trigger
+        morning = radar.is_inbox(agent)                      # the Morning inbox preset: standing.inbox runs it
+        if morning:
+            if not inbox_mod.enabled(self.config):
+                return                                       # [autonomy] enabled / inbox off: nothing is read
+            trigger = inbox_mod.trigger_of(agent, self.config)
         if forced:
             due_kind = TRIGGER_MANUAL
         elif trigger.kind == TRIGGER_TIME:
@@ -502,7 +528,10 @@ class _Check:
             if not self.bound(agent, source.account):
                 unread = True
                 continue
-            batch = self.batch(agent.id, source.account, source.query, self.cfg.max_mail_per_run)
+            if morning:
+                inbox_mod.seed_mark(self, agent.id, source.account)
+            batch = self.batch(agent.id, source.account, source.query,
+                               inbox_mod.MAX_BATCH if morning else self.cfg.max_mail_per_run)
             if batch is None or batch.baseline:
                 unread, first = unread or batch is None, first or (batch is not None and batch.baseline)
                 continue
@@ -530,6 +559,9 @@ class _Check:
             self.capped(agent, "runs")
             return
         started = self.deps.clock()
+        if morning:
+            inbox_mod.run(self, agent, trigger=due_kind, started=started, found=found, refs=refs, entry=entry)
+            return
         items = self.items(refs[:self.cfg.max_mail_per_run])
         aliases = sorted(getattr(self.config, "accounts", {}) or {"personal": None})
         sheet = self.lands_sheet(agent)

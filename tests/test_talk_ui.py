@@ -398,7 +398,7 @@ class AppHookTests(unittest.TestCase):
         stub.config = SimpleNamespace(talk=config.TalkConfig(enabled=talk_on), data_dir=Path(folder))
         stub.ask = SimpleNamespace(talk_status=mock.Mock(), submit_spoken=mock.Mock()) if ask else None
         stub.window = SimpleNamespace(reading=SimpleNamespace(settings_page=settings))
-        for name in ("_talk_bring_forward", "_talk_before", "_talk_look", "_talk_level"):
+        for name in ("_talk_bring_forward", "_talk_before", "_talk_look", "_talk_level", "_check_yes"):   # (D1: _check_yes)
             setattr(stub, name, mock.Mock())
         return stub
 
@@ -412,6 +412,7 @@ class AppHookTests(unittest.TestCase):
         controller = ui.AppController._create_talk(stub)
         self.addCleanup(controller.shutdown)
         self.assertIsInstance(controller, talk_ui.TalkController)
+        self.assertIs(controller.yes_check, stub._check_yes)                       # noqa: SLF001 - a yes is checked first (D1)
         key, title = stub.window.reading.settings_page.add_group.call_args.args
         self.assertEqual((key, title), (talk_ui.SETTINGS_KEY, talk_ui.SETTINGS_TITLE))
 

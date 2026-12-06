@@ -2092,10 +2092,10 @@ class CardViewTests(unittest.TestCase):
         expected = {
             "Reply": CardView("reply \u00b7 work", "Re: Thursday noon meeting", "To: ana@example.edu, ben@example.edu",
                               body=reply_body, open_text="Open thread", copy_text="Copy reply", approve_text="Send",
-                              decidable=True, editable=True, body_lines=10),
+                              decidable=True, editable=True, body_lines=actions.MAIL_PREVIEW_LINES),
             "Email": CardView("email \u00b7 personal", "Question about the lab schedule", "To: office@example.edu",
                               body="Hello,\nIs the lab open on Saturday?\nThanks", copy_text="Copy email",
-                              approve_text="Send", decidable=True, editable=True, body_lines=10),
+                              approve_text="Send", decidable=True, editable=True, body_lines=actions.MAIL_PREVIEW_LINES),
             "RSVP": CardView("rsvp \u00b7 work", "Speaker series", example("RSVP").describe(TODAY),
                              open_text="Open event", approve_text="Accept", decidable=True, editable=True,
                              check=True, deny_text="Skip"),
@@ -2345,7 +2345,9 @@ class MailCardTests(unittest.TestCase):
                          ((5, 32),))
         self.assertEqual(actions.links_note(""), "")
         self.assertFalse(actions.body_needs_review(example("Reply")))
-        long_body = r"\n".join(f"line {n}" for n in range(11))
+        long_body = r"\n".join(f"line {n}" for n in range(actions.MAIL_PREVIEW_LINES + 1))
+        shown_whole = r"\n".join(f"line {n}" for n in range(actions.MAIL_PREVIEW_LINES))
+        self.assertFalse(actions.body_needs_review(example("Reply", body=shown_whole)))   # C2: a long email shows in full
         self.assertTrue(actions.body_needs_review(example("Reply", body=long_body)))
         self.assertFalse(actions.body_needs_review(example("Slack", body=long_body)))
         self.assertEqual(card_view(example("Reply", body=long_body), TODAY).body_lines, actions.MAIL_PREVIEW_LINES)
