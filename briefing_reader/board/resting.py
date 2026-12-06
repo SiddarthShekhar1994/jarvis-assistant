@@ -70,8 +70,22 @@ def _count(value: Any, high: int) -> int:
     return max(0, min(high, number))
 
 
+def _default_meta(card: Any) -> str:
+    """A card with a default (chief of staff E5: act_default.py) shows its line in the row's meta: "I'll do this at 5 PM
+    unless you say no", or the card's short form when that does not fit the meta's cap; "" for any other card."""
+    line, short = getattr(card, "default_line", None), getattr(card, "default_short", None)
+    text = line() if callable(line) else ""
+    if not isinstance(text, str) or not text:
+        return ""
+    if len(text) <= protocol.META_CAP:
+        return text
+    cut = short() if callable(short) else ""
+    return cut if isinstance(cut, str) and cut else text
+
+
 def approval_rows(cards: Iterable[Any], waiting: Collection[str]) -> list[tuple[str, str]]:
-    """The waiting cards' kind labels and titles, as the Approvals screen's queue tiles show them."""
+    """The waiting cards' kind labels and titles, as the Approvals screen's queue tiles show them (a card with a default:
+    its line "I'll do this at 5 PM unless you say no" in place of the kind)."""
     rows: list[tuple[str, str]] = []
     for card in cards or ():
         try:
@@ -79,6 +93,7 @@ def approval_rows(cards: Iterable[Any], waiting: Collection[str]) -> list[tuple[
                 continue
             kind = card.kind_label.full_text()
             title = card.title()
+            kind = _default_meta(card) or kind
         except Exception:  # noqa: BLE001 - a card going away: left out
             continue
         rows.append((str(kind or ""), str(title or "")))

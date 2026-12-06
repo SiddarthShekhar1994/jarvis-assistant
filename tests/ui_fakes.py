@@ -602,8 +602,9 @@ def calendar_auto_off(extra: str) -> str:
     ``meetings = true`` / ``capture = true`` / ``docs = true`` in its config_extra.
     """
     head = re.search(r"^\[autonomy\][ \t]*$", extra, re.M)
-    # (part 5: earned trust, trust.py; E7: the one "needs you" digest, digest.py - tests/test_digest.py turns it on)
-    keys = ("calendar", "rsvp", "settings", "meetings", "capture", "docs", "trust", "digest")
+    # (part 5: earned trust, trust.py; E7: the one "needs you" digest, digest.py - tests/test_digest.py turns it on;
+    # E5: act if no answer, act_default.py - tests/test_act_default.py turns it on)
+    keys = ("calendar", "rsvp", "settings", "meetings", "capture", "docs", "trust", "digest", "defaults")
     if head is None:
         return extra + "\n[autonomy]\n" + "".join(f"{key} = false\n" for key in keys)
     rest = extra[head.end():]

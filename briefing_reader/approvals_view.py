@@ -133,6 +133,7 @@ class QueueTile(QAbstractButton):
         self._label = ""
         self._title = ""
         self._meta = ""
+        self._default = ""
         self._mail = False
         self._selected = False
         self._dimmed = False
@@ -143,7 +144,11 @@ class QueueTile(QAbstractButton):
     def update_from(self, card: hud.ActionCard) -> None:
         self._label = card.kind_label.full_text()
         self._title = card.title()
-        self._meta = card.detail_label.text().upper()
+        # A card with a default ("I'll do this at 5 PM unless you say no", act_default.py) says so in amber, in the meta line.
+        default = card.default_line() if hasattr(card, "default_line") else ""
+        self._default = default
+        self._meta = default or card.detail_label.text().upper()
+        self.setAccessibleDescription(default)
         self._mail = card.is_mail()
         # The kind's glyph: a message for a Reply / Email, an envelope for an Unsubscribe (mail extras), else the
         # calendar.
@@ -230,7 +235,7 @@ class QueueTile(QAbstractButton):
             y += 4
             meta_font = hud.mono_font(11, 500, 0.12)
             painter.setFont(meta_font)
-            painter.setPen(QColor(holo.INK_KICKER))
+            painter.setPen(QColor(holo.AMBER if self._default else holo.INK_KICKER))
             painter.drawText(QRectF(x, y, rect.width() - 2 * x, 16),
                              int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                              _elide(self._meta, meta_font, rect.width() - 2 * x))

@@ -5407,6 +5407,7 @@ class ActionCard(QWidget):
         self._focal = False
         self._title = title
         self._copy_text = copy_text
+        self._default = ("", "")      # "I'll do this at 5 PM unless you say no" and its short form (set_default)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         # One line, cut with an ellipsis when an account alias makes it wider than the card; an
         # RSVP / Move / Cancel card's may wrap once, so " \u00b7 EDITED" is never cut (it never
@@ -5628,6 +5629,31 @@ class ActionCard(QWidget):
 
     def approve_text(self) -> str:
         return self.approve_button.text()
+
+    def set_deny_text(self, text: str) -> None:
+        """Rename the left-hand button ("Deny" -> "No"); the right-hand one never moves."""
+        if text == self.deny_button.text():
+            return
+        self.deny_button.setText(text)
+        self.deny_button.setAccessibleName(f"{text} ({self._decides})")
+
+    def deny_text(self) -> str:
+        return self.deny_button.text()
+
+    def set_default(self, text: str, short: str = "") -> None:
+        """The card carries a default (act_default.py): its amber line "I'll do this at 5 PM unless you say no" (``short``:
+        the same for a row that is cut at 40 characters). "" takes it away. The Approvals tile and the canvas row read it."""
+        new = (text, (short or text) if text else "")
+        if new == self._default:
+            return
+        self._default = new
+        self.changed.emit()
+
+    def default_line(self) -> str:
+        return self._default[0]
+
+    def default_short(self) -> str:
+        return self._default[1]
 
     def set_check_line(self, text: str, tooltip: str = "", *, warn: bool = False) -> None:
         """Google's own view of the event, under the detail (two lines at most; hover for all,

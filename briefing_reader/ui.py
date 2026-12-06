@@ -126,8 +126,8 @@ from PySide6.QtWidgets import (
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_approve, voice_fx)
-from . import (autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, digest, overrides, owner_rules, todo_auto,
-               todo_done, todo_notion, todo_rescan, trust)
+from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, digest, overrides, owner_rules,
+               todo_auto, todo_done, todo_notion, todo_rescan, trust)
 from . import dock as dock_mod
 from .standing import inbox as inbox_run
 from . import holo, home, hud, window_chrome
@@ -5393,7 +5393,8 @@ _GREETING_WAIT_MS = 3000          # an opening greeting waits this long for the 
 _PRERENDER_WAIT_MS = 30_000
 _GREETING_REPEAT_S = 120.0        # an open of a hidden or minimized window greets again after this
 _LOCK_RECHECK_MS = 5000           # a held announcement checks the lock screen again this often
-DIGEST_TICK_MS = 30_000           # the "needs you" digest looks this often whether its time has come (E7)
+DEFAULT_TICK_MS = 60_000          # the cards whose default ("I'll do this at 5 PM unless you say no") is due go this often (E5)
+DIGEST_TICK_MS = 30_000          # the "needs you" digest looks this often whether its time has come (E7)
 _CONVERSATION_SAVE_MS = 500       # conversation.json is written this long after the conversation changed
 _CONVERSATION_PRUNE_MS = 3600 * 1000   # ... and hourly: an entry leaves it within the hour after a day
 
@@ -6974,6 +6975,15 @@ class AppController(QObject):
         self._digest_timer.setInterval(DIGEST_TICK_MS)
         self._digest_timer.timeout.connect(self._digest_tick)
         self._digest_timer.start()
+        # Chief of staff part E5 (act_default.py): "I'll do this at 5 PM unless you say no". Once a minute the cards whose
+        # default is due are carried out through the "on my own" path; ``_ad_off``: a card that was due but not done (a rule,
+        # its slot, its time) -> the line why (it keeps waiting and no longer promises); ``_ad_now``: the card being done.
+        self._ad_off: dict[str, str] = {}
+        self._ad_now = ""
+        self._ad_timer = QTimer(self)
+        self._ad_timer.setInterval(DEFAULT_TICK_MS)
+        self._ad_timer.timeout.connect(self._ad_tick)
+        self._ad_timer.start()
         self._rule_undos: dict[int, _RuleUndo] = {}
         self._rule_seq = 0
         self._ca_pending = False                  # a scan of the cards for ones to carry out is queued
@@ -8808,6 +8818,7 @@ class AppController(QObject):
         self._refresh_actions_ui()
         self._request_peeks()
         self._seen_stamp()
+        self._ad_sync()          # (E5: the default's time counts from when the card was first shown, now stamped)
         self._ca_schedule()
 
     def _show_card_state(self, action_id: str) -> None:
@@ -8830,6 +8841,7 @@ class AppController(QObject):
         event = action is not None and action.changes_event
         mail = action is not None and action.sends_mail
         mail_status = self._mail_status(action) if mail else None
+        self._ad_apply(card, action)
         if event:
             self._sync_event_card(card, action, status, stage)
         elif mail and mail_status is not None:
@@ -8838,6 +8850,8 @@ class AppController(QObject):
             # After an unknown outcome the button says what it does: count down and add again
             # (Google is asked for the existing event first, so a retry never adds a second one).
             approve = card_view(action, self._now().date()).approve_text or "Approve"
+            if card.default_line():                  # E5: "Do it now" (the card carries a default)
+                approve = act_default.APPROVE_TEXT
             card.set_approve_text(RETRY_TEXT if status == STATUS_UNKNOWN else approve)
         running = self._running.get(action_id)
         if action is not None and (stage == _STAGE_HOLD or (action.held and stage == _STAGE_WORKING
@@ -8897,7 +8911,7 @@ class AppController(QObject):
             # A Calendar event or a Todo's block: the question about its account, if any, first; a
             # to-do a created plan block serves says so (R28).
             hint = self._hints.get(action_id, "")
-            note = f" {DOT} ".join(part for part in (hint, self._planned_notes.get(action_id, ""),
+            note = f" {DOT} ".join(part for part in (card.default_line(), hint, self._planned_notes.get(action_id, ""),
                                                      card_view(action, self._now().date()).note) if part)
             if note or card.note().startswith(_ACCOUNT_NOTE_PREFIXES):
                 card.set_note(note)
@@ -9700,7 +9714,8 @@ class AppController(QObject):
                 or action_id in self._jobs or self._store.is_decided(action_id)
                 or self._account_dialog is not None):
             return
-        if auto and calendar_auto.kind_of(action, self.config) is None and self._tr_kind(action) is None:
+        if (auto and calendar_auto.kind_of(action, self.config) is None and self._tr_kind(action) is None
+                and self._ad_now != action_id):       # (a card whose default is due: _ad_go)
             return
         if auto and self._rule_blocks(action) is not None:
             return                                   # never on its own against the owner's rule (the card waits)
@@ -12171,6 +12186,11 @@ class AppController(QObject):
     def _rules_changed(self) -> None:
         """The list of rules changed: Approvals lists them, a card's "Your rule: ..." line goes when that rule did, and the
         cards a "don't suggest" rule hides (or hid) follow."""
+        for action_id in [key for key, why in self._ad_off.items() if why.startswith(calendar_auto.RULE_LINE_PREFIX)]:
+            del self._ad_off[action_id]               # (E5: a default a rule stopped may be promised again)
+            self._hints.pop(action_id, None)
+            if any(card.id == action_id for card in self._actions):
+                self._show_card_state(action_id)
         for action_id, hint in list(self._hints.items()):
             if hint.startswith(calendar_auto.RULE_LINE_PREFIX):
                 del self._hints[action_id]
@@ -12178,6 +12198,7 @@ class AppController(QObject):
                     self._show_card_state(action_id)
         self._sync_own()
         self._set_actions(self._merged_actions())
+        self._ad_sync()                                # (E5: a new rule takes a default's promise away)
 
     def _rule_undo(self, number_text: str) -> None:
         """The Undo of a "Got it" line: the rule goes (for 24 hours; Remove on Approvals after that)."""
@@ -12235,6 +12256,127 @@ class AppController(QObject):
         self._hints[action.id] = line
         if action.id in {card.id for card in self._actions}:
             self._show_card_state(action.id)
+
+    # ---- act if no answer (chief of staff part E5: act_default.py) -----------------------------------------------------
+    # A standing agent's (or a capture's) own-calendar card that still waits for a click carries "I'll do this at 5 PM unless
+    # you say no" (its note, the Approvals tile and the canvas row; buttons "Do it now" / "No"). Once a minute the cards
+    # whose time has come are carried out through the "on my own" path (_ca_go: autonomy_log, "Done on my own today", the
+    # usual Undo) after a last look: no owner rule blocks it, its slot is free, its time has not started, it still waits.
+    # One that fails the look is not done: it keeps waiting, with the line why. Not while locked or on a call. Voice never
+    # says yes for such a card. [autonomy] defaults off: nothing of this. Logs: ids and reason words only.
+
+    def _ad_wall(self, moment: datetime) -> datetime:
+        """``moment`` as a wall time in the personal calendar's zone (a naive one is taken as it is)."""
+        if moment.utcoffset() is None:
+            return moment
+        zone = self._plan_zone()
+        return wall_in_zone(moment, zone) if zone else moment.astimezone().replace(tzinfo=None)
+
+    def _ad_seen(self, action_id: str) -> datetime | None:
+        """When the card was first shown (autonomy_log), or when the digest told it; None when it never was."""
+        seen = self._al.first_seen(action_id)
+        if seen is None and self._digest.told(action_id):
+            seen = self._digest.said_at
+        return self._ad_wall(seen) if seen is not None else None
+
+    def _ad_waiting(self, action: ProposedAction) -> bool:
+        """The card still waits for the owner and nothing was done with it: not decided, edited, running, done on its own
+        before, failed, or one whose default was not done."""
+        if (action.id in self._jobs or action.id in self._edits or self._store.is_decided(action.id)
+                or self._al.get(action.id) is not None or action.id in self._ad_off or not action.decidable):
+            return False
+        return (self._store.get(action.id) or {}).get("status") not in (STATUS_FAILED, STATUS_UNKNOWN)
+
+    def _ad_deadline(self, action: ProposedAction | None) -> datetime | None:
+        """When ``action``'s default is carried out (a wall time), or None: it has none (act_default.default_for: the
+        switch, its shape, the owner's rules, its own time) or it no longer waits."""
+        if action is None or not act_default.active(self.config) or not self._ad_waiting(action):
+            return None
+        rules = self._rules if owner_rules.active(self.config) else None
+        return act_default.default_for(action, self.config, self._plan_now_wall(), self._ad_seen(action.id), rules)
+
+    def _ad_line_of(self, action: ProposedAction | None) -> tuple[str, str]:
+        """(the line, its short form) a card with a default carries; ("", "") for any other."""
+        deadline = self._ad_deadline(action)
+        if deadline is None:
+            return "", ""
+        now, hour24 = self._plan_now_wall(), self.config.display.hour24
+        return act_default.line(deadline, now, hour24), act_default.line(deadline, now, hour24, short=True)
+
+    def _ad_apply(self, card: hud.ActionCard, action: ProposedAction | None) -> None:
+        """The card's default line and its two buttons' words ("Do it now" is set with the Approve text in
+        _show_card_state), or back to its own words when it has no default."""
+        text, short = self._ad_line_of(action)
+        card.set_default(text, short)
+        if text:
+            card.set_deny_text(act_default.DENY_TEXT)
+        elif action is not None and card.deny_text() == act_default.DENY_TEXT:
+            card.set_deny_text(card_view(action, self._now().date()).deny_text or "Deny")
+
+    def _ad_sync(self) -> None:
+        """Every waiting card shows the default it has now (a time that moved, a rule that came, a switch that went)."""
+        if self.state == STATE_QUITTING:
+            return
+        for page_action in list(self._actions):
+            card = self.window.reading.action_card(page_action.id)
+            if card is None or not card.actionable:
+                continue
+            if self._ad_line_of(self._shown(page_action.id) or page_action)[0] != card.default_line():
+                self._show_card_state(page_action.id)
+
+    def _ad_tick(self) -> None:
+        """Every DEFAULT_TICK_MS: refresh the lines, then carry out the first card whose default is due. Never raises."""
+        if self.state != STATE_READING or self._shut_down or not act_default.active(self.config):
+            return
+        try:
+            self._ad_sync()
+            self._ad_scan()
+        except Exception as exc:  # noqa: BLE001 - a default never stops the app
+            logger.warning("Act if no answer: the check failed (%s)", type(exc).__name__)
+
+    def _ad_scan(self) -> None:
+        """Carry out the first due card that passes the last look; one at a time (the next goes a minute later or when its
+        result is in). Not while locked, on a call, or while something else runs or is open (_ca_blocked)."""
+        if self._locked_now() or self._call_quiet() or self._ca_blocked():
+            return
+        cards = [card for card in (self._current(page.id) for page in list(self._actions)) if card is not None]
+        for item in act_default.due(cards, self._plan_now_wall(), self.config, self._ad_seen):
+            action = item.action
+            if not self._ad_waiting(action):
+                continue
+            why = self._ad_look(action)
+            if why:
+                self._ad_off[action.id] = why
+                self._hints[action.id] = why
+                logger.info("Action %s: its default was not done (%s)", action.id,
+                            "rule" if why.startswith(calendar_auto.RULE_LINE_PREFIX) else "it changed")
+                self._show_card_state(action.id)
+                continue
+            if self._ad_go(action):
+                return
+
+    def _ad_look(self, action: ProposedAction) -> str:
+        """The last look before a default is carried out: "" when it may go, else the line why it does not (a rule of the
+        owner blocks it, its time has started, its slot is taken now)."""
+        rule = self._rule_blocks(action)
+        if rule is not None:
+            return calendar_auto.rule_line(rule)
+        now = self._plan_now_wall()
+        if (self._plan_block_passed(action) if action.mode == MODE_PLAN else calendar_auto.started(action, now)):
+            return act_default.WHY_STARTED
+        span = self._agenda_range
+        if act_default.slot_taken(action, self._agenda_events or (), span):
+            return act_default.WHY_TAKEN
+        return ""
+
+    def _ad_go(self, action: ProposedAction) -> bool:
+        """Approve ``action`` itself, through the path of the "on my own" kinds. True when its call started."""
+        logger.info("Action %s (%s): its default is due", action.id, action.kind)
+        self._ad_now = action.id
+        try:
+            return self._ca_go(action, autonomy.CALENDAR)
+        finally:
+            self._ad_now = ""
 
     # ---- Ask's and the briefing's own-calendar cards and RSVPs, carried out at once (less friction part 2) ---------------
     # calendar_auto.py says which cards may go; autonomy_log.py remembers each one carried out (once, ever; an Undo keeps
@@ -18944,7 +19086,8 @@ class AppController(QObject):
     def _voice_shape(self, kind: str, ref: Any) -> tuple[bool, str]:
         """(whether this waiting thing may ever be approved by voice, its kind word for the log)."""
         if kind == voice_approve.KIND_CARD:
-            return voice_approve.card_ok(ref), str(ref.kind)
+            # (E5: a card that carries a default is never approved by voice: it goes by itself unless the owner says no)
+            return voice_approve.card_ok(ref) and self._ad_deadline(ref) is None, str(ref.kind)
         if kind == voice_approve.KIND_SETTING:
             from . import settings_ui
 
