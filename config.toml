@@ -414,8 +414,8 @@ apps = false                  # work inside the apps you allow (filling forms): 
 enabled = false
 model = "opus"                # the tasks' model; quick replies stay on [ask] model
 effort = ""                   # "low", "medium", "high", "xhigh" or "max"; "" = Claude Code's default
-max_turns = 60                # a task's budget; reaching it asks "Keep going?" (5..1000)
-max_minutes = 20              # ... and so does this many minutes of work (1..240)
+max_turns = 150               # a task's budget; reaching it asks "Keep going?" (5..1000)
+max_minutes = 45              # ... and so does this many minutes of work (1..240)
 tasks_per_day = 20            # how many tasks may start in 24 hours (1..200)
 search_engine = "duckduckgo"  # where his searches go: "duckduckgo", "bing" or "google" (the words of each search go there)
 workspace = ""                # his files; "" = the Jarvis\Workspace folder in your user folder; never under OneDrive
@@ -545,3 +545,5 @@ capture = true
 docs = true
 # After five approvals in a row of a card that still waits for your click, Jarvis asks once if it may do those on its own (with Undo), and stops suggesting what you keep declining.
 trust = true
+# When a task asks about a site (not about words it would send), the card offers Allow this site (for that task) and Always allow this site (listed on Approvals, with Stop). false: it asks every time.
+web_sites = true

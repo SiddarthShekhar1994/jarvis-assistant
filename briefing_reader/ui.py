@@ -11658,6 +11658,10 @@ class AppController(QObject):
                 logger.info("Trust %s: %s", key, "allowed" if what == approvals_view.OWN_YES else "keep asking")
                 if what == approvals_view.OWN_YES:
                     self._ca_schedule()          # the cards of that group that wait go now, each with its Undo
+        elif what == approvals_view.OWN_STOP and key.startswith(approvals_view.SITE_KEY):
+            sites = getattr(getattr(self, "agent", None), "sites", None)      # a site a task may open: asks again
+            if sites is not None:
+                sites.revoke(key[len(approvals_view.SITE_KEY):])
         elif what in (approvals_view.OWN_STOP, approvals_view.OWN_AGAIN):
             was_stopped = self._trust.stopped(key)
             if self._trust.revoke(key, now):
@@ -11738,6 +11742,9 @@ class AppController(QObject):
                 rules.append(approvals_view.OwnItem(key, f"Not suggesting {what} from {who}", "", (
                     approvals_view.OwnButton(approvals_view.OWN_AGAIN, trust.AGAIN_TEXT,
                                              f"Suggest {what} from {who} again"),)))
+        sites = getattr(getattr(self, "agent", None), "sites", None)     # "Always allow this site" (agent.sites)
+        if sites is not None:
+            rules += approvals_view.site_items(sites.listed())
         path = getattr(self.config, "config_path", None)
         if path is not None:
             rules.append(approvals_view.OwnItem("", "Switches: [autonomy] in config.toml", tip=str(path)))

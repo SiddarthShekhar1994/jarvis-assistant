@@ -520,13 +520,25 @@ class TaskFeed(QObject):
         if question.kind == agent_runner.Q_SUBMIT:
             return TaskFeed._send_content(question)
         if question.kind == agent_runner.Q_WEB:
-            return TaskContent(OK_KICKER, question.text, amber,
-                               (CardButton(f"{CHOICE_KEY}1", DONT_TEXT, holo.AMBER_GHOST),
-                                CardButton(f"{CHOICE_KEY}0", ALLOW_TEXT, holo.AMBER_COMMIT)), CLICK_ONLY_NOTE)
+            first, dont, *more = TaskFeed._web_choices(question)
+            buttons = [CardButton(f"{CHOICE_KEY}1", dont, holo.AMBER_GHOST)]
+            if more:                  # a card that asks only where: "Always allow this site" is the third choice
+                buttons.append(CardButton(f"{CHOICE_KEY}2", more[0], holo.AMBER_GHOST))
+            buttons.append(CardButton(f"{CHOICE_KEY}0", first, holo.AMBER_COMMIT))
+            return TaskContent(OK_KICKER, question.text, amber, tuple(buttons), CLICK_ONLY_NOTE)
         go, stop = question.choices
         return TaskContent(OK_KICKER, question.text, amber, (CardButton(f"{CHOICE_KEY}1", stop, holo.AMBER_GHOST),
                                                              CardButton(f"{CHOICE_KEY}0", go, holo.AMBER_COMMIT)),
                            CLICK_ONLY_NOTE)
+
+    @staticmethod
+    def _web_choices(question: Any) -> tuple[str, ...]:
+        """The firewall's card's choices as it has them: Allow and Don't, or (a card that asks only where a call goes)
+        Allow this site, Don't and Always allow this site. Anything else is the plain two."""
+        choices = tuple(getattr(question, "choices", ()) or ())
+        if choices in (agent_firewall.WEB_CHOICES, agent_firewall.WEB_SITE_CHOICES):
+            return choices
+        return agent_firewall.WEB_CHOICES
 
     @staticmethod
     def _send_content(question: Any) -> TaskContent:
@@ -652,7 +664,10 @@ class TaskFeed(QObject):
         if question is None or self._guarded():
             return
         if question.kind == agent_runner.Q_WEB:
-            choice = ALLOW_TEXT if index == 0 else DONT_TEXT
+            choices = self._web_choices(question)
+            if not 0 <= index < len(choices):
+                return
+            choice = choices[index]
         elif question.kind == agent_runner.Q_SUBMIT:
             choice = SEND_TEXT if index == 0 else DONT_SEND_TEXT
         elif 0 <= index < len(question.choices):

@@ -332,8 +332,12 @@ class DesktopRouteTests(PlannerTestCase):
 
 class ConfigTests(unittest.TestCase):
     def test_the_defaults(self) -> None:
-        self.assertEqual(AgentConfig(), AgentConfig(enabled=False, model="opus", effort="", max_turns=60, max_minutes=20,
+        self.assertEqual(AgentConfig(), AgentConfig(enabled=False, model="opus", effort="", max_turns=150, max_minutes=45,
                                                     tasks_per_day=20, search_engine="duckduckgo", workspace=""))
+        # Less friction B1: the budgets are bigger (the owner kept answering "Keep going?"); max_sends stays 5.
+        defaults = AgentConfig()
+        self.assertEqual((defaults.max_turns, defaults.max_minutes, defaults.max_pages, defaults.max_actions,
+                          defaults.max_sends), (150, 45, 80, 300, 5))
 
     def test_the_shipped_file_is_off(self) -> None:
         config = load_config(cli.ASSETS.parent.parent.parent, environ={"LOCALAPPDATA": "C:/x"})

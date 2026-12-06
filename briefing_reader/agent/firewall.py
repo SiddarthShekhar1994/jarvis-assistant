@@ -11,7 +11,8 @@ never the size of the taint set, which a note holding only short words leaves em
     ReadWords()                  runs of other people's words this run has read: feed(text), holds(line)
     looks_encoded(query)         a query that looks like data rather than words
     decoded_forms(text)          ``text`` and what it decodes to, percent-encoded any number of times
-    WebFirewall(book, link_of=)  policy.Firewall for the web tools (and a drive click on a link: ``link_of(ref)``, the
+    WebFirewall(book, link_of=, sites=)  policy.Firewall for the web tools (``sites``: agent.sites.SiteAllowances, or None
+                                 for no remembering; and a drive click on a link: ``link_of(ref)``, the
                                  address that link opens, agent.drive.DriveSession.link_address, is judged exactly as
                                  open_page's; any other drive call goes to the owner's Send card instead):
         attach(ask)              how it asks the owner: the run's ask_web(text, choices, on_answer)
@@ -51,6 +52,18 @@ adapts, and the same call asked again is refused without a second card, whatever
 its words, spaces and capitals aside, and an address by the page it is (ask.research.normalize_url), whichever of
 open_page, fetch_text and open_thing asks for it. While the card is up the same call is told so, with no second card
 and nothing sent.
+
+Remembering a site (less friction B1; agent.sites). Most of the real cards (26 in 8 tasks, one task 14 times in four
+minutes) asked only WHERE: an address the run has not seen, with nothing of the private data in it. For that card alone
+the choices are "Allow this site", "Don't" and "Always allow this site": the first lets the call go and every later call to
+the same site (agent.sites.site_of: sub.example.com and example.com are one) pass with no card for the rest of this task;
+the last does the same for every later task too, listed and revocable in Approvals. A call to an allowed site is still
+judged for what it carries: a hit of the taint set, an address that reads like encoded data (a base64 or hex run in its
+path or query), a question that reads odd, or a declined call, and those keep their card with no site offered. A search
+is never remembered: every search card is about its words, never about where they go. With ``sites`` not given (the
+switch ``[autonomy] web_sites`` off) nothing is remembered or offered, and every call asks as it did. The honest limit:
+once a site is allowed, a call to it may carry something the word matching can't see (a paraphrase in a path), as the
+module's other limits say; that site is one the owner chose by name.
 
 Typed or spoken words never allow one (agent.runner), and "only a click" holds at every moment, not just while a card is
 up: once a run holds anything private, a later message never clears a word already in the taint set and never makes an
@@ -100,6 +113,7 @@ from __future__ import annotations
 import base64
 import binascii
 import html
+import logging
 import re
 import threading
 import unicodedata
@@ -113,11 +127,18 @@ from ..ask.context import kept_lines
 from ..ask.research import normalize_url
 from ..desktop import guard
 from ..format_chars import invisible_char
+from .sites import site_hash, site_of
 from .tools import FETCH_QUESTION_CAP, WAIT_TEXT, Tool, ToolResult, error
 from .web import QUERY_CAP, AddressBook, owner_addresses
 
+logger = logging.getLogger(__name__)
+
 WEB_ALLOW, WEB_DONT = "Allow", "Don't"         # the card's choices; only the first, clicked, allows anything
 WEB_CHOICES = (WEB_ALLOW, WEB_DONT)
+# The card that asks only WHERE (an address not seen, nothing private in it: the module docs' "Remembering a site"): its
+# first choice allows the site for this task, its last for every task; Don't is the middle one, as on a Send card's.
+WEB_ALLOW_SITE, WEB_ALWAYS_SITE = "Allow this site", "Always allow this site"
+WEB_SITE_CHOICES = (WEB_ALLOW_SITE, WEB_DONT, WEB_ALWAYS_SITE)
 SEARCH_CARD = 'Jarvis wants to search the web for "{words}"'
 OPEN_CARD = "Jarvis wants to open {words}"
 FETCH_CARD = "Jarvis wants to read this another way: {words}"
@@ -480,6 +501,26 @@ def _after_host(address: str) -> str:
         return address
     query = f"?{parts.query}" if parts.query else ""
     return parts.path + query + (f"#{parts.fragment}" if parts.fragment else "")
+
+
+_ADDRESS_PIECES_RE = re.compile(r"[/?&=#;,:+\-_.@\s]+")
+
+
+def _reads_as_data(address: str) -> bool:
+    """The path, query or fragment of ``address``, in any decoding, holds a piece that reads like data rather than words (a
+    base64 or hex run, a very long token, an invisible character): a site that is allowed still asks for such an address.
+    It is cut at the marks an address is made of first, so a long slug of words or a date in a path is none."""
+    for form in decoded_forms(_after_host(address)):
+        if any(piece and looks_encoded(piece, letters=False) for piece in _ADDRESS_PIECES_RE.split(form)):
+            return True
+    return False
+
+
+def _site_of_call(name: str, exact: str) -> str:
+    """The site an address call goes to ("" for a search or any call with no address: none is ever remembered)."""
+    if name not in ("open_page", "open_thing", "fetch_text", "click"):
+        return ""
+    return site_of(link_host(exact.partition(FETCH_JOIN)[0]))
 
 
 def _declined_key(call: tuple[str, str]) -> tuple[str, str]:
@@ -847,9 +888,11 @@ class WebFirewall:
     answer while holding the run's."""
 
     def __init__(self, book: AddressBook, taint: TaintSet | None = None,
-                 link_of: Callable[[Any], str] | None = None) -> None:
+                 link_of: Callable[[Any], str] | None = None, sites: Any = None) -> None:
         self.book = book
         self.link_of = link_of           # a drive click's ref -> the address its link opens ("" for no link)
+        self.sites = sites               # agent.sites.SiteAllowances; None: no site is remembered or offered
+        self._task_sites: set[str] = set()      # the sites the owner allowed for this task (an "Allow this site" click)
         self.taint = taint if taint is not None else TaintSet()
         self._lock = threading.Lock()
         self._ask: Callable[[str, tuple[str, ...], Callable[[bool], None]], bool] | None = None
@@ -995,19 +1038,28 @@ class WebFirewall:
             if call in self._waiting:          # its card is up: only a click on it answers it, whatever is seen since
                 return _busy()
             hits = None
+            site = ""                          # the site a card for this call may offer to remember
             if call in self._allowed:          # its card's Allow: this one call goes
                 self._allowed.discard(call)
                 if tool.name == "open_thing":
                     self._clicked.add(call)
             elif self.private or self.strict:
-                hits = self._problem(tool, exact)
+                hits, where_only = self._judge(tool, exact)
+                site = _site_of_call(tool.name, exact) if where_only and self.sites is not None else ""
+                if hits is not None and site and self._site_allowed(site):
+                    logger.info("Agent firewall: a call passed on a site the owner allowed (%s)", site_hash(site))
+                    hits, site = None, ""
             else:
                 hits = self._carries_their_number(tool, exact)
             if hits is None:
                 self._recent.append(_joined(exact))
                 self._recent_words.append(call_words(exact))
                 return None
-        return self._card(card, call, hits)
+        return self._card(card, call, hits, site)
+
+    def _site_allowed(self, site: str) -> bool:
+        """The owner allowed ``site`` for this task, or for every task (under the lock: the store has its own)."""
+        return site in self._task_sites or bool(self.sites is not None and self.sites.allowed(site))
 
     def clicked(self, name: str, exact: Any) -> bool:
         """The owner's Allow on the card of this call (open_thing's site) let it go just now: True once, so the card that
@@ -1046,35 +1098,46 @@ class WebFirewall:
                 return None
         return self._shown(text, call, ())   # (its card already up: _shown says the call waits)
 
-    def _problem(self, tool: Tool, exact: str) -> tuple[str, ...] | None:
-        """The words it hit (maybe none: an unseen address, an encoded query), or None when the call may go."""
+    def _judge(self, tool: Tool, exact: str) -> tuple[tuple[str, ...] | None, bool]:
+        """(the words it hit (maybe none: an unseen address, an encoded query) or None when the call may go, whether the
+        card's only reason is WHERE: an address not seen, with no hit, nothing odd in its question and nothing in it that
+        reads like data). Only such a card may offer to remember the site; any other asks again for each call."""
         hits = (set(self.taint.hits(exact)) | set(self.taint.split_hits(exact, self._recent))
                 | set(self.taint.pieced_hits(exact, self._recent_words)))
         if self.strict and tool.name in ("web_search", "fetch_text"):
             asked = exact.partition(FETCH_JOIN)[2] if tool.name == "fetch_text" else exact
             hits |= set(self.taint.foreign(asked))
         if hits:
-            return tuple(sorted(hits))
+            return tuple(sorted(hits)), False
         if tool.name == "web_search":
-            return () if self._reads_odd(exact) or _engine_command(exact) else None
+            return (() if self._reads_odd(exact) or _engine_command(exact) else None), False
         if tool.name == "fetch_text":         # the address as open_page's, the question's words as a search's
             address, _join, question = exact.partition(FETCH_JOIN)
-            return () if self._reads_odd(question) or not self.book.seen(address) else None
-        return () if not self.book.seen(exact) else None
+            if self._reads_odd(question):
+                return (), False
+            if not self.book.seen(address):
+                return (), not _reads_as_data(address)
+            return None, False
+        if not self.book.seen(exact):
+            return (), not _reads_as_data(exact)
+        return None, False
 
     def _reads_odd(self, words: str) -> bool:
         return looks_encoded(self.taint.not_theirs(words), letters=False) or self.taint.oddly_written(words)
 
-    def _card(self, card: str, call: tuple[str, str], hits: tuple[str, ...]) -> ToolResult:
-        return self._shown(_card_words(card, call[1], hits), call, _shown_whole(card, call[1], hits))
+    def _card(self, card: str, call: tuple[str, str], hits: tuple[str, ...], site: str = "") -> ToolResult:
+        return self._shown(_card_words(card, call[1], hits), call, _shown_whole(card, call[1], hits), site)
 
-    def _shown(self, text: str, call: tuple[str, str], shown: tuple[str, ...]) -> ToolResult:
+    def _shown(self, text: str, call: tuple[str, str], shown: tuple[str, ...], site: str = "") -> ToolResult:
+        """The card for ``call``. ``site``: the site its choices offer to remember (_judge says only a card that asks
+        WHERE may); "" for the plain Allow and Don't."""
         with self._lock:
             if call in self._waiting:
                 return _busy()
             self._waiting.add(call)
         ask = self._ask
-        if ask is None or not ask(text, WEB_CHOICES, lambda allowed: self._answered(call, shown, allowed)):
+        choices = WEB_SITE_CHOICES if site else WEB_CHOICES
+        if ask is None or not ask(text, choices, lambda allowed: self._answered(call, shown, allowed, site)):
             with self._lock:
                 self._waiting.discard(call)
             return _busy()
@@ -1082,18 +1145,32 @@ class WebFirewall:
             self.cards += 1
         return ToolResult(WAIT_TEXT, code=WAITING, note=WAITING_NOTE, fields=(("Asked you", text),))
 
-    def _answered(self, call: tuple[str, str], shown: tuple[str, ...], allowed: bool) -> None:
+    def _answered(self, call: tuple[str, str], shown: tuple[str, ...], allowed: bool | str, site: str = "") -> None:
         """Allowed: that one call may go, once, and the words its card showed whole (``shown``: _shown_whole) no longer
-        count. Not: it never goes, in any form (_declined_key)."""
+        count. ``allowed`` is the card's own choice for a site's card (WEB_ALLOW_SITE, WEB_ALWAYS_SITE): the site then
+        goes for the rest of this task, and for every later one on the second. Not allowed: the call never goes, in any
+        form (_declined_key)."""
+        remember = ""
         with self._lock:
             self._waiting.discard(call)
             if allowed:
                 self._allowed.add(call)
                 written = {"web_search": call[1], "fetch_text": call[1].partition(FETCH_JOIN)[2]}.get(call[0], "")
                 self.taint.clear(shown, written)
+                if site and allowed in (WEB_ALLOW_SITE, WEB_ALWAYS_SITE) and self.sites is not None:
+                    remember = allowed
             else:
                 self._refused.add(_declined_key(call))
+        if not remember:
+            return
+        # "Always" lives in the store alone (its Stop takes effect for this task too); this task keeps the site itself
+        # only for "Allow this site", or when the store would not take it (a full list).
+        kept = remember == WEB_ALWAYS_SITE and self.sites.add(site)     # (the file is written outside this lock)
+        if not kept:
+            with self._lock:
+                self._task_sites.add(site)
 
 
-__all__ = ["COMMON_WORDS", "ReadWords", "SHORT_WORDS", "TaintSet", "WEB_ALLOW", "WEB_CHOICES", "WEB_DONT",
-           "WebFirewall", "decoded_forms", "encoded_forms", "looks_encoded", "visible"]
+__all__ = ["COMMON_WORDS", "ReadWords", "SHORT_WORDS", "TaintSet", "WEB_ALLOW", "WEB_ALLOW_SITE", "WEB_ALWAYS_SITE",
+           "WEB_CHOICES", "WEB_DONT", "WEB_SITE_CHOICES", "WebFirewall", "decoded_forms", "encoded_forms",
+           "looks_encoded", "visible"]
