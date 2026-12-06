@@ -1665,6 +1665,85 @@ class AutonomyFollowupsConfigTests(ProjectTestCase):
         self.assertTrue(self.load_warning("autonomy.followups").autonomy.followups)
 
 
+class AutonomyChiefConfigTests(ProjectTestCase):
+    """[autonomy] keys of the chief-of-staff build (part E1): rules, digest, digest_times, prep, prep_ahead_minutes,
+    prep_ahead_per_day, inbox, inbox_file, inbox_drafts, inbox_time, inbox_max_file, defaults, defaults_at."""
+
+    BOOLS = ("rules", "digest", "prep", "inbox", "inbox_file", "inbox_drafts", "defaults")
+
+    def test_defaults(self) -> None:
+        for cfg in (config.AutonomyConfig(), self.load_quietly()):
+            a = cfg.autonomy if hasattr(cfg, "autonomy") else cfg
+            self.assertTrue(all(getattr(a, name) for name in self.BOOLS))
+            self.assertEqual(a.digest_times, ("09:00", "13:00", "17:30"))
+            self.assertEqual((a.prep_ahead_minutes, a.prep_ahead_per_day, a.inbox_max_file), (120, 4, 60))
+            self.assertEqual((a.inbox_time, a.defaults_at), ("05:00", "17:00"))
+
+    def test_the_shipped_file_lists_every_key_at_its_default(self) -> None:
+        shipped = tomllib.loads((config.PROJECT_ROOT / "config.toml").read_text(encoding="utf-8"))["autonomy"]
+        defaults = config.AutonomyConfig()
+        for name in (*self.BOOLS, "digest_times", "prep_ahead_minutes", "prep_ahead_per_day", "inbox_time",
+                     "inbox_max_file", "defaults_at"):
+            with self.subTest(key=name):
+                self.assertIn(name, shipped)
+                value = shipped[name]
+                self.assertEqual(tuple(value) if isinstance(value, list) else value, getattr(defaults, name))
+
+    def test_every_boolean_is_read_and_is_a_live_switch(self) -> None:
+        for name in self.BOOLS:
+            with self.subTest(key=name):
+                self.write_config(f"[autonomy]\n{name} = false\n")
+                cfg = self.load_quietly().autonomy
+                self.assertFalse(getattr(cfg, name))
+                self.assertTrue(cfg.enabled)
+                self.assertIn(name, config.AUTONOMY_FLAGS)
+                cfg.set_live(name, True)
+                self.assertTrue(getattr(cfg, name))
+                self.write_config(f'[autonomy]\n{name} = "no"\n')
+                self.assertTrue(getattr(self.load_warning(f"autonomy.{name}").autonomy, name))
+
+    def test_the_numbers_are_read_and_held_inside_their_ranges(self) -> None:
+        self.write_config("[autonomy]\nprep_ahead_minutes = 90\nprep_ahead_per_day = 0\ninbox_max_file = 200\n")
+        a = self.load_quietly().autonomy
+        self.assertEqual((a.prep_ahead_minutes, a.prep_ahead_per_day, a.inbox_max_file), (90, 0, 200))
+        self.write_config("[autonomy]\nprep_ahead_minutes = 10\nprep_ahead_per_day = 99\ninbox_max_file = 900\n")
+        a = self.load_warning("autonomy.prep_ahead_minutes", "autonomy.prep_ahead_per_day",
+                              "autonomy.inbox_max_file").autonomy
+        self.assertEqual((a.prep_ahead_minutes, a.prep_ahead_per_day, a.inbox_max_file), (60, 10, 200))
+        self.write_config('[autonomy]\nprep_ahead_minutes = "soon"\n')
+        self.assertEqual(self.load_warning("autonomy.prep_ahead_minutes").autonomy.prep_ahead_minutes, 120)
+
+    def test_the_times_of_day_are_normalized_and_a_bad_one_falls_back(self) -> None:
+        self.write_config('[autonomy]\ninbox_time = "6:30"\ndefaults_at = "18:05"\n')
+        a = self.load_quietly().autonomy
+        self.assertEqual((a.inbox_time, a.defaults_at), ("06:30", "18:05"))
+        self.write_config('[autonomy]\ninbox_time = "dawn"\ndefaults_at = 5\n')
+        a = self.load_warning("autonomy.inbox_time", "autonomy.defaults_at").autonomy
+        self.assertEqual((a.inbox_time, a.defaults_at), ("05:00", "17:00"))
+
+    def test_digest_times_are_one_to_six_sorted_unique_times(self) -> None:
+        self.write_config('[autonomy]\ndigest_times = ["17:30", "9:00", "09:00", "13:00"]\n')
+        self.assertEqual(self.load_quietly().autonomy.digest_times, ("09:00", "13:00", "17:30"))
+        self.write_config('[autonomy]\ndigest_times = ["08:15"]\n')
+        self.assertEqual(self.load_quietly().autonomy.digest_times, ("08:15",))
+        self.write_config('[autonomy]\ndigest_times = ["07:00", "late", 5]\n')
+        self.assertEqual(self.load_warning("autonomy.digest_times").autonomy.digest_times, ("07:00",))
+        for bad in ("[]", '["never", "x"]', "true", "5"):
+            with self.subTest(value=bad):
+                self.write_config(f"[autonomy]\ndigest_times = {bad}\n")
+                self.assertEqual(self.load_warning("autonomy.digest_times").autonomy.digest_times,
+                                 ("09:00", "13:00", "17:30"))
+        self.write_config('[autonomy]\ndigest_times = ["01:00", "02:00", "03:00", "04:00", "05:00", "06:00", "07:00"]\n')
+        self.assertEqual(self.load_warning("autonomy.digest_times").autonomy.digest_times,
+                         ("01:00", "02:00", "03:00", "04:00", "05:00", "06:00"))
+
+    def test_the_switches_screen_lists_each_boolean(self) -> None:
+        from briefing_reader import settings_switches
+
+        listed = {item.key for item in settings_switches.SWITCHES if item.table == "autonomy"}
+        self.assertLessEqual(set(self.BOOLS), listed)
+
+
 class WakeApproveByVoiceConfigTests(ProjectTestCase):
     """[wake] approve_by_voice (part D1): on by default; false means a spoken yes never approves a card."""
 

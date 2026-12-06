@@ -38,7 +38,8 @@ Public API
     it lasts; it opens by itself when it gets its first line of the day) and what it may do by itself (the [autonomy] switches that are on, each
     allowance with Stop, each kind it stopped suggesting with Suggest again, and the one question "Do these on your own
     from now?" with Yes, on my own / Keep asking, and, from the agent web firewall's "Always allow this site", a line
-    "Open <site> during tasks" with Stop: ``site_items``). ``ApprovalsStage.set_own(done, rules)`` sets them from ``OwnItem``s;
+    "Open <site> during tasks" with Stop: ``site_items``; and each rule the owner taught in words, "Your rule: nothing on your
+    calendar before 12 PM", with Remove: ``rule_items``). ``ApprovalsStage.set_own(done, rules)`` sets them from ``OwnItem``s;
     ``ownRequested(what, key)`` is a button's click (what: ``OWN_UNDO`` ...). The lists use the rows, fonts, colours and
     buttons of the rest of the screen and nothing moves or fades.
 
@@ -74,6 +75,7 @@ DONE_OWN_EMPTY = "Nothing yet today."
 RULES_OWN_EMPTY = "Nothing on its own."
 # The buttons of the two lists (``ownRequested`` says which was pressed).
 OWN_UNDO, OWN_RESTORE, OWN_STOP, OWN_AGAIN, OWN_YES, OWN_KEEP = "undo", "restore", "stop", "again", "yes", "keep"
+OWN_REMOVE = "remove"        # the Remove of one of the owner's own rules (``rule_items``)
 EMPTY_TEXT = "Nothing needs your OK, sir."
 # Card statuses that still wait for the owner (a queue tile) and those already decided (Decided today).
 WAITING = (hud.CARD_PENDING, hud.CARD_FAILED, hud.CARD_UNKNOWN, hud.CARD_WORKING, hud.CARD_SIGNIN)
@@ -372,6 +374,17 @@ def site_items(sites: Sequence[str]) -> list[OwnItem]:
     allowances above it (an ordinary row and button: the click is ``ownRequested(OWN_STOP, SITE_KEY + site)``)."""
     return [OwnItem(f"{SITE_KEY}{site}", f"Open {site} during tasks", "", (
         OwnButton(OWN_STOP, SITE_STOP_TEXT, f"Stop opening {site} during tasks"),)) for site in sites]
+
+
+RULE_KEY = "rule:"           # the key of one of the owner's own rules (owner_rules.py): "rule:" + its id
+RULE_REMOVE_TEXT = "Remove"
+
+
+def rule_items(rules: Sequence[Any]) -> list[OwnItem]:
+    """"What I do on my own": one line for each rule the owner taught ("Your rule: nothing on your calendar before 12 PM"),
+    with a Remove (an ordinary row and button: the click is ``ownRequested(OWN_REMOVE, RULE_KEY + id)``)."""
+    return [OwnItem(f"{RULE_KEY}{rule.id}", f"Your rule: {rule.short}", "", (
+        OwnButton(OWN_REMOVE, RULE_REMOVE_TEXT, f"Remove your rule: {rule.short}"),)) for rule in rules]
 
 
 class OwnRow(QWidget):

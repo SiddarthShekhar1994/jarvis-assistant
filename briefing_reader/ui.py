@@ -126,8 +126,8 @@ from PySide6.QtWidgets import (
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_approve, voice_fx)
-from . import (autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, overrides, todo_auto, todo_done, todo_notion,
-               todo_rescan, trust)
+from . import (autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, overrides, owner_rules, todo_auto, todo_done,
+               todo_notion, todo_rescan, trust)
 from . import dock as dock_mod
 from . import holo, home, hud, window_chrome
 from .board import view as board_view
@@ -211,7 +211,7 @@ from .ask.modes import (MODE_CAPTURE, MODE_DESKTOP, MODE_DOC, MODE_MEETING, MODE
                         MODE_REVISE, MODE_TITLES, ORIGIN_BRIEF, ORIGIN_CHOICE, ORIGIN_LIST, ORIGIN_OFFER, ORIGIN_TYPED, ModeInputs,
                         ModeRequest, RevisionJob, block_line, todo_facts)
 from .ask.planner import REVISE_HELD, REVISE_QUESTION
-from .ask.routes import ROUTE_MEMORY_FORGET, ROUTE_MEMORY_SAVE, ROUTE_MEMORY_SHOW, RouteFlags
+from .ask.routes import ROUTE_MEMORY_FORGET, ROUTE_MEMORY_SAVE, ROUTE_MEMORY_SHOW, ROUTE_RULE, RouteFlags
 from .ask.validate import ALREADY_LISTED
 from .config import CONFIG_FILE_NAME, DEFAULT_ACCOUNT, PROJECT_ROOT, AgendaConfig, Config
 from .conversation import CONVERSATION_FILE, ConversationStore, Turn
@@ -284,6 +284,7 @@ from .memory import (
     MAX_PENDING_SUGGESTIONS,
     MEMORY_FILE,
     PROMPT_CAP,
+    SOURCE_RULE,
     SOURCE_SUGGESTED,
     SOURCE_TOLD,
     TEXT_CAP,
@@ -736,6 +737,18 @@ class _MemoryLink:
 
     def __repr__(self) -> str:
         return f"_MemoryLink({self.kind})"
+
+
+@dataclasses.dataclass
+class _RuleUndo:
+    """A rule Jarvis just learned, while its "Got it" line still offers Undo (24 hours; never logged)."""
+
+    rule: Any                          # owner_rules.Rule
+    entry_id: int                      # the conversation entry that carries the link
+    until: datetime                    # the Undo lasts until then
+
+    def __repr__(self) -> str:
+        return "_RuleUndo()"
 
 
 @dataclasses.dataclass
@@ -1257,6 +1270,7 @@ class ReadingView(QWidget):
     sectionClicked = Signal(int)
     approveClicked = Signal(str)
     denyClicked = Signal(str)
+    whyEntered = Signal(str, str)   # "Why? I'll remember" on a declined card: (action id, the owner's words)
     lockedClicked = Signal(str)
     openLink = Signal(str)
     openSource = Signal(str)     # a card's Open (tools row): the action id, never the URL
@@ -4121,6 +4135,7 @@ class ReadingView(QWidget):
         card = hud.ActionCard(action_id, kind, title, detail, actionable=actionable, **options)
         card.approveClicked.connect(self.approveClicked)
         card.denyClicked.connect(self.denyClicked)
+        card.whyEntered.connect(self.whyEntered)
         card.lockedClicked.connect(self.lockedClicked)
         card.openClicked.connect(self.openLink)
         card.sourceClicked.connect(self.openSource)
@@ -5327,6 +5342,14 @@ MEMORY_UNDO_LINK = "mem-undo:"           # + an opaque counter: Undo a note save
 MEMORY_SAVE_LINK = "mem-save:"           # + an opaque counter: Remember this (a suggestion)
 MEMORY_OPEN_LINK = "mem-open"
 MEMORY_UNDO_TEXT = "Undo"
+# The owner's own rules (owner_rules.py): the "Got it" line, its Undo (24 hours) and the reason a decline was given.
+RULE_UNDO_LINK = "rule-undo:"            # + an opaque counter: Undo a rule just learned
+RULE_UNDO_HOURS = 24
+RULE_GOT_IT_TEXT = "Got it: {said}"
+RULE_UNDO_GONE_TEXT = "That Undo has passed; Remove it on Approvals."
+RULE_UNDONE_TEXT = "Removed: {short}."
+RULE_NOTED_TEXT = "Noted."
+RULE_FULL_TEXT = "That is more rules than I keep; remove one on Approvals first."
 MEMORY_REMEMBER_TEXT = "Remember this"
 MEMORY_OPEN_TEXT = "Open memory"
 MEMORY_SUGGESTION_SUB = "kept only on this PC"
@@ -6939,7 +6962,12 @@ class AppController(QObject):
         # Less friction part 5 (trust.py): what the owner approved, undid and declined, per kind group; the allowances
         # they gave and the kinds Jarvis stopped suggesting. The data folder's trust.json.
         self._trust = trust.Trust(Path(config.data_dir))
-        self._ca_pending = False                   # a scan of the cards for ones to carry out is queued
+        # Chief of staff part E1 (owner_rules.py): the owner's own rules ("never book my mornings"), the data folder's
+        # owner_rules.json; ``_rule_undos`` are the "Got it" lines whose Undo (24 hours) is still on offer.
+        self._rules = owner_rules.Store(Path(config.data_dir))
+        self._rule_undos: dict[int, _RuleUndo] = {}
+        self._rule_seq = 0
+        self._ca_pending = False                  # a scan of the cards for ones to carry out is queued
         self._ca_inflight: dict[str, str] = {}     # card id -> the autonomy kind Jarvis is carrying it out under
         self._ca_auto = ""                         # the card _ca_go is approving itself right now (its LIVE step says so)
         self._calendars: dict[str, Any]
@@ -7389,6 +7417,7 @@ class AppController(QObject):
         reading.approvals_stage.unsubscribeAllRequested.connect(self.request_unsubscribe_all)
         reading.approvals_stage.ownRequested.connect(self.on_own_requested)
         reading.denyClicked.connect(self.deny_action)
+        reading.whyEntered.connect(self.on_why_entered)
         reading.lockedClicked.connect(self._on_locked_click)
         reading.openLink.connect(self.open_action_link)
         reading.openSource.connect(self.open_action_source)
@@ -9640,6 +9669,8 @@ class AppController(QObject):
             return
         if auto and calendar_auto.kind_of(action, self.config) is None and self._tr_kind(action) is None:
             return
+        if auto and self._rule_blocks(action) is not None:
+            return                                   # never on its own against the owner's rule (the card waits)
         if by_voice and not voice_approve.card_ok(action):
             return
         if not action.actionable:
@@ -10261,6 +10292,7 @@ class AppController(QObject):
         self._hints.pop(action_id, None)
         self._store.set(action_id, STATUS_DENIED, kind=action.kind, account=action.account)
         self._show_card_state(action_id)
+        self._offer_why(action_id)
         self._tr_note(action, "decline")
         if action.kind == CALENDAR:
             self._activity(hud.TAG_STOP, f"Denied {_activity_title(action)}", "nothing was created")
@@ -10271,6 +10303,13 @@ class AppController(QObject):
         else:
             self._activity(hud.TAG_STOP, f"Dismissed {_kind_title(action)}", "nothing was sent")
         self._refresh_actions_ui()
+
+    def _offer_why(self, action_id: str) -> None:
+        """After the owner's Deny / Skip / Not this: the card's result line offers "Why? I'll remember" (optional; the
+        decline is already made and stays as it is whatever is typed there). Not while rules are off."""
+        card = self.window.reading.action_card(action_id)
+        if card is not None and owner_rules.active(self.config):
+            card.offer_why(True)
 
     def open_action_source(self, action_id: str) -> None:
         """A card's Open (tools row): its own link, checked again, in the browser; never by itself.
@@ -11746,14 +11785,19 @@ class AppController(QObject):
         return grp.kind if grp is not None and self._trust.allowed(grp.key) else None
 
     def _tr_visible(self, cards: Sequence[ProposedAction]) -> list[ProposedAction]:
-        """``cards`` without the undecided ones of a group Jarvis stopped suggesting (not marked, not declined: left out)."""
-        if not any(rec.state == trust.STOPPED for rec in self._trust.keys.values()) or not trust.active(self.config):
+        """``cards`` without the undecided ones of a group Jarvis stopped suggesting, and those a "don't suggest" rule of
+        the owner matches (not marked, not declined: left out)."""
+        stopped = (any(rec.state == trust.STOPPED for rec in self._trust.keys.values()) and trust.active(self.config))
+        by_rule = len(self._rules) > 0 and owner_rules.active(self.config)
+        if not stopped and not by_rule:
             return list(cards)
         kept = []
         for card in cards:
-            grp = self._tr_group(card)
-            hidden = (grp is not None and self._trust.stopped(grp.key) and not self._store.is_decided(card.id)
-                      and card.id not in self._jobs and card.id not in self._undos)
+            grp = self._tr_group(card) if stopped else None
+            hidden = ((grp is not None and self._trust.stopped(grp.key))
+                      or (by_rule and trust.rule_stops(card, self._rules) is not None))
+            if hidden and (self._store.is_decided(card.id) or card.id in self._jobs or card.id in self._undos):
+                hidden = False
             if not hidden:
                 kept.append(card)
         return kept
@@ -11794,6 +11838,16 @@ class AppController(QObject):
                 logger.info("Trust %s: %s", key, "allowed" if what == approvals_view.OWN_YES else "keep asking")
                 if what == approvals_view.OWN_YES:
                     self._ca_schedule()          # the cards of that group that wait go now, each with its Undo
+        elif what == approvals_view.OWN_REMOVE and key.startswith(approvals_view.RULE_KEY):
+            removed = self._rules.remove(key[len(approvals_view.RULE_KEY):])      # one of the owner's own rules
+            if removed is not None:
+                self._activity(hud.TAG_STOP, f"Removed your rule: {removed.short}", "it is no longer kept")
+                for number, undo in list(self._rule_undos.items()):                # its "Got it" line loses its Undo
+                    if undo.rule.id == removed.id:
+                        self._rule_undos.pop(number, None)
+                        self._memory_entry(undo.entry_id, RULE_UNDONE_TEXT.format(short=removed.short))
+                self._rules_changed()
+            return
         elif what == approvals_view.OWN_STOP and key.startswith(approvals_view.SITE_KEY):
             sites = getattr(getattr(self, "agent", None), "sites", None)      # a site a task may open: asks again
             if sites is not None:
@@ -11881,6 +11935,8 @@ class AppController(QObject):
         sites = getattr(getattr(self, "agent", None), "sites", None)     # "Always allow this site" (agent.sites)
         if sites is not None:
             rules += approvals_view.site_items(sites.listed())
+        if owner_rules.active(self.config):
+            rules += approvals_view.rule_items(self._rules.rules())
         if voice_approve.enabled(self.config):
             rules.append(approvals_view.OwnItem("", "Your own voice says yes to cards that only touch your own things"))
         path = getattr(self.config, "config_path", None)
@@ -11894,6 +11950,121 @@ class AppController(QObject):
         if stage is None or self.state == STATE_QUITTING:
             return
         stage.set_own(*self._own_items())
+
+    # ---- the owner's own rules (chief of staff part E1: owner_rules.py) ------------------------------------------------
+    # "never book my mornings" (typed or spoken) and the reason given on a declined card ("Why? I'll remember") become a
+    # saved rule at once, said back with Undo; Approvals lists each with Remove. Rules only narrow what Jarvis does on its
+    # own. Logs: the rule's id and shape, never its words.
+
+    def _rule_bar(self, text: str, tone: str = hud.TONE_DONE, hud_text: str | None = None) -> None:
+        self._memory_bar(text, tone, hud_text=hud_text)
+
+    def _on_rule_route(self, text: str) -> None:
+        """A sentence ask.routes took as a rule (or the refusal of one): shown as the owner's words, then answered."""
+        self._you(text, keep=False)
+        self._rule_learn(text)
+
+    def _rule_learn(self, sentence: str) -> str:
+        """Teach Jarvis ``sentence``: "rule" (kept and said back), "refused" (said why; nothing kept) or "none" (it is no
+        rule: nothing was said)."""
+        found = owner_rules.parse(sentence) if owner_rules.active(self.config) else None
+        if found is None:
+            return "none"
+        address = self._address()
+        if isinstance(found, owner_rules.Refusal):
+            logger.info("Owner rules: a sentence was refused (it would reach other people)")
+            self._jarvis(found.text, tone=hud.TONE_WARN, keep=False)
+            self._rule_bar(found.text, hud.TONE_WARN)
+            return "refused"
+        stored = self._rules.add(found)
+        if stored is None:
+            self._jarvis(RULE_FULL_TEXT, tone=hud.TONE_WARN, keep=False)
+            self._rule_bar(RULE_FULL_TEXT, hud.TONE_WARN)
+            return "refused"
+        text = RULE_GOT_IT_TEXT.format(said=stored.said)
+        if stored.id == found.id:                      # new: Undo takes it away again
+            self._rule_seq += 1
+            number = self._rule_seq
+            entry = self._jarvis(text, link=(MEMORY_UNDO_TEXT, f"{RULE_UNDO_LINK}{number}"), keep=False)
+            self._rule_undos[number] = _RuleUndo(stored, entry, self._now() + timedelta(hours=RULE_UNDO_HOURS))
+            for old in sorted(self._rule_undos)[:max(0, len(self._rule_undos) - _MEMORY_LINKS_MAX)]:
+                self._rule_undos.pop(old, None)
+        else:                                          # the owner had said it already: nothing to undo
+            self._jarvis(text, keep=False)
+        spoken = with_address("Got it, {sir}.", address)
+        self._rule_bar(text, hud_text=spoken)
+        if self.config.assistant.speak_replies:
+            self._say(KIND_RESULT, spoken)
+        self._rules_changed()
+        return "rule"
+
+    def _rules_changed(self) -> None:
+        """The list of rules changed: Approvals lists them, a card's "Your rule: ..." line goes when that rule did, and the
+        cards a "don't suggest" rule hides (or hid) follow."""
+        for action_id, hint in list(self._hints.items()):
+            if hint.startswith(calendar_auto.RULE_LINE_PREFIX):
+                del self._hints[action_id]
+                if any(card.id == action_id for card in self._actions):
+                    self._show_card_state(action_id)
+        self._sync_own()
+        self._set_actions(self._merged_actions())
+
+    def _rule_undo(self, number_text: str) -> None:
+        """The Undo of a "Got it" line: the rule goes (for 24 hours; Remove on Approvals after that)."""
+        try:
+            number = int(number_text)
+        except ValueError:
+            return
+        undo = self._rule_undos.pop(number, None)
+        if undo is None or self.state == STATE_QUITTING:
+            return
+        if self._now() > undo.until:
+            self._memory_entry(undo.entry_id, RULE_UNDO_GONE_TEXT)
+            return
+        removed = self._rules.remove(undo.rule.id)
+        self._memory_entry(undo.entry_id, RULE_UNDONE_TEXT.format(short=removed.short) if removed is not None
+                           else RULE_UNDO_GONE_TEXT)
+        self._rules_changed()
+
+    def on_why_entered(self, action_id: str, text: str) -> None:
+        """The owner's reason on a card they declined ("Why? I'll remember"; Enter in its field). The decline stands
+        whatever happens here. Words that read as a rule are kept as one; any other words are kept as a memory note
+        (source "rule"); a sentence that would widen what reaches other people is refused and nothing is kept."""
+        words = " ".join(str(text or "").split())
+        if not words or self.state == STATE_QUITTING:
+            return
+        logger.info("Action %s: a reason was given for its decline", action_id)
+        if self._rule_learn(words) != "none":
+            return
+        store = self.memory_store
+        if store is None:
+            return
+        result = store.add(words, source=SOURCE_RULE)
+        if isinstance(result, str):
+            text_out = self._memory_refused(result, words)
+            self._jarvis(text_out, tone=hud.TONE_WARN, keep=False)
+            self._memory_bar(text_out, hud.TONE_WARN)
+            return
+        number, link = self._memory_link("undo_add", result)
+        link.entry_id = self._jarvis(RULE_NOTED_TEXT, link=(MEMORY_UNDO_TEXT, f"{MEMORY_UNDO_LINK}{number}"), keep=False)
+        self._memory_saved(result, SOURCE_RULE)
+        self._memory_bar(RULE_NOTED_TEXT, hud_text=memory_saved_speech(self._address()))
+        if self.config.assistant.speak_replies:
+            self._say(KIND_RESULT, memory_saved_speech(self._address()))
+
+    def _rule_blocks(self, action: ProposedAction) -> Any:
+        """The calendar rule ``action`` (a card Jarvis would carry out on its own, also under an allowance) runs into, or
+        None (also with rules off)."""
+        return trust.rule_blocks(action, self._rules) if owner_rules.active(self.config) else None
+
+    def _rule_hint(self, action: ProposedAction, rule: Any) -> None:
+        """A card a rule stopped from going by itself waits as before, with the rule's line (shown once on its note)."""
+        line = calendar_auto.rule_line(rule)
+        if self._hints.get(action.id) == line:
+            return
+        self._hints[action.id] = line
+        if action.id in {card.id for card in self._actions}:
+            self._show_card_state(action.id)
 
     # ---- Ask's and the briefing's own-calendar cards and RSVPs, carried out at once (less friction part 2) ---------------
     # calendar_auto.py says which cards may go; autonomy_log.py remembers each one carried out (once, ever; an Undo keeps
@@ -11942,6 +12113,10 @@ class AppController(QObject):
             return None
         if (action.id in self._jobs or action.id in self._edits or self._store.is_decided(action.id)
                 or self._al.get(action.id) is not None):
+            return None
+        rule = self._rule_blocks(action)
+        if rule is not None:                         # the owner's rule: it waits for a click, with the rule's line
+            self._rule_hint(action, rule)
             return None
         if (self._store.get(action.id) or {}).get("status") in (STATUS_FAILED, STATUS_UNKNOWN):
             return None                      # a retry is the owner's click
@@ -15620,7 +15795,7 @@ class AppController(QObject):
         standing = getattr(self, "standing", None)
         return RouteFlags(memory=self.memory_store is not None, plan=self._plan_on(), prep=self._prep_on(),
                           followups=self._followups_section_on(), desktop=getattr(self, "desktop", None) is not None,
-                          standing=standing is not None, briefing=True,
+                          standing=standing is not None, briefing=True, rules=owner_rules.active(self.config),
                           standing_names=standing.live_agent_names() if standing is not None else ())
 
     def _memory_prompt_notes(self) -> tuple[str, ...]:
@@ -15689,6 +15864,10 @@ class AppController(QObject):
     # ---- typed shortcuts ("remember that ...", "forget that ...", "what do you remember?")
 
     def _on_memory_route(self, route: Any, text: str) -> None:
+        if route.kind == ROUTE_RULE:               # a rule, taught in words (owner_rules.py): kept in the app, never asked
+            if self.state != STATE_QUITTING:
+                self._on_rule_route(text)
+            return
         store = self.memory_store
         if self.state == STATE_QUITTING or store is None:
             return
@@ -16457,6 +16636,8 @@ class AppController(QObject):
             self._reveal_live(link_id)
         elif link_id.startswith(MEMORY_UNDO_LINK):
             self._memory_undo(link_id[len(MEMORY_UNDO_LINK):])
+        elif link_id.startswith(RULE_UNDO_LINK):
+            self._rule_undo(link_id[len(RULE_UNDO_LINK):])
         elif link_id.startswith(MEMORY_SAVE_LINK):
             self._memory_save_link(link_id[len(MEMORY_SAVE_LINK):])
         elif link_id == MEMORY_OPEN_LINK and self.memory_store is not None:

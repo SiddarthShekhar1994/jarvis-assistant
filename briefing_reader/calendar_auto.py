@@ -100,3 +100,29 @@ def started(action: Any, now: datetime) -> bool:
 
 def words(action: Any) -> str:
     return WORDS.get(getattr(action, "kind", ""), "Done on my own")
+
+
+def blocked_by(action: Any, rules: Any) -> Any:
+    """The owner's calendar rule (owner_rules.py: "never book my mornings") a card Jarvis would carry out on its own runs
+    into, else None. Only a card that puts something on the owner's own calendar has a time to check: a Calendar event, a
+    to-do's block and a Move to a new time (an RSVP answers a meeting that is already there). ``rules`` is the owner_rules
+    Store, or None (no rules: nothing is blocked). An all-day card is stopped only by a rule for whole days."""
+    if rules is None:
+        return None
+    event = action.block_event() if getattr(action, "kind", "") == actions.TODO else action
+    if event is None or getattr(event, "kind", "") not in (actions.CALENDAR, actions.TODO, actions.MOVE):
+        return None
+    if getattr(event, "start", None) is not None:
+        return rules.blocks_calendar(event.start, event.end)
+    first = getattr(event, "all_day_start", None)
+    if first is not None:
+        return rules.blocks_day(first, getattr(event, "all_day_end", None))
+    return None
+
+
+RULE_LINE_PREFIX = "Your rule: "
+
+
+def rule_line(rule: Any) -> str:
+    """The line a card that waits for a click carries when a rule stopped Jarvis doing it on its own."""
+    return f"{RULE_LINE_PREFIX}{rule.short}"
