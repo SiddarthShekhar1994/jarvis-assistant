@@ -5732,6 +5732,7 @@ class _Bridge(QObject):
     ttsResult = Signal(int, int, object, object)      # generation, section index, SectionAudio | None, str | None
     calendarStatus = Signal(bool)                     # the personal account is signed in to Google Calendar
     accountStatus = Signal(object)                    # {alias: (signed in, PROBLEM_* or "", message)}
+    recipientsLearned = Signal()                      # a Sent-mail lookup made a recipient known (less friction C1)
     actionProgress = Signal(str, str)                 # action id, _STAGE_*
     actionResult = Signal(str, object, object, str)   # action id, ExecResult | None, ExecError | None, status
     undoResult = Signal(str, object)                  # action id, executor.RunOutcome of its Undo
@@ -6433,7 +6434,8 @@ def _card_options(action: ProposedAction, view: CardView) -> dict[str, Any]:
         options["open_text"] = CAPTURE_SOURCE_TEXT     # its kept copy in Jarvis's own viewer (never a link)
     if action.sends_mail:
         # A Reply / Email: FROM and the recipients' chips, the text as sent (line breaks kept,
-        # links highlighted, 10 lines), Edit; the right-hand button reads Send, Retry or Done.
+        # links highlighted, the whole message up to MAIL_PREVIEW_LINES lines), Edit; the right-hand button reads Send,
+        # Retry or Done.
         options.update(edit_text=EDIT_LINK_TEXT, mail=True, body_lines=view.body_lines,
                        body_links=body_links(action.body), approve_alternatives=(SEND_TEXT, DONE_TEXT))
         return options
@@ -6956,6 +6958,9 @@ class AppController(QObject):
                             if self._outlook_accounts else {})
         self._executor = build_executor(config, self._calendars, self._senders, history=self._history,
                                         now=now_func, **outlook_backends)
+        # A Sent-mail lookup (a worker thread) that made a recipient known: the waiting cards lose its NEW tick at once
+        # (the bridge's queued signal runs _on_recipients_learned on the GUI thread).
+        self._executor.on_recipients_learned(self._bridge.recipientsLearned.emit)
         self._calendar_worker: _ActionWorker | None = None
         self._init_fetch_state()
         self._init_script_state()
@@ -7164,6 +7169,17 @@ class AppController(QObject):
         self._last_section: int | None = None    # for "Read <section>" in the activity log
         self._skip_pending = False               # the next section start follows a skip or jump
 
+    @property
+    def _send_hold(self) -> _SendHold | None:
+        """The first hold that runs (None when none does): what the code that only asks "does a hold run?" reads."""
+        return next(iter(self._send_holds.values()), None)
+
+    @_send_hold.setter
+    def _send_hold(self, hold: _SendHold | None) -> None:
+        self._send_holds.clear()
+        if hold is not None:
+            self._send_holds[hold.action.id] = hold
+
     def _init_action_state(self) -> None:
         self._actions: list[ProposedAction] = []   # the cards shown: ASK + AGENTS + BRIEFING (_merged_actions)
         # One list per source (memory only; the decisions are saved by id like every card's).
@@ -7176,7 +7192,9 @@ class AppController(QObject):
         self._actions_lines: tuple = ()
         self._jobs: dict[str, str] = {}            # action id -> _STAGE_* while held, queued, running or undoing
         self._running: dict[str, tuple[ProposedAction, bool]] = {}   # id -> (what was sent, writes_running)
-        self._send_hold: _SendHold | None = None   # at most one: the other cards are locked meanwhile
+        # The hidden holds running side by side (a click on one Send starts one; "Send these N" starts N at once, each
+        # with its own deadline and Undo). The cards of no hold are locked meanwhile (``_send_hold`` is the first of them).
+        self._send_holds: dict[str, _SendHold] = {}
         self._batch: _Batch | None = None          # Add all while it runs (every card locked meanwhile)
         self._batch_dialog: hud.BatchConfirmDialog | None = None
         self._hold_ends: list[threading.Event] = []   # a hold's call queued at its end: set when it is over
@@ -7340,6 +7358,7 @@ class AppController(QObject):
         bridge.ttsResult.connect(self._on_tts_result, queued)
         bridge.calendarStatus.connect(self._on_calendar_status, queued)
         bridge.accountStatus.connect(self._on_account_status, queued)
+        bridge.recipientsLearned.connect(self._on_recipients_learned, queued)
         bridge.actionProgress.connect(self._on_action_progress, queued)
         bridge.actionResult.connect(self._on_action_result, queued)
         bridge.undoResult.connect(self._on_undo_result, queued)
@@ -7365,6 +7384,8 @@ class AppController(QObject):
         reading.approvals_stage.batchRequested.connect(self.request_batch)
         reading.approvals_stage.batchStopRequested.connect(self.stop_batch)
         reading.approvals_stage.overdueDoneRequested.connect(self.request_overdue_done)
+        reading.approvals_stage.sendAllRequested.connect(self.request_send_all)
+        reading.approvals_stage.unsubscribeAllRequested.connect(self.request_unsubscribe_all)
         reading.approvals_stage.ownRequested.connect(self.on_own_requested)
         reading.denyClicked.connect(self.deny_action)
         reading.lockedClicked.connect(self._on_locked_click)
@@ -8636,7 +8657,7 @@ class AppController(QObject):
             return False
         if action.id in self._jobs or self._store.is_decided(action.id) or self._is_edited(action):
             return False
-        return not (self._send_hold is not None and self._send_hold.action.id == action.id)
+        return action.id not in self._send_holds
 
     def _replaceable_plan_card(self, action: ProposedAction, window: Any) -> bool:
         """An earlier plan card a new plan of ``window`` replaces (R39): undecided, unedited, not held or in a
@@ -8645,7 +8666,7 @@ class AppController(QObject):
             return False
         if action.id in self._jobs or self._store.is_decided(action.id) or self._is_edited(action):
             return False
-        if self._send_hold is not None and self._send_hold.action.id == action.id:
+        if action.id in self._send_holds:
             return False
         start, end = action.start.replace(tzinfo=None), action.end.replace(tzinfo=None)
         return start.date() == window.day and start < window.end and window.start < end
@@ -8716,10 +8737,9 @@ class AppController(QObject):
             del self._undos[action_id]
             logger.info("Undo of action %s is no longer offered (its card was cleared)", action_id)
         self._sync_undo_timer()
-        hold = self._send_hold
-        if hold is not None and hold.action.id not in ids:
+        for hold_id in [key for key in self._send_holds if key not in ids]:
             # Its card goes away during the hold: the owner already saw "Sent", so it goes now.
-            self._finish_send_hold()
+            self._finish_send_hold(hold_id)
         if self._dialog is not None and self._dialog.action_id not in ids:
             self._dialog.reject()
         reading = self.window.reading
@@ -8897,7 +8917,7 @@ class AppController(QObject):
         """An address typed into the Edit dialog: hud.RECIPIENT_OWN / _NEW / _KNOWN."""
         try:
             kind = classify([address], own=status.sender, trusted_domains=self.config.actions.trusted_domains,
-                            history=self._history).get(address, RECIPIENT_NEW_KIND)
+                            history=self._history, account=status.alias).get(address, RECIPIENT_NEW_KIND)
         except Exception as exc:  # noqa: BLE001 - unknown counts as new (it needs a tick)
             logger.debug("Could not classify a recipient (%s)", type(exc).__name__)
             kind = RECIPIENT_NEW_KIND
@@ -9115,6 +9135,15 @@ class AppController(QObject):
         self._update_service_chips()
         self._render_followups()   # a row whose reply card waits reads "draft waiting" (R31)
 
+    def _on_recipients_learned(self) -> None:
+        """A Sent-mail lookup found recipients the account has written to (GUI thread; the executor's callback came
+        from its worker through the bridge): every waiting Reply / Email card shows them as known now, and "Send these N"
+        counts the cards that no longer wait for a tick."""
+        if self.state == STATE_QUITTING:
+            return
+        self._sync_mail_cards()
+        self._sync_batch_bar()
+
     def _sync_mail_cards(self) -> None:
         """Every Reply / Email card that waits for a decision shows its recipients as they are now: an
         address Jarvis has just sent to is known, so its tick (and the disabled Send) goes from the other
@@ -9222,12 +9251,17 @@ class AppController(QObject):
             shown = min(run.index, len(run.ids)) or 1
             text = "Stopping..." if run.stop else f"Adding {shown} of {len(run.ids)}..."
             stage.set_batch(len(run.ids), approvals_view.BATCH_RUNNING, text)
+            stage.set_group(0, 0)
             return
         blocked = self._batch_blocked()
         count = 0 if blocked else len(self._batch_candidates())
         stage.set_batch(count, approvals_view.BATCH_IDLE if count >= batch.MIN_BATCH else approvals_view.BATCH_HIDDEN)
         overdue = 0 if blocked else len(self._overdue_candidates())
         stage.set_overdue(overdue if overdue >= batch.MIN_DONE else 0)
+        ready, waiting = ([], 0) if blocked else self._send_group()
+        unsubscribe = [] if blocked else self._unsubscribe_group()
+        send = len(ready) if len(ready) >= batch.MIN_GROUP else 0
+        stage.set_group(send, len(unsubscribe) if len(unsubscribe) >= batch.MIN_GROUP else 0, waiting if send else 0)
 
     # ---- the overdue to-dos' Mark done (the walkthrough of 2026-11-28): one confirm, each card's own Done ----------
 
@@ -9295,6 +9329,82 @@ class AppController(QObject):
         logger.info("Add all: adding %d card(s), one at a time", len(listed))
         self._sync_card_locks()
         self._batch_step()
+
+    # ---- "Send these N" / "Unsubscribe these N" (less friction C2): one click, each card its own hold and Undo ----------
+
+    def _can_start_worker(self) -> bool:
+        """The action worker runs or could start (no side effect: _start_calendar starts it)."""
+        return self._calendar_worker is not None or bool(
+            (self._any_google_configured() or getattr(self, "_outlook_calendars", {})) and not self._closing.is_set())
+
+    def _group_pool(self) -> list[ProposedAction]:
+        """The Reply / Email / Unsubscribe cards batch.groupable lets through, in card order (the card's own side)."""
+        pending = self._pending_actions()
+        tried = {action.id for action in pending
+                 if (self._store.get(action.id) or {}).get("status") in (STATUS_FAILED, STATUS_UNKNOWN)}
+        return [action for action in pending
+                if batch.groupable(action, decided=(), jobs=set(self._jobs), tried=tried)]
+
+    def _send_group(self) -> tuple[list[tuple[ProposedAction, MailStatus]], int]:
+        """(the Reply / Email cards one "Send these N" click sends now, each with its status; how many more are
+        only waiting for a NEW RECIPIENT's tick). A card goes only when its own Send click would start the hold at
+        once: its account can send and is confirmed, no recipient is the sending account, every NEW one is ticked,
+        and a long message was read (or fits whole on its card)."""
+        if self.state == STATE_QUITTING or not self._can_start_worker():
+            return [], 0
+        ready: list[tuple[ProposedAction, MailStatus]] = []
+        waiting = 0
+        for action in self._group_pool():
+            if not action.sends_mail:
+                continue
+            mail = self._mail_status(action)
+            if mail.hand_off or mail.sign_in or mail.confirm or mail.refused or mail.problem:
+                continue
+            if mail.needs_edit:
+                waiting += 1
+            elif mail.ready and not self._unread(action):
+                ready.append((action, mail))
+        return ready, waiting
+
+    def _unsubscribe_group(self) -> list[ProposedAction]:
+        """The Unsubscribe cards "Unsubscribe these N" starts now: each one's link is checked again exactly as its own
+        click does (a public https host, its account set up); one that fails keeps its own click and its own note."""
+        if self.state == STATE_QUITTING or not self._can_start_worker():
+            return []
+        return [action for action in self._group_pool()
+                if action.kind == UNSUBSCRIBE and not self._unsubscribe_problem(action)]
+
+    def request_send_all(self) -> None:
+        """The bar's "Send these N": every Reply / Email card that is ready (a NEW RECIPIENT not ticked is left out and
+        waits for its tick) shows Sent with its Undo at once and starts its own hidden hold; the holds run side by side,
+        so all of them end about one hold after the click, and Undo on one card stops only that one. No dialog (the
+        cards were on screen). Only this click starts it (never voice, Ask, the canvas or the HUD). Logs: counts."""
+        if self._decision_click_too_soon() or self._batch is not None or self._batch_blocked():
+            return
+        ready, waiting = self._send_group()
+        if len(ready) < batch.MIN_GROUP or self._start_calendar() is None:
+            self._sync_batch_bar()
+            return
+        self._decision_clicked_at = self._click_now()   # a second click right after never decides a card
+        logger.info("Send these: %d card(s) held, %d waiting for a tick", len(ready), waiting)
+        for action, mail in ready:
+            self._start_send_hold(action, sender=mail.sender)
+        self._activity(hud.TAG_RUN, batch.sent_line(len(ready), waiting), "SEND THESE")
+
+    def request_unsubscribe_all(self) -> None:
+        """The bar's "Unsubscribe these N": each card goes through the same hold as its own Unsubscribe click (UNSUBSCRIBED
+        with Undo at once, one POST at the end of its own hold). Only this click starts it (never voice, Ask, the canvas or
+        the HUD). Logs: counts."""
+        if self._decision_click_too_soon() or self._batch is not None or self._batch_blocked():
+            return
+        listed = self._unsubscribe_group()
+        if len(listed) < batch.MIN_GROUP or self._start_calendar() is None:
+            self._sync_batch_bar()
+            return
+        self._decision_clicked_at = self._click_now()
+        logger.info("Unsubscribe these: %d card(s) held", len(listed))
+        for action in listed:
+            self._start_send_hold(action)
 
     def _on_batch_dialog_closed(self, _result: int = 0) -> None:
         dialog, self._batch_dialog = self._batch_dialog, None
@@ -9642,9 +9752,7 @@ class AppController(QObject):
         """Unsubscribe (mail extras): the card's link is checked again (a public https host, the one-click link Jarvis
         read from the message itself); then UNSUBSCRIBED with Undo at once while the one POST waits the hidden hold
         (the same hold as a Send: Undo during it sends nothing, its end makes exactly one call, quitting sends it)."""
-        url = action.field("url")
-        reason = "" if web_link_allowed(url) else UNSUBSCRIBE_LINK_NOTE
-        reason = reason or self._executor.readiness(action)
+        reason = self._unsubscribe_problem(action)
         if not reason and self._start_calendar() is None:
             reason = CALENDAR_SETUP_NOTE
         if reason:
@@ -9652,6 +9760,13 @@ class AppController(QObject):
             self._hint(action.id, reason)
             return
         self._start_send_hold(action)
+
+    def _unsubscribe_problem(self, action: ProposedAction) -> str:
+        """Why an Unsubscribe card can't start now ("" when it can): its link must be a public https host again, and
+        its account must be set up (no network)."""
+        if not web_link_allowed(action.field("url")):
+            return UNSUBSCRIBE_LINK_NOTE
+        return self._executor.readiness(action)
 
     def _unread(self, action: ProposedAction) -> bool:
         """A Reply / Email whose card does not show all of its subject or message (cut at the card's
@@ -9768,9 +9883,9 @@ class AppController(QObject):
         now = time.monotonic()
         self._hints.pop(action.id, None)
         self._result_notes.pop(action.id, None)
-        self._send_hold = _SendHold(action, deadline=now + seconds, started=now, sender=sender)
-        self._send_hold.task = self._live_action_task(action, hold_end=now + seconds)
-        self._live_auto_open(_live.TASK_ACTION, self._send_hold.task.id)
+        hold = self._send_holds[action.id] = _SendHold(action, deadline=now + seconds, started=now, sender=sender)
+        hold.task = self._live_action_task(action, hold_end=now + seconds)
+        self._live_auto_open(_live.TASK_ACTION, hold.task.id)
         self._jobs[action.id] = _STAGE_HOLD
         self._running[action.id] = (action, True)   # the card shows exactly this, whatever the page says now
         self._store.set(action.id, STATUS_HELD, kind=action.kind, account=action.account)
@@ -9838,19 +9953,30 @@ class AppController(QObject):
         return f"{label} {DOT} {_recipient_count(count)}"
 
     def _on_send_hold_tick(self) -> None:
-        hold = self._send_hold
-        if hold is None:
+        if not self._send_holds:
             self._send_hold_timer.stop()
             return
-        if hold.deadline - time.monotonic() <= 0:
-            self._finish_send_hold()
+        now = time.monotonic()
+        for action_id, hold in list(self._send_holds.items()):
+            if hold.deadline - now <= 0:   # holds run side by side: each ends at its own deadline
+                self._finish_send_hold(action_id)
 
-    def _finish_send_hold(self) -> None:
-        """The hold ended (or its card went away): queue the one call (the worker saves "running" right
-        before it). The card keeps saying Sent; its Undo goes."""
-        hold, self._send_hold = self._send_hold, None
+    def _hold_ended_bookkeeping(self) -> None:
+        """A hold left ``_send_holds``: the timer and the header's word follow the holds that still run."""
+        if self._send_holds:
+            return
         self._send_hold_timer.stop()
         self.window.reading.set_hold()
+
+    def _finish_send_hold(self, action_id: str | None = None) -> None:
+        """The hold ended (or its card went away): queue the one call (the worker saves "running" right
+        before it). The card keeps saying Sent; its Undo goes. ``action_id``: that card's hold (default the
+        first); the other holds go on."""
+        if action_id is None:
+            hold = self._send_hold
+            action_id = hold.action.id if hold is not None else ""
+        hold = self._send_holds.pop(action_id, None)
+        self._hold_ended_bookkeeping()
         self._pump_voice()   # what waited for the hold may be said now (never "Done": the result says that)
         if hold is None:
             return
@@ -9906,15 +10032,15 @@ class AppController(QObject):
         """
         if self.state == STATE_QUITTING:
             return
-        hold = self._send_hold
-        if hold is not None and hold.action.id == action_id:
+        hold = self._send_holds.get(action_id)
+        if hold is not None:
             if (time.monotonic() - hold.started) * 1000 < QApplication.doubleClickInterval():
                 logger.info("Ignored an Undo click right after the approval")
                 return
             action = hold.action
             # An Undo counts as a decision click: a second Space / Enter right after it never re-sends.
             self._decision_clicked_at = self._click_now()
-            self._cancel_send_hold("undone")
+            self._cancel_send_hold("undone", action_id)   # only this card's hold: the others go on
             self._activity(hud.TAG_STOP, f"Undone: {_action_phrase(action)}",
                            f"{kind_label(action).upper()} {DOT} nothing was sent")
             self._refresh_actions_ui()
@@ -10029,12 +10155,14 @@ class AppController(QObject):
         else:
             self._undo_timer.stop()
 
-    def _cancel_send_hold(self, reason: str) -> None:
+    def _cancel_send_hold(self, reason: str, action_id: str | None = None) -> None:
         """The hold ends without a call (the owner's Undo): nothing is sent, "held" is forgotten and the card
-        waits again ("Not sent - undone.")."""
-        hold, self._send_hold = self._send_hold, None
-        self._send_hold_timer.stop()
-        self.window.reading.set_hold()
+        waits again ("Not sent - undone."). ``action_id``: that card's hold (default the first); the others go on."""
+        if action_id is None:
+            first = self._send_hold
+            action_id = first.action.id if first is not None else ""
+        hold = self._send_holds.pop(action_id, None)
+        self._hold_ended_bookkeeping()
         self._pump_voice()
         if hold is None:
             return
@@ -17052,9 +17180,10 @@ class AppController(QObject):
 
     def _reset_reading(self, reason: str) -> None:
         """Clear the reading screen for another briefing (nothing is playing)."""
-        if self._send_hold is not None:   # the owner already saw "Sent": it goes now
+        if self._send_holds:   # the owner already saw "Sent": it goes now
             logger.info("Leaving the reading screen (%s) during a hold: sending it now", reason)
-            self._finish_send_hold()
+            for hold_id in list(self._send_holds):
+                self._finish_send_hold(hold_id)
         if self._dialog is not None:
             self._dialog.reject()
         if self._account_dialog is not None:
@@ -18468,14 +18597,12 @@ class AppController(QObject):
             self.approve_action(action_id)              # only its nudge: nothing is sent until the tick is ticked
             return "needs_tick"
         self.approve_action(action_id)
-        hold = self._send_hold
-        return "sent" if hold is not None and hold.action.id == action_id else "asked"
+        return "sent" if action_id in self._send_holds else "asked"
 
     def meeting_email_state(self, action_id: str) -> tuple[str, bool, str]:
         """A live call's follow-up email card as the MEETING screen shows it: (status waiting / kept / not this / failed,
         Undo open - its hold runs -, tag emailed_before / new_recipient / "")."""
-        hold = self._send_hold
-        if hold is not None and hold.action.id == action_id:
+        if action_id in self._send_holds:
             return "kept", True, ""
         saved = str((self._store.get(action_id) or {}).get("status") or "")
         if saved == STATUS_SENT:
@@ -19014,24 +19141,29 @@ class AppController(QObject):
         """Jarvis is closing during a Send's / Cancel's hidden hold: the owner approved it and saw Sent, so
         it goes now (the worker sends it even though it is stopping; never a sign-in). The event is set when
         the worker is done with it; None when no hold ran. Without a worker the card is marked not sent."""
-        hold, self._send_hold = self._send_hold, None
-        if hold is None:
+        holds = list(self._send_holds.values())
+        self._send_holds.clear()
+        if not holds:
             return None
         self._send_hold_timer.stop()
-        action = hold.action
         worker = self._calendar_worker
-        if worker is None:
-            self._store.set(action.id, STATUS_FAILED, message=closed_first_text(action), kind=action.kind,
-                            account=action.account)
-            return None
-        logger.info("Action %s (%s, %s): Jarvis is closing during its hold; sending it now", action.id,
-                    action.kind, logged_alias(account_of(action)))
-        _live_hold_ended(hold, "Jarvis is closing - sending it now")
-        done = threading.Event()
-        self._jobs[action.id] = _STAGE_WORKING
-        self._running[action.id] = (action, True)
-        worker.execute(action, expected_from=hold.sender, flush=True, done=done)
-        return done
+        events: list[threading.Event] = []
+        for hold in holds:   # every hold running side by side goes now
+            action = hold.action
+            if worker is None:
+                self._store.set(action.id, STATUS_FAILED, message=closed_first_text(action), kind=action.kind,
+                                account=action.account)
+                continue
+            logger.info("Action %s (%s, %s): Jarvis is closing during its hold; sending it now", action.id,
+                        action.kind, logged_alias(account_of(action)))
+            _live_hold_ended(hold, "Jarvis is closing - sending it now")
+            done = threading.Event()
+            self._jobs[action.id] = _STAGE_WORKING
+            self._running[action.id] = (action, True)
+            worker.execute(action, expected_from=hold.sender, flush=True, done=done)
+            events.append(done)
+        self._hold_ends = [event for event in self._hold_ends if not event.is_set()] + events[1:]   # shutdown waits for these too
+        return events[0] if events else None
 
     def shutdown(self) -> None:
         """Stop everything and quit the event loop. Safe to call more than once.

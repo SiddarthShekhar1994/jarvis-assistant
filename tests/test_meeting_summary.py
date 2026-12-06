@@ -234,7 +234,11 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(summary.follow_ups, ())
         self.assertEqual([a.mine for a in summary.actions], [True])
 
-    def test_follow_up_cards_are_email_drafts_new_until_ticked(self) -> None:
+    def test_follow_up_cards_to_the_invites_guests_need_no_tick(self) -> None:
+        """Less friction C2: a guest is on the same invite as the owner (ProposedAction.invited), so the card shows no
+        NEW RECIPIENT tick; any other address (one typed into Edit) is still NEW."""
+        from briefing_reader import recipients
+
         labels = self.labels()
         summary = ms.check_summary(ms.summary_from(GOOD), job(), labels, own=OWN)
         cards = ms.followup_cards(summary, labels, alias="work", aliases=("personal", "work"), own=OWN,
@@ -242,7 +246,14 @@ class CheckTests(unittest.TestCase):
         card, = cards
         self.assertEqual((card.kind, card.account, card.mode, card.error), (EMAIL, "work", MODE_MEETING, ""))
         self.assertEqual(card.mail_recipients(), ("ana.lima@example.org",))
-        self.assertEqual(card.unverified, frozenset({"ana.lima@example.org"}))   # NEW until its tick on the card
+        self.assertEqual(card.invited, frozenset({"ana.lima@example.org"}))
+        self.assertEqual(card.unverified, frozenset())
+        review = recipients.review(card.recipients(), card.cc(), own="me@example.edu", account="work",
+                                   invited=card.invited, unverified=card.unverified)
+        self.assertEqual((review.new, review.unconfirmed, review.ready), ((), (), True))   # no tick
+        other = recipients.review(("ana.lima@example.org", "eve@example.net"), (), own="me@example.edu",
+                                  account="work", invited=card.invited, unverified=card.unverified)
+        self.assertEqual((other.new, other.unconfirmed), (("eve@example.net",), ("eve@example.net",)))   # still a tick
         self.assertEqual(card.field("subject"), "Q3 numbers")
         self.assertEqual(card.body, "Hi Ana,\nI'll send them Thursday.\nBest")
 

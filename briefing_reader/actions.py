@@ -108,8 +108,9 @@ EVENT_KINDS = frozenset({RSVP, MOVE, CANCEL})
 # Sent from the line's account through Gmail (gmail.send only); recipients are checked first.
 MAIL_KINDS = frozenset({REPLY, EMAIL})
 MAX_RECIPIENTS = 5    # to= plus cc= of a Reply or Email (not configurable)
-# Body lines a Reply / Email card shows; a longer body is reviewed in the Edit dialog before Send.
-MAIL_PREVIEW_LINES = 10
+# Body lines a Reply / Email card shows (less friction C2: the whole message of any usual email, so it is read and sent
+# without pressing Edit; the card grows and the column scrolls); a longer body is reviewed in the Edit dialog before Send.
+MAIL_PREVIEW_LINES = 60
 # The https hosts a card's Open may open, besides [actions] link_hosts. Calendar's own
 # "https://www.google.com/calendar/..." links are a separate, path-checked rule.
 BUILTIN_LINK_HOSTS = ("mail.google.com", "docs.google.com", "drive.google.com",
