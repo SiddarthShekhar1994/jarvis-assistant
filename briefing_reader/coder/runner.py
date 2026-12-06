@@ -4,9 +4,11 @@ every permission prompt through its own ``approve`` tool.
     CoderJob(task, title, folder, rules, runner, exe, job_dir=..., git=GitJob|None, on_change=..., ...)
         start()                     the job's thread: checkpoint and branch (git), the loopback endpoint, the MCP config
                                     file, the process; raises JobBusy while another job runs (one at a time)
-        answer(ask_id, choice)      the owner's click on the card that is shown: "allow", "deny" or "stop". The only way a
-                                    card is answered (voice and typed words never reach it). False when that card is not
-                                    the one shown
+        answer(ask_id, choice)      the owner's click on the card that is shown: "allow", "deny" or "stop" - or, on a card
+                                    that offers it, "allow_job" / "allow_installs" (this step and every later one of the
+                                    same shape in this job; installs, with a git checkpoint). The only way a card is
+                                    answered (voice and typed words never reach it). False when that card is not the one
+                                    shown, or does not offer that button
         stop(reason)                kills the job's process tree; what it changed stays as it is
         scrap()                     stops, keeps the work on the job's branch as "scrapped" (git), then undoes every
                                     change; the project folder itself is never deleted. Waits for it; True when done
@@ -61,7 +63,9 @@ logger = logging.getLogger(__name__)
 MCP_FILE = "mcp.json"
 SNAPSHOT_DIR = "snapshots"
 APPROVE = "approve"
-ANSWERS = {"allow": "allowed", "deny": "denied", "stop": "stopped"}
+ANSWERS = {"allow": "allowed", "allow_job": "allowed_job", "allow_installs": "allowed_job", "deny": "denied",
+           "stop": "stopped"}
+OFFERS = {"allow_job": policy.OFFER_JOB, "allow_installs": policy.OFFER_INSTALLS}   # the button -> the card's offer
 SNAPSHOT_CAP = 20 * 1024 * 1024        # a file bigger than this is never changed without a card (no copy to undo with)
 SAID_CAP = 300                         # Claude's words on a card
 FIRST_MESSAGE_CAP = 4000
@@ -100,8 +104,9 @@ class _Pending:
 
     card: cstate.AskCard = field(repr=False)
     event: threading.Event = field(default_factory=threading.Event, repr=False)
-    outcome: str = ""                  # allowed / denied / timed_out / stopped / ended
+    outcome: str = ""                  # allowed / allowed_job / denied / timed_out / stopped / ended
     shown_at: float | None = None
+    decision: policy.Decision | None = field(default=None, repr=False)     # what "Allow for this job" would remember
 
 
 @dataclass(frozen=True)
@@ -129,7 +134,9 @@ class CoderJob:
                  sub_model: str = "sonnet", max_turns: int = coder_argv.DEFAULT_MAX_TURNS, wall_s: float = 45 * 60.0,
                  card_wait_s: float = float(coder_argv.CARD_WAIT_S), connect_s: float = 8.0, init_s: float = 60.0,
                  poll_s: float = 0.5, exit_grace_s: float = 5.0, settle_s: float = 1.0,
-                 on_change: Callable[[], None] | None = None, clock: Callable[[], float] = time.monotonic) -> None:
+                 on_change: Callable[[], None] | None = None, clock: Callable[[], float] = time.monotonic,
+                 first_note: str = "") -> None:
+        self._first_note = " ".join(str(first_note or "").split())[:160]   # the job's first line ("Picked planner-app.")
         self.job_id = job_id or (git.job_id if git is not None else secrets.token_hex(3))
         self.title = " ".join(str(title or "").split())[:80] or "Coding job"
         self.task = task
@@ -221,12 +228,27 @@ class CoderJob:
             head = self._queue[0] if self._queue else None
             if head is None or head.card.ask_id != ask_id or head.outcome or self._end is not None:
                 return False
+            if choice in OFFERS and head.card.offer != OFFERS[choice]:
+                return False                           # that button was not on this card
+            if outcome == "allowed_job":
+                self._grant(head.decision)
             self._settle(head, outcome)
         logger.info("Coder %s: a card was answered (%s)", self.job_id, choice)
         if choice == "stop":
             self.stop("stopped")
         self._notify()
         return True
+
+    def _grant(self, decision: policy.Decision | None) -> None:
+        """The owner's "Allow for this job" (the lock is held): this shape of step, or installs, until the job ends."""
+        if decision is None:
+            return
+        if decision.offer == policy.OFFER_INSTALLS and self._rules.checkpoint:
+            self._rules.installs_ok = True
+            self.state.add_log("NOTE", "Installs are allowed for the rest of this job.", tone="ask")
+        elif decision.offer == policy.OFFER_JOB and decision.shape:
+            self._rules.shapes.add(decision.shape)
+            self.state.add_log("NOTE", f"Allowed for the rest of this job: {decision.shape.split(' ', 1)[-1]}", tone="ask")
 
     def stop(self, reason: str = "stopped") -> bool:
         """Kills the job at once; its files stay as they are. False when it had ended already."""
@@ -288,6 +310,8 @@ class CoderJob:
         self._started = self._clock()
         with self._lock:
             self.state.started_at = self._started
+            if self._first_note:
+                self.state.add_log("NOTE", self._first_note)
         if self._git is not None:
             try:
                 branch = self._git.prepare(self.title)
@@ -297,6 +321,7 @@ class CoderJob:
                 return False
             with self._lock:
                 self.state.git, self.state.branch = True, branch
+                self._rules.checkpoint = self._git.ready        # installs may be allowed for the job (Undo goes back)
             self._counts_thread = threading.Thread(target=self._counts_loop, name="coder-counts", daemon=True)
             self._counts_thread.start()
             self._notify()
@@ -520,6 +545,8 @@ class CoderJob:
     def _wrap_up(self) -> None:
         with self._lock:
             self._sealed = True
+            self._rules.shapes.clear()                    # "Allow for this job" ends with the job
+            self._rules.installs_ok = False
             status, reason, restore = self._end or (cstate.FAILED, "internal", "")
         process, self._process = self._process, None
         if process is not None:
@@ -721,15 +748,15 @@ class CoderJob:
         with self._lock:
             card = cstate.AskCard(ask_id=f"{self.job_id}-{next(self._ask_numbers)}", what=decision.what,
                                   detail=decision.detail, changes=decision.changes, kind=decision.kind,
-                                  reason=said[:SAID_CAP], agent=agent)
-            pending = _Pending(card)
+                                  reason=said[:SAID_CAP], agent=agent, offer=decision.offer)
+            pending = _Pending(card, decision=decision)
             self._queue.append(pending)
             if len(self._queue) == 1:
                 self._show(pending)
         self._notify()
         outcome = self._wait_for(pending, call)
         self._notify()
-        if outcome == "allowed":
+        if outcome in ("allowed", "allowed_job"):
             path = ""
             if tool in policy.EDIT_TOOLS or tool == "NotebookEdit":
                 resolved = policy.resolve_in(given.get("file_path") or given.get("notebook_path") or given.get("path"),

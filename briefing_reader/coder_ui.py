@@ -7,11 +7,14 @@ picker, the job (running or ended), or the confirm card of a pull request - and 
 
 * a typed or said request ("code: add dark mode to my planner app", "fix the login bug in my planner project"; ask.routes
   ROUTE_CODE) reaches ``on_route``: the folders under [coder] roots that match the name are found (coder.finder; a folder Jarvis
-  never works in is never offered) and the picker shows them. NOTHING starts until the owner CLICKS "Use this one" on a project:
-  that click is the OK to spend a job. "Never mind" drops the picker. No match, no Claude Code on this PC, or a job still
-  running: one plain line, nothing started.
+  never works in is never offered) and the picker shows them. With several folders, or one that only half matches, NOTHING
+  starts until the owner CLICKS "Use this one" on a project: that click is the OK to spend a job. Exactly ONE folder that
+  clearly is the project said (the finder's "best match") starts at once, with no click: the job's first line says "Picked
+  <project>." and Stop is on the screen as ever (``auto_start``; less friction B2). "Never mind" drops the picker. No match,
+  no Claude Code on this PC, or a job still running: one plain line, nothing started.
 * the page's presses (board "code" request, desk_ui then ``on_code``): the pick, Allow once / Deny / Stop the job on an ask card
-  (``answer`` of the runner: the card's id must be the one shown, a stale press does nothing), Open the project, See what changed,
+  (``answer`` of the runner: the card's id must be the one shown, a stale press does nothing; a card that offers it also has
+  "Allow for this job" or "Allow installs for this job", see coder.policy), Open the project, See what changed,
   Undo the changes (git: back to the checkpoint on a worker thread), Open a PR... (the confirm card), Close. Every one is a click: voice
   and typed words never answer a card, an Undo or a push.
 * the "Open a PR..." confirm card (coder.pr's plan: the remote, branch, commits, files, title, the secret scan) is the amber ask
@@ -85,6 +88,9 @@ NO_NAME = "I can't find any project in {roots}, {sir}."
 PICK_LINE = "Which project, {sir}? Pick one on the screen."
 NOT_THERE = "That folder isn't one I can work in, {sir}."
 START_LINE = "On it, {sir}."
+PICKED_NOTE = "Picked {project}."
+PICKED_LINE = "On it, {sir}. I picked {project}."
+AUTO_START = True                     # exactly one clear project match starts the job with no "which project?" click
 NO_GIT_LINE = "This folder has no git, so I can't undo this job, {sir}."
 START_FAILED = "I couldn't start that job, {sir}."
 SCRAP_LINE = "Stopping, {sir}, and putting everything back."
@@ -189,16 +195,19 @@ class CoderUi(QObject):
     the [coder] config; ``jarvis_dirs``: the folders a job never works in (Jarvis's own: its data and the installed app);
     ``job_factory``: makes the CoderJob (None: the real one); ``find_exe``: where Claude Code is; ``opener``: opens a folder or
     a page; ``pr_module``: coder.pr (a test's fake); ``owner_emails``: the owner's own addresses for the PR's secret scan;
-    ``inline``: run the worker's calls on the GUI thread at once (tests); ``tick``: the 1 s clock timer runs."""
+    ``inline``: run the worker's calls on the GUI thread at once (tests); ``tick``: the 1 s clock timer runs;
+    ``auto_start``: exactly one clear match starts at once (None: AUTO_START)."""
 
     def __init__(self, host: Any, *, settings: CoderConfig | None = None, data_dir: Path | str = ".",
                  jarvis_dirs: Iterable[Path | str] = (), environ: Mapping[str, str] | None = None,
                  job_factory: Callable[..., Any] | None = None, find_exe: Callable[[], Any] | None = None,
                  opener: Any = None, pr_module: Any = cpr, owner_emails: Callable[[], Iterable[str]] | None = None,
                  clock: Callable[[], float] = time.monotonic, now: Callable[[], datetime] = datetime.now,
-                 inline: bool = False, tick: bool = True, parent: QObject | None = None) -> None:
+                 inline: bool = False, tick: bool = True, auto_start: bool | None = None,
+                 parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.host = host
+        self._auto_start = AUTO_START if auto_start is None else bool(auto_start)
         self.settings = settings or CoderConfig()
         self._data_dir = Path(data_dir)
         self._jarvis_dirs = tuple(jarvis_dirs)
@@ -540,6 +549,13 @@ class CoderUi(QObject):
                 roots=self._roots_words(), sir="{sir}")
             self._tell(line, tone=hud.TONE_WARN)
             return
+        if self._auto_start and len(rows) == 1 and rows[0].best:
+            # Exactly one folder, and it clearly is the project said: no "which project?" click. The job says which it
+            # picked as its first line; Stop is on the screen as always.
+            self._count("pick:auto")
+            logger.info("Coder UI: one clear project match, the job starts")
+            self._start(result[0][0], task, picked=rows[0].name)
+            return
         self._picker = {"task": task, "heard": heard or task, "found": {row.key: found for found, row in result},
                         "rows": rows}
         self._visible = False
@@ -549,7 +565,7 @@ class CoderUi(QObject):
 
     # ---- starting a job -------------------------------------------------------------------------------------------------
 
-    def _start(self, found: finder.Found, task: str) -> None:
+    def _start(self, found: finder.Found, task: str, picked: str = "") -> None:
         problem = policy.folder_problem(found.path, self._environ, self._jarvis_dirs)
         if problem:
             logger.info("Coder UI: a folder was refused (%s)", problem)
@@ -573,15 +589,19 @@ class CoderUi(QObject):
                                     test=test, environ=self._environ)
             if test is not None:
                 rules.test_hash = policy.fingerprint(folder, test.files)
+            rules.scripts = policy.find_safe_scripts(folder)          # the project's own build / lint / format-check
+            if rules.scripts:
+                rules.scripts_hash = policy.fingerprint(folder, ("package.json",))
             git = None
             if cgit.probe(folder).repo:
                 git = cgit.GitJob(folder, job_id, crunner.job_dir_for(self._data_dir, job_id))
             return folder, rules, git
 
         self._picker = None
-        self._submit(work, lambda result: self._begin(op, task, title, job_id, exe, result))
+        first_note = PICKED_NOTE.format(project=picked) if picked else ""
+        self._submit(work, lambda result: self._begin(op, task, title, job_id, exe, result, first_note))
 
-    def _begin(self, op: int, task: str, title: str, job_id: str, exe: Any, prepared: Any) -> None:
+    def _begin(self, op: int, task: str, title: str, job_id: str, exe: Any, prepared: Any, first_note: str = "") -> None:
         if op != self._op or self._closed:
             return
         if isinstance(prepared, BaseException):
@@ -594,6 +614,8 @@ class CoderUi(QObject):
         options = dict(task=task, title=title, folder=folder, rules=rules, git=git, job_id=job_id, exe=path,
                        model=self.settings.model, sub_model=self.settings.sub_model, max_turns=self.settings.max_turns,
                        job_dir=crunner.job_dir_for(self._data_dir, job_id), on_change=self._job_changed)
+        if first_note:
+            options["first_note"] = first_note                   # (only an auto-started job has one)
         try:
             job = self._job_factory(**options) if self._job_factory is not None else self._real_job(options)
             job.start()
@@ -618,14 +640,15 @@ class CoderUi(QObject):
         if self._tick_on:
             self._timer.start()
         self._push()
-        self._tell(START_LINE if git is not None else NO_GIT_LINE)
+        self._tell((PICKED_LINE.replace("{project}", folder.name) if first_note else START_LINE) if git is not None
+                   else NO_GIT_LINE)
         self._refresh()                       # (a change the job reported before it was held here is read now)
 
     def _real_job(self, options: dict[str, Any]) -> Any:
         return crunner.CoderJob(options["task"], options["title"], options["folder"], options["rules"], cli.SubprocessRunner(),
                                 options["exe"], job_dir=options["job_dir"], git=options["git"], job_id=options["job_id"],
                                 model=options["model"], sub_model=options["sub_model"], max_turns=options["max_turns"],
-                                on_change=options["on_change"])
+                                on_change=options["on_change"], first_note=options.get("first_note", ""))
 
     # ---- the job's changes ----------------------------------------------------------------------------------------------
 
@@ -729,10 +752,10 @@ class CoderUi(QObject):
     def _take_running(self, key: str, ask: str, state: cstate.JobState) -> bool:
         job = self._job
         card = state.ask
-        if key in ("allow", "deny"):
+        if key in ("allow", "allow_job", "allow_installs", "deny"):
             if card is None or ask != card.ask_id:
                 return False
-            return bool(job.answer(card.ask_id, key))
+            return bool(job.answer(card.ask_id, key))      # (the job refuses a second button the card does not offer)
         if key == "stop":
             if card is not None:
                 return bool(job.answer(card.ask_id, "stop"))

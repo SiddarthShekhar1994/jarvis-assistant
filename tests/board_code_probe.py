@@ -409,6 +409,18 @@ def code_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end
     report["press_stop_card"] = [list(item) for item in asked]
     release(body("waits"))
 
+    # a card that offers "Allow for this job" (less friction B2): a second button, answering under the card's own id
+    offered = body("waits", acts=[{"key": "allow", "disabled": False}, {"key": "allow_job", "disabled": False},
+                                  {"key": "deny", "disabled": False}, {"key": "stop", "disabled": False}])
+    show(offered, GUARDED)
+    report["offer_acts"] = [[act["key"], act["text"], act["disabled"]] for act in look()["ask"]["acts"]]
+    del asked[:]
+    click("#code .cd-btn.allow_job")
+    pump(0.3)
+    report["press_allow_job"] = [list(item) for item in asked]
+    report["allow_job_stamp"] = look()["ask"]["stamp"]
+    release(body("waits"))
+
     # a script's click is not the owner's: nothing is posted
     del asked[:]
     main_world(board, "document.querySelector('#code .cd-btn.allow').click(); document.querySelector('#code .cd-btn.deny')"

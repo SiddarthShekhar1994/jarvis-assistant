@@ -262,7 +262,9 @@ def _acts(job: Any, state: str, remote: bool | None) -> list[dict[str, Any]]:
     if state == "working":
         keys = ["stop"]
     elif state == "waits":
-        keys = ["allow", "deny", "stop"]
+        offer = str(getattr(getattr(job, "ask", None), "offer", "") or "")
+        second = {policy.OFFER_JOB: ["allow_job"], policy.OFFER_INSTALLS: ["allow_installs"]}.get(offer, [])
+        keys = ["allow", *second, "deny", "stop"]
     elif state == "done":
         keys = ["open_project", "see_changes", "open_pr" if remote is not False else "no_remote"]
         if git:

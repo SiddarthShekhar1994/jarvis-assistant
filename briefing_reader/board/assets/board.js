@@ -6957,7 +6957,7 @@
   var CODE_ASK_KINDS = ['install', 'network', 'push', 'delete', 'outside', 'protected', 'command', 'secret', 'unknown', 'pr'];
   var CODE_REASONS = ['', 'turns', 'time', 'start', 'error'];
   var CODE_TESTS = ['', 'ok', 'bad'];
-  var CODE_ACTS = ['allow', 'deny', 'stop', 'open_project', 'see_changes', 'open_pr', 'no_remote', 'undo', 'close', 'cancel'];
+  var CODE_ACTS = ['allow', 'allow_job', 'allow_installs', 'deny', 'stop', 'open_project', 'see_changes', 'open_pr', 'no_remote', 'undo', 'close', 'cancel'];
   var CODE_CAPS = {line: 160, now: 90, path: 80, files: 8, diff: 8, log: 8, cands: 4, tags: 4, detail: 300, reason: 200,
                    count: 99999, turns: 999, seconds: 86400, blocks: 30, steps: 5, acts: 4, words: 160};
   // The picture of the screen (B2's, in px at 1440 x 900 and scaled by the orb's own fit): the ring round the orb, its
@@ -6979,11 +6979,13 @@
     changed: 'Changed', newFile: 'New file', slash: ' / ', noChange: 'Nothing changed yet.',
     needs: 'Needs your OK // ', another: 'Another request · ', wants: 'Claude Code wants to ', claudeSays: 'Claude Code says', changes: 'Changes',
     noVoice: 'Voice can’t approve. Click to decide.', timeout: 'No answer in 10 minutes counts as Deny.',
-    stamps: {allow: 'Allowed once', deny: 'Denied', stop: 'Stopping the job'},
+    stamps: {allow: 'Allowed once', allow_job: 'Allowed for this job', allow_installs: 'Allowed for this job', deny: 'Denied',
+             stop: 'Stopping the job'},
     kinds: {push: 'Jarvis only pushes through “Open a PR…” once the job is done.'},
     pr: {head: 'Open a PR', allow: 'Push and open the PR', deny: 'Cancel',
          stamps: {allow: 'Pushing', deny: 'Cancelled'}},
-    acts: {allow: 'Allow once', deny: 'Deny', stop: 'Stop the job', open_project: 'Open the project',
+    acts: {allow: 'Allow once', allow_job: 'Allow for this job', allow_installs: 'Allow installs for this job', deny: 'Deny',
+           stop: 'Stop the job', open_project: 'Open the project',
            see_changes: 'See what changed', open_pr: 'Open a PR…', no_remote: 'No GitHub remote',
            undo: 'Undo the changes', close: 'Close', cancel: 'Never mind', pick: 'Use this one'},
     actLabels: {open_pr: 'Open a pull request', no_remote: 'No GitHub remote, so no pull request'},
@@ -7331,16 +7333,20 @@
             counted: false, shocks: 0, beamTo: [], guardUntil: 0, guardTimer: 0, another: false};
   }
 
+  function codeAnswers(key) {                  // a button that answers the card shown (and so names it)
+    return key === 'allow' || key === 'allow_job' || key === 'allow_installs' || key === 'deny';
+  }
+
   function codePress(key, event) {             // a real click or key only; the app decides (it may refuse a stale one)
     var cd = codeScreen, data = cd && cd.data;
     if (!cd || !data || (event && event.isTrusted === false)) {
       return;
     }
     var payload = {id: cd.id, key: key};
-    if (codeGuarded(cd) && (key === 'allow' || key === 'deny' || key === 'stop')) {
+    if (codeGuarded(cd) && (codeAnswers(key) || key === 'stop')) {
       return;                                  // a card that has only just come: this press was aimed at the last one
     }
-    if (key === 'allow' || key === 'deny') {
+    if (codeAnswers(key)) {
       if (!data.ask) {
         return;
       }
@@ -7358,11 +7364,11 @@
     var p = cd.p;
     cd.held = key;
     clearTimeout(cd.holdTimer);
-    var asking = key === 'allow' || key === 'deny' || (key === 'stop' && cd.data.state === 'waits');
+    var asking = codeAnswers(key) || (key === 'stop' && cd.data.state === 'waits');
     if (asking && CODE_WORDS.stamps[key]) {
       var prCard = cd.data.ask && cd.data.ask.kind === 'pr';
       p.stamp.textContent = prCard && CODE_WORDS.pr.stamps[key] ? CODE_WORDS.pr.stamps[key] : CODE_WORDS.stamps[key];
-      p.askPanel.classList.toggle('deny', key !== 'allow');
+      p.askPanel.classList.toggle('deny', key === 'deny' || key === 'stop');
       p.askPanel.classList.add('answered');
     }
     cd.holdTimer = setTimeout(function () {
@@ -7378,7 +7384,7 @@
   function codeActHost(cd, key, data) {        // where a button goes in this state (null: not drawn)
     var p = cd.p, state = data.state;
     if (state === 'waits') {
-      return key === 'allow' || key === 'deny' || key === 'stop' ? p.askActs : null;
+      return codeAnswers(key) || key === 'stop' ? p.askActs : null;
     }
     if (state === 'pick') {
       return key === 'cancel' ? p.pickBack : null;

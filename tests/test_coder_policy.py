@@ -134,7 +134,7 @@ class CommandTests(_Folder):
                  "curl -s https://example.com": policy.K_NETWORK, "git pull": policy.K_NETWORK,
                  "rm -rf build": policy.K_DELETE, "git clean -fdx": policy.K_DELETE, "del x.txt": policy.K_DELETE,
                  "cat /c/Users/someone/notes.txt": policy.K_OUTSIDE, "ls ../other": policy.K_OUTSIDE,
-                 "ls -la": policy.K_COMMAND, "node build.js": policy.K_COMMAND}
+                 "git add .": policy.K_COMMAND, "node build.js": policy.K_COMMAND}
         for command, kind in cases.items():
             got = self.decide("Bash", command=command)
             self.assertEqual((got.verdict, got.kind), (ASK, kind), command)

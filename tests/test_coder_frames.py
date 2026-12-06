@@ -144,7 +144,7 @@ class CodeRequestTests(unittest.TestCase):
         self.assertEqual(self.request({"id": "code", "key": "pick:pa"}), protocol.Request("code", "code", key="pick:pa"))
 
     def test_allow_and_deny_name_the_card_they_answer(self) -> None:
-        for key in ("allow", "deny"):
+        for key in ("allow", "allow_job", "allow_installs", "deny"):
             made = self.request({"id": "code", "key": key, "ask": "ask1"})
             self.assertEqual((made.kind, made.frame_id, made.key, made.ask), ("code", "code", key, "ask1"))
             for payload in ({"id": "code", "key": key}, {"id": "code", "key": key, "ask": ""},
@@ -163,7 +163,7 @@ class CodeRequestTests(unittest.TestCase):
     def test_the_voice_has_no_word_for_a_card(self) -> None:
         # Nothing here carries a spoken word: the request is the page's click (board.js drops a script's), and the
         # screen's own words say so (PLAN-coder section 3).
-        self.assertEqual(protocol.CODE_ASK_ACTS, ("allow", "deny"))
+        self.assertEqual(protocol.CODE_ASK_ACTS, ("allow", "allow_job", "allow_installs", "deny"))
 
 
 class FromJobTests(unittest.TestCase):
@@ -199,6 +199,15 @@ class FromJobTests(unittest.TestCase):
         self.assertEqual(frames.orb_state(job(state.WAITING, ask=card)), "needs")
         self.assertEqual(frames.orb_state(job()), "thinking")
         self.assertEqual(frames.orb_state(job(state.DONE)), "idle")
+
+    def test_a_card_that_offers_it_has_a_second_allow_button(self) -> None:
+        for offer, key in (("job", "allow_job"), ("installs", "allow_installs")):
+            card = state.AskCard("ask1", "Run a command", "make build", "", "command", "", offer=offer)
+            made = self.build(job(state.WAITING, ask=card))
+            self.assertEqual([act["key"] for act in made["acts"]], ["allow", key, "deny", "stop"])
+        plain = state.AskCard("ask1", "Push to GitHub", "git push", "", "push", "")
+        self.assertEqual([act["key"] for act in self.build(job(state.WAITING, ask=plain))["acts"]],
+                         ["allow", "deny", "stop"])
 
     def test_a_waiting_job_whose_card_went_is_working_again(self) -> None:
         made = self.build(job(state.WAITING, ask=None))
