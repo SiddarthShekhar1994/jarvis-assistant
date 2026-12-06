@@ -14,6 +14,9 @@ Agents screen shows. Qt-free and pure: no file, no log, no network, no clock, no
         the Agents frame (kind "agents"): one row per AgentLine (standing_ui.StandingController.agent_lines: the data
         the Agents screen already shows), at most ROWS_CAP (the rest counted in "more"), the meta "2 on", and how many
         of their proposals wait in all. None while the owner has no agent
+    from_prep(when, title, who, open_items, threads, points, *, frame_id, note) -> Built
+        the prep frame (chief of staff E6; kind "text"): "Prep · 2:00 PM Project sync" with the brief's rows - who is
+        coming, what is open, the last threads, what to raise (prep_ahead.ReadyBrief's words)
 
 Every string from outside goes through board.frames.clean (secrets redacted, control and bidi characters shown as
 "<U+202E>") and is cut to its cap as the page counts it. Nothing here approves, sends, runs or undoes anything: the
@@ -28,10 +31,13 @@ from typing import Any
 
 from .. import pictures
 from . import protocol
-from .frames import Built, _check_id, _frame, clean
+from .frames import DOT, Built, _capped, _check_id, _frame, _plural, _text_more, clean
 
 APPROVALS_TITLE = "Waits for your OK"
 AGENTS_TITLE = "Agents"
+PREP_WORD = "Prep"
+PREP_NOTHING = "Nothing open with them."
+PREP_LEADS = {"who": "Who", "open": "Open", "thread": "Thread", "raise": "Raise"}
 APPROVALS_ROWS = 4                       # the first few cards that wait (the rest is the page's "+N more")
 APPROVALS_META = "{count} waiting"
 AGENTS_META = "{count} on"
@@ -118,5 +124,31 @@ def from_agents(lines: Iterable[AgentLine], *, frame_id: str) -> Built | None:
     return Built((_frame(frame_id, "agents", AGENTS_TITLE, meta=meta, body=body),))
 
 
+def from_prep(when: Any, title: Any, who: Iterable[Any], open_items: Iterable[Any], threads: Iterable[Any],
+              points: Iterable[Any], *, frame_id: str, note: Any = "") -> Built:
+    """The prep frame (chief of staff part E6; kind "text", as an answer's words are shown): the title "Prep · 2:00 PM
+    Project sync", the guests as its meta, and its rows - who is coming, what is open, the last threads, what to raise
+    (one row each, cut to the row's cap; the rest counted in "+N MORE"). The words are the brief's own (prep_ahead.
+    ReadyBrief): shown as text, never as a link or a button. With nothing open, the body says so; ``note`` (why no mail
+    was read) is the body otherwise."""
+    frame_id = _check_id(frame_id)
+    names = [name for name in (clean(value) for value in who or ()) if name]
+    rows: list[dict[str, Any]] = []
+    if names:
+        rows.append({"lead": PREP_LEADS["who"], "text": clean(", ".join(names), protocol.TITLE_CAP), "meta": ""})
+    detail = 0
+    for key, items in (("open", open_items), ("thread", threads), ("raise", points)):
+        for item in items or ():
+            text = clean(item, protocol.TITLE_CAP)
+            if text:
+                rows.append({"lead": PREP_LEADS[key], "text": text, "meta": ""})
+                detail += 1
+    body = {"text": clean(note, protocol.TEXT_CAP) or ("" if detail else PREP_NOTHING),
+            "rows": _capped(rows, _text_more)}
+    heading = f"{PREP_WORD}{DOT}{clean(when)} {clean(title) or pictures.NO_TITLE}"
+    return Built((_frame(frame_id, "text", clean(heading, protocol.TITLE_CAP),
+                         meta=_plural(len(names), "guest") if names else "", body=body),))
+
+
 __all__ = ["AGENTS_TITLE", "APPROVALS_ROWS", "APPROVALS_TITLE", "AgentLine", "approval_rows", "from_agents",
-           "from_approvals"]
+           "from_approvals", "from_prep"]
