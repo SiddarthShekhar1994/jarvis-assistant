@@ -3,7 +3,8 @@
 ``SWITCHES``
     One ``Switch`` per line: its label, its config.toml table and key, the environment variable that can force it
     (``JARVIS_MEETINGS_ENABLED`` ...: shown as ".env decides", never written) and whether the running app picks a change
-    up at once (``live``: the [autonomy] lines, through ``AutonomyConfig.set_live``) or on its next open.
+    up at once (``live``: the [autonomy] lines, through ``AutonomyConfig.set_live``, and "Approve by voice", through
+    ``WakeConfig.set_live``) or on its next open.
 
 ``state(config, switch, environ=None)``
     ``SwitchState``: ``on`` (what the switch shows: the environment's value when it forces one, else config.toml's value,
@@ -68,6 +69,7 @@ SWITCHES: tuple[Switch, ...] = (
     Switch("Agent", "agent", "enabled", cfg.AGENT_ENABLED_ENV),
     Switch("Standing agents", "standing", "enabled", cfg.STANDING_ENABLED_ENV),
     Switch("Talk", "talk", "enabled", cfg.TALK_ENABLED_ENV),
+    Switch("Approve by voice", "wake", "approve_by_voice", live=True),     # (part D1: the voice path reads it each time)
     _own("Everything on its own", "enabled"),
     _own("To-dos on their own", "todos"),
     _own("Calendar on its own", "calendar"),
@@ -81,7 +83,8 @@ SWITCHES: tuple[Switch, ...] = (
     _own("Remembered sites", "web_sites"),
 )
 _DEFAULTS: dict[str, type] = {"meetings": cfg.MeetingsConfig, "desktop": cfg.DesktopConfig, "agent": cfg.AgentConfig,
-                              "standing": cfg.StandingConfig, "talk": cfg.TalkConfig, "autonomy": cfg.AutonomyConfig}
+                              "standing": cfg.StandingConfig, "talk": cfg.TalkConfig, "autonomy": cfg.AutonomyConfig,
+                              "wake": cfg.WakeConfig}
 
 
 def by_label(label: str) -> Switch | None:

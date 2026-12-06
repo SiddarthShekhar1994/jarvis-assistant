@@ -595,7 +595,7 @@ class InstantConfig:
 class TalkConfig:
     """``[talk]``: talking to Jarvis (off by default; JARVIS_TALK_ENABLED overrides ``enabled``). The talk key
     opens the microphone for one request: it closes after ``quiet_ms`` of quiet, a second tap or Esc, and what
-    was heard goes in as if typed (cards still need a click: voice never approves or undoes). Speech is turned
+    was heard goes in as if typed (cards still need a click: voice never undoes, and approves only what [wake] approve_by_voice allows). Speech is turned
     into text on this PC (``model``, downloaded only on the owner's click); audio is never written to disk and no
     log holds what was said. ``key`` is never the window key ([hotkey] combo) nor the HUD key ([desktop] hud_key):
     such a key is refused at load with a warning."""
@@ -615,9 +615,24 @@ class WakeConfig:
     """``[wake]``: "Hey Jarvis" (turned on in Settings > Talk, kept in wake.json, never here). ``only_my_voice``: once
     the owner's voice is recorded (Settings > Talk > Recognise my voice: voiceprint_ui), only a voice that sounds like
     it wakes Jarvis with "Hey Jarvis" - the default; it does nothing without that recording. It only filters wakes:
-    the talk key is never checked, and voice never approves anything."""
+    the talk key is never checked. ``approve_by_voice`` (less friction part D1, owner decision 2026-12-03): a spoken
+    "yes" approves the ONE card that waits when the voiceprint matches the owner and the card only touches the owner's
+    own things and can be undone (voice_approve.py); never a message, an invitation to guests, a Cancel, an Unsubscribe,
+    a share, a form, the coder's cards or the recording consent. False: voice never approves anything. Changing it in
+    Settings > On and off takes effect at once (``set_live``)."""
 
     only_my_voice: bool = True
+    approve_by_voice: bool = True
+
+    def set_live(self, name: str, value: bool) -> None:
+        """Settings > On and off (settings_switches.py): ``approve_by_voice`` changed in the running app; the same value
+        is written to config.toml first, so the next start agrees."""
+        if name not in WAKE_FLAGS or not isinstance(value, bool):
+            raise ValueError("not a [wake] switch")
+        object.__setattr__(self, name, value)
+
+
+WAKE_FLAGS = ("approve_by_voice",)
 
 
 @dataclass(frozen=True)
@@ -1792,7 +1807,8 @@ def _parse_wake(doc: Mapping[str, Any]) -> WakeConfig:
     """``[wake]`` from config.toml, or the defaults when the table is absent (the repo's config.toml has none)."""
     d = WakeConfig()
     r = _TableReader(doc, "wake", _field_names(WakeConfig))
-    return WakeConfig(only_my_voice=r.boolean("only_my_voice", d.only_my_voice))
+    return WakeConfig(only_my_voice=r.boolean("only_my_voice", d.only_my_voice),
+                      approve_by_voice=r.boolean("approve_by_voice", d.approve_by_voice))
 
 
 def _parse_local_model(doc: Mapping[str, Any]) -> LocalModelConfig:

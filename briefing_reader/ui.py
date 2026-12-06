@@ -125,7 +125,7 @@ from PySide6.QtWidgets import (
 
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
-               standing_view, states_view, transcript_view, voice_fx)
+               standing_view, states_view, transcript_view, voice_approve, voice_fx)
 from . import (autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, overrides, todo_auto, todo_done, todo_notion,
                todo_rescan, trust)
 from . import dock as dock_mod
@@ -7011,6 +7011,7 @@ class AppController(QObject):
         reading = self.window.reading
         reading.settings_page.set_paths(str(self._config_path()), str(self.config.data_dir))
         reading.settings_page.set_config(self.config)         # shown; config.toml is never written back
+        reading.settings_page.switchChanged.connect(lambda _name, _on: self._sync_own())   # a switch changed: the lists
         # Smaller items part 4: Change on a comfort row writes settings.json in the data folder (used after a restart)
         reading.settings_page.set_store(overrides.SettingsStore(overrides.settings_file(self.config.data_dir)))
         reading.set_address(self.config.assistant.address)
@@ -9599,7 +9600,7 @@ class AppController(QObject):
         logger.info("Plan: a served to-do was noted")
         self._show_card_state(todo_id)
 
-    def approve_action(self, action_id: str, *, auto: bool = False) -> None:
+    def approve_action(self, action_id: str, *, auto: bool = False, by_voice: bool = False) -> None:
         """The card's right-hand button.
 
         Approve (a Calendar event) and Add block (a Todo's block) go to the action
@@ -9622,10 +9623,15 @@ class AppController(QObject):
         lock is not: a running job holds it back. It does only what a click would do when nothing is in the way:
         wherever a click would sign in, ask, open a dialog, ask for the event's check, answer a mismatch, note a passed
         block or mark the card done, it returns, and says nothing.
+
+        ``by_voice`` (less friction part D1: a "yes" the voiceprint matched, ``_spoken_yes``): the same quiet path as
+        ``auto`` for a card that only touches the owner's own things and can be undone (voice_approve.card_ok); anything
+        else returns at once. The owner said it, so the card's step reads "You approved" and Undo shows as for a click.
         """
-        if not auto and self._plan_key_too_soon(action_id):
+        quiet = auto or by_voice
+        if not quiet and self._plan_key_too_soon(action_id):
             return
-        if (not auto and self._decision_click_too_soon()) or self._locked_out(action_id):
+        if (not quiet and self._decision_click_too_soon()) or self._locked_out(action_id):
             return
         action = self._current(action_id)
         if (action is None or not action.decidable or self.state == STATE_QUITTING
@@ -9634,21 +9640,23 @@ class AppController(QObject):
             return
         if auto and calendar_auto.kind_of(action, self.config) is None and self._tr_kind(action) is None:
             return
+        if by_voice and not voice_approve.card_ok(action):
+            return
         if not action.actionable:
             self._mark_done(action)
             return
         if action.mode == MODE_PLAN and self._plan_block_passed(action):
             logger.info("Approve %s: a plan block whose time has passed; nothing added", action_id)
-            if not auto:
+            if not quiet:
                 self._hint(action_id, PLAN_BLOCK_PASSED_NOTE)
             return
         if action.changes_event:
             status = (self._store.get(action_id) or {}).get("status", "")
             if self._approve_text(action, status) == DONE_TEXT:   # what the button says
-                if not auto:
+                if not quiet:
                     self._mark_done(action)
                 return
-            self._approve_event(action, auto=auto)
+            self._approve_event(action, auto=quiet)
             return
         if action.sends_mail:
             self._approve_mail(action)
@@ -9661,7 +9669,7 @@ class AppController(QObject):
         card = self.window.reading.action_card(action_id)
         worker = self._start_calendar()
         if worker is None or self._executor.readiness(action):
-            if auto:
+            if quiet:
                 return
             logger.info("Approve %s: Google Calendar is not set up", action_id)
             if card is not None:
@@ -9670,8 +9678,8 @@ class AppController(QObject):
             return
         alias = account_of(action)
         unknown = self._account_unknown(alias)
-        if auto and (unknown or not self._account_signed_in(alias) or self._account_unconfirmed(alias)
-                     or self._pending_account(alias)):
+        if quiet and (unknown or not self._account_signed_in(alias) or self._account_unconfirmed(alias)
+                      or self._pending_account(alias)):
             return   # a click would sign in or ask the account question: this waits for one
         if unknown or (not self._account_signed_in(alias) and self._account_unconfirmed(alias)):
             # Its sign-in binds a Google account to confirm first: sign in and ask before anything is
@@ -11873,6 +11881,8 @@ class AppController(QObject):
         sites = getattr(getattr(self, "agent", None), "sites", None)     # "Always allow this site" (agent.sites)
         if sites is not None:
             rules += approvals_view.site_items(sites.listed())
+        if voice_approve.enabled(self.config):
+            rules.append(approvals_view.OwnItem("", "Your own voice says yes to cards that only touch your own things"))
         path = getattr(self.config, "config_path", None)
         if path is not None:
             rules.append(approvals_view.OwnItem("", "Switches: [autonomy] in config.toml", tip=str(path)))
@@ -18453,6 +18463,127 @@ class AppController(QObject):
             planner.standing_allowed = controller.handoff_allowed
         return controller
 
+    # ---- a spoken "yes" (less friction part D1: voice_approve.py) -------------------------------------------------------
+    # Voice approves nothing but this: ONE waiting thing that only touches the owner's own things and can be undone, said
+    # "yes" to in the owner's own matched voice. Everything else keeps its click. Logs: kind, matched yes / no, a bucket.
+
+    _yes_verdict: Any = None     # the voiceprint's verdict on the clip of the "yes" being handed in (None: no verdict)
+
+    def _check_yes(self, clip: bytes, done: Callable[[], Any]) -> None:
+        """talk_ui's ``yes_check``: the clip of words that only say yes goes to the voiceprint (memory only), then
+        ``done()`` hands the words in with the verdict at ``_yes_verdict`` for that one submit. With the switch off or no
+        voiceprint, ``done()`` at once: there is no verdict and nothing is approved."""
+        voiceprint = getattr(self, "voiceprint", None)
+        if voiceprint is None or not voice_approve.enabled(self.config):
+            done()
+            return
+
+        def after(verdict: Any) -> None:
+            self._yes_verdict = verdict
+            try:
+                done()
+            finally:
+                self._yes_verdict = None
+
+        voiceprint.check(clip, after)
+
+    def _voice_waiting(self) -> list[tuple[str, Any]]:
+        """Everything that waits for a click now: (voice_approve.KIND_*, what). Approval cards that are not being carried
+        out, the PC settings card, documents with changes waiting, the earned-trust question."""
+        found: list[tuple[str, Any]] = [(voice_approve.KIND_CARD, action) for action in self._pending_actions()
+                                        if action.id not in self._jobs]
+        settings = getattr(self, "settings_ui", None)
+        if settings is not None and settings._gate_open():  # noqa: SLF001 - "a card waits for a click"
+            found.append((voice_approve.KIND_SETTING, settings))
+        docs = getattr(self, "docs", None)
+        if docs is not None:
+            try:
+                found += [(voice_approve.KIND_DOCS, info.id) for info in docs.store.items()
+                          if info.pending and not info.read_only]
+            except Exception as exc:  # noqa: BLE001 - a document store that cannot be read waits for no voice
+                logger.warning("Voice yes: the documents were not read (%s)", type(exc).__name__)
+        if trust.active(self.config) and self._trust.listed(trust.PENDING):
+            found.append((voice_approve.KIND_TRUST, None))
+        return found
+
+    def _voice_tell(self, said: str, line: str) -> None:
+        """What the owner said and Jarvis's one line back (shown and spoken; nothing was approved)."""
+        try:
+            self._you(said)
+            self._jarvis(line, tone=hud.TONE_WARN)
+            self._say(KIND_RESULT, line)
+        except Exception as exc:  # noqa: BLE001 - his words never stop the app
+            logger.warning("Voice yes: a line was not said (%s)", type(exc).__name__)
+
+    def _settings_says(self, text: str) -> bool:
+        """The settings card's own answer to spoken words (settings_ui.take_spoken: "It's on the card"); False: not its."""
+        settings = getattr(self, "settings_ui", None)
+        return bool(settings is not None and settings.take_spoken(text))
+
+    def _spoken_yes(self, text: str) -> bool:
+        """ask_ui's gate for SPOKEN words (after a running task's and the coder's): True when they were answered here, so
+        they go no further. Words that are not just yes, the switch off, or nothing waiting: the settings card's old
+        answer. One thing waiting and the owner's voice matched: it is approved, through the path of a click. Otherwise
+        Jarvis says why it waits; with several things waiting he cannot tell which one the yes is for."""
+        if (self.state == STATE_QUITTING or not voice_approve.enabled(self.config)
+                or not voice_approve.is_yes(text)):
+            return self._settings_says(text)
+        waiting = self._voice_waiting()
+        if not waiting:
+            return self._settings_says(text)
+        if len(waiting) > 1:
+            logger.info("Voice yes: %d things wait; nothing approved", len(waiting))
+            if any(kind == voice_approve.KIND_SETTING for kind, _ref in waiting):
+                return self._settings_says(text)         # its own answer, as before ("It's on the card"): a click
+            self._voice_tell(text, voice_approve.SEVERAL)
+            return True
+        kind, ref = waiting[0]
+        if kind == voice_approve.KIND_SETTING and ref.card_state() != "waits":
+            return self._settings_says(text)       # an Undo, the flip card or a page to open: its own words
+        verdict = self._yes_verdict
+        ok, what = self._voice_shape(kind, ref)
+        matched = voice_approve.matched(verdict)
+        logger.info("Voice yes: %s, matched %s, score %s", what, "yes" if matched else "no", voice_approve.bucket(verdict))
+        if not ok:
+            self._voice_tell(text, voice_approve.NEEDS_CLICK)
+        elif not matched:
+            self._voice_tell(text, voice_approve.STILL_WAITS)
+        elif self._voice_approve(kind, ref):
+            self._you(text)                        # the card's own result line follows, with its Undo
+            logger.info("Voice yes: %s approved", what)
+        else:
+            self._voice_tell(text, voice_approve.STILL_WAITS)   # a click's way was not clear now (a sign-in, a lock ...)
+        return True
+
+    def _voice_shape(self, kind: str, ref: Any) -> tuple[bool, str]:
+        """(whether this waiting thing may ever be approved by voice, its kind word for the log)."""
+        if kind == voice_approve.KIND_CARD:
+            return voice_approve.card_ok(ref), str(ref.kind)
+        if kind == voice_approve.KIND_SETTING:
+            from . import settings_ui
+
+            card = getattr(ref, "_card", None)
+            ticked = bool(getattr(ref, "_ticks", ()))
+            return (card is not None and card.recipe_id not in settings_ui.CLICK_ONLY and ticked), "setting"
+        if kind == voice_approve.KIND_DOCS:
+            return True, "docs"
+        return False, kind
+
+    def _voice_approve(self, kind: str, ref: Any) -> bool:
+        """The click of that waiting thing, once. True when it started."""
+        if kind == voice_approve.KIND_CARD:
+            self.approve_action(ref.id, by_voice=True)
+            return ref.id in self._jobs
+        if kind == voice_approve.KIND_SETTING:
+            return bool(ref.on_click("go")) and ref.card_state() != "waits"
+        if kind == voice_approve.KIND_DOCS:
+            info = self.docs.store.info(ref)
+            before = info.pending if info is not None else 0
+            self.docs.keep_all(ref)
+            after = self.docs.store.info(ref)
+            return after is not None and after.pending < before
+        return False
+
     # ---- Windows settings by recipe (settings_ui) ------------------------------------------------------------------------
 
     def _create_settings(self) -> Any:
@@ -18479,7 +18610,7 @@ class AppController(QObject):
             controller.set_picker(settings_pick.SettingsPicker(self.config.ask, self.config.data_dir).pick)
         if self.ask is not None:
             self.ask.settingRequested.connect(controller.on_route)
-            self.ask.set_settings_gate(controller.take_spoken)   # said "yes": it is on the card; voice never approves
+            self.ask.set_settings_gate(self._spoken_yes)   # said "yes": a matched voice approves only what _spoken_yes allows
         return controller
 
     def on_setting(self, key: str, on: bool) -> bool:
@@ -18670,6 +18801,7 @@ class AppController(QObject):
                                             submit=self.ask.submit_spoken, set_look=self._talk_look,
                                             set_level=self._talk_level, parent=self,
                                             chime=getattr(self, "_wake_chime", None))
+        controller.yes_check = self._check_yes          # a spoken "yes": its clip goes to the voiceprint first (part D1)
         panel = talk_ui.TalkSettingsPanel(talk_ui.pip_command())
         controller.attach_panel(panel, refresh=reading.settings_page.refresh)
         self._talk_panel = panel                        # "Hey Jarvis" adds its part (_create_wake)

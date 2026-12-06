@@ -393,6 +393,8 @@ class ConfigFileTests(ProjectTestCase):
             "coder": {f.name for f in dataclasses.fields(config.CoderConfig)},
             # Less friction: [autonomy] (the master switch and one per kind) is listed, at its defaults (on).
             "autonomy": {f.name for f in dataclasses.fields(config.AutonomyConfig)},
+            # Less friction part D1: [wake] lists only approve_by_voice (only_my_voice is kept in settings.json).
+            "wake": {f.name for f in dataclasses.fields(config.WakeConfig)} - {"only_my_voice"},
         }
         self.assertEqual(set(doc), set(expected_keys))
         for table, keys in expected_keys.items():
@@ -410,6 +412,7 @@ class ConfigFileTests(ProjectTestCase):
                                                              docs=True, trust=True,    # (part 5: trust)
                                                              web_sites=True,           # (part B1: web_sites)
                                                              followups=True))          # (part B3: followups)
+        self.assertEqual(cfg.wake, config.WakeConfig(only_my_voice=True, approve_by_voice=True))   # (part D1)
         self.assertEqual(cfg.polling, PollingConfig())
         self.assertEqual(cfg.sections.ignore, ("Ignore",))
         names = ["Work inbox", "Due", "Actionable", "Newsletters"]
@@ -1660,6 +1663,34 @@ class AutonomyFollowupsConfigTests(ProjectTestCase):
     def test_a_bad_value_falls_back_to_on(self) -> None:
         self.write_config('[autonomy]\nfollowups = "no"\n')
         self.assertTrue(self.load_warning("autonomy.followups").autonomy.followups)
+
+
+class WakeApproveByVoiceConfigTests(ProjectTestCase):
+    """[wake] approve_by_voice (part D1): on by default; false means a spoken yes never approves a card."""
+
+    def test_default_is_on(self) -> None:
+        self.assertTrue(self.load_quietly().wake.approve_by_voice)
+        self.assertTrue(config.WakeConfig().approve_by_voice)
+
+    def test_false_is_read_and_leaves_the_other_key_alone(self) -> None:
+        self.write_config("[wake]\napprove_by_voice = false\n")
+        cfg = self.load_quietly()
+        self.assertFalse(cfg.wake.approve_by_voice)
+        self.assertTrue(cfg.wake.only_my_voice)
+
+    def test_a_bad_value_falls_back_to_on(self) -> None:
+        self.write_config('[wake]\napprove_by_voice = "no"\n')
+        self.assertTrue(self.load_warning("wake.approve_by_voice").wake.approve_by_voice)
+
+    def test_set_live_changes_only_that_switch(self) -> None:
+        wake = config.WakeConfig()
+        wake.set_live("approve_by_voice", False)
+        self.assertFalse(wake.approve_by_voice)
+        self.assertTrue(wake.only_my_voice)
+        with self.assertRaises(ValueError):
+            wake.set_live("only_my_voice", False)
+        with self.assertRaises(ValueError):
+            wake.set_live("approve_by_voice", "no")  # type: ignore[arg-type]
 
 
 class BriefingQuestionsConfigTests(ProjectTestCase):
