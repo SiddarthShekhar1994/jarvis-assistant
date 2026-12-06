@@ -129,6 +129,7 @@ from . import (alive, approvals_view, batch, brief_view, briefing_view, context_
 from . import (autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, digest, overrides, owner_rules, todo_auto,
                todo_done, todo_notion, todo_rescan, trust)
 from . import dock as dock_mod
+from .standing import inbox as inbox_run
 from . import holo, home, hud, window_chrome
 from .board import view as board_view
 from . import live as _live
@@ -11863,6 +11864,10 @@ class AppController(QObject):
         if what in (approvals_view.OWN_UNDO, approvals_view.OWN_RESTORE):
             if what == approvals_view.OWN_RESTORE and key.startswith("docs:") and getattr(self, "docs", None) is not None:
                 self.docs.restore_auto()
+            elif what == approvals_view.OWN_UNDO and key.startswith(approvals_view.INBOX_KEY):
+                standing = getattr(self, "standing", None)       # "Filed N emails": each mail back, one after another
+                if standing is not None:
+                    standing.undo_inbox_run(key[len(approvals_view.INBOX_KEY):])
             elif what == approvals_view.OWN_UNDO:
                 self.undo_action(key)
         elif what in (approvals_view.OWN_YES, approvals_view.OWN_KEEP):
@@ -11923,6 +11928,23 @@ class AppController(QObject):
             return approvals_view.OwnButton(approvals_view.OWN_UNDO, "Undo", "Undo this change")
         return None
 
+    def _inbox_filed_today(self) -> list[tuple[str, int, datetime, bool]]:
+        """Today's morning inbox runs that filed mail still filed (standing_ui): (run id, emails, when, an Undo running)."""
+        standing = getattr(self, "standing", None)
+        try:
+            return list(standing.inbox_filed_today()) if standing is not None else []
+        except Exception as exc:  # noqa: BLE001 - the lists are drawn without it
+            logger.info("Own work: the inbox run's lines could not be read (%s)", type(exc).__name__)
+            return []
+
+    def _inbox_live(self) -> bool:
+        standing = getattr(self, "standing", None)
+        try:
+            return standing is not None and standing.inbox_live() is True
+        except Exception as exc:  # noqa: BLE001 - not listed
+            logger.info("Own work: the inbox run's switch could not be read (%s)", type(exc).__name__)
+            return False
+
     def _own_items(self) -> tuple[list[approvals_view.OwnItem], list[approvals_view.OwnItem]]:
         """"Done on my own today" (autonomy_log's entries and the to-do ledger's, newest first) and "What I do on my own"
         (the question, the switches that are on, each allowance, each stopped kind)."""
@@ -11947,6 +11969,14 @@ class AppController(QObject):
                 when = clock_text(brief.start, bool(self.config.display.hour24)) if brief.start is not None else ""
                 text = " ".join(part for part in ("Prep for", when, brief.title) if part)
                 rows.append((at, approvals_view.OwnItem(f"prep:{brief.key}", text, at.strftime("%H:%M"))))
+        for run_id, filed, at, busy in self._inbox_filed_today():
+            # chief of staff E3: the morning inbox run's filing, one line a run, with an Undo all (each mail through the
+            # Agents screen's own tidy-up Undo); it stays while anything of it can still be undone, whatever the switch
+            button = None if busy else approvals_view.OwnButton(
+                approvals_view.OWN_UNDO, "Undo all", "Undo all the emails Jarvis filed")
+            rows.append((at, approvals_view.OwnItem(
+                f"{approvals_view.INBOX_KEY}{run_id}", f"Filed {filed} email{'' if filed == 1 else 's'}",
+                at.astimezone().strftime("%H:%M"), (button,) if button else ())))
         ledger = self._ta
         moment = now if now.utcoffset() is not None else now.astimezone()
         start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -11990,6 +12020,8 @@ class AppController(QObject):
                 before = f"{minutes // 60} hours" if minutes % 60 == 0 and minutes > 60 else (
                     "an hour" if minutes == 60 else f"{minutes} minutes")
                 rules.append(approvals_view.switch_item("prep", f"Meeting prep {before} before"))
+        if inbox_run.enabled(self.config) and self._inbox_live():
+            rules.append(approvals_view.switch_item("inbox", "Morning inbox"))      # [autonomy] inbox: Stop turns it off
         sites = getattr(getattr(self, "agent", None), "sites", None)     # "Always allow this site" (agent.sites)
         if sites is not None:
             rules += approvals_view.site_items(sites.listed())
@@ -18807,6 +18839,7 @@ class AppController(QObject):
         from . import standing_ui
 
         controller = standing_ui.StandingController(self, parent=self)
+        controller.changed.connect(self._sync_own)      # a morning inbox run's filing shows in the Approvals lists
         self.window.reading.tabChanged.connect(self._on_tab_for_standing)
         # Setup from the chat: "agent:" / "rule:" and "run <name>" (ask.routes), and an Ask's first run may hand a
         # standing job's request to the setup (the owner's own words go, never the planner's).

@@ -25,7 +25,8 @@ Turn on's checks, and the words of the setup and consent cards.
     add_preset(key, config, accounts, *, now) -> SetupOutcome
         a Radar preset's draft (standing.radar), made without any run: no engine, no usage, nothing leaves the PC.
         Its accounts: the signed-in accounts that read mail, the first two by name (none signed in: the ones that
-        read mail, whose Sign in shows on the card); Documents must be on (DOCS_OFF_TEXT)
+        read mail, whose Sign in shows on the card); Documents must be on (DOCS_OFF_TEXT), except for the Morning inbox
+        (no sheet), whose time is [autonomy] inbox_time
     CONSENT_*                    the one-time consent card's words
 
 Nothing of a sentence, a filter, a mail or an answer is logged: kinds, counts and outcomes only.
@@ -197,8 +198,8 @@ def add_preset(key: str, config: Any, accounts: Mapping[str, Any] | None, *, now
     preset = radar.preset_of(key)
     if preset is None:
         return SetupOutcome(refusal="Jarvis has no ready-made agent of that name")
-    if not getattr(getattr(config, "docs", None), "enabled", True):
-        return SetupOutcome(refusal=DOCS_OFF_TEXT)
+    if preset.key != radar.INBOX_KEY and not getattr(getattr(config, "docs", None), "enabled", True):
+        return SetupOutcome(refusal=DOCS_OFF_TEXT)           # the Morning inbox needs no sheet
     caps = accounts_caps(config)
     can_read = [alias for alias, can in caps.items() if "read" in can]
     if not can_read:
@@ -211,7 +212,8 @@ def add_preset(key: str, config: Any, accounts: Mapping[str, Any] | None, *, now
     try:
         job = radar.preset_agent(preset, picked, calendar_ok=any("calendar" in can for can in caps.values()),
                                  docs_dir=getattr(config, "data_dir", None), now=now,
-                                 runs_per_day=settings.agent_runs_per_day, min_every=settings.min_every_minutes)
+                                 runs_per_day=settings.agent_runs_per_day, min_every=settings.min_every_minutes,
+                                 inbox_time=getattr(getattr(config, "autonomy", None), "inbox_time", radar.INBOX_TIME))
     except setup.SetupRefused as refused:
         return SetupOutcome(refusal=str(refused))
     logger.info("Standing: ready-made %s added as draft %s", preset.key, job.id)

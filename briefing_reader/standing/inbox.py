@@ -20,14 +20,15 @@ repeated n with two answers, a missing entry or an answer that is not a list is 
 What may happen (every gate in Python, on the labels read just before the change):
     newsletter / receipt / alert   out of the inbox + the label Jarvis/Newsletters | Receipts | Alerts (tidy.JARVIS_LABELS),
                                    only with [autonomy] inbox_file, never past inbox_max_file in one run
-    urgent (the model's, the owner's urgent_sender rule, or security mail)   STARRED only, never filed
+    urgent (the model's, the owner's urgent_sender rule, or security mail: an account-security sender's mail with a
+           security word in its subject; its plain mail is not)   STARRED only, never filed
     reply                          a Reply card (agents.agent_cards: to the mail's sender only), at most MAX_REPLIES, only
                                    with [autonomy] inbox_drafts, never to a no-reply, list or automatic sender or a mail
                                    that failed its DMARC check
     The owner's file_sender rule files its mail as the model's sort, else as an alert, even when the model said keep; his
     keep_sender rule keeps it; urgent beats file.
 Never filed, whatever the sort says: a sender the owner wrote to (runner.written_to), STARRED / IMPORTANT / SENT / DRAFT
-mail, a calendar invitation, security mail, a failed DMARC check, the owner's own mail, a keep_sender rule, more than
+mail, a calendar invitation, security mail and any mail from an account-security sender, a failed DMARC check, the owner's own mail, a keep_sender rule, more than
 inbox_max_file, Pause all (read again before every change), a tidy-up account that is not set up, signed in, consented,
 still saved and still the Google account Turn on recorded (runner.tidy_account_held).
 Every change is journalled ("doing") before the call (standing_tidy.jsonl), exactly as a rule's tidy-up; its receipt holds
@@ -266,11 +267,17 @@ def is_invitation(mail: _Mail) -> bool:
     return bool(_INVITE_SUBJECT_RE.search(subject)) and "calendar" in mail.sender
 
 
-def is_security(mail: _Mail) -> bool:
-    subject = mail.item.message.subject or mail.ref.subject
-    if _SECURITY_SUBJECT_RE.search(subject):
-        return True
+def is_security_from(mail: _Mail) -> bool:
+    """The mail is from an account-security or payment sender (google.com, github.com, apple.com ...)."""
     return bool(mail.sender) and not is_invitation(mail) and is_security_sender(mail.sender)
+
+
+def is_security(mail: _Mail) -> bool:
+    """Security mail: from an account-security or payment sender AND with a security word in its subject. Plain mail from
+    those senders (a newsletter from github.com, a receipt from apple.com) is not: it is kept in the inbox (never filed,
+    see local_hold) but not starred."""
+    subject = mail.item.message.subject or mail.ref.subject
+    return bool(_SECURITY_SUBJECT_RE.search(subject)) and is_security_from(mail)
 
 
 def _no_reply(mail: _Mail) -> bool:
@@ -346,8 +353,8 @@ class _Filing:
         """The gates that need no call to Google."""
         if self._rule("keep_sender", mail):
             return H_KEEP_RULE
-        if is_security(mail):
-            return H_SECURITY
+        if is_security_from(mail):
+            return H_SECURITY                          # security mail, and a security sender's plain mail: never filed
         if is_invitation(mail):
             return H_INVITE
         if not mail.ref.dmarc_pass:

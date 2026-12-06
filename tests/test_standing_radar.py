@@ -447,8 +447,8 @@ class DocsOffTests(AppTests):
     test_hidden_while_a_setup_card_shows = None  # type: ignore[assignment]
     test_turn_on_uses_a_sheet_of_that_name_made_since_add = None  # type: ignore[assignment]
 
-    def test_docs_off_no_card_and_add_refused(self) -> None:
-        self.assertIsNone(self.radar())
+    def test_docs_off_only_the_morning_inbox_is_offered_and_a_sheet_add_is_refused(self) -> None:
+        self.assertEqual(self.offered(), ["inbox", "hide"])                   # the inbox needs no sheet
         self.s.add_preset_card("internships")
         self.assertEqual(list(self.s.agents), [])
         self.assertIn(standing_ui.DOCS_OFF_TEXT, [text for text, _l, _id in self.s.agents_info().notes])

@@ -43,7 +43,9 @@ Public API
     from now?" with Yes, on my own / Keep asking, and, from the agent web firewall's "Always allow this site", a line
     "Open <site> during tasks" with Stop: ``site_items``; and each rule the owner taught in words, "Your rule: nothing on your
     calendar before 12 PM", with Remove: ``rule_items``). ``ApprovalsStage.set_own(done, rules)`` sets them from ``OwnItem``s;
-    ``ownRequested(what, key)`` is a button's click (what: ``OWN_UNDO`` ...). The lists use the rows, fonts, colours and
+    ``ownRequested(what, key)`` is a button's click (what: ``OWN_UNDO`` ...). Chief of staff E3: the morning inbox run
+    is one line "Filed 23 emails" with Undo all (key ``INBOX_KEY`` + the run id) and "Morning inbox" with Stop
+    (``switch_item("inbox", ...)``). The lists use the rows, fonts, colours and
     buttons of the rest of the screen and nothing moves or fades.
 
 Nothing here decides or sends anything: the tiles only point at the cards, whose buttons decide.
@@ -387,6 +389,7 @@ def switch_item(key: str, text: str) -> OwnItem:
     return OwnItem(f"{SWITCH_KEY}{key}", text, "", (OwnButton(OWN_STOP, SWITCH_STOP_TEXT, f"Stop: {text}"),))
 
 
+INBOX_KEY = "inbox:"         # the key of a "Filed N emails" line of the morning inbox run (its Undo all): "inbox:" + the run id
 RULE_KEY = "rule:"           # the key of one of the owner's own rules (owner_rules.py): "rule:" + its id
 RULE_REMOVE_TEXT = "Remove"
 

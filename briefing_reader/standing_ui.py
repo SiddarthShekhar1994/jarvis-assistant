@@ -78,7 +78,8 @@ Running now
     or that cannot be read is not a run, so a crash never leaves a heart beating.
 
 Radar (build plan item 6)
-    While Documents are on, the Radar card offers the ready-made agents not added yet (standing.radar) and Hide
+    The Radar card offers the ready-made agents not added yet (standing.radar; with Documents off only the Morning
+    inbox, which needs no sheet) and Hide
     (AppState "radar_hidden"; the line's link "standing:radar" brings it back); it steps aside while a setup card shows
     or a setup or dry run runs. A button adds that preset's draft (standing_setup.add_preset: no run, no usage) on the setup card, whose
     first line is "Does: <its words>"; Turn on, Edit and Discard are a setup's.
@@ -108,6 +109,7 @@ from .board.resting import AgentLine
 from .actions import CALENDAR, REPLY, SOURCE_STANDING, STANDING_MODES, STATUS_DENIED, TODO, ProposedAction
 from .google_auth import PROBLEM_DENIED, PROBLEM_SIGNED_OUT, logged_alias
 from .standing import cards as standing_cards
+from .standing import inbox as inbox_mod
 from .standing import radar, schedule
 from .standing import tidy as tidy_mod
 from .standing.model import (KIND_AGENT, KIND_RULE, STATUS_DRAFT, STATUS_LIVE, STATUS_PAUSED, STATUS_TRIED,
@@ -171,7 +173,7 @@ CONSENT_CARD, SETUP_CARD, START_CARD = "consent", "setup", "start"
 RADAR_CARD = "radar"
 RADAR_LINK = "standing:radar"     # the Radar card back after its Hide
 RADAR_KICKER = "Radar · ready-made agents"
-RADAR_TITLE = "Keep an eye on internships, hackathons, deadlines and subscriptions"
+RADAR_TITLE = "Keep an eye on internships, hackathons, deadlines, subscriptions and your morning inbox"
 RADAR_LINES = (
     "Each is an agent set up for you: it reads only the mail its filter matches and lines up rows in a sheet of its "
     "own for your Keep.",
@@ -308,6 +310,7 @@ class RunView:
     detail: str = ""                                             # a failed run: its failure's fixed code
     counted: bool = True                                         # ... False: given back to the day's runs
     retry_at: datetime | None = None                             # ... the job's next try after its wait
+    inbox: Mapping[str, Any] = field(default_factory=dict)       # the morning inbox run's counts (standing.inbox), else {}
 
 
 def _lands_of(record: Mapping[str, Any]) -> tuple[tuple[str, str], tuple[tuple[str, ...], ...]]:
@@ -339,6 +342,7 @@ def run_view(record: Mapping[str, Any], name: str) -> RunView | None:
         return tuple(item for item in value if isinstance(item, Mapping))[:200] if isinstance(value, list) else ()
 
     counts = record.get("counts")
+    inbox = record.get("inbox")
     return RunView(id=str(record.get("id")), name=name, job_kind=kind, job_id=job_id,
                    job_name=str(job.get("name") or "")[:60], status=text("status", 20),
                    started=parse_stamp(record.get("started")), ended=parse_stamp(record.get("ended")),
@@ -347,6 +351,7 @@ def run_view(record: Mapping[str, Any], name: str) -> RunView | None:
                    cards=items("cards"), receipts=items("receipts"), problem=text("problem", 40),
                    counts=dict(counts) if isinstance(counts, Mapping) else {}, detail=text("detail", 40),
                    counted=record.get("counted") is not False, retry_at=parse_stamp(record.get("retry_at")),
+                   inbox=dict(inbox) if isinstance(inbox, Mapping) else {},
                    **dict(zip(("lands", "rows"), _lands_of(record))))
 
 
@@ -661,6 +666,7 @@ class StandingController(QObject):
         self._tidy_later: set[str] = set()
         self._tidy_busy: set[str] = set()
         self._tidy_refused: dict[str, str] = {}               # receipt key -> why its Undo was refused (memory)
+        self._undo_queue: list[str] = []                      # an Undo all's receipt keys still waiting, one at a time
         self._sign_in_said: dict[str, SignInSaid] = {}       # alias -> how its last sign-in went (memory)
         self._said_seq = 0
         self._tidyUndone.connect(self._on_tidy_undone)
@@ -1162,7 +1168,7 @@ class StandingController(QObject):
             for alias in sorted(self._tidy_later & set(self._tidy_wanted(later=True))):
                 notes.append((f"Your rules' tidy-up on the {alias} account waits for its own sign-in.",
                               "Show the card", TIDY_LINK + alias))
-        if self.app_state.radar_hidden and self._docs_on() and radar.missing(self.agents):
+        if self.app_state.radar_hidden and self._radar_offer():
             notes.append((RADAR_HIDDEN_TEXT, RADAR_SHOW_TEXT, RADAR_LINK))
         return dot.join(parts), notes
 
@@ -1367,6 +1373,8 @@ class StandingController(QObject):
         subject = str(receipt.get("subject") or "")
         detail = f" {DOT} ".join(part for part in (sender, subject) if part)
         kind = receipt.get("kind")
+        if kind == "tidy":
+            return None                      # the morning inbox's filing: _tidy_row tells it (no "Matched a mail / Told")
         undone = self.app_state.is_undone(key)
         if kind == "card":
             card_id = str(receipt.get("card") or "")
@@ -1805,23 +1813,83 @@ class StandingController(QObject):
     def _on_tidy_undone(self, key: str, problem: str) -> None:
         self._tidy_busy.discard(key)
         if self._closed:
+            self._undo_queue.clear()
             return
         if problem:
             self._note(UNDO_PROBLEMS.get(problem, UNDO_PROBLEMS["failed"]))
             if problem in ("changed", "too_old"):
                 self._tidy_refused[key] = problem          # not offered again: it is not Jarvis's change any more
+            else:
+                self._undo_queue.clear()                   # Gmail or the sign-in said no: the rest would say it again
         else:
             self.app_state.mark("undone", [key], self._now())
             logger.info("Standing: a tidy-up was undone")
         self.reload(announce=False)
+        self._undo_next()
+
+    # ---- the morning inbox run in the Approvals lists (ui._own_items) ------------------------------------------------
+
+    def inbox_live(self) -> bool:
+        """A Morning inbox agent is on ([autonomy] inbox is the switch ui lists next to it)."""
+        return any(agent.status == STATUS_LIVE and radar.is_inbox(agent) for agent in self.agents)
+
+    def _inbox_undoable(self, run: RunView) -> list[str]:
+        """The receipt keys of the mails an inbox run filed that its Undo can still take back (not undone, not left)."""
+        keys: list[str] = []
+        for receipt in run.receipts:
+            made = receipt.get("tidy")
+            receipt_id = receipt.get("id")
+            if (receipt.get("kind") != "tidy" or not isinstance(made, Mapping) or made.get("kind") != "archive"
+                    or not made.get("done") or not isinstance(receipt_id, str)):
+                continue
+            key = f"{run.id}:{receipt_id}:tidy"
+            if self.app_state.is_undone(key) or self._tidy_refused.get(key) in ("changed", "too_old"):
+                continue
+            keys.append(key)
+        return keys
+
+    def inbox_filed_today(self) -> list[tuple[str, int, datetime, bool]]:
+        """One entry for each morning inbox run that started today and filed mail that is still filed: (its run id, how
+        many emails, when, whether an Undo is running), newest first."""
+        today = self._now().astimezone().date()
+        found: list[tuple[str, int, datetime, bool]] = []
+        for run in reversed(self.runs):
+            if run.job_kind != KIND_AGENT or not run.inbox or run.started is None:
+                continue
+            if run.started.astimezone().date() != today:
+                continue
+            keys = self._inbox_undoable(run)
+            if keys:
+                busy = any(key in self._tidy_busy or key in self._undo_queue for key in keys)
+                found.append((run.id, len(keys), run.started, busy))
+        return found
+
+    def undo_inbox_run(self, run_id: str) -> None:
+        """"Undo all" on a "Filed N emails" line: each filed mail goes back through the Agents screen's own Undo (labels read
+        again, changed back only when still exactly as Jarvis left them), one after another."""
+        run = next((item for item in self.runs if item.id == run_id), None)
+        if run is None or self._closed or self._undo_queue:
+            return
+        self._undo_queue = [key for key in self._inbox_undoable(run) if key not in self._tidy_busy]
+        logger.info("Standing: undoing %d filed mail(s) of an inbox run", len(self._undo_queue))
+        self._undo_next()
+
+    def _undo_next(self) -> None:
+        while self._undo_queue:
+            key = self._undo_queue.pop(0)
+            self.undo_tidy(key)
+            if key in self._tidy_busy:
+                return                                    # on its way: its answer starts the next
+            if not self.app_state.is_undone(key) and self._tidy_refused.get(key) is None:
+                self._undo_queue.clear()                  # it did not start (signed out ...): its note said why
 
     def _tidy_wanted(self, *, later: bool = False) -> list[str]:
         """Accounts a rule of the owner's would tidy whose tidy-up sign-in (or its yes) is still missing (``later``:
         also those whose card the owner put away with Not now)."""
         wanted: list[str] = []
-        for rule in self.rules:
-            alias = rule.account
-            if not rule.tidy.kind or alias in wanted or (alias in self._tidy_later and not later):
+        accounts = [rule.account for rule in self.rules if rule.tidy.kind] + self._inbox_accounts()
+        for alias in accounts:
+            if alias in wanted or (alias in self._tidy_later and not later):
                 continue
             if not standing_setup.can_tidy(self.config, alias):
                 continue                                  # the setup card says how to add the feature
@@ -1834,6 +1902,17 @@ class StandingController(QObject):
             if not signed or not self.app_state.tidy_consented(alias):
                 wanted.append(alias)
         return wanted
+
+    def _inbox_accounts(self) -> list[str]:
+        """The accounts a live Morning inbox agent files mail of (nothing while [autonomy] inbox or inbox_file is off)."""
+        table = getattr(self.config, "autonomy", None)
+        if not inbox_mod.enabled(self.config) or not bool(getattr(table, "inbox_file", True)):
+            return []
+        found: list[str] = []
+        for agent in self.agents:
+            if agent.status == STATUS_LIVE and radar.is_inbox(agent):
+                found += [source.account for source in agent.mail if source.account not in found]
+        return found
 
     def tidy_sign_in(self, alias: str) -> None:
         """The tidy-up card's button: the owner's yes kept, then the account's tidy-up sign-in on a worker (the owner
@@ -1883,10 +1962,12 @@ class StandingController(QObject):
 
     def _tidy_cards(self) -> list[NoticeCard]:
         cards = []
+        inbox_only = set(self._inbox_accounts()) - {rule.account for rule in self.rules if rule.tidy.kind}
         for alias in self._tidy_wanted():
             busy = alias in self._tidy_busy
+            what = "your morning inbox" if alias in inbox_only else "your rules"
             cards.append(NoticeCard(TIDY_CARD + alias, "Tidy-up needs its own sign-in",
-                                    f"Let Jarvis tidy {alias} mail for your rules", TIDY_CARD_LINES,
+                                    f"Let Jarvis tidy {alias} mail for {what}", TIDY_CARD_LINES,
                                     (CardButton("signin", "Sign in for tidy-up", LOOK_AMBER, enabled=not busy),
                                      CardButton("later", "Not now", LOOK_GHOST, enabled=not busy)),
                                     note="Finish the sign-in in your browser..." if busy else ""))
@@ -2215,10 +2296,17 @@ class StandingController(QObject):
         self.reload(announce=False)
         self._open_screen()
 
-    def _radar_cards(self) -> list[NoticeCard]:
+    def _radar_offer(self) -> tuple[Any, ...]:
+        """The ready-made agents the Radar card offers: those not added yet; with Documents off only the Morning inbox
+        (it needs no sheet)."""
         offered = radar.missing(self.agents)
-        if (not offered or self.app_state.radar_hidden or self._busy or self._setup is not None
-                or not self._docs_on()):
+        if self._docs_on():
+            return offered
+        return tuple(preset for preset in offered if preset.key == radar.INBOX_KEY)
+
+    def _radar_cards(self) -> list[NoticeCard]:
+        offered = self._radar_offer()
+        if not offered or self.app_state.radar_hidden or self._busy or self._setup is not None:
             return []
         buttons = [CardButton(preset.key, preset.label, LOOK_GO) for preset in offered]
         buttons.append(CardButton("hide", "Hide", LOOK_GHOST))
