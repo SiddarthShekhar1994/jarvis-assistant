@@ -21,12 +21,21 @@ Public API
     rebuilds it from the cards; ``tileClicked(action_id)``; ``set_selected(action_id)``; ``set_count(n)``.
 
 ``BatchBar`` (mail extras, part 1)
-    A slim bar over the card column at any width: "Add all N to calendar..." while at least two own-calendar cards
+    A slim bar over the card column at any width: "Add all N to calendar" while at least two own-calendar cards
     could go together, "Adding 2 of 5..." with Stop while a batch runs, hidden else. ``ApprovalsStage.set_batch(count,
-    state, text)`` sets it; ``batchRequested`` / ``batchStopRequested`` are its clicks. It only asks: the app opens the
-    confirm dialog, and each card is still carried out on its own path. Beside it, "Mark N overdue to-dos done..."
+    state, text)`` sets it; ``batchRequested`` / ``batchStopRequested`` are its clicks. It only asks: the app starts the
+    batch at once (no confirm dialog since the "less friction" work), and each card is still carried out on its own path. Beside it, "Mark N overdue to-dos done..."
     (the walkthrough of 2026-11-28) while two or more to-do hand-offs are overdue and no Add all runs:
     ``set_overdue(count)`` sets it, ``overdueDoneRequested`` is its click (the app's confirm, then each card's own Done).
+
+``Done on my own today`` / ``What I do on my own`` (the "less friction" work, part 5)
+    Two quiet lists at the top of the queue, above the waiting tiles (the owner found them under the tiles; fixes of
+    2026-12-03), each a toggle that opens on its rows: what Jarvis did by itself today (time, what, and Undo / Restore while
+    it lasts; it opens by itself when it gets its first line of the day) and what it may do by itself (the [autonomy] switches that are on, each
+    allowance with Stop, each kind it stopped suggesting with Suggest again, and the one question "Do these on your own
+    from now?" with Yes, on my own / Keep asking). ``ApprovalsStage.set_own(done, rules)`` sets them from ``OwnItem``s;
+    ``ownRequested(what, key)`` is a button's click (what: ``OWN_UNDO`` ...). The lists use the rows, fonts, colours and
+    buttons of the rest of the screen and nothing moves or fades.
 
 Nothing here decides or sends anything: the tiles only point at the cards, whose buttons decide.
 """
@@ -34,6 +43,7 @@ Nothing here decides or sends anything: the tiles only point at the cards, whose
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import shiboken6
@@ -52,6 +62,12 @@ TETHER = 33
 QUEUE_MIN_STAGE = CARD_MIN + QUEUE_GAP + QUEUE_WIDTH + 2 * 8
 QUEUE_TITLE = "NEEDS YOUR OK"
 DECIDED_TITLE = "Decided today"
+DONE_OWN_TITLE = "Done on my own today"
+RULES_OWN_TITLE = "What I do on my own"
+DONE_OWN_EMPTY = "Nothing yet today."
+RULES_OWN_EMPTY = "Nothing on its own."
+# The buttons of the two lists (``ownRequested`` says which was pressed).
+OWN_UNDO, OWN_RESTORE, OWN_STOP, OWN_AGAIN, OWN_YES, OWN_KEEP = "undo", "restore", "stop", "again", "yes", "keep"
 EMPTY_TEXT = "Nothing needs your OK, sir."
 # Card statuses that still wait for the owner (a queue tile) and those already decided (Decided today).
 WAITING = (hud.CARD_PENDING, hud.CARD_FAILED, hud.CARD_UNKNOWN, hud.CARD_WORKING, hud.CARD_SIGNIN)
@@ -215,20 +231,22 @@ class _DecidedToggle(QAbstractButton):
     (the walk's 13): a chevron says open or closed, and while nothing was decided today it is no button at all (not
     enabled, no pointer, no hover, not reached by Tab) - a click never shows nothing."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, title: str = DECIDED_TITLE, always: bool = False) -> None:
         super().__init__(parent)
         self.setCheckable(True)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(34)
-        self.setText(DECIDED_TITLE)
+        self.setText(title)
+        self._title = title
+        self._always = bool(always)       # a list with an empty line of its own: the toggle opens it even when empty
         self._count = 0
         self._focus_visible = False
 
     def set_count(self, count: int) -> None:
         self._count = max(0, int(count))
-        self.setAccessibleName(f"{DECIDED_TITLE}, {self._count}")
-        works = self._count > 0
+        self.setAccessibleName(self._title if self._always else f"{self._title}, {self._count}")
+        works = self._count > 0 or self._always
         if works != self.isEnabled():
             self.setEnabled(works)
             self.setFocusPolicy(Qt.FocusPolicy.TabFocus if works else Qt.FocusPolicy.NoFocus)
@@ -279,8 +297,10 @@ class _DecidedToggle(QAbstractButton):
             painter.setPen(QColor(ink))
             painter.setFont(hud.display_font(13, 500, 0.04))
             painter.drawText(inner, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), self.text())
-            painter.setFont(hud.mono_font(11, 400, 0.12))
-            painter.drawText(inner, int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), str(self._count))
+            if not self._always:
+                painter.setFont(hud.mono_font(11, 400, 0.12))
+                painter.drawText(inner, int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                                 str(self._count))
             if self.hasFocus() and self._focus_visible:
                 holo.paint_focus_ring(painter, rect.adjusted(2, 2, -2, -2), holo.RADIUS_BUTTON_SM)
         finally:
@@ -319,10 +339,57 @@ class DecidedRow(QWidget):
             painter.end()
 
 
+@dataclass(frozen=True)
+class OwnButton:
+    what: str          # OWN_UNDO ...
+    text: str          # a verb and an object: "Undo", "Stop", "Suggest again"
+    name: str          # its accessible name (it says which line it is for)
+
+
+@dataclass(frozen=True)
+class OwnItem:
+    """One line of the "on my own" lists: what it says, its time (or ""), and its buttons (none, one or two)."""
+
+    key: str
+    text: str
+    stamp: str = ""
+    buttons: tuple[OwnButton, ...] = ()
+    tip: str = ""            # the full words for a tooltip and a screen reader, when the line shows less (a file's path)
+
+
+class OwnRow(QWidget):
+    """A line of the "on my own" lists: the words (Chakra 13, ink-3), then its time (mono 11) and its buttons."""
+
+    pressed = Signal(str, str)         # (what, key)
+
+    def __init__(self, item: OwnItem, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.item = item
+        self.buttons: list[holo.HoloButton] = []
+        self.setAccessibleName(f"{item.text}, {item.stamp}" if item.stamp else item.text)
+        column = QVBoxLayout(self)
+        column.setContentsMargins(8, 6, 8, 6)
+        column.setSpacing(2)
+        label = hud.make_label(item.text, hud.display_font(13, 400, 0.02), holo.INK_3, wrap=True)
+        label.setToolTip(hud.plain_tooltip(item.tip or item.text))
+        if item.tip:
+            self.setAccessibleDescription(item.tip)
+        column.addWidget(label)
+        if item.stamp:
+            column.addWidget(hud.make_label(item.stamp, hud.mono_font(11, 500, 0.12), holo.INK_4))
+        for button in item.buttons:        # one under the other: the column is narrow
+            widget = holo.HoloButton(button.text, holo.GHOST, size=holo.SIZE_SM)
+            widget.setAccessibleName(button.name)
+            widget.clicked.connect(lambda _checked=False, what=button.what: self.pressed.emit(what, item.key))
+            column.addWidget(widget, 0, Qt.AlignmentFlag.AlignLeft)
+            self.buttons.append(widget)
+
+
 class ApprovalQueue(QWidget):
     """The queue at the right of the Approvals screen; see the module docstring."""
 
     tileClicked = Signal(str)
+    ownRequested = Signal(str, str)    # (what, key): a button of the "on my own" lists
     HEADER = 20
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -331,6 +398,8 @@ class ApprovalQueue(QWidget):
         self._selected = ""
         self._tiles: list[QueueTile] = []
         self._rows: list[DecidedRow] = []
+        self._own: tuple[tuple[OwnItem, ...], tuple[OwnItem, ...]] = ((), ())
+        self._own_rows: dict[str, list[OwnRow]] = {"done": [], "rules": []}
         self.setAccessibleName(QUEUE_TITLE)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(QUEUE_GAP, self.HEADER + 12, 0, 0)
@@ -344,6 +413,22 @@ class ApprovalQueue(QWidget):
         self._column = QVBoxLayout(content)
         self._column.setContentsMargins(0, 0, 0, 0)
         self._column.setSpacing(12)
+        # The two "on my own" lists (part 5): a toggle that always opens, and the rows under it. At the top of the
+        # column, above the waiting tiles, so they are found (the fixes of 2026-12-03); a hairline under them.
+        self.done_toggle = _DecidedToggle(title=DONE_OWN_TITLE, always=True)
+        self.rules_toggle = _DecidedToggle(title=RULES_OWN_TITLE, always=True)
+        self._own_boxes = {"done": QVBoxLayout(), "rules": QVBoxLayout()}
+        for kind, toggle in (("done", self.done_toggle), ("rules", self.rules_toggle)):
+            box = self._own_boxes[kind]
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(2)
+            toggle.set_count(0)
+            toggle.toggled.connect(lambda checked, which=kind: self._on_own_toggle(which, checked))
+            self._column.addWidget(toggle)
+            self._column.addLayout(box)
+        self._own_rule = QWidget()
+        self._own_rule.setFixedHeight(1)
+        self._column.addWidget(self._own_rule)
         self._tile_box = QVBoxLayout()
         self._tile_box.setContentsMargins(0, 0, 0, 0)
         self._tile_box.setSpacing(12)
@@ -404,6 +489,48 @@ class ApprovalQueue(QWidget):
         self.decided_toggle.set_count(len(decided))
         self._sync_selection()
         self.update()
+
+    def set_own(self, done: Sequence[OwnItem], rules: Sequence[OwnItem]) -> None:
+        """Rebuild "Done on my own today" and "What I do on my own" from ``done`` and ``rules`` (when they changed). The
+        rules list opens by itself when a question is new in it; an empty list says so in one plain line."""
+        state = (tuple(done), tuple(rules))
+        if state == self._own:
+            return
+        asked_before = {item.key for item in self._own[1] if any(b.what == OWN_YES for b in item.buttons)}
+        had_done = bool(self._own[0])
+        self._own = state
+        for kind, items, empty in (("done", state[0], DONE_OWN_EMPTY), ("rules", state[1], RULES_OWN_EMPTY)):
+            toggle = self.done_toggle if kind == "done" else self.rules_toggle
+            box = self._own_boxes[kind]
+            focus_was = any(button.hasFocus() for row in self._own_rows[kind] for button in row.buttons)
+            for row in self._own_rows[kind]:
+                box.removeWidget(row)
+                row.hide()
+                row.deleteLater()
+            rows = [OwnRow(item) for item in items or (OwnItem("", empty),)]
+            for row in rows:
+                row.pressed.connect(self.ownRequested)
+                row.setVisible(toggle.isChecked())
+                box.addWidget(row)
+            self._own_rows[kind] = rows
+            if focus_was:
+                toggle.setFocus(Qt.FocusReason.OtherFocusReason)    # never another button by itself
+        asked = {item.key for item in state[1] if any(b.what == OWN_YES for b in item.buttons)}
+        if asked - asked_before:
+            self.rules_toggle.setChecked(True)
+        if state[0] and not had_done:
+            self.done_toggle.setChecked(True)    # open by default once it has something today (a close then holds)
+        self.update()
+
+    def own_rows(self, which: str) -> list[OwnRow]:
+        """The rows of the "done" or "rules" list (tests and screenshots)."""
+        return list(self._own_rows.get(which, ()))
+
+    def _on_own_toggle(self, which: str, checked: bool) -> None:
+        toggle = self.done_toggle if which == "done" else self.rules_toggle
+        toggle.setAccessibleDescription("open" if checked else "closed")
+        for row in self._own_rows[which]:
+            row.setVisible(bool(checked))
 
     def tiles(self) -> list[QueueTile]:
         return list(self._tiles)
@@ -474,12 +601,13 @@ class ApprovalQueue(QWidget):
                     x1 = x + (right - x) * (i + 1) / 24
                     painter.setPen(QPen(holo.alpha(holo.AMBER, a), 1))
                     painter.drawLine(QPointF(x0, y), QPointF(x1, y))
-            if self._rule.isVisible():
-                rule_y = self._rule.mapTo(self, QPoint(0, 0)).y()
-                view = self.scroll.geometry()
-                if view.top() <= rule_y <= view.bottom():
-                    painter.setPen(QPen(holo.LINE_FAINT, 1))
-                    painter.drawLine(QPointF(QUEUE_GAP, rule_y + 0.5), QPointF(self.width(), rule_y + 0.5))
+            for rule in (self._own_rule, self._rule):
+                if rule.isVisible():
+                    rule_y = rule.mapTo(self, QPoint(0, 0)).y()
+                    view = self.scroll.geometry()
+                    if view.top() <= rule_y <= view.bottom():
+                        painter.setPen(QPen(holo.LINE_FAINT, 1))
+                        painter.drawLine(QPointF(QUEUE_GAP, rule_y + 0.5), QPointF(self.width(), rule_y + 0.5))
             selected = self.tile(self._selected)
             if selected is not None and selected.isVisible():
                 top_left = selected.mapTo(self, QPoint(0, 0))
@@ -498,13 +626,13 @@ class ApprovalQueue(QWidget):
             painter.end()
 
 
-BATCH_IDLE = "idle"          # "Add all N to calendar..."
+BATCH_IDLE = "idle"          # "Add all N to calendar"
 BATCH_RUNNING = "running"    # "Adding 2 of 5..." and Stop
 BATCH_HIDDEN = "hidden"
-BATCH_ADD_TEXT = "Add all {count} to calendar..."
+BATCH_ADD_TEXT = "Add all {count} to calendar"
 BATCH_STOP_TEXT = "Stop"
 BATCH_STOPPING_TEXT = "Stopping..."
-BATCH_TIP = "Lists them first; nothing is added before you confirm"
+BATCH_TIP = "Adds them one at a time; each keeps its own Undo, and Stop ends it"
 DONE_ALL_TEXT = "Mark {count} overdue to-dos done..."
 DONE_ALL_TIP = "Lists them first; Done only records that you handled them - nothing is sent or changed"
 
@@ -604,6 +732,7 @@ class ApprovalsStage(QWidget):
     batchRequested = Signal()
     batchStopRequested = Signal()
     overdueDoneRequested = Signal()
+    ownRequested = Signal(str, str)     # a button of the "on my own" lists: (what, key)
 
     def __init__(self, cards: hud.ActionList, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -612,6 +741,7 @@ class ApprovalsStage(QWidget):
         cards.setParent(self)
         self.queue = ApprovalQueue(self)
         self.queue.tileClicked.connect(self.select)
+        self.queue.ownRequested.connect(self.ownRequested)
         self.batch_bar = BatchBar(self)
         self.batch_bar.requested.connect(self.batchRequested)
         self.batch_bar.stopRequested.connect(self.batchStopRequested)
@@ -635,6 +765,10 @@ class ApprovalsStage(QWidget):
     def sync_now(self) -> None:
         """Rebuild the queue from the cards at once (tests and screenshots)."""
         self._sync()
+
+    def set_own(self, done: Sequence[OwnItem], rules: Sequence[OwnItem]) -> None:
+        """The two "on my own" lists under Decided today (see the module docstring)."""
+        self.queue.set_own(done, rules)
 
     def set_batch(self, count: int, state: str, text: str = "") -> None:
         """The batch bar: BATCH_IDLE with ``count`` cards that could go together, BATCH_RUNNING with ``text``

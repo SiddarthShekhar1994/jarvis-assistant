@@ -5,9 +5,13 @@
         webcal or https .ics link; the board's page keeps refusing drops), the ask line's capture paste (Ctrl+V of a
         picture or of copied files, Ctrl+Shift+V of text: hud.CommandBar.capturePasted; a plain text Ctrl+V stays an
         Ask) and the typed "capture: <text>" (ask.routes.ROUTE_CAPTURE: its Enter is the click, so it is read at once).
-        A drop or a paste only fills the tray, one line above the ask line ("syllabus.pdf · PDF · 120 KB",
-        Read it, Remove): NOTHING is read, sent or fetched before Read it or Enter, and the words typed then go along as
-        the owner's words. Read it: a calendar file is parsed on this PC (ics.parse_ics, never sent to Claude); a link
+        A drop or a paste fills the tray, one line above the ask line ("syllabus.pdf · PDF · 120 KB",
+        Read it, Remove): nothing is read, sent or fetched before Read it or Enter, and the words typed then go along as
+        the owner's words - except under ``[autonomy] capture`` (less friction part 4, ``auto_read``): then a dropped or
+        pasted file, picture or text is read at once, by the very reader Read it uses (a calendar file on this PC, the rest
+        by one Ask run; no new network), and what it finds is added through the cards' own paths (to-dos to Notion,
+        own-calendar events at once: calendar_auto.py). A link still waits for Read it (it is fetched once, over the
+        network), and so does anything that cannot be read now (Ask off or busy). Read it: a calendar file is parsed on this PC (ics.parse_ics, never sent to Claude); a link
         is fetched once (capture_net.fetch_calendar: https only, public hosts only; the tray names the host); a
         picture, PDF or text goes to Claude as ask.modes.MODE_CAPTURE (one Ask run). Then the duplicate check
         (capture.summarize: one read of the personal calendar, never a sign-in), the cards (CAPTURE in Approvals,
@@ -175,6 +179,7 @@ class CaptureController(QObject):
                  show_frame: Callable[[Any, str, str], None], events: Callable[[datetime, datetime], list | None],
                  zone: Callable[[], str], now: Callable[[], datetime], status: Callable[[str, str], None],
                  decided_at: Callable[[str], datetime | None] | None = None,
+                 auto_read: Callable[[], bool] | None = None,
                  fetch: Callable[[str], Any] = capture_net.fetch_calendar,
                  windows_zone: Callable[[str], str | None] = ics.windows_zone_id, run_async: bool = True,
                  parent: QObject | None = None) -> None:
@@ -187,6 +192,7 @@ class CaptureController(QObject):
         self._ask_enabled = ask_enabled
         self._decided = decided
         self._decided_at_hook = decided_at
+        self._auto_read = auto_read
         self._take_cards = take_cards
         self._show_frame = show_frame
         self._events = events
@@ -260,13 +266,31 @@ class CaptureController(QObject):
         if pending is not None:
             self.offer(pending)
 
-    def offer(self, pending: Pending) -> None:
-        """Into the tray; nothing is read."""
+    def offer(self, pending: Pending, *, auto: bool = True) -> None:
+        """Into the tray; nothing is read, unless ``[autonomy] capture`` is on and it can be read now (``auto_now``):
+        then it is read at once. ``auto`` False (a read that could not start putting it back) never reads."""
         self.pending = pending
         self.counts["offered"] += 1
-        logger.info("Capture: offered a %s (nothing read)", pending.kind)
+        read_now = auto and self.auto_now(pending)
+        logger.info("Capture: offered a %s (%s)", pending.kind, "read at once" if read_now else "nothing read")
         if self.bar is not None:
             self.bar.set_tray(pending.tray_text())
+        if read_now:
+            self.read("")
+
+    def auto_now(self, pending: Pending) -> bool:
+        """``[autonomy] capture`` is on and this can be read now with nothing new reaching the network: a file, picture or
+        text (never a link), by Ask when it needs Claude (so Ask is on) or on this PC when it is a calendar file."""
+        if self._auto_read is None or pending.kind == KIND_LINK:
+            return False
+        try:
+            if not self._auto_read():
+                return False
+        except Exception:  # noqa: BLE001 - unknown: the tray, as before
+            return False
+        if pending.kind == KIND_FILE and Path(pending.path).suffix.casefold() == ".ics":
+            return True
+        return self._submit_mode is not None and bool(self._ask_enabled())
 
     def remove(self) -> None:
         self.pending = None
@@ -398,7 +422,7 @@ class CaptureController(QObject):
             self._refused(job.capture_id, "not_started", NOT_STARTED_TEXT)
             pending = self._last_pending
             if pending is not None and self.pending is None:
-                self.offer(pending)             # nothing was read: it waits in the tray again for Read it
+                self.offer(pending, auto=False)   # nothing was read: it waits in the tray again for Read it
 
     def on_outcome(self, outcome: Any) -> None:
         """A capture's Claude run ended (the app hands every MODE_CAPTURE outcome here)."""

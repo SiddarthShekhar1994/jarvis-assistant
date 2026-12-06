@@ -744,6 +744,38 @@ class FeedTests(DeskApp):
         self.assertEqual(desk_ui.picture_key(day), "")                    # not in a plan's answer: no key
         self.assertTrue(desk_ui.picture_key(day, plan="morning").endswith(":read"))
 
+    def test_an_undone_card_s_calendar_frame_is_drawn_again_without_its_event(self) -> None:
+        # The fixes of 2026-12-03 (bug 2 of the live test): after the Undo of an event Jarvis added by itself, the
+        # answer's CALENDAR frame still showed "Add: ..." with the event's NEW row.
+        self.make()
+        card = parse_action_line("Calendar: Jarvis test | 2026-10-06 09:00-09:30 | | |")
+        self.answer("Block 30 minutes tomorrow at 9", self.outcome(say="Added, sir.", cards=(card,)))
+        frames = self.board().frames_sent()
+        frame_id, frame = next((key, f) for key, f in frames.items() if f["title"] == "Add: Jarvis test")
+        self.assertIn("new", [row.get("state") for row in frame["body"]["rows"]])
+        self.c._ca_redraw(card)                                           # what an Undo of it does (_ca_undone)
+        settle()
+        frames = self.board().frames_sent()
+        self.assertEqual(frames[frame_id]["title"], "Undone: Jarvis test")   # in its own place
+        self.assertNotIn("new", [row.get("state") for row in frames[frame_id]["body"]["rows"]])
+        self.assertFalse(any(f["title"] == "Add: Jarvis test" for f in frames.values()))
+        before = len(frames)
+        other = parse_action_line("Calendar: Not on the board | 2026-10-07 09:00-09:30 | | |")
+        self.c._ca_redraw(other)                                          # a card with no frame: nothing goes up
+        settle()
+        self.assertEqual(len(self.board().frames_sent()), before)
+
+    def test_undone_change_leaves_the_new_block_out_and_a_plan_as_it_is(self) -> None:
+        now = datetime(2026, 10, 5, 13, 50, tzinfo=PDT)
+        add = pictures.day_change_picture(parse_action_line("Calendar: Jarvis test | 2026-10-06 09:00-09:30 | | |"),
+                                          now=now)
+        undone = pictures.undone_change(add)
+        self.assertEqual(undone.day.headline, "Undone: Jarvis test")
+        self.assertFalse(any(block.role == pictures.ROLE_NEW for block in undone.day.blocks))
+        self.assertTrue(add.day.blocks)
+        self.assertIs(pictures.undone_change(pictures.plan_picture({}, (), day=now.date(), now=now)).day.change,
+                      pictures.CHANGE_PLAN)
+
     def test_pictures_research_cards_and_todos_in_their_group_s_order(self) -> None:
         self.make()
         task = self.live_task()

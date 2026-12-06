@@ -1543,6 +1543,13 @@ class StandingController(QObject):
         except Exception as exc:  # noqa: BLE001 - the screen keeps what it showed
             logger.warning("Standing: a sign-in's end could not be shown (%s)", type(exc).__name__)
 
+    def job_of(self, card_id: str) -> tuple[str, str] | None:
+        """(job id, job name) of the agent or rule whose run brought the card ``card_id`` (trust.py names its kind group
+        by it); None when the card is not one of a kept run."""
+        run_id = self._card_runs.get(card_id)
+        run = next((item for item in self.runs if item.id == run_id), None) if run_id is not None else None
+        return (run.job_id, run.job_name) if run is not None else None
+
     def _cards_of(self, job_id: str) -> list[str]:
         waiting = self._waiting_ids()
         runs = {run.id: run for run in self.runs}

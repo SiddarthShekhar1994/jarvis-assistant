@@ -24,7 +24,8 @@ Public API
 ==========
 ``SummaryAction(who, what, due, mine, block, card_id)``: one action item ("" ``who``: nobody named); for the
     owner's own (``mine``) ``block`` is BLOCK_NONE (an Add block button: a click proposes a block card - nothing is
-    added until that card's own Add), BLOCK_PROPOSED (its card shows under ACTION ITEMS), BLOCK_ADDED /
+    added until that card's own Add, except under ``[autonomy] meetings``, where that click is the whole step and the
+    card shows Added with its Undo), BLOCK_PROPOSED (its card shows under ACTION ITEMS), BLOCK_ADDED /
     BLOCK_DISMISSED (that card was decided: its own Add, or Dismiss; no button - the card keeps its Undo while it is
     listed), BLOCK_NO_TIME (no free half hour was found) or BLOCK_OFF (no Add block: a meeting not linked).
 ``SummaryFollowUp(to, subject, state, card_id)``: one follow-up draft and where its card stands.

@@ -7630,9 +7630,11 @@ DONE_ALL_WORDS = BatchWords(
 
 
 class BatchConfirmDialog(QDialog):
-    """Add all's one more confirm (mail extras, part 1): "Add these N to your calendar?", one row per card with exactly
-    what it adds (its title, then when / where / which calendar, as the card says it), how many other cards wait for
-    their own click, the footer, then Cancel and "Add N".
+    """A list-and-confirm dialog for a batch (mail extras, part 1): the overdue to-dos' "Mark N overdue to-dos done"
+    uses it (DONE_ALL_WORDS). Add all no longer does: since the "less friction" work its bar starts the batch at once,
+    and its own words (the default ones, BATCH_TITLE / BATCH_FOOTER) are kept only as this dialog's defaults. One row per
+    card with exactly what it does (its title, then its detail, as the card says it), how many other cards wait for
+    their own click, the footer, then Cancel and the commit button ("Add N" by default).
 
     Window-modal, opened with ``open()``, in the Edit dialog's style (the canvas look's buttons while it is on). No
     button has the focus and none is a default: Enter does nothing. "Add N" emits ``confirmed(digest)`` (the digest of

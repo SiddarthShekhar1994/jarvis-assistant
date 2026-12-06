@@ -2717,7 +2717,8 @@ confirmation, not legal advice: ask everyone first.
 - **Kept on this PC**: everything is kept in
   `%LOCALAPPDATA%\briefing-reader\meetings\<id>\` (never a folder that syncs);
   the audio is deleted after 7 days, the transcript and the summary after 30
-  days (also after you turn meetings off), and **Delete** on a meeting removes
+  days (also after you turn meetings off; **Keep it** on a live call's recap
+  keeps its transcript and summary longer), and **Delete** on a meeting removes
   all of it at once (a file still in use keeps the meeting listed with "Delete
   again"). The audio is never uploaded; the transcript leaves this PC only for
   a summary you ask for (below).
@@ -2804,6 +2805,88 @@ acts: its one link only opens the start card already linked to that meeting,
 unticked; it is never spoken, and it goes once the meeting is under way. No
 offer while a meeting records.
 
+**The live helper** (off: `[meetings] live = false`; `live = true` in
+`config.toml` turns it on for this PC, with Meetings on). The call is written
+down on this PC while it goes, captions show on the MEETING screen of the
+canvas (its button sits next to CODE), and a to-do or an event agreed in the
+call turns into a card. Nothing happens on its own: **a card does nothing until
+you click it**, and voice never clicks.
+
+- **Three ticks** on the start card, under the consent tick, all unticked every
+  time it opens (never remembered): **Live helper: captions and cards** ("Speech
+  is written down on this PC, on the GPU", or the CPU with `device = "cpu"`);
+  **Summarise as we go** (it takes the place of the "summarise it" tick: a
+  summary at the end, and every few minutes the new lines go to Claude through
+  your Claude Code, see below); **Also keep the audio for 7 days** ("Off: no
+  audio file is written"). Start still needs the consent tick and your click on
+  Start. With the helper unticked the call is a plain recording on the same
+  path: the same words are written down as it goes (so Stop is quick), but no
+  captions, no cards and no screen.
+- **What goes to Claude, and when.** Never the audio and never an address.
+  Only with `live_claude = true` (the default) and Ask Jarvis on: a check runs
+  your Claude Code on its small model (Haiku) only after a line that sounds like
+  a promise, a request, a plan, a day or a time (a word rule on this PC marks
+  it), and, with "Summarise as we go", every few minutes over the new lines for
+  the running notes. The words of the call go as text marked as data, never as
+  instructions; guests go by name only. Checks are spaced at least 45 seconds
+  apart, with a cap per hour and per call. At **End call** the summary runs on
+  your Claude Code (Sonnet) from the running notes and the last two minutes
+  only (the whole transcript when there are no notes), started a few minutes
+  before a booked meeting's end so it is ready; with the summary off it is
+  never started. `live_claude = false` keeps the call local: no check runs, the
+  start card says "Cards come from the summary at the end; nothing goes to
+  Claude during the call", and Claude sees the call only at the end, if you
+  asked for the summary.
+- **Cards and their clicks.** An amber card waits under NEEDS YOUR OK on the
+  screen, its buttons off for a moment so a click can't land by accident:
+  **Add to my to-dos** (your Notion To-do database), **Add to my calendar**
+  (your Google calendar; it shows your busy times for the next 14 days and says
+  when you are free or clash), and **Not this** (the check is told not
+  to propose it again). A calendar card has an **Invite <name> too** tick, off
+  by default, that adds the guest to the event (only a guest of the invite,
+  never your own address). A kept card turns green with **Undo** for 10
+  minutes. At the end the follow-up emails are the ordinary approval cards in
+  NEEDS YOUR OK, also shown on the screen: **Send** is the same approval (Sent
+  with an Undo, a few hidden seconds before the real send). A NEW recipient
+  must be ticked on the approval card first: Send then sends nothing and opens
+  that card. The screen's **Edit** opens the same editor for an email card; a
+  to-do or event card has no Edit button yet (Not this, then say it again).
+- **Silence and the wake word.** A live call is a recording: Jarvis says
+  nothing aloud for the whole call (his lines show as text, a line at the end
+  too: "Kept", "Delete this meeting for good?"), "Hey Jarvis" is paused, and the
+  screen shows "text only during a call". Typing to Jarvis still works. The
+  screen never raises or focuses the window.
+- **End call** (or Stop listening, the pill, the header) stops the recording; the
+  transcript is ready at once, nothing is written down again from audio. With
+  "Also keep the audio" a careful pass over the audio runs afterwards on its
+  own worker and replaces the transcript only when it found words (a failed or
+  empty one leaves the live transcript). The summary then streams into the
+  screen, the overview first, then DECIDED, STILL OPEN and the ACTION ITEMS
+  (tagged "in your to-dos", "on your calendar" or "waiting for your click").
+- **Keep it / Delete it now.** Every meeting deletes itself 30 days after it
+  started (its audio after 7 days). **Keep it** on the recap keeps the
+  transcript and summary past 30 days (its audio still goes at 7); **Delete it
+  now** asks once more ("Delete this meeting for good?"): press it again
+  within 5 seconds, and the meeting goes at once, with its waiting drafts and
+  notes, as Delete on the meeting's row does. The recap says "Deletes itself on
+  <date> unless you keep it".
+- **A start the speech can't serve.** The live speech needs faster-whisper and
+  the speech model (`live_model`, default distil-large-v3) on this PC. Jarvis
+  never downloads either by itself (the Download click in Settings > Talk, the
+  add-on installed with your OK): when one is missing the start card says so
+  and nothing is recorded, because without the audio kept the call would be lost.
+- **The three keys** in `[meetings]`: `live` (the helper on or off, default
+  `false`), `live_model` (its speech model, default `"distil-large-v3"`),
+  `live_claude` (checks and running notes may use your Claude Code, default
+  `true`; `false` keeps the call local). `device` (`"auto"` or `"cpu"`) also
+  decides where the live speech runs.
+- **Logs** for a live call carry ids, counts, durations and statuses only, for
+  example `Meeting live <id>: begins (helper: .., summary: .., audio kept: ..)`,
+  a check's `n=` and its kinds, `Meeting <id>: stop -> transcript .. ms`,
+  `Meeting <id>: end -> first summary words .. ms, full summary .. ms` and
+  `Meeting live <id>: end call (..)`; never a caption, a title, a name, an
+  address or a date you said.
+
 **Logs** carry ids, kinds (in person or a call), counts, durations and statuses
 only - never the transcript, the summary, a title (typed or the calendar's), a
 name or an address. LIVE may show the run's steps; the transcript stays in
@@ -2813,9 +2896,17 @@ memory there.
 
 Jarvis changes a few of your Windows settings, each by a **recipe**: reviewed code with a fixed list of
 what it may touch, never something a model makes up. Ask in your own words, typed or said; it works with
-`[desktop]` off. Nothing changes until you click **Make these changes** on the card in Now: every row says
-what it is now and what it would become (a row already right is shown and left alone), and the done card
-has **Undo** for 7 days (it also works after a restart). A said "yes" only gets "It's on the card." The
+`[desktop]` off. What you ask for is done at once (`[autonomy] settings`, on by default): the card in Now
+shows each row (what it was and what it became; a row already right is shown and left alone) as **Done**, and
+has **Undo** for 7 days (it also works after a restart); ACTIVITY says "Changed on my own: ... - Undo on its
+card". **Startup apps** and **Clear temp files** keep their card and the click on **Make these changes**, and so
+does any card with a row Jarvis can't tick (a refused or problem row) and everything with `[autonomy] settings`
+or `enabled` set to `false`. A said "yes" never approves anything: the request is the OK, and a "yes" while a card
+waits only gets "It's on the card." When Windows switches animations off again Jarvis turns them back on by
+himself (once per switch-off, at most 6 times a day, never after you undid one that day; quiet: no voice, no sound,
+the card and ACTIVITY say "Windows turned animations off again; I turned them back on", with Undo); past that the
+quiet "Animations are off again" card waits for your click as before. Each such run is in `autonomy_log.json`
+(kind `settings`, the recipe's words as the title). The
 journal keeps each row's old value before it is changed, on this PC only; logs hold recipe ids, kinds and
 counts, never a value, a path or a time.
 
@@ -2835,7 +2926,7 @@ Loosely worded asks ("my screen is too bright", "make it stop going to sleep", "
 match none of the phrasings above go to your own Claude Code, which may only **pick** one id from this library
 (a recipe and one of its own values, a guided page, or a kind with steps only) or "none": no tools, nothing
 saved, its answer checked again against the tables. You then get exactly the card the phrasing above would
-give, and nothing changes until your click; with no fit Jarvis says "That one isn't in my settings library".
+give (done at once, or waiting for your click, by the same rules); with no fit Jarvis says "That one isn't in my settings library".
 Asks about mail, the calendar, reminders, notes, code, music or search never go there.
 
 A hold lasts only while Jarvis runs: closing Jarvis (or restarting the PC) ends it, and after a restart nothing
@@ -5089,18 +5180,62 @@ and asks for none.
 
 **Add all for calendar cards.** On Approvals (Ctrl+3), while at least two
 cards would each add an event or a to-do's block to your personal calendar, a
-bar over the cards reads **Add all N to calendar...**. It opens a list of
-exactly what each card adds (title, time, place, calendar) with **Cancel** and
-**Add N**; no button is focused, so Enter adds nothing. **Add N** checks the
-list again (if anything changed: "The list changed - check it again") and then
-adds the cards one at a time, each through its own Approve path, with every
+bar over the cards reads **Add all N to calendar**. Its click adds them at
+once (no list to confirm first: they only touch your own calendar, tell nobody
+and can be undone), one at a time, each through its own Approve path, with every
 card locked meanwhile ("Adding 2 of 5..." with **Stop**). It stops at the first
-card that fails or is unknown, at Stop, at a sign-in or when Jarvis closes;
+card that fails or is unknown, at Stop, at a sign-in, at a card that is no
+longer exactly what the bar counted, or when Jarvis closes;
 each added card keeps its own **Undo** for 10 minutes, and one ACTIVITY row
 says how far it got ("Added 3 of 5; stopped: failed"). Replies, emails,
 invitations, moves, cancels, unsubscribes, day plan blocks and cards with an
 amber note never go in Add all: each waits for its own click. Voice, Ask, the
 canvas and the desktop HUD never start it.
+
+**Done on its own (`[autonomy]`).** What touches only your own calendar and can
+be undone is done at once and said, with Undo; what reaches other people or
+cannot be undone keeps its one click. Two switches in `config.toml`'s
+`[autonomy]` table (both on; `enabled = false` turns everything off):
+`calendar` - a Calendar-event card, a to-do's block, a day plan's block and a
+Move of an event Google shows with no guest but you - and `rsvp` - an RSVP
+answer. Only cards of the briefing and of Ask go this way (never a standing
+agent's or a web research card; a capture's and a meeting's own-calendar cards
+only under their own switches, below), and Jarvis approves
+the card through the very path of a click, so the result card shows the same
+10-minute **Undo** and ACTIVITY says "Added on my own: ... - Undo on its card".
+It never signs in, never opens a dialog (the account question, Edit, an RSVP
+note the card cuts) and never answers a mismatch: a card whose way is not clear
+waits for a click exactly as before. One card at a time; each card at most once
+ever (`autonomy_log.json` in the app's data folder, kept 30 days: an Undo marks
+it, and an undone card ends as declined, stamped UNDONE, and is not proposed
+again; the change's frame on the board is drawn again without it, and its LIVE
+step says "Done on my own"); a failed one is not tried again.
+Cancels, replies, emails, unsubscribes and shares are never done this way.
+
+Three more switches (all on; each off is the old behaviour):
+`meetings` - a call's to-dos and calendar holds are kept as the live helper
+finds them (a Notion row, an event with no guest and nobody told; never an
+"Invite too"; a hold that clashes with a busy time, or when Notion or Calendar
+is not set up or refuses, stays a card with its click), each with the
+10-minute Undo; the start card opens with its three ticks (live helper,
+summarise, keep the audio) as you left them; the consent tick and Start are one
+button, "Everyone knows - start", whose click is the consent (it never starts
+on its own, voice never presses it, and a consent older than five minutes
+starts nothing); and Add block after a call is one step. `capture` - a file,
+picture or text you drop or paste is read at once (a link still waits for Read
+it, since it is fetched over the network) and the events without guests and
+the to-do blocks it finds are added at once, with Undo. `docs` - a change Jarvis
+proposes in a document or sheet (an Ask's, an agent's run) is kept at once after
+a version of the item as it was is saved; its notice says "Kept on my own" with
+**Restore**, which puts that version back (until another notice replaces it, at
+most 7 days); a change marked "Changed since Jarvis read it" keeps its own Keep.
+
+**Quieter repeats.** An "Open" hand-off card first shown more than a day ago
+and still undecided is no longer shown (it is not marked done). The briefing
+brings the same cards run after run: a run whose undecided cards were all shown
+before adds no "Needs your OK" section to the reading and no "proposals are
+waiting" to the spoken greeting; a card that is new is still named. The
+Approvals list, its chip, Home's tile and Ask still show every card.
 
 **Overdue to-dos.** A card whose due day has passed says so: "Overdue, was due
 Sun Nov 22" (spoken: "overdue, it was due Sunday November 22"). While two or
@@ -6099,6 +6234,9 @@ file to go back to `config.toml` for all of them.
 | `[talk] model` | `"small.en"` | The speech model on this PC: `"small.en"` (about 480 MB), `"base.en"` (about 145 MB, quicker, less sure), `"medium.en"` (about 1.5 GB, the meetings' model) or `"distil-large-v3"` (about 1.5 GB, the most accurate; for an NVIDIA card). Downloaded only when you click Download in Settings > Talk. |
 | `[talk] device` | `"auto"` | Where talk's speech runs: `"auto"` (an NVIDIA card when it works, see [Speech on an NVIDIA GPU](#speech-on-an-nvidia-gpu), else the processor) or `"cpu"`. |
 | `[meetings] device` | `"auto"` | Where a meeting is written down: `"auto"` (an NVIDIA card when it works, else the processor) or `"cpu"`. |
+| `[meetings] live` | `false` | The live meeting helper ([Meetings](#meetings-recording-and-summaries)): three more ticks on the start card, captions and cards on the MEETING screen, the call written down as it goes. Needs `[meetings] enabled`. |
+| `[meetings] live_model` | `"distil-large-v3"` | The helper's speech model (as `[talk] model`); never downloaded by the helper. |
+| `[meetings] live_claude` | `true` | Live checks and running notes may use your Claude Code (Haiku). `false`: nothing about the call goes to Claude during it. |
 | `[talk] keep_warm_minutes` | `10` | How long the speech model stays loaded after a talk, so the next starts at once (1..120). |
 | `[talk] quiet_ms` | `500` | How much quiet after you speak ends a talk, in milliseconds (300..2000). |
 | `[talk] live_captions` | `"auto"` | [Live captions](#talk-to-jarvis-the-talk-key) while you talk, on screen only: `"auto"` while talk's speech runs on the graphics card, `"on"` on the processor too (there a caption can take seconds and the final words wait for the one being made; after one slower than 1.5 s none more that talk), `"off"`. Not in the shipped `config.toml` (the code default holds); Settings > Talk's Change sets it too. |

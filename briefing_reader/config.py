@@ -124,7 +124,7 @@ _MISSING = object()
 _KNOWN_TABLES = ("voice", "prompt", "polling", "sections", "notion", "calendar", "actions",
                  "accounts", "schedule", "hotkey", "agenda", "display", "ask", "research", "assistant", "live",
                  "productivity", "ui", "meetings", "desktop", "agent", "talk", "instant", "standing", "look",
-                 "docs", "wake", "mcp", "microsoft", "local_model", "briefing", "todo", "coder")
+                 "docs", "wake", "mcp", "microsoft", "local_model", "briefing", "todo", "coder", "autonomy")
 # Library loggers kept at WARNING, also under --debug. The Google sign-in libraries log the
 # authorization code, the access token and the refresh token at DEBUG (requests_oauthlib),
 # before Jarvis could register them for redaction, so they never get DEBUG here.
@@ -707,6 +707,34 @@ class TodoConfig:
     notion_database: str = ""
 
 
+@dataclass(frozen=True)
+class AutonomyConfig:
+    """``[autonomy]``: what Jarvis does at once and says so, with an Undo (autonomy.py; the table may be absent from
+    config.toml: these defaults hold). The rule: anything that touches only the owner's own things and can be undone is
+    done without a card. ``enabled`` is the master switch (false: every kind below behaves as before, as a card that
+    waits for a click); ``todos``: a to-do goes into the Notion to-do database at once (todo_auto.py; needs
+    ``[todo] notion_database``); ``calendar``: a Calendar event, a to-do's block, a day plan's block and a Move of an event
+    with no other guests, from Ask or the briefing, are carried out at once (calendar_auto.py); ``rsvp``: an RSVP answer,
+    from Ask or the briefing, is sent at once; ``settings``: a Windows setting asked for in words is changed at once (not
+    Startup apps or Clear Temp) and animations Windows switched off again are turned back on (settings_ui.py);
+    ``meetings``: a call's to-dos and own-calendar holds are kept as they are found, the start card remembers its three
+    ticks and has one "Everyone knows - start" button, and a summary's Add block is one step (meeting_cards.py);
+    ``capture``: a dropped file or text is read at once and its own-calendar events are added (capture_ui.py);
+    ``docs``: a change Jarvis proposes in a document or sheet is kept at once, after a version is saved, with Restore
+    (docs_ui.py); ``trust``: after five approvals in a row of a kind that still waits for a click, Jarvis asks once whether
+    to do those on its own, and stops suggesting a kind the owner keeps declining (trust.py)."""
+
+    enabled: bool = True
+    todos: bool = True
+    calendar: bool = True
+    rsvp: bool = True
+    settings: bool = True
+    meetings: bool = True
+    capture: bool = True
+    docs: bool = True
+    trust: bool = True
+
+
 CODER_MODELS = ("opus", "sonnet", "haiku")
 CODER_TURNS_RANGE = (5, 200)
 DEFAULT_CODER_ROOTS = ("C:\\Projects",)
@@ -770,6 +798,7 @@ class Config:
     briefing: BriefingConfig = field(default_factory=BriefingConfig)
     todo: TodoConfig = field(default_factory=TodoConfig)
     coder: CoderConfig = field(default_factory=CoderConfig)
+    autonomy: AutonomyConfig = field(default_factory=AutonomyConfig)
     # Settings changed in the app (overrides.py: settings.json in the data folder, merged before the parsers): the
     # "table.key" names in use here, and what config.toml alone gives each of them. hash=False keeps Config hashable.
     overridden: frozenset[str] = frozenset()
@@ -927,6 +956,7 @@ def load_config(project_root: Path | None = None, *,
         briefing=_parse_briefing(doc),
         todo=_parse_todo(doc),
         coder=_parse_coder(doc),
+        autonomy=_parse_autonomy(doc),
         overridden=overridden,
         toml_values=MappingProxyType(toml_values),
     )
@@ -1760,6 +1790,17 @@ def _parse_todo(doc: Mapping[str, Any]) -> TodoConfig:
     r = _TableReader(doc, "todo", _field_names(TodoConfig))
     return TodoConfig(rescan_hours=r.hours("rescan_hours", d.rescan_hours, *TODO_RESCAN_RANGE),
                       notion_database=_database_id(r.table.get("notion_database", "")))
+
+
+def _parse_autonomy(doc: Mapping[str, Any]) -> AutonomyConfig:
+    """``[autonomy]`` from config.toml, or the defaults (everything on) when the table is absent."""
+    d = AutonomyConfig()
+    r = _TableReader(doc, "autonomy", _field_names(AutonomyConfig))
+    return AutonomyConfig(enabled=r.boolean("enabled", d.enabled), todos=r.boolean("todos", d.todos),
+                          calendar=r.boolean("calendar", d.calendar), rsvp=r.boolean("rsvp", d.rsvp),
+                          settings=r.boolean("settings", d.settings), meetings=r.boolean("meetings", d.meetings),
+                          capture=r.boolean("capture", d.capture), docs=r.boolean("docs", d.docs),
+                          trust=r.boolean("trust", d.trust))
 
 
 def _parse_coder(doc: Mapping[str, Any]) -> CoderConfig:

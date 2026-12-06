@@ -391,6 +391,8 @@ class ConfigFileTests(ProjectTestCase):
             "todo": {f.name for f in dataclasses.fields(config.TodoConfig)},
             # Coder part 5: [coder] (model, sub_model, max_turns, roots) is listed, at its defaults.
             "coder": {f.name for f in dataclasses.fields(config.CoderConfig)},
+            # Less friction: [autonomy] (the master switch and one per kind) is listed, at its defaults (on).
+            "autonomy": {f.name for f in dataclasses.fields(config.AutonomyConfig)},
         }
         self.assertEqual(set(doc), set(expected_keys))
         for table, keys in expected_keys.items():
@@ -401,6 +403,11 @@ class ConfigFileTests(ProjectTestCase):
             cfg = load_config(config.PROJECT_ROOT, environ=self.environ)
         self.assertEqual(cfg.voice, VoiceConfig())
         self.assertEqual(cfg.prompt, PromptConfig())
+        # Less friction parts 1-4: the shipped [autonomy] table has every switch on (to-dos, calendar, RSVP, settings,
+        # meetings, capture, docs).
+        self.assertEqual(cfg.autonomy, config.AutonomyConfig(enabled=True, todos=True, calendar=True, rsvp=True,
+                                                             settings=True, meetings=True, capture=True,
+                                                             docs=True, trust=True))   # (part 5: trust)
         self.assertEqual(cfg.polling, PollingConfig())
         self.assertEqual(cfg.sections.ignore, ("Ignore",))
         names = ["Work inbox", "Due", "Actionable", "Newsletters"]

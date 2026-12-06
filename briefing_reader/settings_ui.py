@@ -5,11 +5,18 @@ settings", part 3). Qt, GUI thread; the work goes to one worker thread.
 
 * a typed or said request ("turn animations back on", "dark mode", "show file extensions", "keep the pc awake for 3
   hours"; ask.routes ROUTE_SETTING) reaches ``on_route``: the recipe is
-  proposed on the worker thread (desktop.settings_recipes.SettingsControl.propose reads what is set now) and the card
-  waits in Now - every change a row, ticked, each with Undo - while Jarvis says one line. Nothing is changed until the
-  owner CLICKS "Make these changes" on that card: a click is the only thing that changes or undoes anything (the page's
-  "setting" request: desk_ui, then ``on_setting`` and ``on_click`` here); voice never does - words said while a card
-  waits that only say yes get "It's on the card" (``take_spoken``, ask_ui's settings gate) and nothing else.
+  proposed on the worker thread (desktop.settings_recipes.SettingsControl.propose reads what is set now). Two ways on:
+  - the card waits in Now - every change a row, ticked, each with Undo - while Jarvis says one line, and nothing is
+    changed until the owner CLICKS "Make these changes" on it (the page's "setting" request: desk_ui, then ``on_setting``
+    and ``on_click`` here). This is the way for Startup apps and Clear Temp always, for a list the owner ticks (untick),
+    for a guided / info / off-limits card, and for everything when ``[autonomy] settings``
+    or the master switch is off (or the host has no config: a test's stub);
+  - otherwise (less friction part 3) the request IS the owner's OK: every ticked row is carried out at once, exactly as
+    the "go" click would (same worker, journal and read-back), and the card shows "Done" with Undo; Activity says "Changed
+    on my own" and autonomy_log.py keeps the run (kind "settings", the recipe's words as the title, never logged). Auto-
+    running is the request itself, never a later yes: voice never approves - words said while a card waits that only
+    say yes get "It's on the card" (``take_spoken``, ask_ui's settings gate) and nothing else. A card kept from last
+    time (``restore``) is never carried out by itself.
 * a click's key is "tick:<n>" (a row's box) or a button's word (board.protocol.SETTING_ACTS); every click is checked
   against the card's state now (a stale one is refused, the frame says so; one while the card runs is dropped).
   "go" carries the ticked rows out (carry_out on the worker; each row ends - done or failed - and the card follows
@@ -32,9 +39,12 @@ settings", part 3). Qt, GUI thread; the work goes to one worker thread.
   within the undo days from the journal's run, a guided, info or off-limits card comes back as it was. A held keep-awake,
   an undone card and the quiet flip card are not kept. A damaged file is ignored (logged as a kind only) and removed.
 * the watch: every 30 s while Jarvis runs the worker reads Windows' "Animation effects" and feeds the
-  settings_watch.AnimationWatch; when Windows switched them off again and no card waits, the quiet "flip" card shows
-  in Now (no voice, no sound, nothing changes until the owner says so). Never while the tests run unless a backend is
-  injected, and then only when a test asks (``poll_now``).
+  settings_watch.AnimationWatch; when Windows switched them off again and no card waits, Jarvis turns them back on by
+  itself (the animations recipe run, journalled; the card shows "Done" with Undo and one quiet line, Activity says so; no
+  voice, no sound) - once per flip event, at most FLIP_AUTO_PER_DAY times a day, and not after an Undo of such a run that
+  day. Past that, or with ``[autonomy] settings`` off, the quiet "flip" card shows in Now as before (nothing changes
+  until the owner says so). Never while the tests run unless a backend is injected, and then only when a test asks
+  (``poll_now``).
 
 * part 6, the answers for what Jarvis can't change itself (desktop.settings_guided; no journal row, no Undo, nothing
   is changed): a guided card ("switch to headphones", "turn on night light", "turn on do not disturb", "open pdfs in
@@ -63,11 +73,12 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import hud
+from . import autonomy, hud
 from .desktop import guard
 from .desktop import settings_guided as sg
 from .desktop import settings_journal as sj
@@ -91,6 +102,14 @@ POLL_EVERY_MS = 30_000           # the watch reads Windows' animation setting th
 POLL_FIRST_MS = 3_000
 CARD_FILE = "shown_card.json"    # the card that is on screen, kept so it comes back after a restart (see ``restore``)
 MAX_CARD_BYTES = 64 * 1024
+# Less friction part 3: what runs at once. A card for these two keeps its click (a list the owner ticks; files to the bin).
+CLICK_ONLY = (sr.STARTUP_APPS, sr.CLEAR_TEMP)
+FLIP_AUTO_PER_DAY = 6            # Windows' flips put right by Jarvis himself at most this many times a day
+ASK_AUTO, FLIP_AUTO = "ask", "flip"      # why a card was carried out at once: the owner's request, or the flip watch
+FLIP_AUTO_TITLE = "Animations turned back on"
+FLIP_AUTO_NOTE = "Windows turned animations off again; I turned them back on."
+ACTIVITY_AUTO = "Changed on my own"
+ACTIVITY_UNDO_SUB = "Undo on its card"
 
 TITLE_UNDO_WAITS = "Undo: {count} changed since"
 LEAD = "Remote Desktop switched them off. {count}, each with Undo."
@@ -266,6 +285,9 @@ class SettingsUi(QObject):
         self._undo_ticks: set[int] = set()
         self._running_kind = ""                            # "change", "retry" or "undo" while RUNNING
         self._flips = 0
+        self._auto: tuple[str, str, str] | None = None     # the card carried out at once: (run id, ASK/FLIP_AUTO, log key)
+        self._flip_event: int | None = None                # the flip event (watch.events) Jarvis last put right by himself
+        self._flip_auto_times: list[float] = []            # when he did (the cap counts these and autonomy_log's)
         self._notice = ""
         self._finished_at = 0.0
         self.counts: dict[str, int] = {}
@@ -516,7 +538,8 @@ class SettingsUi(QObject):
             meta = f"Done · {done} of {changing} checked"
             if self._hold_end(card) and done:                      # a hold: the card says until when
                 meta = f"Done · Awake until {sr.clock_words(self._hold_end(card), card.made_at)}"
-            return self._frame(DONE, title, meta, rows, note=self._done_note(card), acts=acts)
+            note = FLIP_AUTO_NOTE if self._auto_why(card) == FLIP_AUTO else self._done_note(card)
+            return self._frame(DONE, title, meta, rows, note=note, acts=acts)
         retry = any(end.reason in _RETRY_REASONS for end in failed)
         if retry:
             acts.append(self._act("retry", "Try the last one again" if len(failed) == 1 else "Try the failed ones again",
@@ -612,7 +635,7 @@ class SettingsUi(QObject):
         if recipe_id in sg.ROUTE_IDS:                      # part 6: steps, a page the owner opens, or "off limits"
             self._show_guided(recipe_id, value)
             return
-        self._propose(recipe_id, value, speak=True)
+        self._propose(recipe_id, value, speak=True, auto=ASK_AUTO)
 
     def set_picker(self, picker: Callable[[str], Any] | None) -> None:
         """The picker for loosely worded asks (tests pass a fake)."""
@@ -652,9 +675,12 @@ class SettingsUi(QObject):
             self._count("pick:none")
             self._tell(NO_PICK_WORDS, tone=hud.TONE_WARN)
             return
-        self._propose(recipe_id, value, speak=True)
+        self._propose(recipe_id, value, speak=True, auto=ASK_AUTO)
 
-    def _propose(self, recipe_id: str, value: str, *, speak: bool, ticks: Any = None) -> None:
+    def _propose(self, recipe_id: str, value: str, *, speak: bool, ticks: Any = None, auto: str = "") -> None:
+        """``auto``: why the card may be carried out at once when it is made (ASK_AUTO: the owner's own request;
+        FLIP_AUTO: Windows switched animations off again); "" for a card that only waits (the quiet card's "turn back
+        on" click, a card brought back after a restart)."""
         self._op += 1
         op = self._op
 
@@ -664,20 +690,24 @@ class SettingsUi(QObject):
                 raise sr.SettingsUnavailable("the settings can't be reached")
             return control.propose(recipe_id, value)
 
-        self._submit(work, lambda result: self._proposed(op, result, speak, ticks))
+        self._submit(work, lambda result: self._proposed(op, result, speak, ticks, auto))
 
-    def _proposed(self, op: int, result: Any, speak: bool, ticks: Any = None) -> None:
+    def _proposed(self, op: int, result: Any, speak: bool, ticks: Any = None, auto: str = "") -> None:
         if op != self._op or self._state == RUNNING:
             return
         if isinstance(result, sr.SettingsUnavailable):
             logger.info("Settings: a card could not be made (unavailable)")
             if speak:
                 self._tell("I can't reach the settings on this PC, {sir}.", tone=hud.TONE_WARN)
+            elif auto == FLIP_AUTO:
+                self._show_flip()                           # Jarvis couldn't look: the quiet card, as ever
             return
         if isinstance(result, BaseException) or not isinstance(result, sr.SettingsCard):
             logger.info("Settings: a card could not be made (%s)", type(result).__name__)
             if speak:
                 self._tell("I can't change that one, {sir}.", tone=hud.TONE_WARN)
+            elif auto == FLIP_AUTO:
+                self._show_flip()
             return
         changing = result.changing()
         locked = (not changing and result.recipe_id == sr.STARTUP_APPS and bool(result.rows)
@@ -692,6 +722,12 @@ class SettingsUi(QObject):
                 self._tell(ALREADY_WORDS if result.recipe_id == sr.ANIMATIONS
                            else sr.recipe_words(result.recipe_id, result.value).already or ALREADY_WORDS)
             return
+        if auto and ticks is None and self._auto_ok(result, changing):
+            self._start_auto(result, auto)
+            return
+        if auto == FLIP_AUTO:
+            self._show_flip()                               # not a card to carry out by itself: the quiet card
+            return
         self._stop_dnd_reads()
         self._state, self._card, self._guided = WAITS, result, None
         self._ticks = set() if result.untick else {row.seq for row in changing}
@@ -704,6 +740,78 @@ class SettingsUi(QObject):
         self._announce(True)
         if speak:
             self._tell(self._proposal_line(result, len(changing)))
+
+    # ---- carried out at once (less friction part 3) -----------------------------------------------------------------
+
+    def _auto_on(self) -> bool:
+        """``[autonomy] settings`` and the master switch are on. A host with no config (a test's stub) never goes by itself."""
+        cfg = getattr(self.host, "config", None)
+        return cfg is not None and autonomy.allowed(cfg, autonomy.SETTINGS)
+
+    def _auto_ok(self, card: sr.SettingsCard, changing: tuple[sr.SettingRow, ...]) -> bool:
+        """A card that may be carried out the moment it is made: the switches are on, it is not Startup apps or Clear Temp,
+        it starts with every row it would change ticked (not an untick list) and has something to change. A row that can't
+        be changed (a monitor that gives no answer) is shown unticked with its reason and is left alone, as on a click."""
+        return (self._auto_on() and card.recipe_id not in CLICK_ONLY and not card.untick and not card.info
+                and not card.page and bool(changing))
+
+    def _log(self) -> Any:
+        return getattr(self.host, "_al", None)
+
+    def _log_now(self) -> datetime:
+        return datetime.fromtimestamp(self._clock()).astimezone()
+
+    def _start_auto(self, card: sr.SettingsCard, why: str) -> None:
+        """The owner's request (or the flip) is the OK: record it, then carry the card's ticked rows out as the "go" click
+        would. The log entry is written first, so a crash never lets it go twice. Nothing is said here: the result is."""
+        self._stop_dnd_reads()
+        self._state, self._card, self._guided = WAITS, card, None
+        self._ticks = {row.seq for row in card.changing()}
+        self._ends, self._undo_ends, self._undo_ticks = {}, {}, set()
+        self._notice, self._finished_at, self._ended = "", 0.0, False
+        key = f"flip:{card.run_id}" if why == FLIP_AUTO else card.run_id
+        self._auto = (card.run_id, why, key)
+        self._count("card")
+        self._count(f"auto:{why}")
+        title = FLIP_AUTO_TITLE if why == FLIP_AUTO else sr.recipe_title(card.recipe_id, card.value)
+        log = self._log()
+        if why == FLIP_AUTO:
+            self._flip_auto_times.append(self._clock())
+        if log is not None:
+            try:
+                log.record(key, autonomy.SETTINGS, title, self._log_now())
+            except Exception as exc:  # noqa: BLE001 - a log that can't be kept never stops the change
+                logger.warning("Settings: the autonomy log was not written (%s)", type(exc).__name__)
+        logger.info("Settings: carrying %s out on its own (%s, %d rows, %s)", card.recipe_id, card.run_id,
+                    len(self._ticks), why)
+        self._run_change(card, sorted(self._ticks), "change", fresh=True)
+
+    def _auto_why(self, card: sr.SettingsCard) -> str:
+        """ASK_AUTO or FLIP_AUTO when ``card`` was carried out at once, else ""."""
+        return self._auto[1] if self._auto is not None and self._auto[0] == card.run_id else ""
+
+    def _auto_key(self, card: sr.SettingsCard) -> str:
+        return self._auto[2] if self._auto is not None and self._auto[0] == card.run_id else ""
+
+    def _flip_auto_allowed(self) -> bool:
+        """Jarvis may put animations back himself for this flip: the switches are on, this flip event was not already handled,
+        fewer than FLIP_AUTO_PER_DAY today, and the owner has not undone such a run today."""
+        if not self._auto_on():
+            return False
+        event = getattr(self._watch, "events", None)
+        event = event if isinstance(event, int) and not isinstance(event, bool) else None
+        if event is not None and event == self._flip_event:
+            return False
+        today = self._log_now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        done = sum(1 for moment in self._flip_auto_times if moment >= today)
+        log = self._log()
+        if log is not None:
+            mine = [entry for entry in log.today(self._log_now()) if entry.kind == autonomy.SETTINGS
+                    and entry.key.startswith("flip:")]
+            if any(entry.undone for entry in mine):
+                return False
+            done = max(done, len(mine))
+        return done < FLIP_AUTO_PER_DAY
 
     def _show_info(self, card: sr.SettingsCard, speak: bool) -> None:
         """A part 5 card with nothing to change (an app that is not in the startup list, no monitor that answers): the
@@ -1268,13 +1376,13 @@ class SettingsUi(QObject):
         self._ticks = set(again) | {seq for seq in self._ticks if seq in self._ends}
         return self._run_change(card, again, "retry")
 
-    def _run_change(self, card: sr.SettingsCard, seqs: list[int], kind: str) -> bool:
+    def _run_change(self, card: sr.SettingsCard, seqs: list[int], kind: str, fresh: bool = False) -> bool:
         self._state, self._running_kind = RUNNING, kind
         self._op += 1
         op = self._op
         self._count(kind)
         logger.info("Settings: %s begins (%s, %d rows)", kind, card.run_id, len(seqs))
-        self._announce(False)
+        self._announce(fresh)               # (fresh: a card carried out at once is new on the canvas)
         progress = self._delivery.progressed
 
         def work() -> Any:
@@ -1311,13 +1419,21 @@ class SettingsUi(QObject):
         self._finished_at = self._clock()
         logger.info("Settings: %s ended (%s, done=%d failed=%d)", card.run_id, self._state, done, failed)
         self._arm_after_change(card)
-        self._activity_done(card, done, failed, len(self._ticks) if card.untick else len(card.changing()))
+        why = self._auto_why(card)
+        log = self._log()
+        if why and not done and log is not None:             # nothing took: the log says it did not go
+            log.mark_failed(self._auto_key(card))
+        self._activity_done(card, done, failed, len(self._ticks) if card.untick else len(card.changing()), why)
         self._announce(False)
-        self._tell_result(card, done, failed)
+        if why != FLIP_AUTO:                                  # (the flip's put-back is quiet: the card and Activity only)
+            self._tell_result(card, done, failed)
 
-    def _activity_done(self, card: sr.SettingsCard, done: int, failed: int, total: int) -> None:
+    def _activity_done(self, card: sr.SettingsCard, done: int, failed: int, total: int, why: str = "") -> None:
         tag = hud.TAG_DONE if not failed else hud.TAG_STOP
-        if card.recipe_id == sr.KEEP_AWAKE:
+        if why and done and not failed:                       # carried out at once: said as such, with where the Undo is
+            words = ((FLIP_AUTO_NOTE.rstrip("."), ACTIVITY_UNDO_SUB) if why == FLIP_AUTO else
+                     (f"{ACTIVITY_AUTO}: {sr.recipe_title(card.recipe_id, card.value)}", ACTIVITY_UNDO_SUB))
+        elif card.recipe_id == sr.KEEP_AWAKE:
             words = ("Kept the PC awake", f"UNTIL {sr.clock_words(self._hold_end(card), card.made_at).upper()}") \
                 if self._hold_end(card) else ("Let the PC sleep again", f"{done} OF {total}")
         else:
@@ -1396,6 +1512,9 @@ class SettingsUi(QObject):
         forceable = self._forceable()
         self._state = UNDO_WAITS if forceable else UNDONE
         put = sum(1 for end in self._undo_ends.values() if end.outcome == sr.UNDONE)
+        log, key = self._log(), self._auto_key(card)
+        if put and key and log is not None:                   # the owner took Jarvis's own change back: the log keeps it
+            log.mark_undone(key)
         self._arm_after_undo(card)
         self._activity_undone(card, put, len(self._undo_ends))
         self._announce(False)
@@ -1522,10 +1641,23 @@ class SettingsUi(QObject):
             self.flipped()
 
     def flipped(self) -> None:
-        """Windows switched animations off again (the watch counted it): the quiet card, unless one waits or runs."""
+        """Windows switched animations off again (the watch counted it), unless a card waits or runs. Jarvis puts them back
+        on himself (the animations recipe, carried out at once, quiet) when ``_flip_auto_allowed``: once per flip event,
+        FLIP_AUTO_PER_DAY a day at most. Else the quiet card, which waits for the owner's click."""
         if self._closed or self._state in (WAITS, RUNNING, UNDO_WAITS, GUIDED):
             return
         self._flips = int(getattr(self._watch, "flips", 1) or 1)
+        if self._flip_auto_allowed():
+            event = getattr(self._watch, "events", None)
+            self._flip_event = event if isinstance(event, int) and not isinstance(event, bool) else None
+            self._propose(sr.ANIMATIONS, "on", speak=False, auto=FLIP_AUTO)
+            return
+        self._show_flip()
+
+    def _show_flip(self) -> None:
+        """The quiet "Animations are off again" card (nothing changes until the owner says so)."""
+        if self._closed or self._state in (WAITS, RUNNING, UNDO_WAITS, GUIDED):
+            return
         self._stop_dnd_reads()
         self._state, self._card, self._guided = FLIP, None, None
         self._ticks, self._ends, self._undo_ends, self._undo_ticks = set(), {}, {}, set()

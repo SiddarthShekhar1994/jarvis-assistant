@@ -1,7 +1,8 @@
 """The live meeting helper, part 3: the cards (no Qt, nothing wired into the app yet).
 
 A call's checks find to-dos and calendar events (ask.meeting_check.LiveItem). Each becomes a MeetingCard that waits for
-the owner's click; the follow-up emails come at the end, from the summary, through the existing email approval card.
+the owner's click - or, under ``[autonomy] meetings``, is kept at once (``keep_auto``, below); the follow-up emails come
+at the end, from the summary, through the existing email approval card.
 
     to-do      Keep -> a new row in the owner's To-do's database (Name, Due date when there is one, Status "Not
                started": the property names are todo_notion.PROPS). Undo (10 minutes) archives the row.
@@ -18,6 +19,11 @@ the owner's click; the follow-up emails come at the end, from the summary, throu
 made and when. "Not this" tells the live checker (add_found), so the next checks never propose that card again.
 
 Nothing leaves the PC without the owner's click on that card: ``keep`` is that click, ``email_cards`` only prepares.
+The one exception is ``keep_auto`` ("less friction" part 4, ``[autonomy] meetings``): a to-do and an own-calendar hold
+touch only the owner's own things and can be undone, so the app keeps them as they are found - the same ``keep`` with
+the "Invite too" tick OFF (no guest is ever invited, nobody is told) and the same 10-minute Undo. A card that cannot be
+kept that way (Notion or Calendar not set up, refused, offline, a clash with a busy time, a start already past) stays
+waiting for a click exactly as before, with nothing more said; it is tried once. An email card is never kept here.
 Logs: "Meeting live <id>: card <card id> kind=<kind> status=<status>", and a failure by its exception type only.
 Never a title, a name, an address, a date the owner said or a word of the transcript.
 """
@@ -337,6 +343,44 @@ class MeetingCards:
         finally:
             with self._lock:
                 self._busy.discard(card_id)
+                self._save()
+        self._tell(card)
+        return card
+
+    def can_keep_auto(self, card: MeetingCard) -> bool:
+        """The card may be kept on its own: a waiting to-do with Notion and its database set up, or an own-calendar hold
+        (never one that clashes with a busy time, or that starts before now) with the calendar set up; not tried before."""
+        if card.status != STATUS_WAITING or card.fields.get("auto") or card.id in self._busy:
+            return False
+        if card.kind == KIND_TODO:
+            return self.notion is not None and bool(self.todo_database)
+        if card.kind != KIND_CALENDAR or self.calendar is None or card.fields.get("clash") is True:
+            return False
+        start = card.start
+        if start is None:
+            return False
+        try:
+            return start.replace(tzinfo=None) >= self._wall().replace(tzinfo=None)
+        except (OverflowError, TypeError, ValueError):
+            return False
+
+    def keep_auto(self, card_id: str) -> MeetingCard | None:
+        """Keep a waiting to-do or hold on its own (``can_keep_auto``): ``keep`` with no invite. It is tried once
+        (``fields["auto"]``). When it does not go, the card is waiting again with no message: the owner's click is
+        as it was. Returns the card; None for an unknown id."""
+        with self._lock:
+            card = self._cards.get(card_id)
+            if card is None or not self.can_keep_auto(card):
+                return card
+            card.fields["auto"] = "tried"
+        self.keep(card_id, invite=False)
+        with self._lock:
+            if card.status == STATUS_FAILED:
+                card.status = STATUS_WAITING
+                card.message = ""
+                self._save()
+            elif card.status == STATUS_KEPT:
+                card.fields["auto"] = "kept"
                 self._save()
         self._tell(card)
         return card

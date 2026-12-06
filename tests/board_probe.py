@@ -1094,6 +1094,10 @@ def main(case: str) -> dict[str, Any]:
         from tests.board_code_probe import code_case
 
         report.update(code_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "meeting":
+        from tests.board_meeting_probe import meeting_case
+
+        report.update(meeting_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_layout":
         report.update(canvas_layout_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_ways":

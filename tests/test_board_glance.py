@@ -24,7 +24,7 @@ from PySide6.QtCore import QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
-from briefing_reader import holo, pictures, snapshots
+from briefing_reader import holo, meeting_frames, pictures, snapshots
 from briefing_reader.actions import parse_action_line
 from briefing_reader.agenda import Deadline
 from briefing_reader.ask.mail import MailMessage, MailPerson, MailThread
@@ -119,6 +119,10 @@ def built_frames() -> dict[str, tuple[dict, QImage | None]]:
     found["pinned"] = (checked({"type": "frame", "id": "x1", "kind": "text", "title": "A title of sixty characters "
                                 "that has to wrap onto two lines", "meta": "Tue 17 Nov · 3 meetings",
                                 "pinned": True, "changed": True, "body": {"text": "word " * 60}}), None)
+    found["meeting"] = (checked(meeting_frames.from_live(meeting_frames.MeetingScreen(
+        phase="live", title="Weekly sync with Ana", seconds=600, lines=[meeting_frames.ScreenLine(1, "you", "Hello Ana")],
+        cards=[meeting_frames.ScreenCard("c1", "todo", "waiting", "Send Ana the deck"),
+               meeting_frames.ScreenCard("c2", "todo", "kept", "Book the room")]))), None)
     found["hostile"] = (checked({"type": "frame", "id": "h1", "kind": "text", "title": "W" * 60, "meta": "M" * 40,
                                  "body": {"text": "x" * 400, "rows": [{"lead": "L" * 40, "text": "T" * 60,
                                                                        "meta": "E" * 40}] * 8}}), None)
@@ -206,6 +210,10 @@ class LayoutTests(unittest.TestCase):
         self.assertIn("DONE", words["todos"])
         self.assertIn("WAITING · 30H", words["followups"])
         self.assertIn("+4 MORE", words["list"])
+        self.assertIn("Listening", words["meeting"])                       # the call's phase and what waits, never its words
+        self.assertIn("Send Ana the deck", words["meeting"])
+        self.assertNotIn("Book the room", words["meeting"])
+        self.assertNotIn("Hello Ana", words["meeting"])
         self.assertIn("CHECKED 9:44 AM", words["empty"])
         self.assertIn("CHANGED", words["pinned"])
         page, picture = all_frames()["page"]
