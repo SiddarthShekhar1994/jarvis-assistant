@@ -6,10 +6,11 @@ Agents screen shows. Qt-free and pure: no file, no log, no network, no clock, no
     approval_rows(cards, waiting) -> list[tuple[str, str]]
         the cards that wait on Approvals (hud.ActionCard: actionable, its status one of ``waiting`` - approvals_view's
         WAITING), each as the Approvals screen's queue words it: its kind label and its title, in the screen's order
-    from_approvals(count, rows, *, frame_id) -> Built | None
+    from_approvals(count, rows, *, frame_id, title="") -> Built | None
         the "waits for your OK" frame (kind "approvals"): how many cards wait (``count``: the corner's Approvals number,
         the desktop HUD's waiting cards with them) and the first APPROVALS_ROWS of ``rows``; amber on the page, whose
-        one button opens Approvals. None while nothing waits: the frame is there only while something does
+        one button opens Approvals. None while nothing waits: the frame is there only while something does. ``title``:
+        "Needs you · 1 PM" for the hour after the "needs you" digest was said (chief of staff E7), else the usual one
     from_agents(lines, *, frame_id) -> Built | None
         the Agents frame (kind "agents"): one row per AgentLine (standing_ui.StandingController.agent_lines: the data
         the Agents screen already shows), at most ROWS_CAP (the rest counted in "more"), the meta "2 on", and how many
@@ -84,8 +85,9 @@ def approval_rows(cards: Iterable[Any], waiting: Collection[str]) -> list[tuple[
     return rows
 
 
-def from_approvals(count: Any, rows: Sequence[tuple[Any, Any]], *, frame_id: str) -> Built | None:
-    """The "waits for your OK" frame (see the module doc)."""
+def from_approvals(count: Any, rows: Sequence[tuple[Any, Any]], *, frame_id: str, title: Any = "") -> Built | None:
+    """The "waits for your OK" frame (see the module doc). ``title`` (chief of staff E7: "Needs you · 1 PM" for the hour
+    after a digest) replaces the frame's own title when it is given; the rest of the frame is the same."""
     frame_id = _check_id(frame_id)
     shown = [(clean(kind, protocol.META_CAP) or CARD_KIND, clean(title, protocol.TITLE_CAP) or pictures.NO_TITLE)
              for kind, title in list(rows or ())[:APPROVALS_ROWS]]
@@ -93,7 +95,8 @@ def from_approvals(count: Any, rows: Sequence[tuple[Any, Any]], *, frame_id: str
     if total <= 0:
         return None
     body = {"count": total, "rows": [{"kind": kind, "title": title} for kind, title in shown]}
-    return Built((_frame(frame_id, "approvals", APPROVALS_TITLE, meta=APPROVALS_META.format(count=total), body=body),))
+    heading = clean(title, protocol.TITLE_CAP) or APPROVALS_TITLE
+    return Built((_frame(frame_id, "approvals", heading, meta=APPROVALS_META.format(count=total), body=body),))
 
 
 def from_agents(lines: Iterable[AgentLine], *, frame_id: str) -> Built | None:

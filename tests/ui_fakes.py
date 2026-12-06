@@ -602,7 +602,8 @@ def calendar_auto_off(extra: str) -> str:
     ``meetings = true`` / ``capture = true`` / ``docs = true`` in its config_extra.
     """
     head = re.search(r"^\[autonomy\][ \t]*$", extra, re.M)
-    keys = ("calendar", "rsvp", "settings", "meetings", "capture", "docs", "trust")   # (part 5: earned trust, trust.py)
+    # (part 5: earned trust, trust.py; E7: the one "needs you" digest, digest.py - tests/test_digest.py turns it on)
+    keys = ("calendar", "rsvp", "settings", "meetings", "capture", "docs", "trust", "digest")
     if head is None:
         return extra + "\n[autonomy]\n" + "".join(f"{key} = false\n" for key in keys)
     rest = extra[head.end():]
@@ -665,6 +666,12 @@ class AppHarness:
         no_auto = mock.patch.object(followup_drafts, "AUTO_DRAFTS", False)
         no_auto.start()
         test.addCleanup(no_auto.stop)
+        # Chief of staff E6: the meeting brief made ahead (prep_ahead.py); tests/test_prep_wiring.py patches it back on.
+        from briefing_reader import prep_ahead
+
+        no_prep = mock.patch.object(prep_ahead, "AUTO_PREP", False)
+        no_prep.start()
+        test.addCleanup(no_prep.stop)
         if productivity and "[productivity]" not in config_extra:
             config_extra = PRODUCTIVITY_ON + prod_extra + config_extra
         if "[briefing]" not in config_extra:

@@ -31,6 +31,9 @@ Public API
     for a card whose NEW RECIPIENT is not ticked, and "Unsubscribe these N" while two or more Unsubscribe cards wait:
     ``set_group(send, unsubscribe, waiting)``; ``sendAllRequested`` / ``unsubscribeAllRequested`` are their clicks (one click
     each: every card starts its own hidden hold and keeps its own Undo; the app does the sending).
+    Chief of staff E7: with the "needs you" digest on, "Yes to these N" beside them while two or more cards that only touch the
+    owner's own things and can be undone wait: ``set_group(send, unsubscribe, waiting, yes)``; ``yesAllRequested`` is its click
+    (the app carries each out through its own path, each with its own Undo; never a Reply, Email, RSVP, Cancel or Unsubscribe).
 
 ``Done on my own today`` / ``What I do on my own`` (the "less friction" work, part 5)
     Two quiet lists at the top of the queue, above the waiting tiles (the owner found them under the tiles; fixes of
@@ -76,6 +79,8 @@ RULES_OWN_EMPTY = "Nothing on its own."
 # The buttons of the two lists (``ownRequested`` says which was pressed).
 OWN_UNDO, OWN_RESTORE, OWN_STOP, OWN_AGAIN, OWN_YES, OWN_KEEP = "undo", "restore", "stop", "again", "yes", "keep"
 OWN_REMOVE = "remove"        # the Remove of one of the owner's own rules (``rule_items``)
+SWITCH_KEY = "switch:"       # the key of a line of Jarvis's own work the owner can stop (``switch_item``): "switch:" + the key
+SWITCH_STOP_TEXT = "Stop"
 EMPTY_TEXT = "Nothing needs your OK, sir."
 # Card statuses that still wait for the owner (a queue tile) and those already decided (Decided today).
 WAITING = (hud.CARD_PENDING, hud.CARD_FAILED, hud.CARD_UNKNOWN, hud.CARD_WORKING, hud.CARD_SIGNIN)
@@ -376,6 +381,12 @@ def site_items(sites: Sequence[str]) -> list[OwnItem]:
         OwnButton(OWN_STOP, SITE_STOP_TEXT, f"Stop opening {site} during tasks"),)) for site in sites]
 
 
+def switch_item(key: str, text: str) -> OwnItem:
+    """"What I do on my own": a line for one of Jarvis's own jobs, with a Stop (an ordinary row and button: the click is
+    ``ownRequested(OWN_STOP, SWITCH_KEY + key)``; the app turns that ``[autonomy]`` switch off)."""
+    return OwnItem(f"{SWITCH_KEY}{key}", text, "", (OwnButton(OWN_STOP, SWITCH_STOP_TEXT, f"Stop: {text}"),))
+
+
 RULE_KEY = "rule:"           # the key of one of the owner's own rules (owner_rules.py): "rule:" + its id
 RULE_REMOVE_TEXT = "Remove"
 
@@ -668,6 +679,8 @@ DONE_ALL_TIP = "Lists them first; Done only records that you handled them - noth
 SEND_ALL_TEXT = "Send these {count}"
 SEND_ALL_TIP = "Sends each one; each keeps its own Undo"
 UNSUBSCRIBE_ALL_TEXT = "Unsubscribe these {count}"
+YES_ALL_TEXT = "Yes to these {count}"
+YES_ALL_TIP = "Does each one on your own things; each keeps its own Undo"
 UNSUBSCRIBE_ALL_TIP = "Each one's own link is checked first; each keeps its own Undo until it goes"
 
 
@@ -680,6 +693,7 @@ class BatchBar(QWidget):
     doneRequested = Signal()       # "Mark N overdue to-dos done..."
     sendRequested = Signal()       # "Send these N" (less friction C2)
     unsubscribeRequested = Signal()   # "Unsubscribe these N"
+    yesRequested = Signal()           # "Yes to these N" (chief of staff E7)
     HEIGHT = 40
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -690,6 +704,7 @@ class BatchBar(QWidget):
         self._send = 0
         self._send_waiting = 0
         self._unsub = 0
+        self._yes = 0
         self._run_text = ""
         self.setAccessibleName("Add all")
         row = QHBoxLayout(self)
@@ -706,8 +721,13 @@ class BatchBar(QWidget):
         self.unsub_button.setToolTip(UNSUBSCRIBE_ALL_TIP)
         self.unsub_button.clicked.connect(self.unsubscribeRequested)
         self.unsub_button.hide()
+        self.yes_button = holo.HoloButton("", holo.AMBER_GHOST, size=holo.SIZE_SM)
+        self.yes_button.setToolTip(YES_ALL_TIP)
+        self.yes_button.clicked.connect(self.yesRequested)
+        self.yes_button.hide()
         row.addWidget(self.send_button, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         row.addWidget(self.unsub_button, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.yes_button, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.button = holo.HoloButton("", holo.AMBER_GHOST, size=holo.SIZE_SM)
         self.button.clicked.connect(self._on_click)
         # The overdue to-dos (the walkthrough of 2026-11-28): their Done only records, so they may go together.
@@ -750,18 +770,25 @@ class BatchBar(QWidget):
     def overdue(self) -> int:
         return self._overdue
 
-    def set_group(self, send: int, unsubscribe: int, waiting: int = 0) -> None:
+    def set_group(self, send: int, unsubscribe: int, waiting: int = 0, yes: int = 0) -> None:
         """"Send these N" while ``send`` >= 2 mails are ready, with the status line "1 waits for your tick" when
-        ``waiting`` more have a NEW RECIPIENT not ticked; "Unsubscribe these N" while ``unsubscribe`` >= 2 (anything
-        below 2 hides its button; the app passes the counts only while nothing else runs)."""
+        ``waiting`` more have a NEW RECIPIENT not ticked; "Unsubscribe these N" while ``unsubscribe`` >= 2; "Yes to these N"
+        while ``yes`` >= 2 own-things cards wait (anything below 2 hides its button; the app passes the counts only while
+        nothing else runs)."""
         self._send = max(0, int(send))
         self._send_waiting = max(0, int(waiting))
         self._unsub = max(0, int(unsubscribe))
+        self._yes = max(0, int(yes))
         self.send_button.setText(SEND_ALL_TEXT.format(count=self._send))
         self.send_button.setAccessibleName(self.send_button.text())
         self.unsub_button.setText(UNSUBSCRIBE_ALL_TEXT.format(count=self._unsub))
         self.unsub_button.setAccessibleName(self.unsub_button.text())
+        self.yes_button.setText(YES_ALL_TEXT.format(count=self._yes))
+        self.yes_button.setAccessibleName(self.yes_button.text())
         self._sync_visible()
+
+    def yes_count(self) -> int:
+        return self._yes
 
     def send_count(self) -> int:
         return self._send
@@ -777,15 +804,18 @@ class BatchBar(QWidget):
         done = self._overdue > 0 and idle
         send = self._send >= 2 and idle
         unsub = self._unsub >= 2 and idle
+        yes = self._yes >= 2 and idle
         self.done_button.setVisible(done)
         self.done_button.updateGeometry()
         self.send_button.setVisible(send)
         self.send_button.updateGeometry()
         self.unsub_button.setVisible(unsub)
         self.unsub_button.updateGeometry()
+        self.yes_button.setVisible(yes)
+        self.yes_button.updateGeometry()
         words = self._run_text if not idle else (wait_line(self._send_waiting) if send else "")
         self.label.setText(words.upper())
-        self.setVisible(self._state != BATCH_HIDDEN or done or send or unsub)
+        self.setVisible(self._state != BATCH_HIDDEN or done or send or unsub or yes)
 
     def state(self) -> str:
         return self._state
@@ -817,6 +847,7 @@ class ApprovalsStage(QWidget):
     overdueDoneRequested = Signal()
     sendAllRequested = Signal()         # "Send these N"
     unsubscribeAllRequested = Signal()  # "Unsubscribe these N"
+    yesAllRequested = Signal()          # "Yes to these N" (chief of staff E7)
     ownRequested = Signal(str, str)     # a button of the "on my own" lists: (what, key)
 
     def __init__(self, cards: hud.ActionList, parent: QWidget | None = None) -> None:
@@ -833,6 +864,7 @@ class ApprovalsStage(QWidget):
         self.batch_bar.doneRequested.connect(self.overdueDoneRequested)
         self.batch_bar.sendRequested.connect(self.sendAllRequested)
         self.batch_bar.unsubscribeRequested.connect(self.unsubscribeAllRequested)
+        self.batch_bar.yesRequested.connect(self.yesAllRequested)
         cards.changed.connect(self._schedule_sync)
         self._sync_pending = False
         self._schedule_sync()
@@ -872,10 +904,11 @@ class ApprovalsStage(QWidget):
         if self.batch_bar.isVisibleTo(self) != shown:
             self._place()
 
-    def set_group(self, send: int, unsubscribe: int, waiting: int = 0) -> None:
-        """The batch bar's "Send these N" (with "1 waits for your tick") and "Unsubscribe these N" (below 2: hidden)."""
+    def set_group(self, send: int, unsubscribe: int, waiting: int = 0, yes: int = 0) -> None:
+        """The batch bar's "Send these N" (with "1 waits for your tick"), "Unsubscribe these N" and "Yes to these N" (below
+        2: hidden)."""
         shown = self.batch_bar.isVisibleTo(self)
-        self.batch_bar.set_group(send, unsubscribe, waiting)
+        self.batch_bar.set_group(send, unsubscribe, waiting, yes)
         if self.batch_bar.isVisibleTo(self) != shown:
             self._place()
 

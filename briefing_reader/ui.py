@@ -126,8 +126,8 @@ from PySide6.QtWidgets import (
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_approve, voice_fx)
-from . import (autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, overrides, owner_rules, todo_auto, todo_done,
-               todo_notion, todo_rescan, trust)
+from . import (autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, digest, overrides, owner_rules, todo_auto,
+               todo_done, todo_notion, todo_rescan, trust)
 from . import dock as dock_mod
 from . import holo, home, hud, window_chrome
 from .board import view as board_view
@@ -5392,6 +5392,7 @@ _GREETING_WAIT_MS = 3000          # an opening greeting waits this long for the 
 _PRERENDER_WAIT_MS = 30_000
 _GREETING_REPEAT_S = 120.0        # an open of a hidden or minimized window greets again after this
 _LOCK_RECHECK_MS = 5000           # a held announcement checks the lock screen again this often
+DIGEST_TICK_MS = 30_000           # the "needs you" digest looks this often whether its time has come (E7)
 _CONVERSATION_SAVE_MS = 500       # conversation.json is written this long after the conversation changed
 _CONVERSATION_PRUNE_MS = 3600 * 1000   # ... and hourly: an entry leaves it within the hour after a day
 
@@ -6965,6 +6966,13 @@ class AppController(QObject):
         # Chief of staff part E1 (owner_rules.py): the owner's own rules ("never book my mornings"), the data folder's
         # owner_rules.json; ``_rule_undos`` are the "Got it" lines whose Undo (24 hours) is still on offer.
         self._rules = owner_rules.Store(Path(config.data_dir))
+        # Chief of staff part E7 (digest.py): which "needs you" digest time was said last and which cards it told; the data
+        # folder's digest.json. The timer looks every DIGEST_TICK_MS whether a digest time has come (and it may be said).
+        self._digest = digest.Ledger(Path(config.data_dir) / digest.FILE)
+        self._digest_timer = QTimer(self)
+        self._digest_timer.setInterval(DIGEST_TICK_MS)
+        self._digest_timer.timeout.connect(self._digest_tick)
+        self._digest_timer.start()
         self._rule_undos: dict[int, _RuleUndo] = {}
         self._rule_seq = 0
         self._ca_pending = False                  # a scan of the cards for ones to carry out is queued
@@ -7415,6 +7423,7 @@ class AppController(QObject):
         reading.approvals_stage.overdueDoneRequested.connect(self.request_overdue_done)
         reading.approvals_stage.sendAllRequested.connect(self.request_send_all)
         reading.approvals_stage.unsubscribeAllRequested.connect(self.request_unsubscribe_all)
+        reading.approvals_stage.yesAllRequested.connect(self.request_yes_all)
         reading.approvals_stage.ownRequested.connect(self.on_own_requested)
         reading.denyClicked.connect(self.deny_action)
         reading.whyEntered.connect(self.on_why_entered)
@@ -9291,7 +9300,9 @@ class AppController(QObject):
         ready, waiting = ([], 0) if blocked else self._send_group()
         unsubscribe = [] if blocked else self._unsubscribe_group()
         send = len(ready) if len(ready) >= batch.MIN_GROUP else 0
-        stage.set_group(send, len(unsubscribe) if len(unsubscribe) >= batch.MIN_GROUP else 0, waiting if send else 0)
+        yes = 0 if blocked else len(self._yes_group())
+        stage.set_group(send, len(unsubscribe) if len(unsubscribe) >= batch.MIN_GROUP else 0, waiting if send else 0,
+                        yes if yes >= batch.MIN_GROUP else 0)
 
     # ---- the overdue to-dos' Mark done (the walkthrough of 2026-11-28): one confirm, each card's own Done ----------
 
@@ -9420,6 +9431,27 @@ class AppController(QObject):
         for action, mail in ready:
             self._start_send_hold(action, sender=mail.sender)
         self._activity(hud.TAG_RUN, batch.sent_line(len(ready), waiting), "SEND THESE")
+
+    def _yes_group(self) -> list[ProposedAction]:
+        """The cards "Yes to these N" carries out now (chief of staff E7), with the digest on: the ones Add all would add
+        (an own-calendar event or a to-do's block, nothing noted, tried or past) that digest.yes_ok also lets through - only
+        the owner's own things, undoable; never mail, an RSVP, a Move, a Cancel, an Unsubscribe or a card with guests."""
+        if not digest.active(self.config) or self.state == STATE_QUITTING:
+            return []
+        return [action for action in self._batch_candidates() if digest.yes_ok(action)]
+
+    def request_yes_all(self) -> None:
+        """The bar's "Yes to these N": every card of ``_yes_group`` is carried out through its own path, one after the
+        other (the calendar worker takes one at a time), each with its own Undo - exactly the run of "Add all N to
+        calendar", started only by this click (never voice, Ask, the canvas or the HUD). Logs: counts."""
+        if self._decision_click_too_soon() or self._batch is not None or self._batch_blocked():
+            return
+        listed = self._yes_group()
+        if len(listed) < batch.MIN_GROUP:
+            self._sync_batch_bar()
+            return
+        logger.info("Yes to these: %d card(s)", len(listed))
+        self.request_batch()
 
     def request_unsubscribe_all(self) -> None:
         """The bar's "Unsubscribe these N": each card goes through the same hold as its own Unsubscribe click (UNSUBSCRIBED
@@ -11848,6 +11880,13 @@ class AppController(QObject):
                         self._memory_entry(undo.entry_id, RULE_UNDONE_TEXT.format(short=removed.short))
                 self._rules_changed()
             return
+        elif what == approvals_view.OWN_STOP and key.startswith(approvals_view.SWITCH_KEY):
+            from . import settings_switches
+
+            name = f"autonomy.{key[len(approvals_view.SWITCH_KEY):]}"        # one of Jarvis's own jobs: its switch goes off
+            switch = next((item for item in settings_switches.SWITCHES if item.name == name), None)
+            if switch is not None and settings_switches.flip(self.config, switch, False):
+                logger.info("Own work: %s switched off from Approvals", name)
         elif what == approvals_view.OWN_STOP and key.startswith(approvals_view.SITE_KEY):
             sites = getattr(getattr(self, "agent", None), "sites", None)      # a site a task may open: asks again
             if sites is not None:
@@ -11897,6 +11936,17 @@ class AppController(QObject):
             button = self._own_undo(entry.key, entry.kind, mono)
             rows.append((entry.at, approvals_view.OwnItem(entry.key, text, entry.at.strftime("%H:%M"),
                                                           (button,) if button else ())))
+        prep = getattr(self, "_prep_ahead", None)
+        if prep is not None:          # chief of staff E6: a meeting brief Jarvis made ahead (no Undo: Not now drops it)
+            from .persona import clock_text
+
+            for brief in prep.ready_list():
+                at = brief.made_at
+                if at is None or at.date() != now.date():
+                    continue
+                when = clock_text(brief.start, bool(self.config.display.hour24)) if brief.start is not None else ""
+                text = " ".join(part for part in ("Prep for", when, brief.title) if part)
+                rows.append((at, approvals_view.OwnItem(f"prep:{brief.key}", text, at.strftime("%H:%M"))))
         ledger = self._ta
         moment = now if now.utcoffset() is not None else now.astimezone()
         start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -11932,6 +11982,14 @@ class AppController(QObject):
                 rules.append(approvals_view.OwnItem(key, f"Not suggesting {what} from {who}", "", (
                     approvals_view.OwnButton(approvals_view.OWN_AGAIN, trust.AGAIN_TEXT,
                                              f"Suggest {what} from {who} again"),)))
+        if getattr(self, "_prep_ahead", None) is not None:
+            from . import prep_ahead
+
+            if prep_ahead.enabled(self.config):
+                minutes = prep_ahead.lead_minutes(self.config)
+                before = f"{minutes // 60} hours" if minutes % 60 == 0 and minutes > 60 else (
+                    "an hour" if minutes == 60 else f"{minutes} minutes")
+                rules.append(approvals_view.switch_item("prep", f"Meeting prep {before} before"))
         sites = getattr(getattr(self, "agent", None), "sites", None)     # "Always allow this site" (agent.sites)
         if sites is not None:
             rules += approvals_view.site_items(sites.listed())
@@ -11950,6 +12008,86 @@ class AppController(QObject):
         if stage is None or self.state == STATE_QUITTING:
             return
         stage.set_own(*self._own_items())
+
+    # ---- the one "needs you" digest (chief of staff part E7: digest.py) ----------------------------------------------
+    # Cards that are not urgent wait quietly - the Approvals screen and its count hold every one the whole time - and at
+    # each digest time ([autonomy] digest_times) Jarvis says ONE line; the canvas's "waits for your OK" frame is titled
+    # "Needs you · 1 PM" for the hour after (digest_title). Urgent cards (digest.urgent) break through at once, as before:
+    # standing_ui tells them as they come. Off ([autonomy] digest): everything as it was. Logs: counts only.
+
+    def _digest_rules(self) -> Any:
+        return self._rules if owner_rules.active(self.config) else None
+
+    def _digest_holds(self, now: datetime) -> str:
+        """Why the digest line waits now ("" when it may be said): the session is locked, a meeting records, focus mode, a
+        call, or the quiet hours ([productivity] quiet_from / quiet_until, the offers' own rule)."""
+        if self._locked_now():
+            return "locked"
+        if self._meeting_recording():
+            return "a meeting records"
+        if self._focus_quiet():
+            return "focus mode"
+        if self._call_quiet():
+            return "on a call"
+        from .ask.offers import in_quiet_hours
+
+        settings = getattr(self.config, "productivity", None)
+        if in_quiet_hours(self._offer_wall(now), getattr(settings, "quiet_from", "22:00"),
+                          getattr(settings, "quiet_until", "08:00")):
+            return "quiet hours"
+        return ""
+
+    def _digest_cards(self, now: datetime) -> list[ProposedAction]:
+        """The waiting cards the next digest tells: not urgent, and not told before."""
+        return [action for action in digest.held(self._pending_actions(), now, self._digest_rules())
+                if not self._digest.told(action.id)]
+
+    def _digest_tick(self) -> None:
+        """Every DIGEST_TICK_MS (and nothing else): a digest time has come and was not said - the latest one only, so a time
+        missed while Jarvis was closed is said at the next open - and nothing holds it: Jarvis is open, not locked, not in
+        quiet hours, a call or a recording. Never raises."""
+        if self.state != STATE_READING or self._shut_down or not digest.active(self.config):
+            return
+        try:
+            now = self._now()
+            slot = digest.due_slot(now, digest.times(self.config), self._digest.slot)
+            if slot is None or self._digest_holds(now):
+                return
+            self._say_digest(slot, now)
+        except Exception as exc:  # noqa: BLE001 - a digest never stops the app
+            logger.warning("Digest: the check failed (%s)", type(exc).__name__)
+
+    def _say_digest(self, slot: datetime, now: datetime) -> None:
+        """The one line of the digest at ``slot``: how many waiting cards it tells (and the standing agents' other items),
+        in the existing wording ("Three proposals are waiting for your OK, sir."). Nothing new waiting: the time passes
+        without a word (and without the frame's title)."""
+        from .persona import approvals_sentence
+        from .standing_ui import announcement_line
+
+        cards = self._digest_cards(now)
+        standing = getattr(self, "standing", None)
+        runs = standing.digest_runs() if standing is not None else []
+        items = standing.digest_items(runs) if standing is not None else 0
+        if not cards and not items:
+            self._digest.mark_said(slot, now, said=False)
+            logger.info("Digest: nothing new to tell")
+            return
+        address = self._address()
+        line = approvals_sentence(len(cards), address) if cards else announcement_line(0, items, address=address)
+        self._jarvis(line, tone=hud.TONE_IDLE, context=False)
+        spoken = self._say(KIND_NOTICE, line, key=f"digest:{slot:%Y%m%d%H%M}")
+        self._digest.mark_said(slot, now, [action.id for action in cards])
+        if standing is not None:
+            standing.digest_told(runs)
+        logger.info("Digest: told %d card(s) and %d item(s) (%s)", len(cards), items, "spoken" if spoken else "text only")
+
+    def digest_title(self) -> str:
+        """The title of the canvas's "waits for your OK" frame during a digest ("Needs you · 1 PM", for the hour after it
+        was said), "" at any other time (the frame's own title)."""
+        if not digest.active(self.config):
+            return ""
+        slot = self._digest.title_slot(self._now())
+        return digest.title_for(slot, bool(self.config.display.hour24)) if slot is not None else ""
 
     # ---- the owner's own rules (chief of staff part E1: owner_rules.py) ------------------------------------------------
     # "never book my mornings" (typed or spoken) and the reason given on a declined card ("Why? I'll remember") become a
@@ -12476,6 +12614,9 @@ class AppController(QObject):
             # is doing): nothing pauses or is said.
             self._update_reading_controls()
             return
+        if busy and self._prep_ahead is not None and self._prep_ahead.running:
+            self._update_reading_controls()     # a meeting brief Jarvis makes on his own: nothing pauses
+            return
         if busy:
             self._voice_call("owner_acted")   # the Ask holds the briefing now: the voice never resumes it
             if self.state == STATE_READING and self.player.state in (PLAYING, WAITING):
@@ -12498,8 +12639,10 @@ class AppController(QObject):
         screen "tab" brings LIVE up (a "web:" request's WEB task as an Ask's), else Home comes up."""
         if self.state == STATE_QUITTING:
             return
-        if self._fu_drafts is not None and self._fu_drafts.starting:
-            # A follow-up draft Jarvis starts on his own (followup_drafts): no YOU entry, no tab change, no sound.
+        if (self._fu_drafts is not None and self._fu_drafts.starting) \
+                or (self._prep_ahead is not None and self._prep_ahead.starting):
+            # A follow-up draft or a meeting brief Jarvis starts on his own (followup_drafts, prep_ahead): no YOU
+            # entry, no tab change, no sound.
             self._ask_task_id = self.ask.task_id if self.ask is not None else 0
             return
         self._ask_t0 = None
@@ -12822,6 +12965,9 @@ class AppController(QObject):
             self._on_plan_outcome(outcome)
             return
         if getattr(outcome, "mode", "") == MODE_PREP:
+            if self._prep_ahead is not None and self._prep_ahead.take_outcome(outcome):
+                self._sync_own()
+                return                       # a brief Jarvis made on his own: kept, nothing shown or said
             self._on_prep_outcome(outcome)
             self._offer_outcome(outcome)
             return
@@ -14679,6 +14825,7 @@ class AppController(QObject):
         self._nudge_dialog: Any = None
         self._followups_shown: tuple[int, int] | None = None
         self._fu_drafts: Any = None        # followup_drafts.FollowupDrafts: background drafts, Hide for 3 days (C3)
+        self._prep_ahead: Any = None       # prep_ahead.PrepAhead: the meeting brief made 2 hours ahead (E6)
         self._prod_hint_checked = False    # assistant.json's prod_hint_shown was looked at (R34)
         productivity = getattr(self.config, "productivity", None)
         if self.ask is None or not getattr(productivity, "enabled", False):
@@ -14736,6 +14883,9 @@ class AppController(QObject):
         from .followup_drafts import LEDGER_FILE, DraftLedger, FollowupDrafts
 
         self._fu_drafts = FollowupDrafts(self, controller, DraftLedger(self.config.data_dir / LEDGER_FILE))
+        from . import prep_ahead
+
+        self._prep_ahead = prep_ahead.make(self, controller)
         self.window.visibilityChanged.connect(self._prod_sync)
         return controller
 
@@ -14841,6 +14991,10 @@ class AppController(QObject):
                                      offer.guests, hour24=self.config.display.hour24)
         if offer.kind != "prep" or offer.start is None:
             return plan_offer_text(address)
+        if self._prep_ahead is not None and offer.event is not None and self._prep_ahead.ready(offer.event) is not None:
+            from . import prep_ahead
+
+            return prep_ahead.ready_text(offer.event_title, self._offer_wall(offer.start), self.config.display.hour24)
         minutes = max(0, int(round((offer.start - offer.posted_at).total_seconds() / 60)))
         return prep_offer_text(offer.event_title, self._offer_wall(offer.start), offer.alias, minutes, offer.guests,
                                address, hour24=self.config.display.hour24)
@@ -14997,6 +15151,23 @@ class AppController(QObject):
             return
         if offer is None or state:
             return
+        if offer.kind == "prep" and offer.event is not None and self._prep_ahead is not None:
+            ready = self._prep_ahead.ready(offer.event)
+            if ready is not None:               # the brief Jarvis made ahead: opened, nothing runs
+                controller.use_offer(offer.id)
+                self._voice_call("cancel_key", f"{OFFER_LINK}{offer.id}")
+                held = self._prep_ahead.outcome_of(ready.key)
+                if held is not None:
+                    self._ask_task_id = self._prep_ahead.task_id_of(ready.key) or self._ask_task_id
+                    self._offer_running = offer.id
+                    self._on_prep_outcome(held)
+                    self._offer_outcome(held)
+                else:
+                    self._jarvis(ready.text, tone=hud.TONE_DONE, sub="prep brief")
+                    self._prod_call("brief_ready", offer.id, self._now())
+                self._prep_ahead.drop(ready.key)
+                self._sync_own()
+                return
         if offer.kind == "prep" and offer.event is not None and offer.start is not None:
             when = format_time(self._offer_wall(offer.start), hour24=self.config.display.hour24)
             words = f"{PREP_OFFER_LINK}: {offer.event_title or '(No title)'} at {when} ({offer.alias})"
@@ -15048,6 +15219,7 @@ class AppController(QObject):
         self.window.reading.set_done_tooltip(text)
 
     def _on_prod_ticked(self) -> None:
+        self._sync_own()                 # a prep brief made ahead (E6) shows in "Done on my own today"
         self._update_done_tooltip()
         self._show_prod_hint()
         self._sync_offers_waiting()      # a prep tile's minutes left

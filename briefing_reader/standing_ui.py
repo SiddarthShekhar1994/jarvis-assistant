@@ -102,7 +102,7 @@ from typing import Any
 
 from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal
 
-from . import holo, standing_setup
+from . import digest, holo, owner_rules, standing_setup
 from . import live as live_events
 from .board.resting import AgentLine
 from .actions import CALENDAR, REPLY, SOURCE_STANDING, STANDING_MODES, STATUS_DENIED, TODO, ProposedAction
@@ -2350,7 +2350,10 @@ class StandingController(QObject):
 
     def has_news(self) -> bool:
         now = self._now()
-        return any(run.ended is None or now - run.ended <= TELL_WITHIN for run in self._untold())
+        untold = self._untold()
+        if digest.active(self.config):
+            untold = [run for run in untold if self._run_urgent(run, now)]     # the rest waits for the digest (E7)
+        return any(run.ended is None or now - run.ended <= TELL_WITHIN for run in untold)
 
     def on_activation(self, message: Mapping[str, Any]) -> None:
         """A background check's {"cmd": "standing", "runs": [...]}: read again now and tell those runs."""
@@ -2380,6 +2383,10 @@ class StandingController(QObject):
             return
         now = self._now()
         untold = self._untold()
+        if digest.active(self.config):
+            # Chief of staff E7: news that is not urgent is not said as it comes - it waits for the next "needs you"
+            # digest (digest_runs); an urgent run (a card about the next 2 hours, urgent mail, a sign-in problem) is told now.
+            untold = [run for run in untold if self._run_urgent(run, now)]
         old = [run.id for run in untold if run.ended is not None and now - run.ended > TELL_WITHIN]
         if old:
             self.app_state.mark("announced", old, now)            # too old to say: shown on the screen only
@@ -2392,6 +2399,38 @@ class StandingController(QObject):
             if run.id not in self._held:
                 self._held.append(run.id)
         self._say_held()
+
+    def _run_urgent(self, run: RunView, now: datetime) -> bool:
+        """The run breaks through the digest: it carries a sign-in problem, or one of its waiting cards is urgent
+        (digest.urgent: about the next 2 hours, from mail an owner rule marks urgent, a deadline today)."""
+        if digest.sign_in_problem(run):
+            return True
+        rules = getattr(self.host, "_rules", None) if owner_rules.active(self.config) else None
+        waiting = self._waiting_ids()
+        return any(digest.urgent(self._loaded[card_id], now, rules) for card_id, run_id in self._card_runs.items()
+                   if run_id == run.id and card_id in waiting and card_id in self._loaded)
+
+    def digest_runs(self) -> list[RunView]:
+        """The runs that need the owner, are not told yet and are not urgent: the news the next digest tells."""
+        now = self._now()
+        return [run for run in self._untold() if not self._run_urgent(run, now)]
+
+    @staticmethod
+    def digest_items(runs: Iterable[RunView]) -> int:
+        """The other items (an agent's report, a "tell" receipt) of ``runs`` that the digest counts besides cards."""
+        runs = list(runs)
+        return sum(1 for run in runs for receipt in run.receipts if receipt.get("kind") == "tell") + sum(
+            1 for run in runs if run.report)
+
+    def digest_told(self, runs: Iterable[RunView]) -> None:
+        """The digest told ``runs``: they count as told (not said again at the next one)."""
+        ids = [run.id for run in runs]
+        if not ids:
+            return
+        self.app_state.mark("announced", ids, self._now())
+        self._shown_runs.update(ids)
+        self._held = [run_id for run_id in self._held if run_id not in ids]
+        self.host.window.reading.dock.set_agents_new(bool(self._untold()))
 
     def _holds(self) -> str:
         """Why the line waits now ("" when it may be said)."""

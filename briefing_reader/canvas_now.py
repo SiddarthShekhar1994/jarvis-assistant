@@ -209,7 +209,9 @@ class NowController(QObject):
         if count <= 0:
             return None
         rows = resting.approval_rows(reading.approvals.cards(), WAITING)
-        return lambda frame_id: resting.from_approvals(count, rows, frame_id=frame_id)
+        titled = getattr(self.host, "digest_title", None)       # E7: "Needs you · 1 PM" for the hour after the digest
+        title = titled() if callable(titled) else ""
+        return lambda frame_id: resting.from_approvals(count, rows, frame_id=frame_id, title=title)
 
     def _prep(self) -> Callable[[str], Any] | None:
         """The soonest stored meeting brief (prep_ahead.PrepAhead.ready_list: only meetings not over); None when there is
