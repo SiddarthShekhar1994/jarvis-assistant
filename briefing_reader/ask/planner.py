@@ -1255,6 +1255,9 @@ class AskPlanner:
     # with its ``fallback`` on, an Ask that could not use Claude (LOCAL_FALLBACK). None - every test's and the command
     # line's unless they set one -: neither.
     local: Any = None
+    # Reads the files an Ask names by their full path (ask.files.FileReader; the app's, with the desktop backend), on
+    # the ask thread, for <files>. None - every test's and the command line's unless they set one -: no <files> block.
+    file_reader: Any = None
 
     def __init__(self, config: Config, engine: ClaudeEngine, sources: Sources, *, usage: UsageLog | None = None,
                  clock: Callable[[], datetime] | None = None, monotonic: Callable[[], float] = time.monotonic,
@@ -1334,8 +1337,20 @@ class AskPlanner:
                     threads.append(thread)
         ctx = AskContext(now=now, time_zone=self.sources.time_zone(), command=command, accounts=tuple(updated),
                          events=events, briefing=briefing, mail=tuple(trim_threads(threads)), owner=self._owner(),
-                         memory=self._memory_notes(), conversation=tuple(conversation))
+                         memory=self._memory_notes(), conversation=tuple(conversation),
+                         files=self._named_files(command))
         return ctx, notes
+
+    def _named_files(self, command: str) -> tuple[Any, ...]:
+        """The files ``command`` names by their full path, read or refused (() without a reader; never raises)."""
+        reader = self.file_reader
+        if reader is None:
+            return ()
+        try:
+            return tuple(reader.read(command))
+        except Exception:  # noqa: BLE001 - files are an extra: the Ask goes on without them
+            logger.warning("Ask: named files could not be read", exc_info=True)
+            return ()
 
     def _memory_notes(self) -> tuple[str, ...]:
         """The owner's notes for this context (() without memory, or when they can't be had)."""

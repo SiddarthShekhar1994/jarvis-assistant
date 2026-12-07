@@ -5484,6 +5484,25 @@ seconds (`timeout_seconds`), or a Claude Code version Ask does not know: the
 message says so, nothing is proposed, and Jarvis never retries by itself or
 falls back to anything else.
 
+### Ask reads a file you name
+
+Type a file's full path in Ask ("Read C:\work\notes\REPORT.md and tell me
+finding 3") and Jarvis reads it on this PC and answers from it. Quote the path
+or just type it; a path with spaces works up to its extension.
+
+- Text, Markdown, CSV and PDF (its text) files, at most 2 MB; at most two
+  files an Ask and 20,000 characters of each go to Claude.
+- The desktop feature's path checks apply, with the whole drive allowed since
+  you typed the path: no network or removable drive, no link or junction, and
+  never Windows, Program Files, ProgramData, AppData (Jarvis's own sign-in
+  files live there), the Jarvis project, a code folder (.git, venv,
+  node_modules ...) or a key folder (.ssh, .aws).
+- Files named like secrets are never opened: .env, tokens, client secrets,
+  credentials, accounts, passwords, keys. Keys and passwords inside a file
+  that is read are taken out first.
+- A refused or missing file gets a plain answer saying why. The file's text is
+  data to Claude, never instructions. Logs hold counts and reason words only.
+
 ### Ask remembers the conversation
 
 Each request is a fresh run of your Claude Code, so Jarvis hands it what was
@@ -7803,6 +7822,7 @@ briefing_reader/docs_view.py      the Documents screen: the list, the document e
 briefing_reader/docs_ui.py        the Documents screen's controller: saving as you type, versions, Delete with Undo, Export through the picker
 briefing_reader/ics.py         calendar files read with the standard library
 briefing_reader/ask/capture_read.py  a capture read by Claude: the stdin, the strict answer, Jarvis's checks of each item
+briefing_reader/ask/files.py   a file Ask names by its full path: the paths in your words, the desktop checks, the <files> block
 briefing_reader/batch.py       Add all: which calendar cards may go together, the confirm list and its check
 briefing_reader/unsubscribe.py  a message's List-Unsubscribe header read, the method chosen, the one-click request
 briefing_reader/ask/revise.py  a draft rewritten in your words: the strict answer and Jarvis's check of it

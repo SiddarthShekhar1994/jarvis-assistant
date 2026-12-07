@@ -1769,4 +1769,21 @@ def default_planner(config: Config, calendars: Mapping[str, Any], senders: Mappi
     planner = ask_planner.AskPlanner(config, engine, sources)
     # The simpler model on this PC ([local_model]; None while it is off): nothing loads before its first answer.
     planner.local = local_llm.LocalModel.from_config(config)
+    # A file the owner names by its full path is read for <files> (the desktop feature's path checks; the Jarvis
+    # project and its data folder never). The backend is made at the first named path, never before.
+    planner.file_reader = _file_reader(config, PROJECT_ROOT)
     return planner
+
+
+def _file_reader(config: Config, project_root: Any) -> Any:
+    from .ask.files import FileReader
+    from .desktop.backend import Win32Backend
+
+    def read_pdf(path: str) -> Any:
+        from .capture_files import read_pdf as capture_read_pdf
+
+        return capture_read_pdf(path)
+
+    excluded = [str(path) for path in (project_root, getattr(config, "project_root", None),
+                                       getattr(config, "data_dir", None)) if path]
+    return FileReader(Win32Backend, excluded=excluded, pdf_reader=read_pdf)
