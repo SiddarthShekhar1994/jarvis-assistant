@@ -5469,6 +5469,18 @@ planner once more with them. An email header shows at most 10 people ("+N
 more"), and only the people shown can be a card's recipients. The text stays in
 memory for that one request.
 
+**Your latest email that asks you something.** One search needs none of your
+words: "pull the to-dos out of my most recent email that asks me to do
+something". Jarvis runs it only when your request is about your email, and only
+in one fixed form: the inbox of the last 7 days without Promotions, Social,
+Updates or Forums, in every account it may read (or the one you name). It reads
+the newest 5 threads of each account, leaves out mailing lists (a
+List-Unsubscribe header), automatic mail and anything from a sign-in, security
+or payment sender or about codes, passwords or banking, and gives the planner
+the newest 3 of the rest. The planner then picks the newest one in which a
+person asks you to do something and skips sales and marketing. Any other search
+without your words is still refused as too broad.
+
 **What can be proposed.** Calendar, Todo, RSVP, Move, Cancel, Email, Reply and
 Open cards, labelled ASK. Every event id must be one Jarvis supplied (Move and
 Cancel only for events you organize, RSVP only for ones you don't), a Reply only

@@ -9,7 +9,13 @@
                                    and from: / to: / cc: value must come from the owner: the words
                                    typed in the command, an address typed there, or a person Jarvis
                                    supplied from the calendar or the briefing whose name the command
-                                   names. Email text never grounds a search.
+                                   names. Email text never grounds a search. With ``recent`` (an Ask
+                                   only) the one fixed RECENT_QUERY (the inbox's last week, no
+                                   promotions / social / updates / forums) needs no word, when the
+                                   command is about mail.
+    is_recent_query(query)         ``query`` is that fixed search
+    sensitive_thread(thread)       a thread that search never hands over (a security or payment
+                                   sender, a subject about codes, sign-ins, banking ...)
     is_security_sender(address, own_domains=)   an account-security or payment sender (the check
                                    check_query applies to from: / to: / cc:; a meeting prep applies
                                    it to every guest too, with no own domains)
@@ -55,6 +61,15 @@ MAX_QUERY_CHARS = 200
 MAX_QUERY_TOKENS = 24
 PART_CAP = 200_000             # bytes of one decoded body part that are looked at
 CUT_MARK = " [...]"
+# The one search that names nothing the owner typed, for "my latest email that asks me to do something": the
+# inbox's last week without promotions, social, updates or forums. Only an Ask may run it (check_query's
+# ``recent``), only in exactly this form, and only when the command is about mail; Jarvis reads at most
+# RECENT_MAX_IDS of each account's newest matches and leaves out mailing lists and automatic mail.
+RECENT_QUERY = "in:inbox newer_than:7d -category:promotions -category:social -category:updates -category:forums"
+RECENT_MAX_IDS = 5
+ALL_ACCOUNTS = "all"           # a recent-mail search's account: every account Jarvis may read
+_RECENT_TOKENS = frozenset(RECENT_QUERY.casefold().split())
+_MAIL_COMMAND_WORDS = frozenset({"email", "emails", "mail", "mails", "inbox", "message", "messages", "gmail"})
 
 _OPERATORS = {
     "from": "who", "to": "who", "cc": "who", "subject": "text", "after": "date", "before": "date",
@@ -244,13 +259,26 @@ def same_word(word: str, typed: str) -> bool:
     return common >= 6
 
 
-def check_query(query: Any, grounding: SearchGrounding | None = None) -> str:
-    """``query`` with its spaces tidied, when Jarvis may run it; else QueryRefused."""
+def is_recent_query(query: Any) -> bool:
+    """``query`` is RECENT_QUERY (its parts in any order, any case)."""
+    if not isinstance(query, str):
+        return False
+    tokens = query.casefold().split()
+    return len(tokens) == len(_RECENT_TOKENS) and set(tokens) == _RECENT_TOKENS
+
+
+def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent: bool = False) -> str:
+    """``query`` with its spaces tidied, when Jarvis may run it; else QueryRefused. With ``recent``
+    (an Ask's own search only) RECENT_QUERY is allowed too, when the command is about mail."""
     if not isinstance(query, str):
         raise QueryRefused("The search is not text")
     text = " ".join(query.split())
     if not text:
         raise QueryRefused("The search is empty")
+    if recent and is_recent_query(text):
+        if grounding is not None and not grounding.words & _MAIL_COMMAND_WORDS:
+            raise QueryRefused("Jarvis reads your latest mail only when you ask about your email")
+        return RECENT_QUERY
     if len(text) > MAX_QUERY_CHARS:
         raise QueryRefused(f"The search is too long ({len(text)} characters, at most {MAX_QUERY_CHARS})")
     if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in query) or has_format(query) \
@@ -351,6 +379,17 @@ def is_security_sender(address: str, *, own_domains: Collection[str] = ()) -> bo
             and not any(_in_domain(host, mine) for mine in owned):
         return True
     return bool(at) and local in _SECURITY_LOCALS
+
+
+def sensitive_thread(thread: MailThread) -> bool:
+    """A thread the latest-mail search (RECENT_QUERY, which names nothing) never hands over: a message
+    from an account-security or payment sender, or a subject about passwords, codes, sign-ins,
+    security, banking or account recovery (what an injected instruction would fish for)."""
+    subjects = [thread.subject] + [message.subject for message in thread.messages]
+    if any(_SENSITIVE_RE.search(subject or "") for subject in subjects):
+        return True
+    return any(person.email and is_security_sender(person.email)
+               for message in thread.messages for person in (message.sender, *message.reply_to) if person)
 
 
 def _owned_who(value: str, grounding: SearchGrounding | None, named: Mapping[str, frozenset[str]],
