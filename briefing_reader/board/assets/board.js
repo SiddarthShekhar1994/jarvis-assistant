@@ -2,7 +2,8 @@
    createElement, every word is set with textContent and every listener with addEventListener: no markup is ever read,
    no address is ever opened. The app sends board.apply(<JSON text>), checked in Python first and checked here again;
    the page answers on its web channel with bridge.post(kind, <JSON text>), the short list Python accepts (ready, layout,
-   focus, open, close, pin, bring_back, go_approvals, clear, restore, show_new, reading, focus_out, landed, big,
+   focus, open, close, pin, bring_back, go_approvals, send_these - the "Send these N" button of the "waits for your OK"
+   frame, drawn only when the app sends its number - clear, restore, show_new, reading, focus_out, landed, big,
    go, hold, retry - a failed frame's Try again, drawn only when the app sends the frame with "retry" - briefing: a
    button of the briefing rundown's frames, its frame, row and word only - and todo: the box of a to-do row, its frame,
    the row's key and ticked or not, only). The canvas (PLAN-canvas part 1): the same page is Home itself - the orb and the corners' controls under
@@ -135,7 +136,7 @@
     newAnswer: 'New answer, ', showMore: ', show it in full', clearAll: 'Clear: take away every unpinned frame',
     bringBackCleared: 'Bring back the cleared frames', showNew: 'New answer above: show it',
     openBigMeta: 'Open big', backToBoard: 'Esc back to the board', today: 'Today',
-    openApprovals: 'Open Approvals', openAgents: 'Open Agents', moreWait: ' more wait', moreAgents: ' more agents',
+    openApprovals: 'Open Approvals', sendThese: 'Send these ', openAgents: 'Open Agents', moreWait: ' more wait', moreAgents: ' more agents',
     ran: 'Ran ', nextRun: 'Next ', notRun: 'Not run yet', nothingNew: 'Nothing new', proposed: ' proposed',
     proposalWaits: '1 proposal waits', proposalsWait: ' proposals wait', dotSep: ' · '
   };
@@ -874,11 +875,13 @@
   // that corner button can work (the canvas message's buttons): never an approve, send, run or undo control.
   KINDS.approvals = function (body, frame) {
     var data = frame.body;
-    if (!exactKeys(data, ['count', 'rows']) || !list(data.rows, CAPS.rows)
+    var withSend = !!data && typeof data === 'object' && 'send' in data;     // "Send these N": its number, only when given
+    if (!exactKeys(data, withSend ? ['count', 'rows', 'send'] : ['count', 'rows']) || !list(data.rows, CAPS.rows)
         || !data.rows.every(function (row) {
           return exactKeys(row, ['kind', 'title']) && words(row.kind, CAPS.meta) && words(row.title, CAPS.title);
         })
-        || !whole(data.count, Math.max(1, data.rows.length), RESTING.approvals)) {
+        || !whole(data.count, Math.max(1, data.rows.length), RESTING.approvals)
+        || (withSend && !whole(data.send, 2, data.count))) {
       throw new TypeError('approvals');
     }
     var rows = make('div', 'rs-rows');
@@ -891,7 +894,20 @@
     if (data.count > data.rows.length) {
       rows.appendChild(more('+' + (data.count - data.rows.length) + WORDS.moreWait));
     }
-    body.append(rows, restingFoot('', 'approvals', WORDS.openApprovals, true));
+    var foot = restingFoot('', 'approvals', WORDS.openApprovals, true);
+    if (withSend) {
+      // The Approvals screen's own "Send these N", one click of the owner's (a script's click is dropped). The app sends
+      // nothing unless the group is still exactly this many; each mail keeps its own hold and Undo.
+      var send = button('f-act rs-send need', '', function (event) {
+        if (event && event.isTrusted === false) {
+          return;
+        }
+        post('send_these', {id: frame.id});
+      });
+      send.textContent = WORDS.sendThese + data.send;
+      foot.insertBefore(send, foot.lastChild);
+    }
+    body.append(rows, foot);
   };
 
   KINDS.agents = function (body, frame) {
@@ -8118,6 +8134,7 @@
                  version: 99999, minutes: 1440, seconds: 86400, level: 100, day: 1440, when: 24};
   var MT_GUARD_MS = 700;                       // a card that has just come keeps its buttons off this long (a fixed 700 ms,
                                                // not x --k, motion off too): a click meant for the call must not land on it
+  var MT_WHY_MAX = 200;                        // the optional reason beside Not this (board.protocol.WHY_CAP)
   var MT_HOLD_MS = 3000, MT_WORD_MS = 55, MT_ITEM_MS = 560, MT_SHOCK_MS = 1100, MT_SHOCKS = 6, MT_FLY_MS = 700;
   var MT_BARS = 84, MT_BAR_MS = 90, MT_BEAM_MS = 2600, MT_CHUNKS = 11;
   var MT_WORDS = {
@@ -8142,7 +8159,7 @@
     mini: {todo: 'To-do added', calendar: 'On your calendar', email: 'Sent to '}, undone2: 'Undone',
     noVoice: 'Voice can’t approve. Click to decide.', sendNote: 'Sends only on your click, with Undo for a few seconds.',
     keep: {todo: 'Add to my to-dos', calendar: 'Add to my calendar', email: 'Send'}, send: 'Send to ',
-    edit: 'Edit', notThis: 'Not this', undo: 'Undo',
+    edit: 'Edit', notThis: 'Not this', undo: 'Undo', why: "Why? I'll remember",
     sum: 'Summary // Call ended · ', min: ' min', since: 'End call to summary', writing: 'Writing', done: 'Done', secs: 's',
     decided: 'Decided', open: 'Still open', actions: 'Action items',
     tags: {todo: 'In your to-dos', calendar: 'On your calendar', waiting: 'Waiting for your click'},
@@ -8507,7 +8524,7 @@
 
   // ---- presses ---------------------------------------------------------------------------------------------------------
 
-  function meetPress(key, card, event) {       // a real click or key only; the app decides (it may refuse a stale one)
+  function meetPress(key, card, event, why) { // a real click or key only; the app decides (it may refuse a stale one)
     var ms = meetScreen;
     if (!ms || !ms.data || (event && event.isTrusted === false)) {
       return;
@@ -8523,6 +8540,9 @@
       payload.card = card;
     } else if (key.indexOf('open:') !== 0 && ms.held[key]) {
       return;
+    }
+    if (key === 'not_this' && why) {
+      payload.why = why;                       // the owner's own words with the press; the app keeps them as the card's Why does
     }
     post('meeting', payload);
     holdMeeting(ms, card || key, key);
@@ -8560,7 +8580,8 @@
       post('meeting', {id: ms.id, key: key, card: rec.id});     // (a tick holds no button: the owner may go on to Add)
       return;
     }
-    meetPress(key, rec.id, event);
+    var reason = key === 'not_this' && rec.reason ? rec.reason.value.split(/\s+/).join(' ').trim() : '';
+    meetPress(key, rec.id, event, reason.slice(0, MT_WHY_MAX));
   }
 
   function syncMeetButtons(ms) {               // each card's buttons: off while guarded or held
@@ -8910,6 +8931,24 @@
     }
     rec.note = make('p', 'mt-cnote');
     fullIn.appendChild(rec.note);
+    // The optional reason beside Not this (the Approvals card's own "Why? I'll remember"): sent with that press only.
+    rec.reason = make('input', 'mt-reason');
+    rec.reason.type = 'text';
+    rec.reason.maxLength = MT_WHY_MAX;
+    rec.reason.placeholder = MT_WORDS.why;
+    rec.reason.setAttribute('aria-label', MT_WORDS.why);
+    rec.reason.autocomplete = 'off';
+    rec.reason.spellcheck = false;
+    rec.reason.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape') {            // Esc puts the words away (the board's own Esc is for the ask bar)
+        rec.reason.value = '';
+        event.stopPropagation();
+        event.preventDefault();
+      } else if (event.key !== 'Tab') {
+        event.stopPropagation();               // typing is the field's: no board key (P, Delete, arrows) takes it
+      }
+    });
+    fullIn.appendChild(rec.reason);
     var acts = make('div', 'cd-acts mt-acts');
     var primary = c.kind === 'email' ? 'send' : 'keep';
     rec.keep = mtButton(primary, '', 'allow', function (event) { cardPress(rec, primary, event); });

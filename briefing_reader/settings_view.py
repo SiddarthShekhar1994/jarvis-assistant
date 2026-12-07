@@ -55,8 +55,18 @@ Public API
     The HUD key that can work: [desktop] hud_key, or "" while the keyboard shortcut ([hotkey] enabled) is off (no
     key can be registered then). The Dock's "<key> switches" line and Settings > Desktop show only this one.
 
-Nothing here writes config.toml or .env (only settings.json, through the store, for ``overrides.EDITABLE``'s keys),
-and no secret, token, client id, page id, file path of a sign-in or e-mail address is ever shown (Accounts: the alias
+``SWITCHES_GROUP`` ("On and off"; settings_switches.py, config_edit.py)
+    The one place config.toml is written: an On / Off switch (look_ui.SwitchButton, in the Change column; its accessible
+    name is "Meetings, on") for Meetings, the live meeting helper, Desktop, Agent, Standing agents, Talk and each
+    [autonomy] line (``switch_buttons``). Pressing one writes that one true / false line of config.toml at once
+    (config_edit.set_bool: the rest of the file is kept as it is) and emits ``switchChanged("table.key", value)``; an
+    [autonomy] line is also set on the running config (AutonomyConfig.set_live), so it holds at once; the others say "On
+    next open" under their value (a restart is never done for the owner). A line the environment forces
+    (JARVIS_MEETINGS_ENABLED ... in os.environ, put there by .env) shows its value, says ".env decides", is greyed and is
+    never written. The rows show what config.toml holds.
+
+Nothing else here writes config.toml, and nothing writes .env (only settings.json, through the store, for
+``overrides.EDITABLE``'s keys), and no secret, token, client id, page id, file path of a sign-in or e-mail address is ever shown (Accounts: the alias
 and connected yes / no only).
 """
 
@@ -73,18 +83,22 @@ from PySide6.QtWidgets import (QAbstractButton, QGridLayout, QHBoxLayout, QLabel
                                QVBoxLayout, QWidget)
 
 from . import holo, hud, overrides, settings_edit
+from . import settings_switches as switches
+from .look_ui import SwitchButton
 from .memory_view import COLUMN_MAX, PANEL_PAD, PanelFrame, Rule, SectionHead, body_label
 
 logger = logging.getLogger(__name__)
 
 SETTINGS_TITLE = "SETTINGS"
+SWITCHES_GROUP = "switches"
 GROUPS: tuple[tuple[str, str], ...] = (("voice", "Voice"), ("times", "Briefing times"), ("ask", "Ask"),
                                        ("accounts", "Accounts"), ("quiet", "Quiet hours"),
-                                       ("live", "LIVE and privacy"))
+                                       ("live", "LIVE and privacy"), (SWITCHES_GROUP, "On and off"))
 GROUP_TABLES: dict[str, tuple[str, ...]] = {
     "voice": ("voice", "assistant"), "times": ("schedule", "polling", "display", "ui"),
     "ask": ("ask", "research", "local_model", "hotkey", "actions"), "accounts": ("accounts",), "quiet": ("productivity",),
     "live": ("live", "productivity", "mcp"),
+    SWITCHES_GROUP: ("meetings", "desktop", "agent", "standing", "talk", "autonomy"),
 }
 # Other AI apps reading the board (mcp_server; [mcp] enabled in config.toml only: it widens who reads what Jarvis keeps,
 # so it is never a Change here).
@@ -99,8 +113,11 @@ GROUP_NOTES: dict[str, str] = {
     "accounts": "Each account's sign-in stays on this PC.",
     "quiet": "Quiet hours keep offers silent.",
     "live": "What LIVE shows stays in memory and is never saved.",
+    SWITCHES_GROUP: "What Jarvis offers, and what he does on his own.",
 }
-HOW_TEXT = "To change these, edit {tables} in config.toml, then restart Jarvis."
+SWITCHES_HOW = ("A switch is saved to config.toml as you flip it. For the rest, edit {tables} in config.toml, then "
+                "restart Jarvis.")
+HOW_TEXT ="To change these, edit {tables} in config.toml, then restart Jarvis."
 HOW_EDIT_TEXT = ("Change sets a row on this PC (settings.json in the data folder, which wins over config.toml); it is "
                  "used after you restart Jarvis. For the rest, edit {tables} in config.toml, then restart Jarvis.")
 CHANGE_TEXT = "Change"
@@ -319,6 +336,8 @@ def settings_rows(config: Any, group: str, connected: Mapping[str, bool] | None 
         rows.append((MCP_LABEL, MCP_ON if getattr(getattr(config, "mcp", None), "enabled", False) is True
                      else MCP_OFF))
         return rows
+    if group == SWITCHES_GROUP:             # as the running app has them (the screen shows config.toml's: SettingsStage.rows)
+        return [(item.label, switches.words(bool(switches.in_use(config, item)))) for item in switches.SWITCHES]
     return []
 
 
@@ -498,10 +517,14 @@ class SettingsStage(QWidget):
     openConfig = Signal()
     openDataFolder = Signal()
     groupChanged = Signal(str)
+    switchChanged = Signal(str, bool)          # a switch was saved to config.toml: "table.key", its new value
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._config: Any = None
+        self.switch_buttons: dict[str, SwitchButton] = {}      # On and off: the open group's switches by label
+        self._switch_problem = ""                              # the label whose last save failed
+        self._switch_states: dict[str, switches.SwitchState] = {}
         self._connected: dict[str, bool] = {}
         self._group = GROUPS[0][0]
         self._groups: list[tuple[str, str]] = list(GROUPS)
@@ -703,6 +726,7 @@ class SettingsStage(QWidget):
         if changed:
             self._editing = ""
             self._revealing = None
+            self._switch_problem = ""
         self._group = key
         self.group_buttons[key].setChecked(True)
         self._fill()
@@ -752,7 +776,18 @@ class SettingsStage(QWidget):
         """What the open group shows now."""
         if self._group in self._added:
             return list(self._added[self._group][2]())
+        if self._group == SWITCHES_GROUP:                 # config.toml's values (what the next open uses)
+            if self._config is None:
+                return []
+            return [(item.label, switches.words(self._switch_state(item).on)) for item in switches.SWITCHES]
         return settings_rows(self._config, self._group, self._connected)
+
+    def _switch_state(self, item: switches.Switch) -> switches.SwitchState:
+        """``item``'s state, read once for the fill under way (config.toml is read afresh at every fill)."""
+        found = self._switch_states.get(item.label)
+        if found is None:
+            found = self._switch_states[item.label] = switches.state(self._config, item)
+        return found
 
     def shown_texts(self) -> list[str]:
         """Every text the panel shows (tests: nothing secret)."""
@@ -769,9 +804,10 @@ class SettingsStage(QWidget):
         added = self._added.get(key)
         self.title_label.setText(dict(self._groups)[key])
         self.note_label.setText(added[0] if added else GROUP_NOTES.get(key, ""))
+        self._switch_states = {}
         rows = self.rows()
         editable = any(self.row_keys(label) for label, _value in rows)
-        how = HOW_EDIT_TEXT if editable else HOW_TEXT
+        how = SWITCHES_HOW if key == SWITCHES_GROUP else HOW_EDIT_TEXT if editable else HOW_TEXT
         self.text_label.setText(added[1] if added else how.format(tables=_tables(key)))
         for other, (_note, _how, _rows, extra) in self._added.items():
             if extra is not None:
@@ -798,6 +834,7 @@ class SettingsStage(QWidget):
         self._value_labels = []
         self.editor = None
         self.change_buttons, self.back_buttons, self._notes = {}, {}, {}
+        self.switch_buttons = {}
         line = 0
         for label, value in rows:
             name = body_label(label, "body_sm", holo.INK_3)
@@ -808,6 +845,12 @@ class SettingsStage(QWidget):
             self._value_labels.append(shown)
             keys = self.row_keys(label)
             cell: QWidget = shown
+            item = switches.by_label(label) if key == SWITCHES_GROUP else None
+            if item is not None:                        # On and off: the switch in the Change column
+                cell = self._switch_cell(item, shown)
+                button = self._switch_button(item)
+                self.switch_buttons[label] = button
+                self._grid.addWidget(button, line, 2, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
             if keys:
                 cell = self._edit_cell(label, keys, shown)
                 change = settings_edit.RowLink(CHANGE_TEXT, f"{CHANGE_TEXT} {label}")
@@ -894,6 +937,54 @@ class SettingsStage(QWidget):
             self.back_buttons[label] = back
             column.addWidget(back, 0, Qt.AlignmentFlag.AlignLeft)
         return box
+
+    def _switch_cell(self, item: switches.Switch, shown: QLabel) -> QWidget:
+        """The value, and under it what holds for the switch: ".env decides", "On next open", a save that failed."""
+        state = self._switch_state(item)
+        notes = [text for text, due in ((switches.ENV_DECIDES, state.forced),
+                                        (switches.NEXT_OPEN, state.pending and not state.forced),
+                                        (switches.SAVE_FAILED, self._switch_problem == item.label)) if due]
+        if not notes:
+            return shown
+        self._notes[item.label] = "; ".join(notes)
+        box = QWidget()
+        column = QVBoxLayout(box)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(2)
+        column.addWidget(shown)
+        for text in notes:
+            noted = body_label(text, "body_sm", holo.INK_3, name="settingsRowNote")
+            noted.setAccessibleName(f"{item.label}: {text}")
+            column.addWidget(noted)
+        return box
+
+    def _switch_button(self, item: switches.Switch) -> SwitchButton:
+        state = self._switch_state(item)
+        button = SwitchButton("")
+        button.setObjectName("settingsSwitch")
+        button.setChecked(state.on)
+        button.setEnabled(state.writable and not state.forced)
+        button.setAccessibleName(switches.accessible_name(item.label, state.on))
+        if state.forced:
+            button.setAccessibleDescription(switches.ENV_DECIDES)
+        button.clicked.connect(lambda _checked=False, which=item: self._flip(which))
+        return button
+
+    def _flip(self, item: switches.Switch) -> None:
+        """A switch pressed: the other value goes to config.toml at once (a live line also to the running app); the
+        screen shows what config.toml holds afterwards, and the keyboard stays on the switch."""
+        state = switches.state(self._config, item)
+        if state.forced or not state.writable:
+            return
+        self._switch_problem = ""
+        if switches.flip(self._config, item, not state.on):
+            self.switchChanged.emit(item.name, not state.on)
+        else:
+            self._switch_problem = item.label
+        self._fill()
+        button = self.switch_buttons.get(item.label)
+        if button is not None:
+            self.reveal(button)
 
     def _save(self, label: str, values: Mapping[str, Any]) -> None:
         """Save: what differs from the value of the next start goes to settings.json; the row says so."""

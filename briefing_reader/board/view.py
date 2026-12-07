@@ -13,7 +13,9 @@ its place when it can't be.
                           again: only one the app sent with "retry", once per sending), todoRequested(id, key, done) (the
                           box of a to-do frame's row: ticked or not), settingRequested(id, key, on) (a settings frame's press: a row's
                           box "tick:<n>" or a button's word), codeRequested(id, key, ask) (a code frame's press),
-                          meetingRequested(id, key, card) (a meeting frame's press). When the web engine is missing (no
+                          meetingRequested(id, key, card, why) (a meeting frame's press; ``why``: the owner's optional
+                          reason with a Not this, "" otherwise), sendTheseRequested(id) (the "Send these N" button of an
+                          approvals frame). When the web engine is missing (no
                           QtWebEngine 6.8+, no scheme), refuses to start (a sandbox turned off, unsafe flags), the page
                           does not say it is ready within READY_TIMEOUT_MS, or its renderer stops more than
                           MAX_RESTARTS times, it shows
@@ -528,9 +530,11 @@ class BoardView(QWidget):
     todoRequested = Signal(str, str, bool)           # a to-do frame's box: the frame, the row's key, ticked (True) or not
     settingRequested = Signal(str, str, bool)        # a settings frame's press: the frame, its key ("tick:<n>" or a
     #                                                  button's word: protocol.SETTING_ACTS), ticked (True) or not
-    meetingRequested = Signal(str, str, str)         # a meeting frame's press: the frame, its key (a button's word of
+    meetingRequested = Signal(str, str, str, str)    # a meeting frame's press: the frame, its key (a button's word of
     #                                                  protocol.MEETING_ACTS, a card's key of MEETING_CARD_KEYS or
-    #                                                  "open:<meeting id>") and, with a card's key, the card's id ("" otherwise)
+    #                                                  "open:<meeting id>"), with a card's key the card's id ("" otherwise)
+    #                                                  and, with a Not this, the owner's optional reason ("" none)
+    sendTheseRequested = Signal(str)                 # an approvals frame's "Send these N": the frame
     codeRequested = Signal(str, str, str)            # a code frame's press: the frame, its key (a button's word of
     #                                                  protocol.CODE_ACTS or "pick:<project key>") and, with an allow or
     #                                                  deny, the id of the card it answers ("" otherwise)
@@ -1159,7 +1163,9 @@ class BoardView(QWidget):
         elif kind == "code":
             self.codeRequested.emit(request.frame_id, request.key, request.ask)
         elif kind == "meeting":
-            self.meetingRequested.emit(request.frame_id, request.key, request.card)
+            self.meetingRequested.emit(request.frame_id, request.key, request.card, request.why)
+        elif kind == "send_these":
+            self.sendTheseRequested.emit(request.frame_id)
 
     def _on_ready(self) -> None:
         if self._phase != _LOADING or self._load_pending:

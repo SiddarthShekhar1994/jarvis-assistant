@@ -34,15 +34,15 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
-import logging.handlers
 import math
 import os
 import re
 import sys
 import tempfile
 import threading
+import time
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType, TracebackType
@@ -66,8 +66,15 @@ CONFIG_FILE_NAME = "config.toml"
 ENV_FILE_NAME = ".env"
 LOG_FILE_NAME = "briefing-reader.log"
 LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s [%(threadName)s] %(message)s"
-LOG_MAX_BYTES = 1_000_000
-LOG_BACKUP_COUNT = 5
+# Quick fixes 2026-12-06: one file a day (briefing-reader-YYYY-MM-DD.log), never renamed, kept LOG_KEEP_DAYS. The old
+# 1 MB x 6 rotation lost its backups when ~300 process starts a day each tried to rename the same open file, and it
+# kept only ~55 h. Past LOG_DAY_MAX_BYTES in one day (a runaway) only warnings and errors are still written.
+LOG_KEEP_DAYS = 14
+LOG_DAY_MAX_BYTES = 25_000_000
+_FILE_APPEND_DATA = 0x0004                          # Windows access: append only (DailyFileHandler._open)
+_FILE_SHARE_ALL = 0x0001 | 0x0002 | 0x0004          # share read, write, delete: no process ever blocks another
+_OPEN_ALWAYS = 4
+_FILE_ATTRIBUTE_NORMAL = 0x80
 REDACTED = "[REDACTED]"
 
 # Edge neural voices accept roughly half to double speed; SAPI clamps on its own.
@@ -504,8 +511,8 @@ class AgentConfig:
     enabled: bool = False
     model: str = "opus"            # judgement matters more than speed in a task; quick replies stay on [ask] model
     effort: str = ""               # one of AGENT_EFFORTS
-    max_turns: int = 60            # a task's budget: reaching it asks "Keep going?" (5..1000)
-    max_minutes: int = 20          # ... and so does this, in minutes of work (1..240)
+    max_turns: int = 150           # a task's budget: reaching it asks "Keep going?" (5..1000)
+    max_minutes: int = 45          # ... and so does this, in minutes of work (1..240)
     tasks_per_day: int = 20        # tasks started in the last 24 hours (1..200)
     search_engine: str = "duckduckgo"              # where web_search goes first; then the others (agent.web)
     workspace: str = field(default="", repr=False)   # "" = Jarvis\Workspace in your user folder; never under OneDrive
@@ -513,8 +520,8 @@ class AgentConfig:
     speak_private: bool = False    # true: a line that may hold something private is said too (agent_ui.spoken: off)
     # Filling in pages (build plan item 7): only once the owner's Turn on covers it (consent version 4, desktop_ui).
     drive: bool = True             # false: a task never types into a page, whatever the owner's OK
-    max_pages: int = 40            # pages a task opens before "Keep going?" (5..400)
-    max_actions: int = 150         # ... page actions: typing, choosing, clicking, scrolling, tabs (10..1000)
+    max_pages: int = 80            # pages a task opens before "Keep going?" (5..400)
+    max_actions: int = 300         # ... page actions: typing, choosing, clicking, scrolling, tabs (10..1000)
     max_sends: int = 5             # ... Send cards (1..50)
 
 
@@ -595,7 +602,7 @@ class InstantConfig:
 class TalkConfig:
     """``[talk]``: talking to Jarvis (off by default; JARVIS_TALK_ENABLED overrides ``enabled``). The talk key
     opens the microphone for one request: it closes after ``quiet_ms`` of quiet, a second tap or Esc, and what
-    was heard goes in as if typed (cards still need a click: voice never approves or undoes). Speech is turned
+    was heard goes in as if typed (cards still need a click: voice never undoes, and approves only what [wake] approve_by_voice allows). Speech is turned
     into text on this PC (``model``, downloaded only on the owner's click); audio is never written to disk and no
     log holds what was said. ``key`` is never the window key ([hotkey] combo) nor the HUD key ([desktop] hud_key):
     such a key is refused at load with a warning."""
@@ -605,6 +612,7 @@ class TalkConfig:
     model: str = "small.en"         # one of TALK_MODELS
     device: str = "auto"            # one of SPEECH_DEVICES
     keep_warm_minutes: int = 10     # the speech model stays loaded this long after the last talk (1..120)
+    warm_at_open: bool = True       # load it in the background as Jarvis opens and keep it while he is open
     quiet_ms: int = 500             # this much quiet after speech ends a talk (300..2000 ms)
     hints: tuple[str, ...] = ()     # names the speech model should expect, besides "Jarvis" (at most 20)
     live_captions: str = "auto"     # one of LIVE_CAPTIONS: partial words on screen while the owner talks
@@ -615,9 +623,24 @@ class WakeConfig:
     """``[wake]``: "Hey Jarvis" (turned on in Settings > Talk, kept in wake.json, never here). ``only_my_voice``: once
     the owner's voice is recorded (Settings > Talk > Recognise my voice: voiceprint_ui), only a voice that sounds like
     it wakes Jarvis with "Hey Jarvis" - the default; it does nothing without that recording. It only filters wakes:
-    the talk key is never checked, and voice never approves anything."""
+    the talk key is never checked. ``approve_by_voice`` (less friction part D1, owner decision 2026-12-03): a spoken
+    "yes" approves the ONE card that waits when the voiceprint matches the owner and the card only touches the owner's
+    own things and can be undone (voice_approve.py); never a message, an invitation to guests, a Cancel, an Unsubscribe,
+    a share, a form, the coder's cards or the recording consent. False: voice never approves anything. Changing it in
+    Settings > On and off takes effect at once (``set_live``)."""
 
     only_my_voice: bool = True
+    approve_by_voice: bool = True
+
+    def set_live(self, name: str, value: bool) -> None:
+        """Settings > On and off (settings_switches.py): ``approve_by_voice`` changed in the running app; the same value
+        is written to config.toml first, so the next start agrees."""
+        if name not in WAKE_FLAGS or not isinstance(value, bool):
+            raise ValueError("not a [wake] switch")
+        object.__setattr__(self, name, value)
+
+
+WAKE_FLAGS = ("approve_by_voice",)
 
 
 @dataclass(frozen=True)
@@ -680,11 +703,12 @@ class BriefingConfig:
     absent from config.toml: these defaults hold). ``rundown``: Jarvis says only the top few things (rundown.py: one
     Claude run per new page, or a plain ranking of his own when Claude can't run) and puts the rest on the board;
     false reads the whole page as before. ``max_items`` top items (1..5), ``max_questions`` quick "is this important?"
-    questions (0..3) and ``timeout_s`` one rundown run's time (30..300 s)."""
+    questions (0..3; default 1: a briefing run asks at most one, the rest are decided from the owner's earlier answers
+    or left unasked; 0 never asks) and ``timeout_s`` one rundown run's time (30..300 s)."""
 
     rundown: bool = True
     max_items: int = 5
-    max_questions: int = 3
+    max_questions: int = 1
     timeout_s: int = 90
 
 
@@ -722,7 +746,11 @@ class AutonomyConfig:
     ``capture``: a dropped file or text is read at once and its own-calendar events are added (capture_ui.py);
     ``docs``: a change Jarvis proposes in a document or sheet is kept at once, after a version is saved, with Restore
     (docs_ui.py); ``trust``: after five approvals in a row of a kind that still waits for a click, Jarvis asks once whether
-    to do those on its own, and stops suggesting a kind the owner keeps declining (trust.py)."""
+    to do those on its own, and stops suggesting a kind the owner keeps declining (trust.py); ``web_sites``: a task's web
+    card that asks only where a call goes offers "Allow this site" (the rest of the task) and "Always allow this site"
+    (listed in Approvals, with Stop); false: every call asks as before and saved sites are ignored (agent/sites.py);
+    ``followups``: the oldest waiting follow-up is drafted before the owner opens it (followup_drafts.py); false: none
+    is."""
 
     enabled: bool = True
     todos: bool = True
@@ -733,6 +761,44 @@ class AutonomyConfig:
     capture: bool = True
     docs: bool = True
     trust: bool = True
+    web_sites: bool = True
+    followups: bool = True               # false: follow-ups are not drafted before the owner opens them (followup_drafts.py)
+    # The chief-of-staff build (part E). ``rules``: a sentence like "never book my mornings" becomes a saved rule at once
+    # (owner_rules.py); ``digest`` / ``digest_times``: the one "needs you" digest, at these times (1..6 "HH:MM"); ``prep`` /
+    # ``prep_ahead_minutes`` / ``prep_ahead_per_day``: a meeting's prep is made this long before it, at most this many a
+    # day; ``inbox`` / ``inbox_file`` / ``inbox_drafts`` / ``inbox_time`` / ``inbox_max_file``: the morning inbox run, its
+    # filing, its reply drafts, its time, and the most it files in one run; ``defaults`` / ``defaults_at``: a card nobody
+    # answered is settled at that time, for owner-only cards.
+    rules: bool = True
+    digest: bool = True
+    digest_times: tuple[str, ...] = ("09:00", "13:00", "17:30")
+    prep: bool = True
+    prep_ahead_minutes: int = 120        # 60..240
+    prep_ahead_per_day: int = 4          # 0..10
+    inbox: bool = True
+    inbox_file: bool = True
+    inbox_drafts: bool = True
+    inbox_time: str = "05:00"
+    inbox_max_file: int = 60             # 0..200
+    defaults: bool = True
+    defaults_at: str = "17:00"
+
+    def set_live(self, name: str, value: bool) -> None:
+        """Settings > On and off (settings_switches.py): one switch changed in the running app, so the next decision of
+        every part that asks ``autonomy.allowed`` (or reads this table) sees it without a restart. This is the one place
+        the table changes after load; the same value is written to config.toml first, so the next start agrees."""
+        if name not in AUTONOMY_FLAGS or not isinstance(value, bool):
+            raise ValueError("not an [autonomy] switch")
+        object.__setattr__(self, name, value)
+
+
+AUTONOMY_FLAGS = ("enabled", "todos", "calendar", "rsvp", "settings", "meetings", "capture", "docs", "trust",
+                  "web_sites", "followups", "rules", "digest", "prep", "inbox", "inbox_file", "inbox_drafts",
+                  "defaults")
+AUTONOMY_DIGEST_TIMES = (1, 6)                  # how many "HH:MM" times digest_times may hold
+AUTONOMY_PREP_MINUTES = (60, 240)
+AUTONOMY_PREP_PER_DAY = (0, 10)
+AUTONOMY_INBOX_MAX_FILE = (0, 200)
 
 
 CODER_MODELS = ("opus", "sonnet", "haiku")
@@ -1183,6 +1249,33 @@ class _TableReader:
             self._invalid(key, value, "is not a 24-hour time like 10:12", default)
             return default
 
+    def times(self, key: str, default: tuple[str, ...], low: int, high: int) -> tuple[str, ...]:
+        """``low``..``high`` 24-hour "HH:MM" times, normalized, sorted and without repeats. An entry that is not a time
+        is skipped; none left, or not a list: ``default``; more than ``high``: the first ``high``."""
+        value = self._get(key)
+        if value is _MISSING:
+            return default
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            self._invalid(key, value, "is not a list of 24-hour times", default)
+            return default
+        found: set[str] = set()
+        for item in value:
+            try:
+                found.add(parse_time_of_day(item).strftime("%H:%M"))
+            except (ValueError, TypeError, AttributeError):
+                logger.warning("config.toml: %s.%s entry %s is not a 24-hour time like 10:12; skipped",
+                               self.name, key, _short_repr(item))
+        result = tuple(sorted(found))
+        if len(result) < low:
+            self._invalid(key, value, f"holds fewer than {low} valid time(s)", default)
+            return default
+        if len(result) > high:
+            self._invalid(key, value, f"holds more than {high} times", result[:high])
+            return result[:high]
+        return result
+
     def combo(self, key: str, default: str) -> str:
         """A hotkey such as "ctrl+alt+j", in its canonical spelling."""
         value = self._get(key)
@@ -1468,6 +1561,16 @@ def _enabled_override(enabled: bool, environ: Mapping[str, str] | None, name: st
     return enabled
 
 
+def env_enabled(name: str, environ: Mapping[str, str] | None = None) -> bool | None:
+    """What the environment variable ``name`` (JARVIS_MEETINGS_ENABLED ...) forces: True, False, or None when it is not
+    set (or is not true / false), as ``_enabled_override`` reads it. Reads ``environ`` (default ``os.environ``, which
+    already holds what .env gave); never the .env file itself."""
+    override = _clean_value((os.environ if environ is None else environ).get(name)).lower()
+    if override in _ENV_TRUE:
+        return True
+    return False if override in _ENV_FALSE else None
+
+
 def _parse_ask(doc: Mapping[str, Any], environ: Mapping[str, str] | None = None) -> AskConfig:
     """``[ask]`` from config.toml; ``JARVIS_ASK_ENABLED`` (e.g. in the gitignored ``.env``)
     overrides ``enabled`` so a personal setting never has to change the tracked file."""
@@ -1718,6 +1821,7 @@ def _parse_talk(doc: Mapping[str, Any], environ: Mapping[str, str] | None = None
                       device=r.choice("device", d.device, SPEECH_DEVICES),
                       keep_warm_minutes=r.integer("keep_warm_minutes", d.keep_warm_minutes,
                                                   *TALK_RANGES["keep_warm_minutes"]),
+                      warm_at_open=r.boolean("warm_at_open", d.warm_at_open),
                       quiet_ms=r.integer("quiet_ms", d.quiet_ms, *TALK_RANGES["quiet_ms"]),
                       hints=tuple(hints), live_captions=r.choice("live_captions", d.live_captions, LIVE_CAPTIONS))
 
@@ -1763,7 +1867,8 @@ def _parse_wake(doc: Mapping[str, Any]) -> WakeConfig:
     """``[wake]`` from config.toml, or the defaults when the table is absent (the repo's config.toml has none)."""
     d = WakeConfig()
     r = _TableReader(doc, "wake", _field_names(WakeConfig))
-    return WakeConfig(only_my_voice=r.boolean("only_my_voice", d.only_my_voice))
+    return WakeConfig(only_my_voice=r.boolean("only_my_voice", d.only_my_voice),
+                      approve_by_voice=r.boolean("approve_by_voice", d.approve_by_voice))
 
 
 def _parse_local_model(doc: Mapping[str, Any]) -> LocalModelConfig:
@@ -1800,7 +1905,21 @@ def _parse_autonomy(doc: Mapping[str, Any]) -> AutonomyConfig:
                           calendar=r.boolean("calendar", d.calendar), rsvp=r.boolean("rsvp", d.rsvp),
                           settings=r.boolean("settings", d.settings), meetings=r.boolean("meetings", d.meetings),
                           capture=r.boolean("capture", d.capture), docs=r.boolean("docs", d.docs),
-                          trust=r.boolean("trust", d.trust))
+                          trust=r.boolean("trust", d.trust), web_sites=r.boolean("web_sites", d.web_sites),
+                          followups=r.boolean("followups", d.followups), rules=r.boolean("rules", d.rules),
+                          digest=r.boolean("digest", d.digest),
+                          digest_times=r.times("digest_times", d.digest_times, *AUTONOMY_DIGEST_TIMES),
+                          prep=r.boolean("prep", d.prep),
+                          prep_ahead_minutes=r.integer("prep_ahead_minutes", d.prep_ahead_minutes,
+                                                       *AUTONOMY_PREP_MINUTES),
+                          prep_ahead_per_day=r.integer("prep_ahead_per_day", d.prep_ahead_per_day,
+                                                       *AUTONOMY_PREP_PER_DAY),
+                          inbox=r.boolean("inbox", d.inbox), inbox_file=r.boolean("inbox_file", d.inbox_file),
+                          inbox_drafts=r.boolean("inbox_drafts", d.inbox_drafts),
+                          inbox_time=r.time_of_day("inbox_time", d.inbox_time),
+                          inbox_max_file=r.integer("inbox_max_file", d.inbox_max_file, *AUTONOMY_INBOX_MAX_FILE),
+                          defaults=r.boolean("defaults", d.defaults),
+                          defaults_at=r.time_of_day("defaults_at", d.defaults_at))
 
 
 def _parse_coder(doc: Mapping[str, Any]) -> CoderConfig:
@@ -1978,20 +2097,22 @@ def _render_message(record: logging.LogRecord) -> str:
 
 def setup_logging(log_dir: Path | None = None, *, debug: bool = False,
                   keep_open: bool = True) -> Path:
-    """Log to a rotating file (and stderr when there is one). Idempotent.
+    """Log to today's file (and stderr when there is one). Idempotent.
 
-    Returns the path of the log file. If ``log_dir`` cannot be created the
-    log goes to %TEMP%\\briefing-reader\\logs instead. ``keep_open=False``
-    opens the file only while writing a record: for a process that runs all
-    day (the hotkey agent), so it never keeps the app from rotating the log.
+    Returns the path of today's log file (``DailyFileHandler``). If ``log_dir``
+    cannot be created the log goes to %TEMP%\\briefing-reader\\logs instead.
+    ``keep_open=False`` opens the file only while writing a record: for a
+    process that runs all day (the hotkey agent). Files older than
+    LOG_KEEP_DAYS are deleted here (whatever can't be is left for next time).
     """
     root = logging.getLogger()
     _remove_own_handlers(root)
 
     wanted = Path(log_dir) if log_dir is not None else default_data_dir() / "logs"
     fallback = Path(tempfile.gettempdir()) / APP_NAME / "logs"
-    handler_class = logging.handlers.RotatingFileHandler if keep_open else _ClosingRotatingFileHandler
-    file_handler, used_dir = _open_log_file((wanted, fallback), handler_class)
+    file_handler, used_dir = _open_log_file((wanted, fallback), keep_open=keep_open)
+    if used_dir is not None:
+        prune_logs(used_dir)
 
     handlers: list[logging.Handler] = [] if file_handler is None else [file_handler]
     if sys.stderr is not None:   # None under pythonw
@@ -2025,23 +2146,83 @@ def _remove_own_handlers(root: logging.Logger) -> None:
             handler.close()
 
 
-class _ClosingRotatingFileHandler(logging.handlers.RotatingFileHandler):
-    """A rotating file handler that closes the file after every record.
+def open_for_append(path: str | Path, *, encoding: str = "utf-8", errors: str | None = None) -> Any:
+    """A text file opened to append, safe for several processes at once (the log, traces.py).
 
-    On Windows a file that another process holds open cannot be renamed, so a
-    process that kept the log open all day would stop the app's rotation (and
-    the app would lose the lines it tried to rotate for).
-    """
+    Python's "a" mode on Windows seeks to the end and then writes, so two
+    processes writing at once can overwrite each other's lines. A handle with
+    only FILE_APPEND_DATA access makes Windows itself put every write at the
+    end, so no line is lost (each flush is one write). Shared for read, write
+    and delete, so it never blocks another process either."""
+    if os.name != "nt":
+        return open(path, "a", encoding=encoding, errors=errors)  # noqa: SIM115 - the caller closes it
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)   # opens the file once: proves the folder is usable
-        self._close_stream()
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                       wintypes.DWORD, wintypes.HANDLE)
+    create.restype = ctypes.c_void_p
+    handle = create(str(path), _FILE_APPEND_DATA, _FILE_SHARE_ALL, None, _OPEN_ALWAYS, _FILE_ATTRIBUTE_NORMAL, None)
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    except OSError:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        raise
+    return open(fd, "a", encoding=encoding, errors=errors)  # noqa: SIM115 - the caller closes it
+
+
+def log_file_for(directory: Path, day: str) -> Path:
+    """The log file of one day ("YYYY-MM-DD", local time): briefing-reader-2026-12-06.log."""
+    stem, suffix = os.path.splitext(LOG_FILE_NAME)
+    return Path(directory) / f"{stem}-{day}{suffix}"
+
+
+class DailyFileHandler(logging.FileHandler):
+    """Appends each record to its day's file (log_file_for), opened in append mode and never renamed, so any number
+    of processes can write side by side: none can lose another's lines the way renaming rotation did on Windows.
+    ``keep_open=False`` closes the file after every record (a process that runs all day). Past LOG_DAY_MAX_BYTES in a
+    day only WARNING and above are written."""
+
+    def __init__(self, directory: Path, *, keep_open: bool = True, encoding: str = "utf-8",
+                 day: Callable[[float], str] | None = None) -> None:
+        self.directory = Path(directory)
+        self._day_of = day or (lambda created: time.strftime("%Y-%m-%d", time.localtime(created)))
+        self.day = self._day_of(time.time())
+        self.keep_open = keep_open
+        super().__init__(log_file_for(self.directory, self.day), mode="a", encoding=encoding)  # proves the folder
+        if not keep_open:
+            self._close_stream()
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            day = self._day_of(record.created)
+            if day != self.day:                          # past midnight: the next day's file
+                self._close_stream()
+                self.day = day
+                self.baseFilename = os.path.abspath(log_file_for(self.directory, day))
+            if record.levelno < logging.WARNING and self._size() > LOG_DAY_MAX_BYTES:
+                return
             super().emit(record)
         finally:
-            self._close_stream()
+            if not self.keep_open:
+                self._close_stream()
+
+    def _open(self) -> Any:
+        return open_for_append(self.baseFilename, encoding=self.encoding or "utf-8", errors=self.errors)
+
+    def _size(self) -> int:
+        stream = self.stream
+        try:
+            if stream is not None:
+                stream.flush()
+            return os.path.getsize(self.baseFilename)
+        except (OSError, ValueError):
+            return 0
 
     def _close_stream(self) -> None:
         stream, self.stream = self.stream, None
@@ -2052,15 +2233,32 @@ class _ClosingRotatingFileHandler(logging.handlers.RotatingFileHandler):
                 pass
 
 
-def _open_log_file(directories: Sequence[Path],
-                   handler_class: type[logging.handlers.RotatingFileHandler]
-                   = logging.handlers.RotatingFileHandler,
-                   ) -> tuple[logging.handlers.RotatingFileHandler | None, Path | None]:
+def prune_logs(directory: Path, *, keep_days: int = LOG_KEEP_DAYS, now: float | None = None) -> int:
+    """Deletes this app's log files (briefing-reader*.log*, the old rotation's names too) last written more than
+    ``keep_days`` ago. Returns how many went; a file another process holds is left for next time."""
+    stem = os.path.splitext(LOG_FILE_NAME)[0]
+    cutoff = (time.time() if now is None else now) - keep_days * 86400.0
+    gone = 0
+    try:
+        entries = list(Path(directory).glob(f"{stem}*.log*"))
+    except OSError:
+        return 0
+    for path in entries:
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+                gone += 1
+        except OSError:
+            continue
+    return gone
+
+
+def _open_log_file(directories: Sequence[Path], *, keep_open: bool = True,
+                   ) -> tuple[DailyFileHandler | None, Path | None]:
     for directory in directories:
         try:
             directory.mkdir(parents=True, exist_ok=True)
-            handler = handler_class(directory / LOG_FILE_NAME, maxBytes=LOG_MAX_BYTES,
-                                    backupCount=LOG_BACKUP_COUNT, encoding="utf-8")
+            handler = DailyFileHandler(directory, keep_open=keep_open)
         except OSError:
             continue
         return handler, directory

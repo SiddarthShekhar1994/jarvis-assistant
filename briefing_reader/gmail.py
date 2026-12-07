@@ -898,7 +898,7 @@ class GmailReader:
                 found.append((message_id, thread_id))
         estimate = answer.get("resultSizeEstimate")
         estimate = estimate if isinstance(estimate, int) and not isinstance(estimate, bool) and estimate >= 0 else 0
-        logger.info("%s: a filter listed %d message(s) (about %d in all)", self.log_name, len(found),
+        logger.debug("%s: a filter listed %d message(s) (about %d in all)", self.log_name, len(found),
                     max(estimate, len(found)))
         return found, max(estimate, len(found))
 

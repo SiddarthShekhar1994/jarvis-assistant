@@ -65,6 +65,8 @@ from .persona import count_words, sentences, with_address
 from .rundown import (ORIGIN_CLAUDE, Rundown, RundownCache, RundownItem, RundownRequest, apply_prefs,
                       build_request, cache_path, cached_rundown, calendar_entries, fallback_rundown, make_rundown,
                       stamp_of, template_say)
+from .standing.inbox import enabled as inbox_enabled, latest_inbox_counts
+from .standing.store import StandingFiles
 from .text_prep import to_spoken
 
 logger = logging.getLogger(__name__)
@@ -407,7 +409,7 @@ class RundownController(QObject):
         settings = getattr(app.config, "briefing", None)
         self.enabled = bool(getattr(settings, "rundown", False))
         self.max_items = int(getattr(settings, "max_items", 5))
-        self.max_questions = int(getattr(settings, "max_questions", 3))
+        self.max_questions = int(getattr(settings, "max_questions", 1))
         self.timeout_s = float(getattr(settings, "timeout_s", 90))
         data_dir = app.config.data_dir
         self.prefs = BriefingPrefs(prefs_path(data_dir), clock=app._now)
@@ -509,7 +511,7 @@ class RundownController(QObject):
 
     def _keep(self, key: str, request: RundownRequest | None, rundown: Rundown, *, final: bool = True) -> Rundown:
         """``rundown`` (before the answers) shown for this page: the answers and this session's Done days applied."""
-        shown = self._session(apply_prefs(rundown, self.prefs.entries()))
+        shown = self._session(apply_prefs(rundown, self.prefs.entries(), max_questions=self.max_questions))
         self._made[key] = _Made(request, shown, final)
         while len(self._made) > 2:
             self._made.pop(next(iter(self._made)))
@@ -547,6 +549,18 @@ class RundownController(QObject):
         logger.info("Rundown: still out after %.0f s; Jarvis's own ranking meanwhile", self.waited_s(briefing))
         return self._keep(self._running, request, rundown, final=False)
 
+    def _inbox_counts(self) -> Any:
+        """What today's morning inbox run did (standing.inbox.InboxCounts), None when [autonomy] enabled and inbox are
+        not both on, when it did not run today, or when its run files cannot be read."""
+        app = self.app
+        try:
+            if not inbox_enabled(app.config):
+                return None
+            return latest_inbox_counts(StandingFiles(app.config.data_dir), app._now().date())
+        except Exception as exc:  # noqa: BLE001 - the briefing is made without the sentence
+            logger.info("Rundown: the inbox run's counts were not read (%s)", type(exc).__name__)
+            return None
+
     def _request(self, briefing: Briefing) -> RundownRequest:
         app = self.app
         view = app._prod_call("followups")
@@ -558,7 +572,7 @@ class RundownController(QObject):
             events=calendar_entries(getattr(app, "_agenda_events", None) or ()), followups=followups,
             notes=tuple(getattr(app, "_memory_all", ()) or ()), prefs=self.prefs, now=app._now(),
             max_items=self.max_items, max_questions=self.max_questions,
-            ignore_names=tuple(app.config.sections.ignore))
+            ignore_names=tuple(app.config.sections.ignore), inbox=self._inbox_counts())
 
     def _job(self, seq: int, key: str, request: RundownRequest, *, claude: bool) -> Callable[[], None]:
         maker = self.maker
@@ -605,7 +619,8 @@ class RundownController(QObject):
         if rundown is None:
             rundown = Rundown(say=template_say((), (), (), request.run), page_stamp=request.page_stamp,
                               reason="error")
-        self._made[key] = _Made(request, self._session(apply_prefs(rundown, self.prefs.entries())))
+        self._made[key] = _Made(request, self._session(apply_prefs(rundown, self.prefs.entries(),
+                                                                   max_questions=self.max_questions)))
         while len(self._made) > 2:
             self._made.pop(next(iter(self._made)))
         logger.info("Rundown: ready (%s%s): %s", rundown.origin, f", {rundown.reason}" if rundown.reason else "",
@@ -649,7 +664,7 @@ class RundownController(QObject):
             base = self._raw(key) if from_raw else made.shown
             if base is None:
                 continue
-            shown = self._session(apply_prefs(base, entries))
+            shown = self._session(apply_prefs(base, entries, max_questions=self.max_questions))
             if shown != made.shown:
                 made.shown = shown
                 changed = True

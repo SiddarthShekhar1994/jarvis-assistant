@@ -524,21 +524,24 @@ class EmailTests(CardsTestCase):
         made = cards.email_cards(summary, alias="work", aliases=("work",), now=self.NOW)
         self.assertEqual([card.fields["to"] for card in made], [["ana@example.com"]])
 
-    def test_a_recipient_never_emailed_before_is_new_and_needs_the_tick(self) -> None:
+    def test_a_guest_of_the_invite_needs_no_tick_but_preparing_a_card_remembers_nobody(self) -> None:
+        """Less friction C2: the follow-up goes to guests of the same invite as the owner (ProposedAction.invited), so
+        no NEW RECIPIENT tick, with or without a history; the history itself learns nobody from preparing a card."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             history = recipients.RecipientHistory(Path(tmp) / "recipients.json")
             history.add(["ana@example.com"])
             cards = self.cards(history=history)
             ana, ben = cards.email_cards(self.summary(ANA, BEN), alias="work", aliases=("work",), now=self.NOW)
-            self.assertEqual((ana.fields["new"], ben.fields["new"]), ([], ["ben@example.com"]))
+            self.assertEqual((ana.fields["new"], ben.fields["new"]), ([], []))
             self.assertTrue(cards.email_review(ana.id).ready)
             review = cards.email_review(ben.id)
-            self.assertEqual((review.new, review.unconfirmed, review.ready), (("ben@example.com",),
-                                                                              ("ben@example.com",), False))
+            self.assertEqual((review.new, review.unconfirmed, review.ready), ((), (), True))
+            self.assertEqual(cards.email_action(ben.id).invited, frozenset({"ben@example.com"}))
             self.assertEqual(len(history), 1)                   # preparing a card remembers nobody
         cards = self.cards()
         ana, = cards.email_cards(self.summary(ANA), alias="work", aliases=("work",), now=self.NOW)
-        self.assertEqual(ana.fields["new"], ["ana@example.com"])      # no history: everyone is new
+        self.assertEqual(ana.fields["new"], [])                       # no history: still on the invite
+        self.assertTrue(cards.email_review(ana.id).ready)
 
     def test_a_draft_the_checks_refuse_is_no_card(self) -> None:
         cards = self.cards()

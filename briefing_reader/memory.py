@@ -76,7 +76,8 @@ TEXT_CAP = 200
 TEXT_MIN = 3
 PROMPT_CAP = 8_000                   # characters of notes in <memory> (pick_notes: the closest to the request first)
 SOURCE_TOLD, SOURCE_SUGGESTED = "told", "suggested"
-SOURCES = (SOURCE_TOLD, SOURCE_SUGGESTED)
+SOURCE_RULE = "rule"        # a "Why? I'll remember" reason on a declined card that is no rule of owner_rules.py
+SOURCES = (SOURCE_TOLD, SOURCE_SUGGESTED, SOURCE_RULE)
 SUGGESTION_CAP = 160
 SUGGESTION_MIN = 8
 MAX_PENDING_SUGGESTIONS = 5
@@ -125,7 +126,7 @@ _NOT_NAMES = frozenset({"jarvis", "am", "pm"})
 class MemoryEntry:
     id: str          # "m" + 11 random hex
     text: str        # one line, cleaned, TEXT_MIN..TEXT_CAP
-    source: str      # SOURCE_TOLD | SOURCE_SUGGESTED
+    source: str      # SOURCE_TOLD | SOURCE_SUGGESTED | SOURCE_RULE
     created: str     # ISO 8601 with offset, seconds
     changed: str = ""
 

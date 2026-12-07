@@ -39,6 +39,18 @@ class FakeClient:
         self.closed = True
 
 
+class WarmClient(FakeClient):
+    def __init__(self, heard: Heard, warmed: tuple[str, int] = ("", 1234)) -> None:
+        super().__init__(heard)
+        self.warms = 0
+        self.warmed = warmed
+        self.device = "cuda"
+
+    def warm(self) -> tuple[str, int]:
+        self.warms += 1
+        return self.warmed
+
+
 class PeekClient(FakeClient):
     """FakeClient that also gives live captions' partials (``partials`` in turn, the last kept) and says where the
     speech process runs (``device``)."""
@@ -111,6 +123,50 @@ class TalkControllerTests(unittest.TestCase):
             if controller.state != talk_ui.LISTENING:
                 return
             controller._poll()
+
+    def test_warm_up_loads_the_model_at_open_and_keeps_it_while_open(self) -> None:
+        controller = self.make()
+        self.client = WarmClient(Heard(True, SAID, ms=300))
+        idles: list[float] = []
+        controller._client_factory = lambda _folder, _hints, idle: idles.append(idle) or self.client
+        with self.assertLogs("briefing_reader.talk_ui", logging.INFO) as logs:
+            controller.warm_up()
+        self.assertEqual((self.client.warms, idles), (1, [talk_speech.KEEP_WHILE_OPEN_S]))
+        self.assertTrue(any("warm at open" in line and "model load 1234 ms" in line for line in logs.output))
+        controller.toggle()
+        self.talk_through(controller)
+        self.assertEqual((self.calls.submitted, self.client.warms), ([SAID], 1))   # the same client, no new load
+        self.assertIn(("Model loaded", "as Jarvis opens, kept while he is open"), controller.settings_rows())
+
+    def test_warm_up_off_keeps_the_old_minutes_and_loads_nothing(self) -> None:
+        controller = self.make()
+        controller._cfg = config.TalkConfig(enabled=True, warm_at_open=False, keep_warm_minutes=7)
+        self.client = WarmClient(Heard(True, SAID, ms=300))
+        idles: list[float] = []
+        controller._client_factory = lambda _folder, _hints, idle: idles.append(idle) or self.client
+        controller.warm_up()
+        self.assertEqual((self.client.warms, idles), (0, []))
+        controller.toggle()
+        self.talk_through(controller)
+        self.assertEqual(idles, [420.0])
+        self.assertIn(("Model kept loaded", "7 min after a talk"), controller.settings_rows())
+
+    def test_warm_up_skips_a_missing_model_and_logs_a_failure_by_its_code(self) -> None:
+        controller = self.make(ready=False)
+        self.client = WarmClient(Heard(True, SAID))
+        with self.assertLogs("briefing_reader.talk_ui", logging.INFO) as logs:
+            controller.warm_up()
+        self.assertEqual(self.client.warms, 0)
+        self.assertTrue(any("model not downloaded" in line for line in logs.output))
+        ready = self.make()
+        self.client = WarmClient(Heard(True, SAID), warmed=(talk_speech.ERR_MODEL, 0))
+        with self.assertLogs("briefing_reader.talk_ui", logging.INFO) as logs:
+            ready.warm_up()
+        self.assertTrue(any("failed (model_missing)" in line for line in logs.output))
+        ready.shutdown()
+        self.client = WarmClient(Heard(True, SAID))
+        ready.warm_up()                                       # closing: nothing starts
+        self.assertEqual(self.client.warms, 0)
 
     def test_a_talk_listens_ends_by_quiet_and_goes_in_as_spoken_words(self) -> None:
         controller = self.make()
@@ -398,7 +454,7 @@ class AppHookTests(unittest.TestCase):
         stub.config = SimpleNamespace(talk=config.TalkConfig(enabled=talk_on), data_dir=Path(folder))
         stub.ask = SimpleNamespace(talk_status=mock.Mock(), submit_spoken=mock.Mock()) if ask else None
         stub.window = SimpleNamespace(reading=SimpleNamespace(settings_page=settings))
-        for name in ("_talk_bring_forward", "_talk_before", "_talk_look", "_talk_level"):
+        for name in ("_talk_bring_forward", "_talk_before", "_talk_look", "_talk_level", "_check_yes"):   # (D1: _check_yes)
             setattr(stub, name, mock.Mock())
         return stub
 
@@ -412,6 +468,7 @@ class AppHookTests(unittest.TestCase):
         controller = ui.AppController._create_talk(stub)
         self.addCleanup(controller.shutdown)
         self.assertIsInstance(controller, talk_ui.TalkController)
+        self.assertIs(controller.yes_check, stub._check_yes)                       # noqa: SLF001 - a yes is checked first (D1)
         key, title = stub.window.reading.settings_page.add_group.call_args.args
         self.assertEqual((key, title), (talk_ui.SETTINGS_KEY, talk_ui.SETTINGS_TITLE))
 

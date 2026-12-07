@@ -132,10 +132,12 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                  answer arrived: "group" is the group it heads - one the app sent - and the card shrinks to that
                  group's head tile; "" none: it goes) or "gone" (stopped, or it failed: the card goes)
       The canvas, part 3 (the resting frames; board.resting builds them from what the app already holds):
-        frame    + the kind "approvals" {"count", "rows": [{"kind", "title"}]}: the "waits for your OK" frame - how many
-                 cards wait on Approvals (1 to APPROVALS_MAX: it is there only while something waits) and the first
-                 few, each its kind label and title as the Approvals screen words them; amber; its one button (the
-                 page's own words) asks go "approvals". Never an approve, send or undo control
+        frame    + the kind "approvals" {"count", "rows": [{"kind", "title"}], "send"?}: the "waits for your OK" frame - how
+                 many cards wait on Approvals (1 to APPROVALS_MAX: it is there only while something waits) and the first
+                 few, each its kind label and title as the Approvals screen words them; amber; its button (the page's own
+                 words) asks go "approvals". "send" (only when given, 2 to "count"): how many Reply / Email cards the
+                 Approvals screen's "Send these N" would send now - the page then also offers that one button, whose press
+                 asks the "send_these" request (one click by the owner; never an approve, an undo or anything automatic)
         group    + "below" (only when given): a new group goes under the groups the page has, never on top (the
                  resting group "Now": it never takes an answer's best places)
         group    + "rest" (only when given): the resting group "Now" - on the canvas its frames go in even rows (as
@@ -234,6 +236,8 @@ Out (page -> app): check_request(kind, payload, known, retryable=(), meetings=No
     kind's fields only; every frame id one the app sent (``known``):
         ready {"v"?} | layout {"frames": [{"id", "top", "height"}, ...], "scrolling"} | pin {"id", "on"}
         | focus, open, close, bring_back, go_approvals {"id"}
+        | send_these {"id"}   the "Send these N" button of an "approvals" frame (one the app sent): the app sends nothing
+                          unless that frame offers it now and the Approvals screen's own group is exactly the N it showed
         | retry {"id"}    a failed frame's Try again: the id must also be one the app sent with "retry" and has not
                           had a Try again of since (``retryable``); anything else is refused (R_ID)
         | hold {"id", "on"}   a closed frame's row has the pointer over it or the keyboard focus in it (on: its Bring
@@ -285,12 +289,14 @@ Out (page -> app): check_request(kind, payload, known, retryable=(), meetings=No
                           or replaced since is stale: the app does nothing) and refused with any other key. The page never
                           starts, allows, pushes or undoes anything itself; voice never sends this request
       The MEETING screen:
-        meeting {"id", "key", "card"?}  a press on a "meeting" frame: the frame (one the app sent) and the key - a button's
+        meeting {"id", "key", "card"?, "why"?}  a press on a "meeting" frame: the frame (one the app sent) and the key - a button's
                           word (MEETING_ACTS), a card's key (MEETING_CARD_KEYS: keep, undo, not_this, edit, invite:on,
                           invite:off, send: "card" names the card, which must be one of that frame's - a press on a card that
                           is gone is stale and the app does nothing) or "open:<meeting id>" (a row of that frame's list).
-                          "card" is refused with any other key. The page never adds, sends, undoes or deletes anything itself;
-                          voice never sends this request
+                          "card" is refused with any other key. "why" (only with not_this, at most WHY_CAP characters; the
+                          owner's optional reason, "Why? I'll remember": the app keeps it as a rule or a note exactly as the
+                          Approvals card's own field does, after the card is declined; its words are never logged). The page
+                          never adds, sends, undoes or deletes anything itself; voice never sends this request
       The window brief:
         chrome {"w", "bar", "holes", "max"}     where the page's top band is, for Windows' hit-test: the view's width
                           the page measured, the band's height, the boxes in it that are the page's own controls
@@ -306,7 +312,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 MESSAGE_CAP = 32 * 1024          # bytes of JSON in one message (a picture's image apart)
@@ -485,6 +491,7 @@ MEETING_TAG_TONES = ("", "ok", "am")
 MEETING_ACTS = ("end_call", "stop_listening", "open_transcript", "keep_transcript", "delete_transcript",
                 "open_meetings", "start")
 MEETING_CARD_KEYS = ("keep", "undo", "not_this", "edit", "invite:on", "invite:off", "send")   # these name a card
+WHY_CAP = 200                                      # the optional reason with a not_this (hud.WHY_MAX, characters)
 MEETING_OPEN_RE = re.compile(r"open:([A-Za-z0-9_-]{1,%d})" % ID_CAP)
 MEETING_LINES_CAP = 12                             # the newest caption lines the page shows
 MEETING_LINE_CAP = 240
@@ -517,8 +524,8 @@ MEETING_VERSION_MAX = 99_999
 MEETING_MINUTES_MAX = 1_440
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
-                 "retry", "briefing", "todo", "setting", "code", "meeting")
-_ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals"})
+                 "retry", "briefing", "todo", "setting", "code", "meeting", "send_these")
+_ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals", "send_these"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
 _TODO_KEY = re.compile(r"[A-Za-z0-9_-]{1,%d}" % TODO_KEY_CAP)
@@ -595,6 +602,7 @@ class Request:
     card: str = ""                                   # meeting: the id of the card a press is about ("" for a bare key);
                                                      # meeting: key is a button's word, a card's key (MEETING_CARD_KEYS)
                                                      # or "open:<meeting id>"
+    why: str = field(default="", repr=False)         # meeting: the owner's reason with a not_this ("" none; never in a repr)
 
 
 def kind_word(kind: Any) -> str:
@@ -957,9 +965,13 @@ def _approvals_body(body: Any) -> dict[str, Any]:
     """The "waits for your OK" frame (the canvas, part 3): how many cards wait (at least one, and at least its rows)
     and the first few, each its kind label and title. Every key present."""
     keys = ("count", "rows")
-    fields = _fields(body, keys, keys)
+    fields = _fields(body, keys + ("send",), keys)
     rows = [_approval_row(item) for item in _list(fields["rows"], ROWS_CAP)]
-    return {"count": _number(fields["count"], max(1, len(rows)), APPROVALS_MAX), "rows": rows}
+    count = _number(fields["count"], max(1, len(rows)), APPROVALS_MAX)
+    found = {"count": count, "rows": rows}
+    if "send" in fields:                               # "Send these N": 2 or more, never more than what waits
+        found["send"] = _number(fields["send"], 2, count)
+    return found
 
 
 def _agent_row(value: Any) -> dict[str, Any]:
@@ -1683,10 +1695,15 @@ def meeting_ids(body: Any) -> tuple[frozenset[str], frozenset[str]]:
 
 def _meeting_request(value: Any, known: Collection[str],
                      meetings: Mapping[str, tuple[Collection[str], Collection[str]]] | None) -> Request:
-    fields = _fields(value, ("id", "key", "card"), ("id", "key"))
+    fields = _fields(value, ("id", "key", "card", "why"), ("id", "key"))
     key = fields["key"]
     if type(key) is not str:
         raise Refused(R_SHAPE)
+    why = ""
+    if "why" in fields:
+        if key != "not_this":
+            raise Refused(R_FIELD)                   # a reason goes with a Not this only
+        why = _text(fields["why"], WHY_CAP)
     frame_id = _known_id(fields["id"], known)
     cards, rows = (meetings or {}).get(frame_id, ((), ()))
     card = ""
@@ -1704,7 +1721,7 @@ def _meeting_request(value: Any, known: Collection[str],
             raise Refused(R_FIELD)
         if found.group(1) not in rows:
             raise Refused(R_ID)                      # a meeting that is not a row of that frame's list
-    return Request("meeting", frame_id, key=key, card=card)
+    return Request("meeting", frame_id, key=key, card=card, why=why)
 
 
 def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Collection[str] = (),

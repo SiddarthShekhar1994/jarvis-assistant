@@ -42,6 +42,7 @@ from tests.ui_fakes import COMMAND, AppHarness, fonts, plan, settle, wait_for
 _app: QApplication | None = None
 LIVE_ON = "\n[meetings]\nenabled = true\nlive = true\n"
 MEETINGS_ON = "\n[meetings]\nenabled = true\n"
+MEMORY_ON = "\n[productivity]\nenabled = true\n"      # the memory store (a reason that is no rule is kept there)
 START = datetime(2026, 12, 2, 14, 0)            # a Wednesday (local, naive: the fake clock's wall time)
 MARKER = "zanzibarquokka"
 TITLE = "Zanzibarquokka Budget Review"
@@ -447,6 +448,59 @@ class CallTests(LiveBase):
         self.assertEqual([found.status for found in self.ui._call.checker.found], ["not this"])
         self.assertFalse(self.press("keep", card), "a card that is not wanted is not kept")
 
+    def test_a_reason_with_not_this_becomes_a_rule_exactly_as_the_approvals_field_does(self) -> None:
+        self.make(stream("meeting_live_todo"))
+        self.start()
+        self.say(PROMISE)
+        self.quiet(3)
+        card = self.card_ids()["todo"]
+        self.assertTrue(self.ui.on_meeting("meeting", "not_this", card, "never book my mornings"))
+        self.assertEqual(self.board.body()["cards"][0]["status"], "not this")     # the decline stands
+        self.assertEqual([rule.said for rule in self.c._rules.rules()],
+                         ["I won't put anything on your calendar before 12 PM."])
+        self.assertEqual(len(self.c._rule_undos), 1)                              # said back with its Undo, as on the HUD
+
+    def test_other_words_with_not_this_are_kept_as_a_note_and_no_words_keep_nothing(self) -> None:
+        self.make(stream("meeting_live_todo"), extra=MEMORY_ON)
+        self.start()
+        self.say(PROMISE)
+        self.quiet(3)
+        card = self.card_ids()["todo"]
+        self.assertTrue(self.ui.on_meeting("meeting", "not_this", card, "too far from my dorm"))
+        self.assertEqual([(note.text, note.source) for note in self.c.memory_store.entries()],
+                         [("too far from my dorm", "rule")])
+        self.assertEqual(self.c._rules.rules(), ())
+
+    def test_a_reason_on_a_press_that_was_not_taken_or_on_another_key_is_dropped(self) -> None:
+        self.make(stream("meeting_live_todo"), extra=MEMORY_ON)
+        self.start()
+        self.say(PROMISE)
+        self.quiet(3)
+        card = self.card_ids()["todo"]
+        self.assertFalse(self.ui.on_meeting("meeting", "not_this", "no-such-card", "never book my mornings"))
+        self.assertTrue(self.ui.on_meeting("meeting", "keep", card, "never book my mornings"))   # only a Not this takes one
+        self.assertEqual((self.c._rules.rules(), list(self.c.memory_store.entries())), ((), []))
+
+    def test_a_reason_is_ignored_while_rules_are_off(self) -> None:
+        self.make(stream("meeting_live_todo"), extra=MEMORY_ON)
+        self.start()
+        self.c.config.autonomy.set_live("rules", False)
+        self.say(PROMISE)
+        self.quiet(3)
+        card = self.card_ids()["todo"]
+        self.assertTrue(self.ui.on_meeting("meeting", "not_this", card, "never book my mornings"))
+        self.assertEqual((self.c._rules.rules(), list(self.c.memory_store.entries())), ((), []))
+
+    def test_the_reason_never_reaches_the_log(self) -> None:
+        self.make(stream("meeting_live_todo"))
+        self.start()
+        self.say(PROMISE)
+        self.quiet(3)
+        card = self.card_ids()["todo"]
+        with self.assertLogs(level="INFO") as logged:
+            self.ui.on_meeting("meeting", "not_this", card, "never book my zanzibarmornings")
+        self.assertNotIn("zanzibarmornings", " ".join(logged.output))
+
     def test_a_press_that_is_not_ours_is_not_taken(self) -> None:
         self.make(stream("meeting_live_todo"))
         self.start()
@@ -542,7 +596,7 @@ class EndCallTests(LiveBase):
         self.assertEqual(len(mail), 1)
         self.assertEqual(mail[0]["status"], "waiting")
         self.assertEqual(mail[0]["mail"]["to"], "Ana Lima")
-        self.assertEqual(mail[0]["mail"]["tag"], "new_recipient")
+        self.assertEqual(mail[0]["mail"]["tag"], "emailed_before")   # a guest of the invite: no NEW tick (C2)
         self.assertEqual(mail[0]["mail"]["subject"], "The deck")
         queued = [action for action in self.c._actions if action.id == mail[0]["id"]]
         self.assertEqual(len(queued), 1)
@@ -553,6 +607,20 @@ class EndCallTests(LiveBase):
             self.assertEqual(sender.sent, [], "nothing was sent")
         self.assertEqual(len(self.runner.started), 2, "one live check, one final pass")
 
+    def test_send_to_a_guest_of_the_invite_needs_no_tick_and_starts_the_hold(self) -> None:
+        self.make(stream("meeting_live_todo"), words_stream(SUMMARY))
+        self.start(summarise=True, info=self.info())
+        self.say(PROMISE)
+        self.quiet(3)
+        self.stop()
+        card = next(c for c in self.board.body()["cards"] if c["kind"] == "email")["id"]
+        self.reading.set_tab(ui.SCREEN_HOME)
+        self.assertTrue(self.press("send", card))
+        settle()
+        self.assertIn(card, self.c._send_holds)                  # on the invite: Send is the same approval at once
+        for sender in self.app.senders.values():
+            self.assertEqual(sender.sent, [], "the hidden hold: nothing yet")
+
     def test_send_with_a_new_recipient_does_not_send_and_opens_the_approvals_card(self) -> None:
         self.make(stream("meeting_live_todo"), words_stream(SUMMARY))
         self.start(summarise=True, info=self.info())
@@ -560,6 +628,11 @@ class EndCallTests(LiveBase):
         self.quiet(3)
         self.stop()
         card = next(c for c in self.board.body()["cards"] if c["kind"] == "email")["id"]
+        # An address that is not on the invite (an edit typed it): the card is NEW again and waits for its tick.
+        from dataclasses import replace
+        asked = self.c._source_lists[ui.SOURCE_ASK]
+        self.c._set_source(ui.SOURCE_ASK, [replace(a, invited=frozenset()) if a.id == card else a for a in asked])
+        settle()
         self.reading.set_tab(ui.SCREEN_HOME)
         self.assertTrue(self.press("send", card))
         settle()

@@ -495,10 +495,34 @@ class TierTests(unittest.TestCase):
             (open_url("https://logo.ai"), "open http://logo.ai", None, (dv.ONE_CLICK, [dv.FLAG_BARE_HOST])),
             (open_url("https://example.org/news"), "open the news", None, (dv.ONE_CLICK, [dv.FLAG_SUGGESTED])),
             (open_url("https://example.org/news"), "open example.org", None, (dv.ONE_CLICK, [dv.FLAG_SUGGESTED])),
+            # Called by its name (the Chrome switch, 2026-12-06): at once, in the owner's own browser.
+            (open_url("https://www.example.org/"), "open example", None, (dv.INSTANT, [])),
+            (open_url("https://www.example.org/"), "go to Example please", None, (dv.INSTANT, [])),
+            (open_url("https://www.example.org.evil.net/"), "open example", None,
+             (dv.ONE_CLICK, [dv.FLAG_SUGGESTED])),
         ]
         for step, words, refs_used, wanted in cases:
             with self.subTest(step=step, words=words):
                 self.assertEqual(self.tier(step, words, refs_used), wanted)
+
+    def test_a_site_is_named_by_its_own_name_only(self) -> None:
+        """names_site (the Chrome switch): the site's registrable name as a plain word of the owner's, or two or three
+        of them run together; never a word with a dot, slash, colon or @ (an address or a file's name: p1r-2), never a
+        shared host's, a lookalike's, a number address's or a filler word's."""
+        yes = (("open example", "https://www.example.org/"), ("show me example's front page", "https://example.org/x"),
+               ("open the bbc", "https://www.bbc.co.uk/news"), ("go to stack overflow", "https://stackoverflow.com/"),
+               ("open my-site", "https://my-site.example/"), ("open EXAMPLE", "https://docs.example.com/"))
+        no = (("open example.org", "https://example.org/"), ("open logo.ai", "https://logo.ai"),
+              ("open example", "https://example.org.evil.net/"), ("open someone", "https://someone.github.io/"),
+              ("open my page", "https://my.page/"), ("open example", "http://example.org/"),
+              ("open 1", "https://1.2.3.4/"), ("open example", "https://user@example.org/"),
+              ("open examples", "https://example.org/"), ("", "https://example.org/"), (None, "https://example.org/"))
+        for words, url in yes:
+            with self.subTest(words=words, url=url):
+                self.assertTrue(dv.names_site(words, url))
+        for words, url in no:
+            with self.subTest(words=words, url=url):
+                self.assertFalse(dv.names_site(words, url))
 
     def test_the_file_skills_are_always_a_card_with_their_flags(self) -> None:
         """P2.2: move, copy, rename, make_folder and zip are CARD whatever the step says; the flags say what the

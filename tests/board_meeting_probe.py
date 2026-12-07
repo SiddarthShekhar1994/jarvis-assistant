@@ -210,8 +210,10 @@ def meeting_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
     report["ready"] = board.is_ready()
     board.set_motion("lively")
     asked: list[list[Any]] = []
+    whys: list[list[str]] = []
     went: list[str] = []
-    board.meetingRequested.connect(lambda frame_id, key, card: asked.append([frame_id, key, card]))
+    board.meetingRequested.connect(lambda frame_id, key, card, why: asked.append([frame_id, key, card]))
+    board.meetingRequested.connect(lambda frame_id, key, card, why: whys.append([key, why]))
     board.goRequested.connect(went.append)
     stills = os.environ.get("JARVIS_PROBE_STILLS", "")
 
@@ -402,11 +404,49 @@ def meeting_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
     # only an email card has Edit (a to-do or event card has no editor): none on the calendar card
     report["edit_on_calendar"] = page("return document.querySelectorAll('#meeting .mt-card.calendar .cd-btn.deny')"
                                       ".length;")
-    del asked[:]
+    del asked[:], whys[:]
     click("#meeting .mt-card.waiting .cd-btn.stop")
     pump(0.2)
     report["press_not_this"] = [list(item) for item in asked]
+    report["press_not_this_why"] = [list(item) for item in whys]          # no words typed: no reason with the press
     release()
+    # the optional reason beside Not this: typed in its own field, sent with that press only (a Keep never carries it)
+    report["why_field"] = page("var i = document.querySelector('#meeting .mt-card.waiting .mt-reason'); "
+                               "if (!i) { return null; } var r = i.getBoundingClientRect(); "
+                               "var card = i.closest('.mt-card').getBoundingClientRect(); "
+                               "return {tag: i.tagName, type: i.type, placeholder: i.placeholder, label: i.getAttribute('aria-label'), "
+                               "max: i.maxLength, tab: i.tabIndex, shown: i.getClientRects().length > 0, "
+                               "inside: r.left >= card.left && r.right <= card.right + 0.5, "
+                               "before: Array.prototype.indexOf.call(i.parentNode.children, i) < "
+                               "Array.prototype.indexOf.call(i.parentNode.children, i.parentNode.querySelector('.mt-acts')), "
+                               "count: Array.prototype.filter.call(document.querySelectorAll('#meeting input'), "
+                               "function (n) { return getComputedStyle(n).visibility !== 'hidden' && n.getClientRects().length > 0; }).length, "
+                               "sig: [i.autocomplete, i.spellcheck]};")
+    click("#meeting .mt-card.waiting .mt-reason")
+    QTest.keyClicks(board.web_view().focusProxy(), "never book my mornings")
+    pump(0.2)
+    report["why_typed"] = page("return document.querySelector('#meeting .mt-card.waiting .mt-reason').value;")
+    del asked[:], whys[:]
+    click("#meeting .mt-card.waiting .cd-btn.allow")                      # Keep: the reason is not sent with it
+    pump(0.2)
+    report["why_with_keep"] = [list(item) for item in whys]
+    release()
+    del asked[:], whys[:]
+    click("#meeting .mt-card.waiting .cd-btn.stop")
+    pump(0.2)
+    report["why_with_not_this"] = [list(item) for item in asked] + [list(item) for item in whys]
+    release()
+    click("#meeting .mt-card.waiting .mt-reason")
+    QTest.keyClicks(board.web_view().focusProxy(), "p pin Delete")        # the board's own keys (P, Delete) never take typing
+    pump(0.1)
+    report["why_keys_typed"] = page("return document.querySelector('#meeting .mt-card.waiting .mt-reason').value;")
+    outs = []
+    board.focusOutRequested.connect(outs.append)
+    QTest.keyClick(board.web_view().focusProxy(), Qt.Key.Key_Escape)     # Esc in the field puts the words away ...
+    pump(0.2)
+    report["why_after_escape"] = page("var i = document.querySelector('#meeting .mt-card.waiting .mt-reason'); "
+                                      "return i ? i.value : null;")
+    report["why_escape_outs"] = list(outs)                               # ... and is not the board's "back to the ask bar"
     del asked[:]
     click("#meeting .mt-chk")                                          # the invite tick: it shows at once
     pump(0.15)

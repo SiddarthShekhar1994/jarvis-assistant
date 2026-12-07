@@ -30,7 +30,9 @@ comes last and replaces the transcript only when it found words.
 Presses (the page's "meeting" request, the owner's click; voice never presses one): keep (with the card's invite tick),
 undo, not_this, edit (an email card's own editor), invite:on / invite:off, send, end_call / stop_listening (= Stop),
 open_transcript, open_meetings, open:<id>, start (opens the start card, never records), keep_transcript,
-delete_transcript (asked once more, "Delete for good?", a second press within 5 seconds).
+delete_transcript (asked once more, "Delete for good?", a second press within 5 seconds). A not_this may carry the owner's
+optional reason (the card's "Why? I'll remember" field): once the card is declined it goes to the app's ``on_board_why``,
+which keeps it as a rule or a note exactly as the Approvals card's own Why field does; never logged.
 
 Logs: ids, kinds, counts, durations and statuses only - never a caption, a title, a name, an address or a date the owner said.
 """
@@ -1014,14 +1016,20 @@ class MeetingLiveUi(QObject):
 
     # ---- the page's presses -------------------------------------------------------------------------------------------
 
-    def on_meeting(self, frame_id: str, key: str, card: str = "") -> bool:
+    def on_meeting(self, frame_id: str, key: str, card: str = "", why: str = "") -> bool:
         """A press on the MEETING screen (desk_ui, after the page's "meeting" request and its checks): the owner's own
-        click, taken only when it can be now. Voice never gets here."""
+        click, taken only when it can be now. Voice never gets here. ``why``: the reason typed beside a Not this - handed
+        to the app only after the card was declined (a stale press keeps nothing), where it becomes a rule or a note exactly
+        as the Approvals card's own "Why?" field does."""
         if self._closed or frame_id != FRAME_ID or not isinstance(key, str):
             return False
         taken = self._take(key, card or "")
         self._count("click:taken" if taken else "click:stale")
         logger.info("Meeting live: a press (%s) was %s", key.split(":")[0], "taken" if taken else "not taken")
+        if taken and why and key == "not_this":
+            handler = getattr(self.host, "on_board_why", None)
+            if callable(handler):
+                handler(card or "", why)
         return taken
 
     def _take(self, key: str, card_id: str) -> bool:

@@ -606,7 +606,8 @@ class CatchUpProcessTests(unittest.TestCase):
         return json.loads(result.stdout.strip().splitlines()[-1])
 
     def log_text(self) -> str:
-        return (self.data_dir / "logs" / "briefing-reader.log").read_text(encoding="utf-8")
+        return "".join(path.read_text(encoding="utf-8")
+                       for path in sorted((self.data_dir / "logs").glob("briefing-reader-*.log")))
 
     def test_nothing_due_exits_fast_without_qt(self) -> None:
         # Both slots later today: their latest occurrences were about a day ago.

@@ -11,6 +11,11 @@ Two steps, so Claude runs only when it is likely to find something (PLAN-meeting
    (``QUIET_S``, 2 s without a new line). Caps: ``HOUR_MAX`` (20) checks in any hour of the call and ``CALL_MAX``
    (40) in all; past a cap the live checks stop (logged once) and the end summary still runs. A pause Claude Code
    asked for (usage.UsageLog.hold) stops them too.
+   Even pacing (quick fixes 2026-12-06): a check every 45 s used up an hour's 20 in about 16 minutes, and a real
+   96-minute call was then blind for about 45 minutes. Checks are now earned like a token bucket: ``BURST`` (3) may
+   run 45 s apart, then one more each ``PACE_S`` (3600 / (HOUR_MAX - BURST), about 212 s). So any hour holds at most
+   BURST + (HOUR_MAX - BURST) = HOUR_MAX checks, the hour cap is never what stops them, and the 40 a call last
+   about 2 h 10 min of steady talk. No check more than before: the same caps, only spread out.
 
 Each check is recorded in ask_usage.json as kind "meeting_live" (usage.KIND_MEETING_LIVE): counted, but never
 against Ask's own caps. With ``claude_on`` False (Local only) nothing about the call goes to Claude: the word rules
@@ -50,6 +55,8 @@ NOTES_TALK_S = 180.0
 NOTES_WORDS = 600
 HOUR_MAX = 20
 CALL_MAX = 40
+BURST = 3                          # checks that may run back to back (SPACING_S apart) after a quiet stretch
+PACE_S = 3600.0 / (HOUR_MAX - BURST)   # then one more is earned this often (about 212 s): never blind for long
 TIMEOUT_S = 60.0
 MAX_TURNS = 3                      # the answer, a schema retry and one spare
 
@@ -161,6 +168,19 @@ class LiveChecker:
     def _capped(self, now: float) -> bool:
         return len(self.runs) >= CALL_MAX or sum(1 for at in self.runs if now - at < 3600.0) >= HOUR_MAX
 
+    def _earned(self, now: float) -> float:
+        """Checks earned now (see the module docstring): a bucket of BURST, one used per check, refilled one each
+        PACE_S. Worked out from ``runs`` alone, so it needs no state of its own."""
+        tokens, last = float(BURST), None
+        for at in self.runs:
+            if last is not None:
+                tokens = min(float(BURST), tokens + (at - last) / PACE_S)
+            tokens -= 1.0
+            last = at
+        if last is not None:
+            tokens = min(float(BURST), tokens + (now - last) / PACE_S)
+        return tokens
+
     def due(self) -> str:
         """Why a check should run now ("mark" or "notes"), or "" (see the module docstring)."""
         if not self.claude_on or self._engine is None:
@@ -171,6 +191,8 @@ class LiveChecker:
                 return ""
             if self.runs and now - self.runs[-1] < SPACING_S:
                 return ""
+            if self._earned(now) < 1.0 - 1e-9:
+                return ""                     # paced: the next check is earned within PACE_S
             if self._capped(now):
                 if not self._stopped:
                     self._stopped = NOT_RUN_CAP
@@ -277,5 +299,5 @@ class LiveChecker:
                 self._running = False
 
 
-__all__ = ["CALL_MAX", "CheckOutcome", "HOUR_MAX", "LiveChecker", "NOTES_TALK_S", "NOTES_WORDS", "QUIET_S",
+__all__ = ["BURST", "CALL_MAX", "PACE_S", "CheckOutcome", "HOUR_MAX", "LiveChecker", "NOTES_TALK_S", "NOTES_WORDS", "QUIET_S",
            "REASON_MARK", "REASON_NOTES", "SPACING_S"]

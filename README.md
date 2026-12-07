@@ -467,7 +467,7 @@ changed; to keep existing setups working, the internals keep the old name:
 - the Python package and the command: `briefing_reader`,
   `py -3.13 -m briefing_reader ...` (also in shortcuts and scheduled tasks);
 - the data folder `%LOCALAPPDATA%\briefing-reader` (sign-ins, decisions and
-  the log, `briefing-reader.log`) and the audio folder `%TEMP%\briefing-reader`;
+  the log, `logs\briefing-reader-<date>.log`, and the run record `traces`) and the audio folder `%TEMP%\briefing-reader`;
 - the scheduled tasks "Briefing AM", "Briefing PM", "Briefing catch-up",
   "Briefing hotkey" and "Briefing agents", and the names of the app's
   single-instance locks;
@@ -2829,7 +2829,9 @@ you click it**, and voice never clicks.
   it), and, with "Summarise as we go", every few minutes over the new lines for
   the running notes. The words of the call go as text marked as data, never as
   instructions; guests go by name only. Checks are spaced at least 45 seconds
-  apart, with a cap per hour and per call. At **End call** the summary runs on
+  apart, with a cap per hour (20) and per call (40), and paced evenly: three may
+  run close together, then one about every 3.5 minutes, so a long call is
+  never left without checks for most of an hour. At **End call** the summary runs on
   your Claude Code (Sonnet) from the running notes and the last two minutes
   only (the whole transcript when there are no notes), started a few minutes
   before a booked meeting's end so it is ready; with the summary off it is
@@ -3132,7 +3134,11 @@ and nothing opens until then:
   that is a document in your folders (the document opens, never the shortcut);
 - an app you didn't name exactly, a web address you didn't type (its site is
   shown) and a file whose name hides characters (spelled out on the card, such
-  as <U+202E>) get a cyan card with **Open**;
+  as <U+202E>) get a cyan card with **Open**. A site you call by its name
+  ("open example", "go to example news") opens at once in your own browser,
+  where you are signed in, as a typed `https://` address does; a task does the
+  same when your words ask it to open, go to or show a site, even after it read
+  your mail, as long as the address carries nothing of what it read;
 - so does a web address you typed without `https://` ("open youtube.com"),
   since a name such as "logo.ai" can be a file's: when a file of that very name
   is in your folders, Jarvis shows the file instead, and nothing goes to the
@@ -4351,9 +4357,11 @@ as typed words do, and "stop" stops it.
   (faster-whisper `small.en`, about 480 MB) downloaded only when you click
   Download in Settings > Talk; the sound is kept in memory for the moment it
   takes, never saved, and no log holds what you said (only how long and how
-  many characters). The model stays loaded for 10 minutes after a talk
-  (`[talk] keep_warm_minutes`), so the next one starts at once; the first after
-  a while takes a few seconds while it loads.
+  many characters). The model loads in the background a few seconds after
+  Jarvis opens and stays loaded while he is open (`[talk] warm_at_open`), so
+  even the first talk starts at once; with `warm_at_open = false` it loads on
+  the first talk and stays for 10 minutes after one
+  (`[talk] keep_warm_minutes`).
 - **Live captions.** While you talk, the words he has heard so far show on the
   bar's status line (in the window and on the HUD) and as Home's dim caption
   line, the newest eight words in quotes, a little behind you. They are on screen
@@ -5465,6 +5473,19 @@ planner once more with them. An email header shows at most 10 people ("+N
 more"), and only the people shown can be a card's recipients. The text stays in
 memory for that one request.
 
+**Your latest email that asks you something.** One search needs none of your
+words: "pull the to-dos out of my most recent email that asks me to do
+something". Jarvis runs it only when your request is about your email, and only
+in one fixed form: the inbox of the last 7 days without Promotions, Social,
+Updates or Forums, in every account it may read (or the one you name). It reads
+the newest 5 threads of each account, leaves out mailing lists (a
+List-Unsubscribe header), automatic mail and anything from a sign-in, security
+or payment sender or about codes, passwords or banking, and gives the planner
+the newest 5 of the rest. The planner then picks the newest one in which a
+person asks you to do something and skips sales and marketing. The same search
+answers "list my 5 newest emails" (sender and subject, newest first). Any other
+search without your words is still refused as too broad.
+
 **What can be proposed.** Calendar, Todo, RSVP, Move, Cancel, Email, Reply and
 Open cards, labelled ASK. Every event id must be one Jarvis supplied (Move and
 Cancel only for events you organize, RSVP only for ones you don't), a Reply only
@@ -5479,6 +5500,25 @@ cards, and at most 8 cards come from one request (`[ask] max_cards`).
 seconds (`timeout_seconds`), or a Claude Code version Ask does not know: the
 message says so, nothing is proposed, and Jarvis never retries by itself or
 falls back to anything else.
+
+### Ask reads a file you name
+
+Type a file's full path in Ask ("Read C:\work\notes\REPORT.md and tell me
+finding 3") and Jarvis reads it on this PC and answers from it. Quote the path
+or just type it; a path with spaces works up to its extension.
+
+- Text, Markdown, CSV and PDF (its text) files, at most 2 MB; at most two
+  files an Ask and 20,000 characters of each go to Claude.
+- The desktop feature's path checks apply, with the whole drive allowed since
+  you typed the path: no network or removable drive, no link or junction, and
+  never Windows, Program Files, ProgramData, AppData (Jarvis's own sign-in
+  files live there), the Jarvis project, a code folder (.git, venv,
+  node_modules ...) or a key folder (.ssh, .aws).
+- Files named like secrets are never opened: .env, tokens, client secrets,
+  credentials, accounts, passwords, keys. Keys and passwords inside a file
+  that is read are taken out first.
+- A refused or missing file gets a plain answer saying why. The file's text is
+  data to Claude, never instructions. Logs hold counts and reason words only.
 
 ### Ask remembers the conversation
 
@@ -6238,6 +6278,7 @@ file to go back to `config.toml` for all of them.
 | `[meetings] live_model` | `"distil-large-v3"` | The helper's speech model (as `[talk] model`); never downloaded by the helper. |
 | `[meetings] live_claude` | `true` | Live checks and running notes may use your Claude Code (Haiku). `false`: nothing about the call goes to Claude during it. |
 | `[talk] keep_warm_minutes` | `10` | How long the speech model stays loaded after a talk, so the next starts at once (1..120). |
+| `[talk] warm_at_open` | `true` | Load the speech model in the background as Jarvis opens and keep it while he is open (keep_warm_minutes then doesn't apply). |
 | `[talk] quiet_ms` | `500` | How much quiet after you speak ends a talk, in milliseconds (300..2000). |
 | `[talk] live_captions` | `"auto"` | [Live captions](#talk-to-jarvis-the-talk-key) while you talk, on screen only: `"auto"` while talk's speech runs on the graphics card, `"on"` on the processor too (there a caption can take seconds and the final words wait for the one being made; after one slower than 1.5 s none more that talk), `"off"`. Not in the shipped `config.toml` (the code default holds); Settings > Talk's Change sets it too. |
 | `[talk] hints` | `[]` | Names Jarvis should expect to hear, e.g. `["Spotify", "Notion"]` ("Jarvis" always is); at most 20 short names. |
@@ -6474,11 +6515,15 @@ time.
 The folders and the log file keep the project's first name, briefing-reader
 (see [About the name](#about-the-name)).
 
-`%LOCALAPPDATA%\briefing-reader\logs\briefing-reader.log`, rotated at 1 MB with 5
-old files kept (`briefing-reader.log.1` to `.5`). If that folder cannot be
-created, the log goes to `%TEMP%\briefing-reader\logs`. The catch-up launches and
-the hotkey agent write to the same file (the agent opens it only for each line,
-so it never keeps the app from rotating it). Run with `py` instead of
+`%LOCALAPPDATA%\briefing-reader\logs\briefing-reader-YYYY-MM-DD.log`, one file
+a day, kept 14 days (a day past 25 MB keeps only warnings and errors). Files are
+never renamed: every process (the app, the catch-up launches, the hotkey agent,
+standing runs) appends to the day's file at once, with Windows' append-only
+access, so none can lose another's lines. If that folder cannot be created, the
+log goes to `%TEMP%\briefing-reader\logs`. Beside it, `traces\traces-YYYY-MM-DD.jsonl`
+keeps one line per Ask, agent task and standing run for 30 days: when, its kind,
+how long, turns, tool names, tokens, result and error codes, never what was
+asked or found (`traces.py`). Run with `py` instead of
 `pythonw` to see the log in the console too, and add `--debug` for more detail. The
 Notion token is never logged; as a safeguard, the token and anything shaped like
 a Notion secret are also replaced with `[REDACTED]` before a line is written. The
@@ -6605,7 +6650,7 @@ in 4.1 s (1 turn(s), 2210 in / 140 out tokens, exit 0)", "Standing: the line
 for 1 run(s) waits (quiet hours)", "Standing: no scheduled check lately; Jarvis
 started one". Never a job's name, your sentence, a filter, a report, a
 subject, a sender, an address or a label. The background check writes to the
-same log file, one line at a time, so the app can still rotate it.
+same day's log file, one line at a time.
 
 The [board](#frames-on-the-canvas) logs only kinds, counts, frame ids (the
 app's own numbers, such as `f3`), durations and reason words: "Board: made and
@@ -7799,6 +7844,7 @@ briefing_reader/docs_view.py      the Documents screen: the list, the document e
 briefing_reader/docs_ui.py        the Documents screen's controller: saving as you type, versions, Delete with Undo, Export through the picker
 briefing_reader/ics.py         calendar files read with the standard library
 briefing_reader/ask/capture_read.py  a capture read by Claude: the stdin, the strict answer, Jarvis's checks of each item
+briefing_reader/ask/files.py   a file Ask names by its full path: the paths in your words, the desktop checks, the <files> block
 briefing_reader/batch.py       Add all: which calendar cards may go together, the confirm list and its check
 briefing_reader/unsubscribe.py  a message's List-Unsubscribe header read, the method chosen, the one-click request
 briefing_reader/ask/revise.py  a draft rewritten in your words: the strict answer and Jarvis's check of it

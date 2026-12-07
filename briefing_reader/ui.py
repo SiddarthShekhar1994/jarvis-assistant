@@ -125,10 +125,11 @@ from PySide6.QtWidgets import (
 
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
-               standing_view, states_view, transcript_view, voice_fx)
-from . import (autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, overrides, todo_auto, todo_done, todo_notion,
-               todo_rescan, trust)
+               standing_view, states_view, transcript_view, voice_approve, voice_fx)
+from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, digest, overrides, owner_rules,
+               todo_auto, todo_done, todo_notion, todo_rescan, trust)
 from . import dock as dock_mod
+from .standing import inbox as inbox_run
 from . import holo, home, hud, window_chrome
 from .board import view as board_view
 from . import live as _live
@@ -211,7 +212,7 @@ from .ask.modes import (MODE_CAPTURE, MODE_DESKTOP, MODE_DOC, MODE_MEETING, MODE
                         MODE_REVISE, MODE_TITLES, ORIGIN_BRIEF, ORIGIN_CHOICE, ORIGIN_LIST, ORIGIN_OFFER, ORIGIN_TYPED, ModeInputs,
                         ModeRequest, RevisionJob, block_line, todo_facts)
 from .ask.planner import REVISE_HELD, REVISE_QUESTION
-from .ask.routes import ROUTE_MEMORY_FORGET, ROUTE_MEMORY_SAVE, ROUTE_MEMORY_SHOW, RouteFlags
+from .ask.routes import ROUTE_MEMORY_FORGET, ROUTE_MEMORY_SAVE, ROUTE_MEMORY_SHOW, ROUTE_RULE, RouteFlags
 from .ask.validate import ALREADY_LISTED
 from .config import CONFIG_FILE_NAME, DEFAULT_ACCOUNT, PROJECT_ROOT, AgendaConfig, Config
 from .conversation import CONVERSATION_FILE, ConversationStore, Turn
@@ -284,6 +285,7 @@ from .memory import (
     MAX_PENDING_SUGGESTIONS,
     MEMORY_FILE,
     PROMPT_CAP,
+    SOURCE_RULE,
     SOURCE_SUGGESTED,
     SOURCE_TOLD,
     TEXT_CAP,
@@ -689,6 +691,10 @@ def _set_status_style(label: QLabel, is_error: bool, normal: str) -> None:
     label.setProperty("error", is_error)
 
 
+# Quick fixes 2026-12-06: how long after the window opens the talk key's speech model starts loading (worker thread)
+TALK_WARM_DELAY_MS = 5000
+
+
 class _ElidedLabel(QLabel):
     """One line of plain text, elided at its width (the whole text is the tooltip then); it never
     asks for more width than it gets, so a toolbar never pushes its window wider."""
@@ -736,6 +742,18 @@ class _MemoryLink:
 
     def __repr__(self) -> str:
         return f"_MemoryLink({self.kind})"
+
+
+@dataclasses.dataclass
+class _RuleUndo:
+    """A rule Jarvis just learned, while its "Got it" line still offers Undo (24 hours; never logged)."""
+
+    rule: Any                          # owner_rules.Rule
+    entry_id: int                      # the conversation entry that carries the link
+    until: datetime                    # the Undo lasts until then
+
+    def __repr__(self) -> str:
+        return "_RuleUndo()"
 
 
 @dataclasses.dataclass
@@ -1257,6 +1275,7 @@ class ReadingView(QWidget):
     sectionClicked = Signal(int)
     approveClicked = Signal(str)
     denyClicked = Signal(str)
+    whyEntered = Signal(str, str)   # "Why? I'll remember" on a declined card: (action id, the owner's words)
     lockedClicked = Signal(str)
     openLink = Signal(str)
     openSource = Signal(str)     # a card's Open (tools row): the action id, never the URL
@@ -4121,6 +4140,7 @@ class ReadingView(QWidget):
         card = hud.ActionCard(action_id, kind, title, detail, actionable=actionable, **options)
         card.approveClicked.connect(self.approveClicked)
         card.denyClicked.connect(self.denyClicked)
+        card.whyEntered.connect(self.whyEntered)
         card.lockedClicked.connect(self.lockedClicked)
         card.openClicked.connect(self.openLink)
         card.sourceClicked.connect(self.openSource)
@@ -5327,6 +5347,14 @@ MEMORY_UNDO_LINK = "mem-undo:"           # + an opaque counter: Undo a note save
 MEMORY_SAVE_LINK = "mem-save:"           # + an opaque counter: Remember this (a suggestion)
 MEMORY_OPEN_LINK = "mem-open"
 MEMORY_UNDO_TEXT = "Undo"
+# The owner's own rules (owner_rules.py): the "Got it" line, its Undo (24 hours) and the reason a decline was given.
+RULE_UNDO_LINK = "rule-undo:"            # + an opaque counter: Undo a rule just learned
+RULE_UNDO_HOURS = 24
+RULE_GOT_IT_TEXT = "Got it: {said}"
+RULE_UNDO_GONE_TEXT = "That Undo has passed; Remove it on Approvals."
+RULE_UNDONE_TEXT = "Removed: {short}."
+RULE_NOTED_TEXT = "Noted."
+RULE_FULL_TEXT = "That is more rules than I keep; remove one on Approvals first."
 MEMORY_REMEMBER_TEXT = "Remember this"
 MEMORY_OPEN_TEXT = "Open memory"
 MEMORY_SUGGESTION_SUB = "kept only on this PC"
@@ -5369,6 +5397,8 @@ _GREETING_WAIT_MS = 3000          # an opening greeting waits this long for the 
 _PRERENDER_WAIT_MS = 30_000
 _GREETING_REPEAT_S = 120.0        # an open of a hidden or minimized window greets again after this
 _LOCK_RECHECK_MS = 5000           # a held announcement checks the lock screen again this often
+DEFAULT_TICK_MS = 60_000          # the cards whose default ("I'll do this at 5 PM unless you say no") is due go this often (E5)
+DIGEST_TICK_MS = 30_000          # the "needs you" digest looks this often whether its time has come (E7)
 _CONVERSATION_SAVE_MS = 500       # conversation.json is written this long after the conversation changed
 _CONVERSATION_PRUNE_MS = 3600 * 1000   # ... and hourly: an entry leaves it within the hour after a day
 
@@ -5732,6 +5762,7 @@ class _Bridge(QObject):
     ttsResult = Signal(int, int, object, object)      # generation, section index, SectionAudio | None, str | None
     calendarStatus = Signal(bool)                     # the personal account is signed in to Google Calendar
     accountStatus = Signal(object)                    # {alias: (signed in, PROBLEM_* or "", message)}
+    recipientsLearned = Signal()                      # a Sent-mail lookup made a recipient known (less friction C1)
     actionProgress = Signal(str, str)                 # action id, _STAGE_*
     actionResult = Signal(str, object, object, str)   # action id, ExecResult | None, ExecError | None, status
     undoResult = Signal(str, object)                  # action id, executor.RunOutcome of its Undo
@@ -6433,7 +6464,8 @@ def _card_options(action: ProposedAction, view: CardView) -> dict[str, Any]:
         options["open_text"] = CAPTURE_SOURCE_TEXT     # its kept copy in Jarvis's own viewer (never a link)
     if action.sends_mail:
         # A Reply / Email: FROM and the recipients' chips, the text as sent (line breaks kept,
-        # links highlighted, 10 lines), Edit; the right-hand button reads Send, Retry or Done.
+        # links highlighted, the whole message up to MAIL_PREVIEW_LINES lines), Edit; the right-hand button reads Send,
+        # Retry or Done.
         options.update(edit_text=EDIT_LINK_TEXT, mail=True, body_lines=view.body_lines,
                        body_links=body_links(action.body), approve_alternatives=(SEND_TEXT, DONE_TEXT))
         return options
@@ -6937,7 +6969,28 @@ class AppController(QObject):
         # Less friction part 5 (trust.py): what the owner approved, undid and declined, per kind group; the allowances
         # they gave and the kinds Jarvis stopped suggesting. The data folder's trust.json.
         self._trust = trust.Trust(Path(config.data_dir))
-        self._ca_pending = False                   # a scan of the cards for ones to carry out is queued
+        # Chief of staff part E1 (owner_rules.py): the owner's own rules ("never book my mornings"), the data folder's
+        # owner_rules.json; ``_rule_undos`` are the "Got it" lines whose Undo (24 hours) is still on offer.
+        self._rules = owner_rules.Store(Path(config.data_dir))
+        # Chief of staff part E7 (digest.py): which "needs you" digest time was said last and which cards it told; the data
+        # folder's digest.json. The timer looks every DIGEST_TICK_MS whether a digest time has come (and it may be said).
+        self._digest = digest.Ledger(Path(config.data_dir) / digest.FILE)
+        self._digest_timer = QTimer(self)
+        self._digest_timer.setInterval(DIGEST_TICK_MS)
+        self._digest_timer.timeout.connect(self._digest_tick)
+        self._digest_timer.start()
+        # Chief of staff part E5 (act_default.py): "I'll do this at 5 PM unless you say no". Once a minute the cards whose
+        # default is due are carried out through the "on my own" path; ``_ad_off``: a card that was due but not done (a rule,
+        # its slot, its time) -> the line why (it keeps waiting and no longer promises); ``_ad_now``: the card being done.
+        self._ad_off: dict[str, str] = {}
+        self._ad_now = ""
+        self._ad_timer = QTimer(self)
+        self._ad_timer.setInterval(DEFAULT_TICK_MS)
+        self._ad_timer.timeout.connect(self._ad_tick)
+        self._ad_timer.start()
+        self._rule_undos: dict[int, _RuleUndo] = {}
+        self._rule_seq = 0
+        self._ca_pending = False                  # a scan of the cards for ones to carry out is queued
         self._ca_inflight: dict[str, str] = {}     # card id -> the autonomy kind Jarvis is carrying it out under
         self._ca_auto = ""                         # the card _ca_go is approving itself right now (its LIVE step says so)
         self._calendars: dict[str, Any]
@@ -6956,6 +7009,9 @@ class AppController(QObject):
                             if self._outlook_accounts else {})
         self._executor = build_executor(config, self._calendars, self._senders, history=self._history,
                                         now=now_func, **outlook_backends)
+        # A Sent-mail lookup (a worker thread) that made a recipient known: the waiting cards lose its NEW tick at once
+        # (the bridge's queued signal runs _on_recipients_learned on the GUI thread).
+        self._executor.on_recipients_learned(self._bridge.recipientsLearned.emit)
         self._calendar_worker: _ActionWorker | None = None
         self._init_fetch_state()
         self._init_script_state()
@@ -6979,6 +7035,8 @@ class AppController(QObject):
         self.blocks: Any = blocks_ui.BlocksController(self)   # the rundown as blocks on the BRIEFING screen (blocks_ui)
         self.agent: Any = self._create_agent(agent_factory)   # [agent]: a task worked through, or None while it is off
         self.talk: Any = self._create_talk()            # [talk]: the talk key's listening, or None while it is off
+        if self.talk is not None:                       # quick fixes 2026-12-06: the speech model loads in the background
+            QTimer.singleShot(TALK_WARM_DELAY_MS, self, self.talk.warm_up)   # soon after opening, not on the first talk
         self.wake: Any = self._create_wake()            # "Hey Jarvis" (wake_ui) beside the talk, or None without it
         self.voice_download: Any = self._create_voice_settings()   # [voice] engine "local": Settings > Voice's part
         self.outlook_connect: Any = self._create_outlook_settings()   # Settings > Accounts' Outlook part, or None
@@ -7006,6 +7064,7 @@ class AppController(QObject):
         reading = self.window.reading
         reading.settings_page.set_paths(str(self._config_path()), str(self.config.data_dir))
         reading.settings_page.set_config(self.config)         # shown; config.toml is never written back
+        reading.settings_page.switchChanged.connect(lambda _name, _on: self._sync_own())   # a switch changed: the lists
         # Smaller items part 4: Change on a comfort row writes settings.json in the data folder (used after a restart)
         reading.settings_page.set_store(overrides.SettingsStore(overrides.settings_file(self.config.data_dir)))
         reading.set_address(self.config.assistant.address)
@@ -7164,6 +7223,17 @@ class AppController(QObject):
         self._last_section: int | None = None    # for "Read <section>" in the activity log
         self._skip_pending = False               # the next section start follows a skip or jump
 
+    @property
+    def _send_hold(self) -> _SendHold | None:
+        """The first hold that runs (None when none does): what the code that only asks "does a hold run?" reads."""
+        return next(iter(self._send_holds.values()), None)
+
+    @_send_hold.setter
+    def _send_hold(self, hold: _SendHold | None) -> None:
+        self._send_holds.clear()
+        if hold is not None:
+            self._send_holds[hold.action.id] = hold
+
     def _init_action_state(self) -> None:
         self._actions: list[ProposedAction] = []   # the cards shown: ASK + AGENTS + BRIEFING (_merged_actions)
         # One list per source (memory only; the decisions are saved by id like every card's).
@@ -7176,7 +7246,9 @@ class AppController(QObject):
         self._actions_lines: tuple = ()
         self._jobs: dict[str, str] = {}            # action id -> _STAGE_* while held, queued, running or undoing
         self._running: dict[str, tuple[ProposedAction, bool]] = {}   # id -> (what was sent, writes_running)
-        self._send_hold: _SendHold | None = None   # at most one: the other cards are locked meanwhile
+        # The hidden holds running side by side (a click on one Send starts one; "Send these N" starts N at once, each
+        # with its own deadline and Undo). The cards of no hold are locked meanwhile (``_send_hold`` is the first of them).
+        self._send_holds: dict[str, _SendHold] = {}
         self._batch: _Batch | None = None          # Add all while it runs (every card locked meanwhile)
         self._batch_dialog: hud.BatchConfirmDialog | None = None
         self._hold_ends: list[threading.Event] = []   # a hold's call queued at its end: set when it is over
@@ -7340,6 +7412,7 @@ class AppController(QObject):
         bridge.ttsResult.connect(self._on_tts_result, queued)
         bridge.calendarStatus.connect(self._on_calendar_status, queued)
         bridge.accountStatus.connect(self._on_account_status, queued)
+        bridge.recipientsLearned.connect(self._on_recipients_learned, queued)
         bridge.actionProgress.connect(self._on_action_progress, queued)
         bridge.actionResult.connect(self._on_action_result, queued)
         bridge.undoResult.connect(self._on_undo_result, queued)
@@ -7365,8 +7438,12 @@ class AppController(QObject):
         reading.approvals_stage.batchRequested.connect(self.request_batch)
         reading.approvals_stage.batchStopRequested.connect(self.stop_batch)
         reading.approvals_stage.overdueDoneRequested.connect(self.request_overdue_done)
+        reading.approvals_stage.sendAllRequested.connect(self.request_send_all)
+        reading.approvals_stage.unsubscribeAllRequested.connect(self.request_unsubscribe_all)
+        reading.approvals_stage.yesAllRequested.connect(self.request_yes_all)
         reading.approvals_stage.ownRequested.connect(self.on_own_requested)
         reading.denyClicked.connect(self.deny_action)
+        reading.whyEntered.connect(self.on_why_entered)
         reading.lockedClicked.connect(self._on_locked_click)
         reading.openLink.connect(self.open_action_link)
         reading.openSource.connect(self.open_action_source)
@@ -8636,7 +8713,7 @@ class AppController(QObject):
             return False
         if action.id in self._jobs or self._store.is_decided(action.id) or self._is_edited(action):
             return False
-        return not (self._send_hold is not None and self._send_hold.action.id == action.id)
+        return action.id not in self._send_holds
 
     def _replaceable_plan_card(self, action: ProposedAction, window: Any) -> bool:
         """An earlier plan card a new plan of ``window`` replaces (R39): undecided, unedited, not held or in a
@@ -8645,7 +8722,7 @@ class AppController(QObject):
             return False
         if action.id in self._jobs or self._store.is_decided(action.id) or self._is_edited(action):
             return False
-        if self._send_hold is not None and self._send_hold.action.id == action.id:
+        if action.id in self._send_holds:
             return False
         start, end = action.start.replace(tzinfo=None), action.end.replace(tzinfo=None)
         return start.date() == window.day and start < window.end and window.start < end
@@ -8716,10 +8793,9 @@ class AppController(QObject):
             del self._undos[action_id]
             logger.info("Undo of action %s is no longer offered (its card was cleared)", action_id)
         self._sync_undo_timer()
-        hold = self._send_hold
-        if hold is not None and hold.action.id not in ids:
+        for hold_id in [key for key in self._send_holds if key not in ids]:
             # Its card goes away during the hold: the owner already saw "Sent", so it goes now.
-            self._finish_send_hold()
+            self._finish_send_hold(hold_id)
         if self._dialog is not None and self._dialog.action_id not in ids:
             self._dialog.reject()
         reading = self.window.reading
@@ -8748,6 +8824,7 @@ class AppController(QObject):
         self._refresh_actions_ui()
         self._request_peeks()
         self._seen_stamp()
+        self._ad_sync()          # (E5: the default's time counts from when the card was first shown, now stamped)
         self._ca_schedule()
 
     def _show_card_state(self, action_id: str) -> None:
@@ -8770,6 +8847,7 @@ class AppController(QObject):
         event = action is not None and action.changes_event
         mail = action is not None and action.sends_mail
         mail_status = self._mail_status(action) if mail else None
+        self._ad_apply(card, action)
         if event:
             self._sync_event_card(card, action, status, stage)
         elif mail and mail_status is not None:
@@ -8778,6 +8856,8 @@ class AppController(QObject):
             # After an unknown outcome the button says what it does: count down and add again
             # (Google is asked for the existing event first, so a retry never adds a second one).
             approve = card_view(action, self._now().date()).approve_text or "Approve"
+            if card.default_line():                  # E5: "Do it now" (the card carries a default)
+                approve = act_default.APPROVE_TEXT
             card.set_approve_text(RETRY_TEXT if status == STATUS_UNKNOWN else approve)
         running = self._running.get(action_id)
         if action is not None and (stage == _STAGE_HOLD or (action.held and stage == _STAGE_WORKING
@@ -8837,7 +8917,7 @@ class AppController(QObject):
             # A Calendar event or a Todo's block: the question about its account, if any, first; a
             # to-do a created plan block serves says so (R28).
             hint = self._hints.get(action_id, "")
-            note = f" {DOT} ".join(part for part in (hint, self._planned_notes.get(action_id, ""),
+            note = f" {DOT} ".join(part for part in (card.default_line(), hint, self._planned_notes.get(action_id, ""),
                                                      card_view(action, self._now().date()).note) if part)
             if note or card.note().startswith(_ACCOUNT_NOTE_PREFIXES):
                 card.set_note(note)
@@ -8897,7 +8977,7 @@ class AppController(QObject):
         """An address typed into the Edit dialog: hud.RECIPIENT_OWN / _NEW / _KNOWN."""
         try:
             kind = classify([address], own=status.sender, trusted_domains=self.config.actions.trusted_domains,
-                            history=self._history).get(address, RECIPIENT_NEW_KIND)
+                            history=self._history, account=status.alias).get(address, RECIPIENT_NEW_KIND)
         except Exception as exc:  # noqa: BLE001 - unknown counts as new (it needs a tick)
             logger.debug("Could not classify a recipient (%s)", type(exc).__name__)
             kind = RECIPIENT_NEW_KIND
@@ -9115,6 +9195,15 @@ class AppController(QObject):
         self._update_service_chips()
         self._render_followups()   # a row whose reply card waits reads "draft waiting" (R31)
 
+    def _on_recipients_learned(self) -> None:
+        """A Sent-mail lookup found recipients the account has written to (GUI thread; the executor's callback came
+        from its worker through the bridge): every waiting Reply / Email card shows them as known now, and "Send these N"
+        counts the cards that no longer wait for a tick."""
+        if self.state == STATE_QUITTING:
+            return
+        self._sync_mail_cards()
+        self._sync_batch_bar()
+
     def _sync_mail_cards(self) -> None:
         """Every Reply / Email card that waits for a decision shows its recipients as they are now: an
         address Jarvis has just sent to is known, so its tick (and the disabled Send) goes from the other
@@ -9222,12 +9311,21 @@ class AppController(QObject):
             shown = min(run.index, len(run.ids)) or 1
             text = "Stopping..." if run.stop else f"Adding {shown} of {len(run.ids)}..."
             stage.set_batch(len(run.ids), approvals_view.BATCH_RUNNING, text)
+            stage.set_group(0, 0)
             return
         blocked = self._batch_blocked()
-        count = 0 if blocked else len(self._batch_candidates())
+        yes = 0 if blocked else len(self._yes_group())
+        # "Yes to these N" and "Add all N to calendar" cover the same cards: with the digest on, only "Yes to these N" shows
+        # (while it does); with the digest off, "Add all N to calendar" as before.
+        count = 0 if blocked or yes >= batch.MIN_GROUP else len(self._batch_candidates())
         stage.set_batch(count, approvals_view.BATCH_IDLE if count >= batch.MIN_BATCH else approvals_view.BATCH_HIDDEN)
         overdue = 0 if blocked else len(self._overdue_candidates())
         stage.set_overdue(overdue if overdue >= batch.MIN_DONE else 0)
+        ready, waiting = ([], 0) if blocked else self._send_group()
+        unsubscribe = [] if blocked else self._unsubscribe_group()
+        send = len(ready) if len(ready) >= batch.MIN_GROUP else 0
+        stage.set_group(send, len(unsubscribe) if len(unsubscribe) >= batch.MIN_GROUP else 0, waiting if send else 0,
+                        yes if yes >= batch.MIN_GROUP else 0)
 
     # ---- the overdue to-dos' Mark done (the walkthrough of 2026-11-28): one confirm, each card's own Done ----------
 
@@ -9295,6 +9393,113 @@ class AppController(QObject):
         logger.info("Add all: adding %d card(s), one at a time", len(listed))
         self._sync_card_locks()
         self._batch_step()
+
+    # ---- "Send these N" / "Unsubscribe these N" (less friction C2): one click, each card its own hold and Undo ----------
+
+    def _can_start_worker(self) -> bool:
+        """The action worker runs or could start (no side effect: _start_calendar starts it)."""
+        return self._calendar_worker is not None or bool(
+            (self._any_google_configured() or getattr(self, "_outlook_calendars", {})) and not self._closing.is_set())
+
+    def _group_pool(self) -> list[ProposedAction]:
+        """The Reply / Email / Unsubscribe cards batch.groupable lets through, in card order (the card's own side)."""
+        pending = self._pending_actions()
+        tried = {action.id for action in pending
+                 if (self._store.get(action.id) or {}).get("status") in (STATUS_FAILED, STATUS_UNKNOWN)}
+        return [action for action in pending
+                if batch.groupable(action, decided=(), jobs=set(self._jobs), tried=tried)]
+
+    def _send_group(self) -> tuple[list[tuple[ProposedAction, MailStatus]], int]:
+        """(the Reply / Email cards one "Send these N" click sends now, each with its status; how many more are
+        only waiting for a NEW RECIPIENT's tick). A card goes only when its own Send click would start the hold at
+        once: its account can send and is confirmed, no recipient is the sending account, every NEW one is ticked,
+        and a long message was read (or fits whole on its card)."""
+        if self.state == STATE_QUITTING or not self._can_start_worker():
+            return [], 0
+        ready: list[tuple[ProposedAction, MailStatus]] = []
+        waiting = 0
+        for action in self._group_pool():
+            if not action.sends_mail:
+                continue
+            mail = self._mail_status(action)
+            if mail.hand_off or mail.sign_in or mail.confirm or mail.refused or mail.problem:
+                continue
+            if mail.needs_edit:
+                waiting += 1
+            elif mail.ready and not self._unread(action):
+                ready.append((action, mail))
+        return ready, waiting
+
+    def _unsubscribe_group(self) -> list[ProposedAction]:
+        """The Unsubscribe cards "Unsubscribe these N" starts now: each one's link is checked again exactly as its own
+        click does (a public https host, its account set up); one that fails keeps its own click and its own note."""
+        if self.state == STATE_QUITTING or not self._can_start_worker():
+            return []
+        return [action for action in self._group_pool()
+                if action.kind == UNSUBSCRIBE and not self._unsubscribe_problem(action)]
+
+    def send_these_count(self) -> int:
+        """How many cards "Send these N" would send now (0 below two, or while something else runs): what the Approvals
+        bar and the board's "waits for your OK" frame both offer."""
+        if self._batch is not None or self._batch_blocked():
+            return 0
+        ready, _waiting = self._send_group()
+        return len(ready) if len(ready) >= batch.MIN_GROUP else 0
+
+    def request_send_all(self, expected: int | None = None) -> None:
+        """The bar's "Send these N": every Reply / Email card that is ready (a NEW RECIPIENT not ticked is left out and
+        waits for its tick) shows Sent with its Undo at once and starts its own hidden hold; the holds run side by side,
+        so all of them end about one hold after the click, and Undo on one card stops only that one. No dialog (the
+        cards were on screen). Only this click starts it (never voice, Ask, the canvas or the HUD). Logs: counts.
+        ``expected``: the N the board's frame showed - nothing starts when the group is not exactly that many now."""
+        if self._decision_click_too_soon() or self._batch is not None or self._batch_blocked():
+            return
+        ready, waiting = self._send_group()
+        if len(ready) < batch.MIN_GROUP or self._start_calendar() is None or (
+                expected is not None and len(ready) != expected):
+            self._sync_batch_bar()
+            return
+        self._decision_clicked_at = self._click_now()   # a second click right after never decides a card
+        logger.info("Send these: %d card(s) held, %d waiting for a tick", len(ready), waiting)
+        for action, mail in ready:
+            self._start_send_hold(action, sender=mail.sender)
+        self._activity(hud.TAG_RUN, batch.sent_line(len(ready), waiting), "SEND THESE")
+
+    def _yes_group(self) -> list[ProposedAction]:
+        """The cards "Yes to these N" carries out now (chief of staff E7), with the digest on: the ones Add all would add
+        (an own-calendar event or a to-do's block, nothing noted, tried or past) that digest.yes_ok also lets through - only
+        the owner's own things, undoable; never mail, an RSVP, a Move, a Cancel, an Unsubscribe or a card with guests."""
+        if not digest.active(self.config) or self.state == STATE_QUITTING:
+            return []
+        return [action for action in self._batch_candidates() if digest.yes_ok(action)]
+
+    def request_yes_all(self) -> None:
+        """The bar's "Yes to these N": every card of ``_yes_group`` is carried out through its own path, one after the
+        other (the calendar worker takes one at a time), each with its own Undo - exactly the run of "Add all N to
+        calendar", started only by this click (never voice, Ask, the canvas or the HUD). Logs: counts."""
+        if self._decision_click_too_soon() or self._batch is not None or self._batch_blocked():
+            return
+        listed = self._yes_group()
+        if len(listed) < batch.MIN_GROUP:
+            self._sync_batch_bar()
+            return
+        logger.info("Yes to these: %d card(s)", len(listed))
+        self.request_batch()
+
+    def request_unsubscribe_all(self) -> None:
+        """The bar's "Unsubscribe these N": each card goes through the same hold as its own Unsubscribe click (UNSUBSCRIBED
+        with Undo at once, one POST at the end of its own hold). Only this click starts it (never voice, Ask, the canvas or
+        the HUD). Logs: counts."""
+        if self._decision_click_too_soon() or self._batch is not None or self._batch_blocked():
+            return
+        listed = self._unsubscribe_group()
+        if len(listed) < batch.MIN_GROUP or self._start_calendar() is None:
+            self._sync_batch_bar()
+            return
+        self._decision_clicked_at = self._click_now()
+        logger.info("Unsubscribe these: %d card(s) held", len(listed))
+        for action in listed:
+            self._start_send_hold(action)
 
     def _on_batch_dialog_closed(self, _result: int = 0) -> None:
         dialog, self._batch_dialog = self._batch_dialog, None
@@ -9489,7 +9694,7 @@ class AppController(QObject):
         logger.info("Plan: a served to-do was noted")
         self._show_card_state(todo_id)
 
-    def approve_action(self, action_id: str, *, auto: bool = False) -> None:
+    def approve_action(self, action_id: str, *, auto: bool = False, by_voice: bool = False) -> None:
         """The card's right-hand button.
 
         Approve (a Calendar event) and Add block (a Todo's block) go to the action
@@ -9512,33 +9717,43 @@ class AppController(QObject):
         lock is not: a running job holds it back. It does only what a click would do when nothing is in the way:
         wherever a click would sign in, ask, open a dialog, ask for the event's check, answer a mismatch, note a passed
         block or mark the card done, it returns, and says nothing.
+
+        ``by_voice`` (less friction part D1: a "yes" the voiceprint matched, ``_spoken_yes``): the same quiet path as
+        ``auto`` for a card that only touches the owner's own things and can be undone (voice_approve.card_ok); anything
+        else returns at once. The owner said it, so the card's step reads "You approved" and Undo shows as for a click.
         """
-        if not auto and self._plan_key_too_soon(action_id):
+        quiet = auto or by_voice
+        if not quiet and self._plan_key_too_soon(action_id):
             return
-        if (not auto and self._decision_click_too_soon()) or self._locked_out(action_id):
+        if (not quiet and self._decision_click_too_soon()) or self._locked_out(action_id):
             return
         action = self._current(action_id)
         if (action is None or not action.decidable or self.state == STATE_QUITTING
                 or action_id in self._jobs or self._store.is_decided(action_id)
                 or self._account_dialog is not None):
             return
-        if auto and calendar_auto.kind_of(action, self.config) is None and self._tr_kind(action) is None:
+        if (auto and calendar_auto.kind_of(action, self.config) is None and self._tr_kind(action) is None
+                and self._ad_now != action_id):       # (a card whose default is due: _ad_go)
+            return
+        if auto and self._rule_blocks(action) is not None:
+            return                                   # never on its own against the owner's rule (the card waits)
+        if by_voice and not voice_approve.card_ok(action):
             return
         if not action.actionable:
             self._mark_done(action)
             return
         if action.mode == MODE_PLAN and self._plan_block_passed(action):
             logger.info("Approve %s: a plan block whose time has passed; nothing added", action_id)
-            if not auto:
+            if not quiet:
                 self._hint(action_id, PLAN_BLOCK_PASSED_NOTE)
             return
         if action.changes_event:
             status = (self._store.get(action_id) or {}).get("status", "")
             if self._approve_text(action, status) == DONE_TEXT:   # what the button says
-                if not auto:
+                if not quiet:
                     self._mark_done(action)
                 return
-            self._approve_event(action, auto=auto)
+            self._approve_event(action, auto=quiet)
             return
         if action.sends_mail:
             self._approve_mail(action)
@@ -9551,7 +9766,7 @@ class AppController(QObject):
         card = self.window.reading.action_card(action_id)
         worker = self._start_calendar()
         if worker is None or self._executor.readiness(action):
-            if auto:
+            if quiet:
                 return
             logger.info("Approve %s: Google Calendar is not set up", action_id)
             if card is not None:
@@ -9560,8 +9775,8 @@ class AppController(QObject):
             return
         alias = account_of(action)
         unknown = self._account_unknown(alias)
-        if auto and (unknown or not self._account_signed_in(alias) or self._account_unconfirmed(alias)
-                     or self._pending_account(alias)):
+        if quiet and (unknown or not self._account_signed_in(alias) or self._account_unconfirmed(alias)
+                      or self._pending_account(alias)):
             return   # a click would sign in or ask the account question: this waits for one
         if unknown or (not self._account_signed_in(alias) and self._account_unconfirmed(alias)):
             # Its sign-in binds a Google account to confirm first: sign in and ask before anything is
@@ -9642,9 +9857,7 @@ class AppController(QObject):
         """Unsubscribe (mail extras): the card's link is checked again (a public https host, the one-click link Jarvis
         read from the message itself); then UNSUBSCRIBED with Undo at once while the one POST waits the hidden hold
         (the same hold as a Send: Undo during it sends nothing, its end makes exactly one call, quitting sends it)."""
-        url = action.field("url")
-        reason = "" if web_link_allowed(url) else UNSUBSCRIBE_LINK_NOTE
-        reason = reason or self._executor.readiness(action)
+        reason = self._unsubscribe_problem(action)
         if not reason and self._start_calendar() is None:
             reason = CALENDAR_SETUP_NOTE
         if reason:
@@ -9652,6 +9865,13 @@ class AppController(QObject):
             self._hint(action.id, reason)
             return
         self._start_send_hold(action)
+
+    def _unsubscribe_problem(self, action: ProposedAction) -> str:
+        """Why an Unsubscribe card can't start now ("" when it can): its link must be a public https host again, and
+        its account must be set up (no network)."""
+        if not web_link_allowed(action.field("url")):
+            return UNSUBSCRIBE_LINK_NOTE
+        return self._executor.readiness(action)
 
     def _unread(self, action: ProposedAction) -> bool:
         """A Reply / Email whose card does not show all of its subject or message (cut at the card's
@@ -9768,9 +9988,9 @@ class AppController(QObject):
         now = time.monotonic()
         self._hints.pop(action.id, None)
         self._result_notes.pop(action.id, None)
-        self._send_hold = _SendHold(action, deadline=now + seconds, started=now, sender=sender)
-        self._send_hold.task = self._live_action_task(action, hold_end=now + seconds)
-        self._live_auto_open(_live.TASK_ACTION, self._send_hold.task.id)
+        hold = self._send_holds[action.id] = _SendHold(action, deadline=now + seconds, started=now, sender=sender)
+        hold.task = self._live_action_task(action, hold_end=now + seconds)
+        self._live_auto_open(_live.TASK_ACTION, hold.task.id)
         self._jobs[action.id] = _STAGE_HOLD
         self._running[action.id] = (action, True)   # the card shows exactly this, whatever the page says now
         self._store.set(action.id, STATUS_HELD, kind=action.kind, account=action.account)
@@ -9838,19 +10058,30 @@ class AppController(QObject):
         return f"{label} {DOT} {_recipient_count(count)}"
 
     def _on_send_hold_tick(self) -> None:
-        hold = self._send_hold
-        if hold is None:
+        if not self._send_holds:
             self._send_hold_timer.stop()
             return
-        if hold.deadline - time.monotonic() <= 0:
-            self._finish_send_hold()
+        now = time.monotonic()
+        for action_id, hold in list(self._send_holds.items()):
+            if hold.deadline - now <= 0:   # holds run side by side: each ends at its own deadline
+                self._finish_send_hold(action_id)
 
-    def _finish_send_hold(self) -> None:
-        """The hold ended (or its card went away): queue the one call (the worker saves "running" right
-        before it). The card keeps saying Sent; its Undo goes."""
-        hold, self._send_hold = self._send_hold, None
+    def _hold_ended_bookkeeping(self) -> None:
+        """A hold left ``_send_holds``: the timer and the header's word follow the holds that still run."""
+        if self._send_holds:
+            return
         self._send_hold_timer.stop()
         self.window.reading.set_hold()
+
+    def _finish_send_hold(self, action_id: str | None = None) -> None:
+        """The hold ended (or its card went away): queue the one call (the worker saves "running" right
+        before it). The card keeps saying Sent; its Undo goes. ``action_id``: that card's hold (default the
+        first); the other holds go on."""
+        if action_id is None:
+            hold = self._send_hold
+            action_id = hold.action.id if hold is not None else ""
+        hold = self._send_holds.pop(action_id, None)
+        self._hold_ended_bookkeeping()
         self._pump_voice()   # what waited for the hold may be said now (never "Done": the result says that)
         if hold is None:
             return
@@ -9890,9 +10121,11 @@ class AppController(QObject):
                        hold_end=True, done=done)
 
     def _undo_send_hold(self) -> None:
-        """The header's Undo: the held card is on another screen than Approvals."""
-        if self._send_hold is not None:
-            self.undo_action(self._send_hold.action.id)
+        """The header's Undo: the held card is on another screen than Approvals. After "Send these N" it cancels every
+        send still held from that batch (each through its own Undo); a send whose hold already ended is gone and is
+        left as it is."""
+        for action_id in list(self._send_holds):
+            self.undo_action(action_id)
 
     def undo_action(self, action_id: str) -> None:
         """A card's Undo (on Approvals, Home's plan block or brief reply card, or the header's): only ever the
@@ -9906,15 +10139,15 @@ class AppController(QObject):
         """
         if self.state == STATE_QUITTING:
             return
-        hold = self._send_hold
-        if hold is not None and hold.action.id == action_id:
+        hold = self._send_holds.get(action_id)
+        if hold is not None:
             if (time.monotonic() - hold.started) * 1000 < QApplication.doubleClickInterval():
                 logger.info("Ignored an Undo click right after the approval")
                 return
             action = hold.action
             # An Undo counts as a decision click: a second Space / Enter right after it never re-sends.
             self._decision_clicked_at = self._click_now()
-            self._cancel_send_hold("undone")
+            self._cancel_send_hold("undone", action_id)   # only this card's hold: the others go on
             self._activity(hud.TAG_STOP, f"Undone: {_action_phrase(action)}",
                            f"{kind_label(action).upper()} {DOT} nothing was sent")
             self._refresh_actions_ui()
@@ -10029,12 +10262,14 @@ class AppController(QObject):
         else:
             self._undo_timer.stop()
 
-    def _cancel_send_hold(self, reason: str) -> None:
+    def _cancel_send_hold(self, reason: str, action_id: str | None = None) -> None:
         """The hold ends without a call (the owner's Undo): nothing is sent, "held" is forgotten and the card
-        waits again ("Not sent - undone.")."""
-        hold, self._send_hold = self._send_hold, None
-        self._send_hold_timer.stop()
-        self.window.reading.set_hold()
+        waits again ("Not sent - undone."). ``action_id``: that card's hold (default the first); the others go on."""
+        if action_id is None:
+            first = self._send_hold
+            action_id = first.action.id if first is not None else ""
+        hold = self._send_holds.pop(action_id, None)
+        self._hold_ended_bookkeeping()
         self._pump_voice()
         if hold is None:
             return
@@ -10125,6 +10360,7 @@ class AppController(QObject):
         self._hints.pop(action_id, None)
         self._store.set(action_id, STATUS_DENIED, kind=action.kind, account=action.account)
         self._show_card_state(action_id)
+        self._offer_why(action_id)
         self._tr_note(action, "decline")
         if action.kind == CALENDAR:
             self._activity(hud.TAG_STOP, f"Denied {_activity_title(action)}", "nothing was created")
@@ -10135,6 +10371,13 @@ class AppController(QObject):
         else:
             self._activity(hud.TAG_STOP, f"Dismissed {_kind_title(action)}", "nothing was sent")
         self._refresh_actions_ui()
+
+    def _offer_why(self, action_id: str) -> None:
+        """After the owner's Deny / Skip / Not this: the card's result line offers "Why? I'll remember" (optional; the
+        decline is already made and stays as it is whatever is typed there). Not while rules are off."""
+        card = self.window.reading.action_card(action_id)
+        if card is not None and owner_rules.active(self.config):
+            card.offer_why(True)
 
     def open_action_source(self, action_id: str) -> None:
         """A card's Open (tools row): its own link, checked again, in the browser; never by itself.
@@ -11610,14 +11853,19 @@ class AppController(QObject):
         return grp.kind if grp is not None and self._trust.allowed(grp.key) else None
 
     def _tr_visible(self, cards: Sequence[ProposedAction]) -> list[ProposedAction]:
-        """``cards`` without the undecided ones of a group Jarvis stopped suggesting (not marked, not declined: left out)."""
-        if not any(rec.state == trust.STOPPED for rec in self._trust.keys.values()) or not trust.active(self.config):
+        """``cards`` without the undecided ones of a group Jarvis stopped suggesting, and those a "don't suggest" rule of
+        the owner matches (not marked, not declined: left out)."""
+        stopped = (any(rec.state == trust.STOPPED for rec in self._trust.keys.values()) and trust.active(self.config))
+        by_rule = len(self._rules) > 0 and owner_rules.active(self.config)
+        if not stopped and not by_rule:
             return list(cards)
         kept = []
         for card in cards:
-            grp = self._tr_group(card)
-            hidden = (grp is not None and self._trust.stopped(grp.key) and not self._store.is_decided(card.id)
-                      and card.id not in self._jobs and card.id not in self._undos)
+            grp = self._tr_group(card) if stopped else None
+            hidden = ((grp is not None and self._trust.stopped(grp.key))
+                      or (by_rule and trust.rule_stops(card, self._rules) is not None))
+            if hidden and (self._store.is_decided(card.id) or card.id in self._jobs or card.id in self._undos):
+                hidden = False
             if not hidden:
                 kept.append(card)
         return kept
@@ -11651,6 +11899,10 @@ class AppController(QObject):
         if what in (approvals_view.OWN_UNDO, approvals_view.OWN_RESTORE):
             if what == approvals_view.OWN_RESTORE and key.startswith("docs:") and getattr(self, "docs", None) is not None:
                 self.docs.restore_auto()
+            elif what == approvals_view.OWN_UNDO and key.startswith(approvals_view.INBOX_KEY):
+                standing = getattr(self, "standing", None)       # "Filed N emails": each mail back, one after another
+                if standing is not None:
+                    standing.undo_inbox_run(key[len(approvals_view.INBOX_KEY):])
             elif what == approvals_view.OWN_UNDO:
                 self.undo_action(key)
         elif what in (approvals_view.OWN_YES, approvals_view.OWN_KEEP):
@@ -11658,6 +11910,27 @@ class AppController(QObject):
                 logger.info("Trust %s: %s", key, "allowed" if what == approvals_view.OWN_YES else "keep asking")
                 if what == approvals_view.OWN_YES:
                     self._ca_schedule()          # the cards of that group that wait go now, each with its Undo
+        elif what == approvals_view.OWN_REMOVE and key.startswith(approvals_view.RULE_KEY):
+            removed = self._rules.remove(key[len(approvals_view.RULE_KEY):])      # one of the owner's own rules
+            if removed is not None:
+                self._activity(hud.TAG_STOP, f"Removed your rule: {removed.short}", "it is no longer kept")
+                for number, undo in list(self._rule_undos.items()):                # its "Got it" line loses its Undo
+                    if undo.rule.id == removed.id:
+                        self._rule_undos.pop(number, None)
+                        self._memory_entry(undo.entry_id, RULE_UNDONE_TEXT.format(short=removed.short))
+                self._rules_changed()
+            return
+        elif what == approvals_view.OWN_STOP and key.startswith(approvals_view.SWITCH_KEY):
+            from . import settings_switches
+
+            name = f"autonomy.{key[len(approvals_view.SWITCH_KEY):]}"        # one of Jarvis's own jobs: its switch goes off
+            switch = next((item for item in settings_switches.SWITCHES if item.name == name), None)
+            if switch is not None and settings_switches.flip(self.config, switch, False):
+                logger.info("Own work: %s switched off from Approvals", name)
+        elif what == approvals_view.OWN_STOP and key.startswith(approvals_view.SITE_KEY):
+            sites = getattr(getattr(self, "agent", None), "sites", None)      # a site a task may open: asks again
+            if sites is not None:
+                sites.revoke(key[len(approvals_view.SITE_KEY):])
         elif what in (approvals_view.OWN_STOP, approvals_view.OWN_AGAIN):
             was_stopped = self._trust.stopped(key)
             if self._trust.revoke(key, now):
@@ -11690,6 +11963,23 @@ class AppController(QObject):
             return approvals_view.OwnButton(approvals_view.OWN_UNDO, "Undo", "Undo this change")
         return None
 
+    def _inbox_filed_today(self) -> list[tuple[str, int, datetime, bool]]:
+        """Today's morning inbox runs that filed mail still filed (standing_ui): (run id, emails, when, an Undo running)."""
+        standing = getattr(self, "standing", None)
+        try:
+            return list(standing.inbox_filed_today()) if standing is not None else []
+        except Exception as exc:  # noqa: BLE001 - the lists are drawn without it
+            logger.info("Own work: the inbox run's lines could not be read (%s)", type(exc).__name__)
+            return []
+
+    def _inbox_live(self) -> bool:
+        standing = getattr(self, "standing", None)
+        try:
+            return standing is not None and standing.inbox_live() is True
+        except Exception as exc:  # noqa: BLE001 - not listed
+            logger.info("Own work: the inbox run's switch could not be read (%s)", type(exc).__name__)
+            return False
+
     def _own_items(self) -> tuple[list[approvals_view.OwnItem], list[approvals_view.OwnItem]]:
         """"Done on my own today" (autonomy_log's entries and the to-do ledger's, newest first) and "What I do on my own"
         (the question, the switches that are on, each allowance, each stopped kind)."""
@@ -11703,6 +11993,25 @@ class AppController(QObject):
             button = self._own_undo(entry.key, entry.kind, mono)
             rows.append((entry.at, approvals_view.OwnItem(entry.key, text, entry.at.strftime("%H:%M"),
                                                           (button,) if button else ())))
+        prep = getattr(self, "_prep_ahead", None)
+        if prep is not None:          # chief of staff E6: a meeting brief Jarvis made ahead (no Undo: Not now drops it)
+            from .persona import clock_text
+
+            for brief in prep.ready_list():
+                at = brief.made_at
+                if at is None or at.date() != now.date():
+                    continue
+                when = clock_text(brief.start, bool(self.config.display.hour24)) if brief.start is not None else ""
+                text = " ".join(part for part in ("Prep for", when, brief.title) if part)
+                rows.append((at, approvals_view.OwnItem(f"prep:{brief.key}", text, at.strftime("%H:%M"))))
+        for run_id, filed, at, busy in self._inbox_filed_today():
+            # chief of staff E3: the morning inbox run's filing, one line a run, with an Undo all (each mail through the
+            # Agents screen's own tidy-up Undo); it stays while anything of it can still be undone, whatever the switch
+            button = None if busy else approvals_view.OwnButton(
+                approvals_view.OWN_UNDO, "Undo all", "Undo all the emails Jarvis filed")
+            rows.append((at, approvals_view.OwnItem(
+                f"{approvals_view.INBOX_KEY}{run_id}", f"Filed {filed} email{'' if filed == 1 else 's'}",
+                at.astimezone().strftime("%H:%M"), (button,) if button else ())))
         ledger = self._ta
         moment = now if now.utcoffset() is not None else now.astimezone()
         start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -11738,6 +12047,23 @@ class AppController(QObject):
                 rules.append(approvals_view.OwnItem(key, f"Not suggesting {what} from {who}", "", (
                     approvals_view.OwnButton(approvals_view.OWN_AGAIN, trust.AGAIN_TEXT,
                                              f"Suggest {what} from {who} again"),)))
+        if getattr(self, "_prep_ahead", None) is not None:
+            from . import prep_ahead
+
+            if prep_ahead.enabled(self.config):
+                minutes = prep_ahead.lead_minutes(self.config)
+                before = f"{minutes // 60} hours" if minutes % 60 == 0 and minutes > 60 else (
+                    "an hour" if minutes == 60 else f"{minutes} minutes")
+                rules.append(approvals_view.switch_item("prep", f"Meeting prep {before} before"))
+        if inbox_run.enabled(self.config) and self._inbox_live():
+            rules.append(approvals_view.switch_item("inbox", "Morning inbox"))      # [autonomy] inbox: Stop turns it off
+        sites = getattr(getattr(self, "agent", None), "sites", None)     # "Always allow this site" (agent.sites)
+        if sites is not None:
+            rules += approvals_view.site_items(sites.listed())
+        if owner_rules.active(self.config):
+            rules += approvals_view.rule_items(self._rules.rules())
+        if voice_approve.enabled(self.config):
+            rules.append(approvals_view.OwnItem("", "Your own voice says yes to cards that only touch your own things"))
         path = getattr(self.config, "config_path", None)
         if path is not None:
             rules.append(approvals_view.OwnItem("", "Switches: [autonomy] in config.toml", tip=str(path)))
@@ -11749,6 +12075,328 @@ class AppController(QObject):
         if stage is None or self.state == STATE_QUITTING:
             return
         stage.set_own(*self._own_items())
+
+    # ---- the one "needs you" digest (chief of staff part E7: digest.py) ----------------------------------------------
+    # Cards that are not urgent wait quietly - the Approvals screen and its count hold every one the whole time - and at
+    # each digest time ([autonomy] digest_times) Jarvis says ONE line; the canvas's "waits for your OK" frame is titled
+    # "Needs you · 1 PM" for the hour after (digest_title). Urgent cards (digest.urgent) break through at once, as before:
+    # standing_ui tells them as they come. Off ([autonomy] digest): everything as it was. Logs: counts only.
+
+    def _digest_rules(self) -> Any:
+        return self._rules if owner_rules.active(self.config) else None
+
+    def _digest_holds(self, now: datetime) -> str:
+        """Why the digest line waits now ("" when it may be said): the session is locked, a meeting records, focus mode, a
+        call, or the quiet hours ([productivity] quiet_from / quiet_until, the offers' own rule)."""
+        if self._locked_now():
+            return "locked"
+        if self._meeting_recording():
+            return "a meeting records"
+        if self._focus_quiet():
+            return "focus mode"
+        if self._call_quiet():
+            return "on a call"
+        from .ask.offers import in_quiet_hours
+
+        settings = getattr(self.config, "productivity", None)
+        if in_quiet_hours(self._offer_wall(now), getattr(settings, "quiet_from", "22:00"),
+                          getattr(settings, "quiet_until", "08:00")):
+            return "quiet hours"
+        return ""
+
+    def _digest_cards(self, now: datetime) -> list[ProposedAction]:
+        """The waiting cards the next digest tells: not urgent, and not told before."""
+        return [action for action in digest.held(self._pending_actions(), now, self._digest_rules())
+                if not self._digest.told(action.id)]
+
+    def _digest_tick(self) -> None:
+        """Every DIGEST_TICK_MS (and nothing else): a digest time has come and was not said - the latest one only, so a time
+        missed while Jarvis was closed is said at the next open - and nothing holds it: Jarvis is open, not locked, not in
+        quiet hours, a call or a recording. Never raises."""
+        if self.state != STATE_READING or self._shut_down or not digest.active(self.config):
+            return
+        try:
+            now = self._now()
+            slot = digest.due_slot(now, digest.times(self.config), self._digest.slot)
+            if slot is None or self._digest_holds(now):
+                return
+            self._say_digest(slot, now)
+        except Exception as exc:  # noqa: BLE001 - a digest never stops the app
+            logger.warning("Digest: the check failed (%s)", type(exc).__name__)
+
+    def _say_digest(self, slot: datetime, now: datetime) -> None:
+        """The one line of the digest at ``slot``: how many waiting cards it tells (and the standing agents' other items),
+        in the existing wording ("Three proposals are waiting for your OK, sir."). Nothing new waiting: the time passes
+        without a word (and without the frame's title)."""
+        from .persona import approvals_sentence
+        from .standing_ui import announcement_line
+
+        cards = self._digest_cards(now)
+        standing = getattr(self, "standing", None)
+        runs = standing.digest_runs() if standing is not None else []
+        items = standing.digest_items(runs) if standing is not None else 0
+        if not cards and not items:
+            self._digest.mark_said(slot, now, said=False)
+            logger.info("Digest: nothing new to tell")
+            return
+        address = self._address()
+        line = approvals_sentence(len(cards), address) if cards else announcement_line(0, items, address=address)
+        self._jarvis(line, tone=hud.TONE_IDLE, context=False)
+        spoken = self._say(KIND_NOTICE, line, key=f"digest:{slot:%Y%m%d%H%M}")
+        self._digest.mark_said(slot, now, [action.id for action in cards])
+        if standing is not None:
+            standing.digest_told(runs)
+        logger.info("Digest: told %d card(s) and %d item(s) (%s)", len(cards), items, "spoken" if spoken else "text only")
+
+    def digest_title(self) -> str:
+        """The title of the canvas's "waits for your OK" frame during a digest ("Needs you · 1 PM", for the hour after it
+        was said), "" at any other time (the frame's own title)."""
+        if not digest.active(self.config):
+            return ""
+        slot = self._digest.title_slot(self._now())
+        return digest.title_for(slot, bool(self.config.display.hour24)) if slot is not None else ""
+
+    # ---- the owner's own rules (chief of staff part E1: owner_rules.py) ------------------------------------------------
+    # "never book my mornings" (typed or spoken) and the reason given on a declined card ("Why? I'll remember") become a
+    # saved rule at once, said back with Undo; Approvals lists each with Remove. Rules only narrow what Jarvis does on its
+    # own. Logs: the rule's id and shape, never its words.
+
+    def _rule_bar(self, text: str, tone: str = hud.TONE_DONE, hud_text: str | None = None) -> None:
+        self._memory_bar(text, tone, hud_text=hud_text)
+
+    def _on_rule_route(self, text: str) -> None:
+        """A sentence ask.routes took as a rule (or the refusal of one): shown as the owner's words, then answered."""
+        self._you(text, keep=False)
+        self._rule_learn(text)
+
+    def _rule_learn(self, sentence: str) -> str:
+        """Teach Jarvis ``sentence``: "rule" (kept and said back), "refused" (said why; nothing kept) or "none" (it is no
+        rule: nothing was said)."""
+        found = owner_rules.parse(sentence) if owner_rules.active(self.config) else None
+        if found is None:
+            return "none"
+        address = self._address()
+        if isinstance(found, owner_rules.Refusal):
+            logger.info("Owner rules: a sentence was refused (it would reach other people)")
+            self._jarvis(found.text, tone=hud.TONE_WARN, keep=False)
+            self._rule_bar(found.text, hud.TONE_WARN)
+            return "refused"
+        stored = self._rules.add(found)
+        if stored is None:
+            self._jarvis(RULE_FULL_TEXT, tone=hud.TONE_WARN, keep=False)
+            self._rule_bar(RULE_FULL_TEXT, hud.TONE_WARN)
+            return "refused"
+        text = RULE_GOT_IT_TEXT.format(said=stored.said)
+        if stored.id == found.id:                      # new: Undo takes it away again
+            self._rule_seq += 1
+            number = self._rule_seq
+            entry = self._jarvis(text, link=(MEMORY_UNDO_TEXT, f"{RULE_UNDO_LINK}{number}"), keep=False)
+            self._rule_undos[number] = _RuleUndo(stored, entry, self._now() + timedelta(hours=RULE_UNDO_HOURS))
+            for old in sorted(self._rule_undos)[:max(0, len(self._rule_undos) - _MEMORY_LINKS_MAX)]:
+                self._rule_undos.pop(old, None)
+        else:                                          # the owner had said it already: nothing to undo
+            self._jarvis(text, keep=False)
+        spoken = with_address("Got it, {sir}.", address)
+        self._rule_bar(text, hud_text=spoken)
+        if self.config.assistant.speak_replies:
+            self._say(KIND_RESULT, spoken)
+        self._rules_changed()
+        return "rule"
+
+    def _rules_changed(self) -> None:
+        """The list of rules changed: Approvals lists them, a card's "Your rule: ..." line goes when that rule did, and the
+        cards a "don't suggest" rule hides (or hid) follow."""
+        for action_id in [key for key, why in self._ad_off.items() if why.startswith(calendar_auto.RULE_LINE_PREFIX)]:
+            del self._ad_off[action_id]               # (E5: a default a rule stopped may be promised again)
+            self._hints.pop(action_id, None)
+            if any(card.id == action_id for card in self._actions):
+                self._show_card_state(action_id)
+        for action_id, hint in list(self._hints.items()):
+            if hint.startswith(calendar_auto.RULE_LINE_PREFIX):
+                del self._hints[action_id]
+                if any(card.id == action_id for card in self._actions):
+                    self._show_card_state(action_id)
+        self._sync_own()
+        self._set_actions(self._merged_actions())
+        self._ad_sync()                                # (E5: a new rule takes a default's promise away)
+
+    def _rule_undo(self, number_text: str) -> None:
+        """The Undo of a "Got it" line: the rule goes (for 24 hours; Remove on Approvals after that)."""
+        try:
+            number = int(number_text)
+        except ValueError:
+            return
+        undo = self._rule_undos.pop(number, None)
+        if undo is None or self.state == STATE_QUITTING:
+            return
+        if self._now() > undo.until:
+            self._memory_entry(undo.entry_id, RULE_UNDO_GONE_TEXT)
+            return
+        removed = self._rules.remove(undo.rule.id)
+        self._memory_entry(undo.entry_id, RULE_UNDONE_TEXT.format(short=removed.short) if removed is not None
+                           else RULE_UNDO_GONE_TEXT)
+        self._rules_changed()
+
+    def on_why_entered(self, action_id: str, text: str) -> None:
+        """The owner's reason on a card they declined ("Why? I'll remember"; Enter in its field). The decline stands
+        whatever happens here. Words that read as a rule are kept as one; any other words are kept as a memory note
+        (source "rule"); a sentence that would widen what reaches other people is refused and nothing is kept."""
+        words = " ".join(str(text or "").split())
+        if not words or self.state == STATE_QUITTING:
+            return
+        logger.info("Action %s: a reason was given for its decline", action_id)
+        if self._rule_learn(words) != "none":
+            return
+        store = self.memory_store
+        if store is None:
+            return
+        result = store.add(words, source=SOURCE_RULE)
+        if isinstance(result, str):
+            text_out = self._memory_refused(result, words)
+            self._jarvis(text_out, tone=hud.TONE_WARN, keep=False)
+            self._memory_bar(text_out, hud.TONE_WARN)
+            return
+        number, link = self._memory_link("undo_add", result)
+        link.entry_id = self._jarvis(RULE_NOTED_TEXT, link=(MEMORY_UNDO_TEXT, f"{MEMORY_UNDO_LINK}{number}"), keep=False)
+        self._memory_saved(result, SOURCE_RULE)
+        self._memory_bar(RULE_NOTED_TEXT, hud_text=memory_saved_speech(self._address()))
+        if self.config.assistant.speak_replies:
+            self._say(KIND_RESULT, memory_saved_speech(self._address()))
+
+    def _rule_blocks(self, action: ProposedAction) -> Any:
+        """The calendar rule ``action`` (a card Jarvis would carry out on its own, also under an allowance) runs into, or
+        None (also with rules off)."""
+        return trust.rule_blocks(action, self._rules) if owner_rules.active(self.config) else None
+
+    def _rule_hint(self, action: ProposedAction, rule: Any) -> None:
+        """A card a rule stopped from going by itself waits as before, with the rule's line (shown once on its note)."""
+        line = calendar_auto.rule_line(rule)
+        if self._hints.get(action.id) == line:
+            return
+        self._hints[action.id] = line
+        if action.id in {card.id for card in self._actions}:
+            self._show_card_state(action.id)
+
+    # ---- act if no answer (chief of staff part E5: act_default.py) -----------------------------------------------------
+    # A standing agent's (or a capture's) own-calendar card that still waits for a click carries "I'll do this at 5 PM unless
+    # you say no" (its note, the Approvals tile and the canvas row; buttons "Do it now" / "No"). Once a minute the cards
+    # whose time has come are carried out through the "on my own" path (_ca_go: autonomy_log, "Done on my own today", the
+    # usual Undo) after a last look: no owner rule blocks it, its slot is free, its time has not started, it still waits.
+    # One that fails the look is not done: it keeps waiting, with the line why. Not while locked or on a call. Voice never
+    # says yes for such a card. [autonomy] defaults off: nothing of this. Logs: ids and reason words only.
+
+    def _ad_wall(self, moment: datetime) -> datetime:
+        """``moment`` as a wall time in the personal calendar's zone (a naive one is taken as it is)."""
+        if moment.utcoffset() is None:
+            return moment
+        zone = self._plan_zone()
+        return wall_in_zone(moment, zone) if zone else moment.astimezone().replace(tzinfo=None)
+
+    def _ad_seen(self, action_id: str) -> datetime | None:
+        """When the card was first shown (autonomy_log), or when the digest told it; None when it never was."""
+        seen = self._al.first_seen(action_id)
+        if seen is None and self._digest.told(action_id):
+            seen = self._digest.said_at
+        return self._ad_wall(seen) if seen is not None else None
+
+    def _ad_waiting(self, action: ProposedAction) -> bool:
+        """The card still waits for the owner and nothing was done with it: not decided, edited, running, done on its own
+        before, failed, or one whose default was not done."""
+        if (action.id in self._jobs or action.id in self._edits or self._store.is_decided(action.id)
+                or self._al.get(action.id) is not None or action.id in self._ad_off or not action.decidable):
+            return False
+        return (self._store.get(action.id) or {}).get("status") not in (STATUS_FAILED, STATUS_UNKNOWN)
+
+    def _ad_deadline(self, action: ProposedAction | None) -> datetime | None:
+        """When ``action``'s default is carried out (a wall time), or None: it has none (act_default.default_for: the
+        switch, its shape, the owner's rules, its own time) or it no longer waits."""
+        if action is None or not act_default.active(self.config) or not self._ad_waiting(action):
+            return None
+        rules = self._rules if owner_rules.active(self.config) else None
+        return act_default.default_for(action, self.config, self._plan_now_wall(), self._ad_seen(action.id), rules)
+
+    def _ad_line_of(self, action: ProposedAction | None) -> tuple[str, str]:
+        """(the line, its short form) a card with a default carries; ("", "") for any other."""
+        deadline = self._ad_deadline(action)
+        if deadline is None:
+            return "", ""
+        now, hour24 = self._plan_now_wall(), self.config.display.hour24
+        return act_default.line(deadline, now, hour24), act_default.line(deadline, now, hour24, short=True)
+
+    def _ad_apply(self, card: hud.ActionCard, action: ProposedAction | None) -> None:
+        """The card's default line and its two buttons' words ("Do it now" is set with the Approve text in
+        _show_card_state), or back to its own words when it has no default."""
+        text, short = self._ad_line_of(action)
+        card.set_default(text, short)
+        if text:
+            card.set_deny_text(act_default.DENY_TEXT)
+        elif action is not None and card.deny_text() == act_default.DENY_TEXT:
+            card.set_deny_text(card_view(action, self._now().date()).deny_text or "Deny")
+
+    def _ad_sync(self) -> None:
+        """Every waiting card shows the default it has now (a time that moved, a rule that came, a switch that went)."""
+        if self.state == STATE_QUITTING:
+            return
+        for page_action in list(self._actions):
+            card = self.window.reading.action_card(page_action.id)
+            if card is None or not card.actionable:
+                continue
+            if self._ad_line_of(self._shown(page_action.id) or page_action)[0] != card.default_line():
+                self._show_card_state(page_action.id)
+
+    def _ad_tick(self) -> None:
+        """Every DEFAULT_TICK_MS: refresh the lines, then carry out the first card whose default is due. Never raises."""
+        if self.state != STATE_READING or self._shut_down or not act_default.active(self.config):
+            return
+        try:
+            self._ad_sync()
+            self._ad_scan()
+        except Exception as exc:  # noqa: BLE001 - a default never stops the app
+            logger.warning("Act if no answer: the check failed (%s)", type(exc).__name__)
+
+    def _ad_scan(self) -> None:
+        """Carry out the first due card that passes the last look; one at a time (the next goes a minute later or when its
+        result is in). Not while locked, on a call, or while something else runs or is open (_ca_blocked)."""
+        if self._locked_now() or self._call_quiet() or self._ca_blocked():
+            return
+        cards = [card for card in (self._current(page.id) for page in list(self._actions)) if card is not None]
+        for item in act_default.due(cards, self._plan_now_wall(), self.config, self._ad_seen):
+            action = item.action
+            if not self._ad_waiting(action):
+                continue
+            why = self._ad_look(action)
+            if why:
+                self._ad_off[action.id] = why
+                self._hints[action.id] = why
+                logger.info("Action %s: its default was not done (%s)", action.id,
+                            "rule" if why.startswith(calendar_auto.RULE_LINE_PREFIX) else "it changed")
+                self._show_card_state(action.id)
+                continue
+            if self._ad_go(action):
+                return
+
+    def _ad_look(self, action: ProposedAction) -> str:
+        """The last look before a default is carried out: "" when it may go, else the line why it does not (a rule of the
+        owner blocks it, its time has started, its slot is taken now)."""
+        rule = self._rule_blocks(action)
+        if rule is not None:
+            return calendar_auto.rule_line(rule)
+        now = self._plan_now_wall()
+        if (self._plan_block_passed(action) if action.mode == MODE_PLAN else calendar_auto.started(action, now)):
+            return act_default.WHY_STARTED
+        span = self._agenda_range
+        if act_default.slot_taken(action, self._agenda_events or (), span):
+            return act_default.WHY_TAKEN
+        return ""
+
+    def _ad_go(self, action: ProposedAction) -> bool:
+        """Approve ``action`` itself, through the path of the "on my own" kinds. True when its call started."""
+        logger.info("Action %s (%s): its default is due", action.id, action.kind)
+        self._ad_now = action.id
+        try:
+            return self._ca_go(action, autonomy.CALENDAR)
+        finally:
+            self._ad_now = ""
 
     # ---- Ask's and the briefing's own-calendar cards and RSVPs, carried out at once (less friction part 2) ---------------
     # calendar_auto.py says which cards may go; autonomy_log.py remembers each one carried out (once, ever; an Undo keeps
@@ -11797,6 +12445,10 @@ class AppController(QObject):
             return None
         if (action.id in self._jobs or action.id in self._edits or self._store.is_decided(action.id)
                 or self._al.get(action.id) is not None):
+            return None
+        rule = self._rule_blocks(action)
+        if rule is not None:                         # the owner's rule: it waits for a click, with the rule's line
+            self._rule_hint(action, rule)
             return None
         if (self._store.get(action.id) or {}).get("status") in (STATUS_FAILED, STATUS_UNKNOWN):
             return None                      # a retry is the owner's click
@@ -12156,6 +12808,9 @@ class AppController(QObject):
             # is doing): nothing pauses or is said.
             self._update_reading_controls()
             return
+        if busy and self._prep_ahead is not None and self._prep_ahead.running:
+            self._update_reading_controls()     # a meeting brief Jarvis makes on his own: nothing pauses
+            return
         if busy:
             self._voice_call("owner_acted")   # the Ask holds the briefing now: the voice never resumes it
             if self.state == STATE_READING and self.player.state in (PLAYING, WAITING):
@@ -12177,6 +12832,12 @@ class AppController(QObject):
         Live works on behind its Dock dot. [live] auto_open = "window" shows the pop-out; from another
         screen "tab" brings LIVE up (a "web:" request's WEB task as an Ask's), else Home comes up."""
         if self.state == STATE_QUITTING:
+            return
+        if (self._fu_drafts is not None and self._fu_drafts.starting) \
+                or (self._prep_ahead is not None and self._prep_ahead.starting):
+            # A follow-up draft or a meeting brief Jarvis starts on his own (followup_drafts, prep_ahead): no YOU
+            # entry, no tab change, no sound.
+            self._ask_task_id = self.ask.task_id if self.ask is not None else 0
             return
         self._ask_t0 = None
         self._look_call("on_ask_started")       # the soft "thinking" if nothing is said within 400 ms
@@ -12498,6 +13159,9 @@ class AppController(QObject):
             self._on_plan_outcome(outcome)
             return
         if getattr(outcome, "mode", "") == MODE_PREP:
+            if self._prep_ahead is not None and self._prep_ahead.take_outcome(outcome):
+                self._sync_own()
+                return                       # a brief Jarvis made on his own: kept, nothing shown or said
             self._on_prep_outcome(outcome)
             self._offer_outcome(outcome)
             return
@@ -14354,6 +15018,8 @@ class AppController(QObject):
         self._followup_menu: QMenu | None = None
         self._nudge_dialog: Any = None
         self._followups_shown: tuple[int, int] | None = None
+        self._fu_drafts: Any = None        # followup_drafts.FollowupDrafts: background drafts, Hide for 3 days (C3)
+        self._prep_ahead: Any = None       # prep_ahead.PrepAhead: the meeting brief made 2 hours ahead (E6)
         self._prod_hint_checked = False    # assistant.json's prod_hint_shown was looked at (R34)
         productivity = getattr(self.config, "productivity", None)
         if self.ask is None or not getattr(productivity, "enabled", False):
@@ -14408,6 +15074,12 @@ class AppController(QObject):
         stage.wordsRequested.connect(self._words_row)
         stage.hideRequested.connect(self._on_followup_hide)
         stage.openRequested.connect(self._open_row)
+        from .followup_drafts import LEDGER_FILE, DraftLedger, FollowupDrafts
+
+        self._fu_drafts = FollowupDrafts(self, controller, DraftLedger(self.config.data_dir / LEDGER_FILE))
+        from . import prep_ahead
+
+        self._prep_ahead = prep_ahead.make(self, controller)
         self.window.visibilityChanged.connect(self._prod_sync)
         return controller
 
@@ -14513,6 +15185,11 @@ class AppController(QObject):
                                      offer.guests, hour24=self.config.display.hour24)
         if offer.kind != "prep" or offer.start is None:
             return plan_offer_text(address)
+        event = getattr(offer, "event", None)
+        if self._prep_ahead is not None and event is not None and self._prep_ahead.ready(event) is not None:
+            from . import prep_ahead
+
+            return prep_ahead.ready_text(offer.event_title, self._offer_wall(offer.start), self.config.display.hour24)
         minutes = max(0, int(round((offer.start - offer.posted_at).total_seconds() / 60)))
         return prep_offer_text(offer.event_title, self._offer_wall(offer.start), offer.alias, minutes, offer.guests,
                                address, hour24=self.config.display.hour24)
@@ -14669,6 +15346,23 @@ class AppController(QObject):
             return
         if offer is None or state:
             return
+        if offer.kind == "prep" and offer.event is not None and self._prep_ahead is not None:
+            ready = self._prep_ahead.ready(offer.event)
+            if ready is not None:               # the brief Jarvis made ahead: opened, nothing runs
+                controller.use_offer(offer.id)
+                self._voice_call("cancel_key", f"{OFFER_LINK}{offer.id}")
+                held = self._prep_ahead.outcome_of(ready.key)
+                if held is not None:
+                    self._ask_task_id = self._prep_ahead.task_id_of(ready.key) or self._ask_task_id
+                    self._offer_running = offer.id
+                    self._on_prep_outcome(held)
+                    self._offer_outcome(held)
+                else:
+                    self._jarvis(ready.text, tone=hud.TONE_DONE, sub="prep brief")
+                    self._prod_call("brief_ready", offer.id, self._now())
+                self._prep_ahead.drop(ready.key)
+                self._sync_own()
+                return
         if offer.kind == "prep" and offer.event is not None and offer.start is not None:
             when = format_time(self._offer_wall(offer.start), hour24=self.config.display.hour24)
             words = f"{PREP_OFFER_LINK}: {offer.event_title or '(No title)'} at {when} ({offer.alias})"
@@ -14720,6 +15414,7 @@ class AppController(QObject):
         self.window.reading.set_done_tooltip(text)
 
     def _on_prod_ticked(self) -> None:
+        self._sync_own()                 # a prep brief made ahead (E6) shows in "Done on my own today"
         self._update_done_tooltip()
         self._show_prod_hint()
         self._sync_offers_waiting()      # a prep tile's minutes left
@@ -14929,17 +15624,12 @@ class AppController(QObject):
             self._draft_row(row_id)
 
     def _on_followup_hide(self, row_id: str) -> None:
-        """The open row's Hide: for how long (the row menu's two choices), under the button."""
-        controller = self.productivity
-        if controller is None or controller.item(row_id) is None or self.state == STATE_QUITTING:
+        """The open row's Hide: 3 days at once, no question; its Undo line is on the screen (followup_drafts). The
+        row menu still has both choices ("Hide for 3 days", "Hide until something new arrives")."""
+        drafts = self._fu_drafts
+        if drafts is None or self.state == STATE_QUITTING:
             return
-        menu = QMenu(self.window)
-        menu.addAction(FOLLOWUP_MENU_HIDE_DAYS).triggered.connect(
-            lambda _checked=False: self._prod_call("hide", row_id, days=3))
-        menu.addAction(FOLLOWUP_MENU_HIDE_NEW).triggered.connect(
-            lambda _checked=False: self._prod_call("hide", row_id, days=None))
-        row = self.window.reading.followups_stage.followup_row(row_id)
-        self._popup(menu, row.hide_button if row is not None else None)
+        drafts.hide(row_id)
 
     def _on_followups_link(self, link_id: str) -> None:
         """A fix line's link (also from the conversation): Turn on, Confirm (that account's Google account)
@@ -15107,6 +15797,7 @@ class AppController(QObject):
         draft replacing the unedited one, R31), its entry, a question's "Tell Jarvis what to say" (R46),
         one spoken sentence without the subject, one ACTIVITY row of counts."""
         running, self._nudge_running = self._nudge_running, None
+        auto = self._fu_drafts is not None and self._fu_drafts.take_outcome()   # a draft Jarvis made on his own: silent
         target = getattr(outcome, "target", None) or (running[0] if running is not None else None)
         row_id = running[1] if running is not None else ""
         subject = running[2] if running is not None else ""
@@ -15114,7 +15805,8 @@ class AppController(QObject):
         assistant = self.config.assistant
         address = assistant.address
         if not outcome.ok:
-            self._converse_ask(outcome)
+            if not auto:
+                self._converse_ask(outcome)
             self._plan_gives_way()
             if outcome.kind not in ("empty", "busy"):
                 self._activity(hud.TAG_STOP, "Nudge: nothing was proposed", _short(outcome.message or outcome.kind))
@@ -15122,7 +15814,8 @@ class AppController(QObject):
         if outcome.note_kind:
             self._jarvis(outcome.message, tone=hud.TONE_WARN, sub="no planner run")
             self._plan_gives_way()
-            self._prep_say(outcome.message)   # Jarvis's own fixed words: no subject, no name
+            if not auto:
+                self._prep_say(outcome.message)   # Jarvis's own fixed words: no subject, no name
             if outcome.note_kind in _NUDGE_GUARD_KINDS and row_id:
                 self._prod_call("refetch", row_id, "guard")
             self._activity(hud.TAG_ASK, f"Nudge: no run ({nudge_no_run_words(outcome.note_kind)})", "no planner run")
@@ -15161,9 +15854,9 @@ class AppController(QObject):
             self._jarvis(nudge_question_text(outcome.question), tone=hud.TONE_WARN,
                          link=(NUDGE_QUESTION_LINK, words_link))
         self._plan_gives_way()
-        if valid and not decided and assistant.speak_replies:
+        if valid and not decided and assistant.speak_replies and not auto:
             self._say(KIND_REPLY, nudge_result_speech(address))   # never the subject or the draft
-        else:
+        elif not auto:
             self._voice_call("cancel_key", ASK_ACK_KEY)
         message = f"Nudge: {_plural(len(valid), 'draft')}" + (f" ({outcome.refused} held back)" if outcome.refused
                                                                else "")
@@ -15469,7 +16162,7 @@ class AppController(QObject):
         standing = getattr(self, "standing", None)
         return RouteFlags(memory=self.memory_store is not None, plan=self._plan_on(), prep=self._prep_on(),
                           followups=self._followups_section_on(), desktop=getattr(self, "desktop", None) is not None,
-                          standing=standing is not None, briefing=True,
+                          standing=standing is not None, briefing=True, rules=owner_rules.active(self.config),
                           standing_names=standing.live_agent_names() if standing is not None else ())
 
     def _memory_prompt_notes(self) -> tuple[str, ...]:
@@ -15538,6 +16231,10 @@ class AppController(QObject):
     # ---- typed shortcuts ("remember that ...", "forget that ...", "what do you remember?")
 
     def _on_memory_route(self, route: Any, text: str) -> None:
+        if route.kind == ROUTE_RULE:               # a rule, taught in words (owner_rules.py): kept in the app, never asked
+            if self.state != STATE_QUITTING:
+                self._on_rule_route(text)
+            return
         store = self.memory_store
         if self.state == STATE_QUITTING or store is None:
             return
@@ -16306,6 +17003,8 @@ class AppController(QObject):
             self._reveal_live(link_id)
         elif link_id.startswith(MEMORY_UNDO_LINK):
             self._memory_undo(link_id[len(MEMORY_UNDO_LINK):])
+        elif link_id.startswith(RULE_UNDO_LINK):
+            self._rule_undo(link_id[len(RULE_UNDO_LINK):])
         elif link_id.startswith(MEMORY_SAVE_LINK):
             self._memory_save_link(link_id[len(MEMORY_SAVE_LINK):])
         elif link_id == MEMORY_OPEN_LINK and self.memory_store is not None:
@@ -17039,9 +17738,10 @@ class AppController(QObject):
 
     def _reset_reading(self, reason: str) -> None:
         """Clear the reading screen for another briefing (nothing is playing)."""
-        if self._send_hold is not None:   # the owner already saw "Sent": it goes now
+        if self._send_holds:   # the owner already saw "Sent": it goes now
             logger.info("Leaving the reading screen (%s) during a hold: sending it now", reason)
-            self._finish_send_hold()
+            for hold_id in list(self._send_holds):
+                self._finish_send_hold(hold_id)
         if self._dialog is not None:
             self._dialog.reject()
         if self._account_dialog is not None:
@@ -18302,6 +19002,7 @@ class AppController(QObject):
         from . import standing_ui
 
         controller = standing_ui.StandingController(self, parent=self)
+        controller.changed.connect(self._sync_own)      # a morning inbox run's filing shows in the Approvals lists
         self.window.reading.tabChanged.connect(self._on_tab_for_standing)
         # Setup from the chat: "agent:" / "rule:" and "run <name>" (ask.routes), and an Ask's first run may hand a
         # standing job's request to the setup (the owner's own words go, never the planner's).
@@ -18310,6 +19011,128 @@ class AppController(QObject):
         if planner is not None:
             planner.standing_allowed = controller.handoff_allowed
         return controller
+
+    # ---- a spoken "yes" (less friction part D1: voice_approve.py) -------------------------------------------------------
+    # Voice approves nothing but this: ONE waiting thing that only touches the owner's own things and can be undone, said
+    # "yes" to in the owner's own matched voice. Everything else keeps its click. Logs: kind, matched yes / no, a bucket.
+
+    _yes_verdict: Any = None     # the voiceprint's verdict on the clip of the "yes" being handed in (None: no verdict)
+
+    def _check_yes(self, clip: bytes, done: Callable[[], Any]) -> None:
+        """talk_ui's ``yes_check``: the clip of words that only say yes goes to the voiceprint (memory only), then
+        ``done()`` hands the words in with the verdict at ``_yes_verdict`` for that one submit. With the switch off or no
+        voiceprint, ``done()`` at once: there is no verdict and nothing is approved."""
+        voiceprint = getattr(self, "voiceprint", None)
+        if voiceprint is None or not voice_approve.enabled(self.config):
+            done()
+            return
+
+        def after(verdict: Any) -> None:
+            self._yes_verdict = verdict
+            try:
+                done()
+            finally:
+                self._yes_verdict = None
+
+        voiceprint.check(clip, after)
+
+    def _voice_waiting(self) -> list[tuple[str, Any]]:
+        """Everything that waits for a click now: (voice_approve.KIND_*, what). Approval cards that are not being carried
+        out, the PC settings card, documents with changes waiting, the earned-trust question."""
+        found: list[tuple[str, Any]] = [(voice_approve.KIND_CARD, action) for action in self._pending_actions()
+                                        if action.id not in self._jobs]
+        settings = getattr(self, "settings_ui", None)
+        if settings is not None and settings._gate_open():  # noqa: SLF001 - "a card waits for a click"
+            found.append((voice_approve.KIND_SETTING, settings))
+        docs = getattr(self, "docs", None)
+        if docs is not None:
+            try:
+                found += [(voice_approve.KIND_DOCS, info.id) for info in docs.store.items()
+                          if info.pending and not info.read_only]
+            except Exception as exc:  # noqa: BLE001 - a document store that cannot be read waits for no voice
+                logger.warning("Voice yes: the documents were not read (%s)", type(exc).__name__)
+        if trust.active(self.config) and self._trust.listed(trust.PENDING):
+            found.append((voice_approve.KIND_TRUST, None))
+        return found
+
+    def _voice_tell(self, said: str, line: str) -> None:
+        """What the owner said and Jarvis's one line back (shown and spoken; nothing was approved)."""
+        try:
+            self._you(said)
+            self._jarvis(line, tone=hud.TONE_WARN)
+            self._say(KIND_RESULT, line)
+        except Exception as exc:  # noqa: BLE001 - his words never stop the app
+            logger.warning("Voice yes: a line was not said (%s)", type(exc).__name__)
+
+    def _settings_says(self, text: str) -> bool:
+        """The settings card's own answer to spoken words (settings_ui.take_spoken: "It's on the card"); False: not its."""
+        settings = getattr(self, "settings_ui", None)
+        return bool(settings is not None and settings.take_spoken(text))
+
+    def _spoken_yes(self, text: str) -> bool:
+        """ask_ui's gate for SPOKEN words (after a running task's and the coder's): True when they were answered here, so
+        they go no further. Words that are not just yes, the switch off, or nothing waiting: the settings card's old
+        answer. One thing waiting and the owner's voice matched: it is approved, through the path of a click. Otherwise
+        Jarvis says why it waits; with several things waiting he cannot tell which one the yes is for."""
+        if (self.state == STATE_QUITTING or not voice_approve.enabled(self.config)
+                or not voice_approve.is_yes(text)):
+            return self._settings_says(text)
+        waiting = self._voice_waiting()
+        if not waiting:
+            return self._settings_says(text)
+        if len(waiting) > 1:
+            logger.info("Voice yes: %d things wait; nothing approved", len(waiting))
+            if any(kind == voice_approve.KIND_SETTING for kind, _ref in waiting):
+                return self._settings_says(text)         # its own answer, as before ("It's on the card"): a click
+            self._voice_tell(text, voice_approve.SEVERAL)
+            return True
+        kind, ref = waiting[0]
+        if kind == voice_approve.KIND_SETTING and ref.card_state() != "waits":
+            return self._settings_says(text)       # an Undo, the flip card or a page to open: its own words
+        verdict = self._yes_verdict
+        ok, what = self._voice_shape(kind, ref)
+        matched = voice_approve.matched(verdict)
+        logger.info("Voice yes: %s, matched %s, score %s", what, "yes" if matched else "no", voice_approve.bucket(verdict))
+        if not ok:
+            self._voice_tell(text, voice_approve.NEEDS_CLICK)
+        elif not matched:
+            self._voice_tell(text, voice_approve.STILL_WAITS)
+        elif self._voice_approve(kind, ref):
+            self._you(text)                        # the card's own result line follows, with its Undo
+            logger.info("Voice yes: %s approved", what)
+        else:
+            self._voice_tell(text, voice_approve.STILL_WAITS)   # a click's way was not clear now (a sign-in, a lock ...)
+        return True
+
+    def _voice_shape(self, kind: str, ref: Any) -> tuple[bool, str]:
+        """(whether this waiting thing may ever be approved by voice, its kind word for the log)."""
+        if kind == voice_approve.KIND_CARD:
+            # (E5: a card that carries a default is never approved by voice: it goes by itself unless the owner says no)
+            return voice_approve.card_ok(ref) and self._ad_deadline(ref) is None, str(ref.kind)
+        if kind == voice_approve.KIND_SETTING:
+            from . import settings_ui
+
+            card = getattr(ref, "_card", None)
+            ticked = bool(getattr(ref, "_ticks", ()))
+            return (card is not None and card.recipe_id not in settings_ui.CLICK_ONLY and ticked), "setting"
+        if kind == voice_approve.KIND_DOCS:
+            return True, "docs"
+        return False, kind
+
+    def _voice_approve(self, kind: str, ref: Any) -> bool:
+        """The click of that waiting thing, once. True when it started."""
+        if kind == voice_approve.KIND_CARD:
+            self.approve_action(ref.id, by_voice=True)
+            return ref.id in self._jobs
+        if kind == voice_approve.KIND_SETTING:
+            return bool(ref.on_click("go")) and ref.card_state() != "waits"
+        if kind == voice_approve.KIND_DOCS:
+            info = self.docs.store.info(ref)
+            before = info.pending if info is not None else 0
+            self.docs.keep_all(ref)
+            after = self.docs.store.info(ref)
+            return after is not None and after.pending < before
+        return False
 
     # ---- Windows settings by recipe (settings_ui) ------------------------------------------------------------------------
 
@@ -18337,7 +19160,7 @@ class AppController(QObject):
             controller.set_picker(settings_pick.SettingsPicker(self.config.ask, self.config.data_dir).pick)
         if self.ask is not None:
             self.ask.settingRequested.connect(controller.on_route)
-            self.ask.set_settings_gate(controller.take_spoken)   # said "yes": it is on the card; voice never approves
+            self.ask.set_settings_gate(self._spoken_yes)   # said "yes": a matched voice approves only what _spoken_yes allows
         return controller
 
     def on_setting(self, key: str, on: bool) -> bool:
@@ -18399,13 +19222,21 @@ class AppController(QObject):
         meetings.live = controller
         return controller
 
-    def on_meeting(self, frame_id: str, key: str, card: str) -> bool:
+    def on_meeting(self, frame_id: str, key: str, card: str, why: str = "") -> bool:
         """A press on the MEETING screen (desk_ui, after the page's "meeting" request and its checks): the owner's own
-        click, taken only when it can be now (meeting_live_ui.MeetingLiveUi.on_meeting); True when it was."""
+        click, taken only when it can be now (meeting_live_ui.MeetingLiveUi.on_meeting); True when it was. ``why``: the
+        reason typed beside a Not this (meeting_live_ui hands it to ``on_board_why`` once the card is declined)."""
         controller = getattr(self, "meeting_live", None)
         if self.state == STATE_QUITTING or controller is None:
             return False
-        return bool(controller.on_meeting(frame_id, key, card))
+        return bool(controller.on_meeting(frame_id, key, card, why))
+
+    def on_board_why(self, card_id: str, text: str) -> None:
+        """The reason typed on the board's meeting card beside its Not this, after that card was declined: kept exactly as
+        the Approvals card's "Why? I'll remember" field keeps it (a rule, or a note); nothing while rules are off (the
+        Approvals card offers no field then either)."""
+        if owner_rules.active(self.config):
+            self.on_why_entered(card_id, text)
 
     def meeting_own(self) -> frozenset[str]:
         """The owner's own addresses the app knows (each account's bound address), casefolded; never logged."""
@@ -18455,14 +19286,12 @@ class AppController(QObject):
             self.approve_action(action_id)              # only its nudge: nothing is sent until the tick is ticked
             return "needs_tick"
         self.approve_action(action_id)
-        hold = self._send_hold
-        return "sent" if hold is not None and hold.action.id == action_id else "asked"
+        return "sent" if action_id in self._send_holds else "asked"
 
     def meeting_email_state(self, action_id: str) -> tuple[str, bool, str]:
         """A live call's follow-up email card as the MEETING screen shows it: (status waiting / kept / not this / failed,
         Undo open - its hold runs -, tag emailed_before / new_recipient / "")."""
-        hold = self._send_hold
-        if hold is not None and hold.action.id == action_id:
+        if action_id in self._send_holds:
             return "kept", True, ""
         saved = str((self._store.get(action_id) or {}).get("status") or "")
         if saved == STATUS_SENT:
@@ -18530,6 +19359,7 @@ class AppController(QObject):
                                             submit=self.ask.submit_spoken, set_look=self._talk_look,
                                             set_level=self._talk_level, parent=self,
                                             chime=getattr(self, "_wake_chime", None))
+        controller.yes_check = self._check_yes          # a spoken "yes": its clip goes to the voiceprint first (part D1)
         panel = talk_ui.TalkSettingsPanel(talk_ui.pip_command())
         controller.attach_panel(panel, refresh=reading.settings_page.refresh)
         self._talk_panel = panel                        # "Hey Jarvis" adds its part (_create_wake)
@@ -19001,24 +19831,29 @@ class AppController(QObject):
         """Jarvis is closing during a Send's / Cancel's hidden hold: the owner approved it and saw Sent, so
         it goes now (the worker sends it even though it is stopping; never a sign-in). The event is set when
         the worker is done with it; None when no hold ran. Without a worker the card is marked not sent."""
-        hold, self._send_hold = self._send_hold, None
-        if hold is None:
+        holds = list(self._send_holds.values())
+        self._send_holds.clear()
+        if not holds:
             return None
         self._send_hold_timer.stop()
-        action = hold.action
         worker = self._calendar_worker
-        if worker is None:
-            self._store.set(action.id, STATUS_FAILED, message=closed_first_text(action), kind=action.kind,
-                            account=action.account)
-            return None
-        logger.info("Action %s (%s, %s): Jarvis is closing during its hold; sending it now", action.id,
-                    action.kind, logged_alias(account_of(action)))
-        _live_hold_ended(hold, "Jarvis is closing - sending it now")
-        done = threading.Event()
-        self._jobs[action.id] = _STAGE_WORKING
-        self._running[action.id] = (action, True)
-        worker.execute(action, expected_from=hold.sender, flush=True, done=done)
-        return done
+        events: list[threading.Event] = []
+        for hold in holds:   # every hold running side by side goes now
+            action = hold.action
+            if worker is None:
+                self._store.set(action.id, STATUS_FAILED, message=closed_first_text(action), kind=action.kind,
+                                account=action.account)
+                continue
+            logger.info("Action %s (%s, %s): Jarvis is closing during its hold; sending it now", action.id,
+                        action.kind, logged_alias(account_of(action)))
+            _live_hold_ended(hold, "Jarvis is closing - sending it now")
+            done = threading.Event()
+            self._jobs[action.id] = _STAGE_WORKING
+            self._running[action.id] = (action, True)
+            worker.execute(action, expected_from=hold.sender, flush=True, done=done)
+            events.append(done)
+        self._hold_ends = [event for event in self._hold_ends if not event.is_set()] + events[1:]   # shutdown waits for these too
+        return events[0] if events else None
 
     def shutdown(self) -> None:
         """Stop everything and quit the event loop. Safe to call more than once.

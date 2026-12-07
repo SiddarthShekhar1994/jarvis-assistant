@@ -1871,3 +1871,176 @@ class RestingTilesTests(unittest.TestCase):
         self.assertNotIn("Morning mail sweep", private)                     # a name never on the second screen
         self.assertNotIn("Re: Budget numbers", glance.tile_layout(approvals, 400, private=True).words())
 
+
+
+class BoardSendTheseTests(CanvasApp):
+    """The "waits for your OK" frame's own "Send these N" (the loose ends of the less-friction and chief builds): offered
+    only while two or more Reply / Email cards are ready, it asks the very path of the Approvals screen's button, with the
+    N the frame showed (a stale press sends nothing), and only for an approvals frame the app sent."""
+
+    def mails(self) -> tuple[str, ...]:
+        from tests.test_send_group_app import MAIL_A, MAIL_B, MAIL_C
+
+        return (B_CALENDAR, MAIL_A, MAIL_B, MAIL_C)
+
+    def start(self, lines: tuple[str, ...]) -> tuple[board_fakes.StandInBoard, str]:
+        self.make(resting=True, lines=lines)
+        self.c._accounts_state["personal"] = (True, "", "")
+        self.c._refresh_actions_ui()
+        board = self.started()
+        self.canvas().now.refresh()
+        settle(2)
+        return board, self.frame_id("approvals")
+
+    def frame_id(self, kind: str) -> str:
+        desk = self.c.look.desk
+        group = desk.feed.group_for(self.canvas().now._answer)               # noqa: SLF001
+        for frame_id in desk.feed.group_order(group):
+            if desk.feed.frame_message(frame_id)["kind"] == kind:
+                return frame_id
+        return ""
+
+    def body(self, kind: str = "approvals") -> dict:
+        return self.c.look.desk.feed.frame_message(self.frame_id(kind))["body"]
+
+    def test_the_frame_offers_the_number_of_ready_sends(self) -> None:
+        board, _frame_id = self.start(self.mails())
+        self.assertEqual(self.body()["send"], 3)
+        self.assertEqual(self.body()["send"], self.c.send_these_count())
+        self.assertEqual(self.c.window.reading.approvals_stage.batch_bar.send_count(), 3)   # the screen's own button agrees
+        shown = [m for m in board.of_type("frame") if m["id"] == self.frame_id("approvals")][-1]
+        self.assertEqual(shown["body"]["send"], 3)
+
+    def test_no_button_under_two_ready_sends(self) -> None:
+        self.start(self.mails()[:2])                                          # one mail card: nothing to send together
+        self.assertNotIn("send", self.body())
+
+    def test_the_click_starts_every_hold_through_the_screens_own_path_and_nothing_goes_by_itself(self) -> None:
+        board, frame_id = self.start(self.mails())
+        self.assertEqual(self.c._send_holds, {})                                # shown only: nothing started by itself
+        board.sendTheseRequested.emit(frame_id)
+        settle(2)
+        self.assertEqual(len(self.c._send_holds), 3)
+        for hold in self.c._send_holds.values():
+            self.assertIn(hold.action.id, self.c._jobs)                         # each with its own hold (and Undo)
+        self.assertEqual(self.c.look.desk.counts["send_these:asked"], 1)
+
+    def test_a_stale_press_after_the_group_changed_sends_nothing(self) -> None:
+        board, frame_id = self.start(self.mails())
+        mail = next(action for action in self.c._actions if action.sends_mail)
+        self.c._store.set(mail.id, "denied", kind=mail.kind)                    # the owner decided one meanwhile
+        self.c._refresh_actions_ui()
+        settle(2)
+        board.sendTheseRequested.emit(frame_id)                                 # the frame still says 3
+        settle(2)
+        self.assertEqual(self.c._send_holds, {})
+        self.canvas().now.refresh()
+        settle(2)
+        self.assertEqual(self.body()["send"], 2)                                # the next sync says what is true
+
+    def test_only_an_approvals_frame_that_offers_it_asks_the_app(self) -> None:
+        board, _frame_id = self.start(self.mails())
+        board.sendTheseRequested.emit(self.frame_id("calendar"))                # another kind of frame
+        settle(2)
+        self.assertEqual(self.c._send_holds, {})
+        self.assertEqual(self.c.look.desk.counts["send_these:refused"], 1)
+        self.assertEqual(self.c.look.desk.counts["send_these:asked"], 0)
+
+    def test_voice_and_ask_never_press_it(self) -> None:
+        from pathlib import Path
+
+        root = Path(ui.__file__).parent
+        users = sorted(str(path.relative_to(root)) for path in root.rglob("*.py")
+                       if "request_send_all" in path.read_text(encoding="utf-8"))
+        self.assertEqual(users, ["desk_ui.py", "ui.py"])                        # a click's slot only: the board's request
+
+
+class BoardMeetingWhyRequestTests(unittest.TestCase):
+    """The board's meeting card passes the owner's optional reason to the app with its Not this, only when it was taken."""
+
+    def test_the_desk_passes_the_reason_only_when_there_is_one(self) -> None:
+        from briefing_reader import desk_ui
+
+        calls: list[tuple] = []
+
+        class Host:
+            def on_meeting(self, *args: str) -> bool:
+                calls.append(args)
+                return True
+
+        desk = desk_ui.DeskController.__new__(desk_ui.DeskController)
+        desk.host = Host()
+        desk.counts = __import__("collections").Counter()
+        desk._on_meeting("meeting", "not_this", "c1", "never book my mornings")  # noqa: SLF001
+        desk._on_meeting("meeting", "keep", "c1")                                 # noqa: SLF001
+        self.assertEqual(calls, [("meeting", "not_this", "c1", "never book my mornings"), ("meeting", "keep", "c1")])
+        self.assertEqual(desk.counts["meeting:taken"], 2)
+
+
+class SendTheseProtocolTests(unittest.TestCase):
+    """The "send" number of the approvals frame, the "send_these" request and the reason with a meeting card's Not this."""
+
+    def built(self, count: int, send: object) -> dict:
+        from briefing_reader.board import resting
+
+        rows = [("REPLY · WORK", f"Re: Budget {n}") for n in range(min(count, 4))]
+        message = resting.from_approvals(count, rows, frame_id="r1", send=send).messages[0]
+        return json.loads(protocol.check_message(message).text)["body"]
+
+    def test_the_frame_carries_the_number_only_from_two_up_to_what_waits(self) -> None:
+        self.assertEqual(self.built(5, 3)["send"], 3)
+        self.assertEqual(self.built(3, 3)["send"], 3)
+        for send in (0, 1, 6, -2, None, "x", True):
+            self.assertNotIn("send", self.built(5, send), send)               # no button: the frame is as it was
+        from briefing_reader.board import resting
+
+        message = resting.from_approvals(2, [("A", "B")], frame_id="r1").messages[0]
+        self.assertNotIn("send", message["body"])                             # no number given: no key at all
+
+    def test_the_protocol_refuses_a_number_out_of_range_or_of_the_wrong_type(self) -> None:
+        def frame(body: dict) -> dict:
+            return {"type": "frame", "id": "r1", "kind": "approvals", "title": "T", "meta": "", "body": body,
+                    "status": "ok", "status_text": "", "status_meta": "", "waits": "", "changed": False, "pinned": False,
+                    "closed": False}
+
+        rows = [{"kind": "K", "title": "T"}] * 2
+        protocol.check_message(frame({"count": 4, "rows": rows}))                       # without a number: as before
+        protocol.check_message(frame({"count": 4, "rows": rows, "send": 2}))
+        protocol.check_message(frame({"count": 4, "rows": rows, "send": 4}))
+        for bad in (1, 0, 5, -1, "3", 3.0, True, None, [3]):
+            with self.assertRaises(protocol.Refused, msg=repr(bad)):
+                protocol.check_message(frame({"count": 4, "rows": rows, "send": bad}))
+        with self.assertRaises(protocol.Refused):
+            protocol.check_message(frame({"count": 4, "rows": rows, "sent": 3}))        # no other key
+
+    def test_the_request_names_a_frame_the_app_sent_and_nothing_else(self) -> None:
+        known = {"r1"}
+        self.assertEqual(protocol.check_request("send_these", '{"id":"r1"}', known), protocol.Request("send_these", "r1"))
+        for payload in ('{"id":"r2"}', '{"id":"r1","n":3}', "{}", '{"id":1}', "[]"):
+            with self.assertRaises(protocol.Refused, msg=payload):
+                protocol.check_request("send_these", payload, known)
+        self.assertIn("send_these", protocol.REQUEST_KINDS)
+
+    def test_a_reason_goes_with_not_this_only_and_stays_out_of_the_repr(self) -> None:
+        known, meetings = {"meeting"}, {"meeting": (frozenset({"c1"}), frozenset())}
+
+        def ask(payload: str) -> protocol.Request:
+            return protocol.check_request("meeting", payload, known, meetings=meetings)
+
+        made = ask('{"id":"meeting","key":"not_this","card":"c1","why":"never book my mornings"}')
+        self.assertEqual((made.key, made.card, made.why), ("not_this", "c1", "never book my mornings"))
+        self.assertNotIn("mornings", repr(made))                                       # words never in a log by accident
+        self.assertEqual(ask('{"id":"meeting","key":"not_this","card":"c1"}').why, "")
+        self.assertEqual(ask('{"id":"meeting","key":"not_this","card":"c1","why":""}').why, "")
+        self.assertEqual(ask('{"id":"meeting","key":"not_this","card":"c1","why":"' + "x" * protocol.WHY_CAP + '"}').why,
+                         "x" * protocol.WHY_CAP)
+        for payload in ('{"id":"meeting","key":"not_this","card":"c1","why":"' + "x" * (protocol.WHY_CAP + 1) + '"}',
+                        '{"id":"meeting","key":"not_this","card":"c1","why":7}',
+                        '{"id":"meeting","key":"keep","card":"c1","why":"no"}',
+                        '{"id":"meeting","key":"end_call","why":"no"}',
+                        '{"id":"meeting","key":"not_this","card":"c9","why":"no"}'):
+            with self.assertRaises(protocol.Refused, msg=payload):
+                ask(payload)
+
+    def test_the_page_and_the_hud_cap_the_reason_alike(self) -> None:
+        self.assertEqual(protocol.WHY_CAP, hud.WHY_MAX)

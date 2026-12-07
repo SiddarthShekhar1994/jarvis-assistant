@@ -54,6 +54,7 @@ from ..actions import card_view
 from ..config import Config
 from . import cli
 from .context import BriefingContext
+from .files import default_reader
 from .planner import AskPlanner, ClaudeEngine, GoogleSources, Readiness, ResearchEngine, briefing_from_page
 from .research import forced_question
 from .research_validate import steps_words
@@ -443,6 +444,7 @@ def ask_once(text: str, config: Config, out: TextIO, *, briefing: BriefingContex
     earlier: tuple[Any, ...] = ()
     if forced_question(text) is None:
         _with_memory(planner, config)   # web research never gets the notes (nor any other context)
+        planner.file_reader = default_reader(config)   # a file named by its full path, as in the app
         earlier = cli_conversation(config, clock=now)
     page_ids = [action.id for action in (briefing.pending if briefing else ())]
     outcome = planner.plan(text, briefing=briefing, page_ids=page_ids, conversation=earlier,

@@ -61,9 +61,14 @@ THE PLAN
   - open_file: "files" with exactly one f id: the best match only.
   - show_in_folder: "files" with exactly one f id.
   - open_folder: "place" with one d id.
-  - open_app: "app" with one a id.
+  - open_app: "app" with one a id, when the owner calls that app by its name or says "app". When
+    the name he says is a well-known website's and is only part of an app's longer name ("open
+    github" with "GitHub Desktop" in <apps>), he means the website: use open_url with its home
+    address instead.
   - open_url: "site" with one s id, or "url": a web address the owner typed word for word,
-    starting with https.
+    starting with https, or, when the owner calls a site by its name ("open example", "go to
+    example news"), that site's own public https home address. It opens in the owner's own
+    browser.
   - move_files: "files" (the f ids to move) and "to": a d id, or the n id of a folder an
     earlier make_folder step makes.
   - copy_files: "files" and "to", as for move_files. A copy into the folder a file is in

@@ -951,6 +951,66 @@ def typed_url(owner_words: Any, url: Any, *, bare: bool = False) -> bool:
                                 for word in owner_words.split())
 
 
+_SITE_SECOND_LEVELS = frozenset("co com net org gov edu ac or ne go gob mil nic ltd plc sch".split())
+_SHARED_HOST_NAMES = frozenset({
+    "github.io", "gitlab.io", "blogspot.com", "wordpress.com", "herokuapp.com", "netlify.app", "vercel.app",
+    "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "appspot.com", "azurewebsites.net", "cloudfront.net",
+    "amazonaws.com", "glitch.me", "onrender.com", "fly.dev", "wixsite.com", "weebly.com", "webflow.io", "notion.site",
+    "substack.com", "medium.com", "tumblr.com", "ngrok.io", "ngrok-free.app", "trycloudflare.com", "github.dev",
+    "repl.co", "replit.app", "carrd.co", "square.site"})
+_SITE_NAME_STOPS = frozenset("a an and app at go i in it me my of on open or our see show site the this that to up us "
+                             "web page please".split())
+_WORD_EDGES = ".,;:!?\"'()[]<>{}"
+
+
+def site_name(url: Any) -> str:
+    """The name a person calls a site by: its registrable label, casefolded, hyphens dropped ("youtube" for
+    https://www.youtube.com/..., "bbc" for https://www.bbc.co.uk, "stackoverflow" for stackoverflow.com). "" for an
+    address that is not https, a host with fewer than two labels, a number address, a user name or port, or a shared
+    host whose names are anyone's (someone.github.io: only a typed address names those)."""
+    if not isinstance(url, str) or not url.casefold().startswith("https://"):
+        return ""
+    host = url[len("https://"):].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].casefold().rstrip(".")
+    if not host or "@" in host or ":" in host:
+        return ""
+    labels = host.split(".")
+    if len(labels) < 2 or labels[-1].isdigit() or ".".join(labels[-2:]) in _SHARED_HOST_NAMES:
+        return ""
+    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SITE_SECOND_LEVELS:
+        name = labels[-3]
+    else:
+        name = labels[-2]
+    name = name.replace("-", "")
+    return name if name.isascii() and name.isalnum() else ""
+
+
+def names_site(owner_words: Any, url: Any) -> bool:
+    """The owner called this site by its name in plain words ("open youtube", "go to stack overflow", "show me
+    Wikipedia"): its site_name is one of his words, or two or three of them run together. A word with a dot, a slash,
+    a colon or an @ in it is an address or a file's name ("logo.ai", "example.org/news") and never counts here: a bare
+    address keeps its click (typed_url, p1r-2). Such a page opens at once in the owner's own browser, as a typed https
+    address does (the Chrome switch, 2026-12-06)."""
+    name = site_name(url)
+    if not name or name in _SITE_NAME_STOPS or not isinstance(owner_words, str):
+        return False
+    plain = guard.strip_hidden(unicodedata.normalize("NFKC", owner_words)).casefold()
+    words: list[str] = []
+    for raw in plain.split():
+        word = raw.strip(_WORD_EDGES)
+        if word.endswith(("'s", "’s")):
+            word = word[:-2]
+        if not word or any(mark in word for mark in "./:\\@"):
+            words.append("")                       # an address or a file's name: it also breaks a run of words
+            continue
+        words.append(word.replace("-", ""))
+    for size in (1, 2, 3):
+        for start in range(len(words) - size + 1):
+            run = words[start:start + size]
+            if all(run) and "".join(run) == name:
+                return True
+    return False
+
+
 def _with_https(word: str) -> bool:
     return word.strip().strip(".,;:!?\"'()[]").casefold().startswith("https://")
 
@@ -1394,8 +1454,11 @@ def _tier(step: PlannedStep, targets: tuple[Ref, ...], run: _Run) -> tuple[str, 
             flags.add(FLAG_NOT_NAMED)
     elif skill == OPEN_URL and step.url and not typed_url(run.words, step.url):
         # One click, its host shown: Claude suggested it, or the owner typed it without its https:// ("logo.ai").
-        tier = promote(tier, ONE_CLICK)
-        flags.add(FLAG_BARE_HOST if typed_url(run.words, step.url, bare=True) else FLAG_SUGGESTED)
+        # At once when he called the site by its name ("open youtube"): it opens in his own browser (names_site).
+        bare = typed_url(run.words, step.url, bare=True)
+        if bare or not names_site(run.words, step.url):
+            tier = promote(tier, ONE_CLICK)
+            flags.add(FLAG_BARE_HOST if bare else FLAG_SUGGESTED)
     elif skill in ORGANISE_SKILLS:
         code = _organise(step, targets, run, flags)
         if code:

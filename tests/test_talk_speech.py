@@ -184,6 +184,31 @@ class SpeechClientTests(unittest.TestCase):
         self.assertEqual(len(procs), 1)
         self.assertTrue(client.running())
 
+    def test_warm_loads_the_model_once_and_the_first_talk_uses_it(self) -> None:
+        client, procs = self.client()
+        error, _load_ms = client.warm()
+        self.assertEqual((error, len(procs)), ("", 1))
+        self.assertTrue(client.running())
+        self.assertEqual(client.warm(), ("", 0))                 # running already: nothing new
+        heard = client.understand(b"\x01\x00" * 5)
+        self.assertEqual((heard.ok, heard.text, heard.load_ms, len(procs)), (True, "heard 5 samples", 0, 1))
+
+    def test_warm_says_why_it_could_not_load(self) -> None:
+        def missing():
+            raise ImportError("faster_whisper")
+
+        client, procs = self.client(load=missing)
+        self.assertEqual(client.warm(), (talk_speech.ERR_ADDON, 0))
+        self.assertFalse(client.running())
+
+    def test_kept_while_open_the_process_never_goes_idle_on_its_own(self) -> None:
+        self.assertLess(talk_speech.KEEP_WHILE_OPEN_S, __import__("threading").TIMEOUT_MAX)
+        client, procs = self.client(idle_s=talk_speech.KEEP_WHILE_OPEN_S)
+        client.warm()
+        client._last_used -= 24 * 3600.0                         # a day later
+        heard = client.understand(b"\x01\x00" * 4)
+        self.assertEqual((heard.ok, len(procs)), (True, 1))      # the same process, not a new load
+
     def test_an_idle_process_is_started_again(self) -> None:
         client, procs = self.client(idle_s=0.2)
         self.assertTrue(client.understand(b"\x01\x00" * 2 * 3).ok)

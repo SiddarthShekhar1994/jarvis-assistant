@@ -349,6 +349,9 @@ class DeskController(QObject):
         meeting = getattr(view, "meetingRequested", None)
         if meeting is not None:
             meeting.connect(self._on_meeting)
+        send_these = getattr(view, "sendTheseRequested", None)
+        if send_these is not None:
+            send_these.connect(self._on_send_these)
         retry = getattr(view, "retryRequested", None)
         if retry is not None:
             retry.connect(self._on_retry)
@@ -808,13 +811,31 @@ class DeskController(QObject):
         taken = callable(handler) and bool(handler(frame_id, key, ask))
         self.counts["code:taken" if taken else "code:refused"] += 1
 
-    def _on_meeting(self, frame_id: str, key: str, card: str) -> None:
+    def _on_meeting(self, frame_id: str, key: str, card: str, why: str = "") -> None:
         """A press on the MEETING screen (board.protocol's "meeting" request: the frame is one the app sent, the key a
         button's word, a card's key with a card the frame names, or "open:<meeting>" of a row it lists): it goes to the app
-        (host.on_meeting: meeting_live_ui), which takes it only when it can now. Counted by word only; voice never gets here."""
+        (host.on_meeting: meeting_live_ui), which takes it only when it can now. ``why``: the owner's optional reason with a
+        Not this (the app keeps it as the Approvals card's own "Why?" field does, only when the press was taken). Counted by
+        word only; voice never gets here."""
         handler = getattr(self.host, "on_meeting", None)
-        taken = callable(handler) and bool(handler(frame_id, key, card))
+        taken = callable(handler) and bool(handler(frame_id, key, card, why) if why else handler(frame_id, key, card))
         self.counts["meeting:taken" if taken else "meeting:refused"] += 1
+
+    def _on_send_these(self, frame_id: str) -> None:
+        """The "Send these N" button of the "waits for your OK" frame (board.protocol's "send_these" request, checked: the
+        frame is one the app sent). Only an approvals frame that offers it (its body's "send") goes on: the app's own
+        ``request_send_all`` - the very click of the Approvals screen's button - runs with that N, and starts nothing when the
+        group of ready sends is not exactly N now (a stale press). The owner's click only: never voice, Ask or a timer.
+        Counted by word only."""
+        message = self.feed.frame_message(frame_id) or {}
+        body = message.get("body") if message.get("kind") == "approvals" else None
+        shown = body.get("send") if isinstance(body, dict) else None
+        handler = getattr(self.host, "request_send_all", None)
+        if type(shown) is not int or shown < 2 or not callable(handler):
+            self.counts["send_these:refused"] += 1
+            return
+        self.counts["send_these:asked"] += 1
+        handler(shown)
 
     def _todo_refused(self, frame_id: str, key: str) -> None:
         """A box's press the app did not take (the frame has no such row, or the host said no): the page lets go of the

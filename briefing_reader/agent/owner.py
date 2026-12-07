@@ -891,12 +891,12 @@ def _wanted(heard: Sequence[tuple[str, bool]]) -> tuple[list[tuple[tuple[int, in
 
 def _asked_to_open(step: Any, opens: Sequence[str]) -> bool:
     """One of the owner's opening clauses names what ``step`` opens: its item (dv.names_item) or its address, typed
-    word for word (dv.typed_url)."""
+    word for word (dv.typed_url), or the site by its name ("open youtube": dv.names_site)."""
     if step.targets:
         label = dv.item_label(step.targets[0])
         return any(dv.names_item(words, label) for words in opens)
     url = getattr(step.planned, "url", "") if step.planned is not None else ""
-    return bool(url) and any(dv.typed_url(words, url) for words in opens)
+    return bool(url) and any(dv.typed_url(words, url) or dv.names_site(words, url) for words in opens)
 
 
 def _same_ask(asked: pcctl.PcAsk, wanted: pcctl.PcAsk) -> bool:

@@ -349,15 +349,10 @@ class SummaryViewTests(SummaryAppCase):
         self.assertEqual((card_action.account, card_action.mail_recipients()), ("work", (ANA,)))
         card = self.reading.action_card(card_action.id)
         self.assertIn(card, view.held())                                   # lent while the summary shows
-        self.assertEqual(card.ticks.addresses(), [ANA])                    # NEW: its tick on the card
-        self.assertFalse(card.approve_button.isEnabled())
+        self.assertEqual(card.ticks.addresses(), [])                       # a guest of the invite: no tick (C2)
+        self.assertEqual(card_action.invited, frozenset({ANA.casefold()}))
+        self.assertTrue(card.approve_button.isEnabled())
         sender = self.app.senders["work"]
-        self.c.approve_action(card_action.id)
-        settle()
-        self.assertIsNone(self.c._send_hold)
-        self.assertEqual(sender.sent, [])
-        card.ticks.tick(ANA).click()
-        settle()
         card.approve_button.click()
         settle()
         self.assertEqual((card.status(), card.result_text(), card.undo_text()), (hud.CARD_SENT, "SENT", "Undo"))

@@ -447,8 +447,8 @@ class MeetingCards:
                     now: datetime, link_hosts: Sequence[str] = (), page_ids: Collection[str] = (),
                     call_at: float = 0.0) -> list[MeetingCard]:
         """The follow-up emails of the end summary as cards of kind "email" (waiting), through the existing
-        meeting_summary.followup_cards: guests of the invite only, 3 at most, never the owner's own address, and a
-        recipient never emailed before is NEW until its tick on the existing card (``email_review``). A draft the
+        meeting_summary.followup_cards: guests of the invite only (on the same invite as the owner: ``invited``, so no
+        NEW RECIPIENT tick), 3 at most, never the owner's own address; ``email_review`` is what the card shows. A draft the
         checks refuse is no card. NOTHING IS SENT HERE: sending stays the existing card's click (``email_action``).
         The same summary again gives the same cards, not new ones."""
         made = ms.followup_cards(summary, self.labels, alias=alias, aliases=aliases, own=self.own, can_send=can_send,
@@ -462,7 +462,7 @@ class MeetingCards:
                 continue
             review = recipients.review(action.recipients(), action.cc(), own=sender, account=alias,
                                        trusted_domains=self.trusted_domains, history=self.history,
-                                       unverified=action.unverified)
+                                       unverified=action.unverified, invited=action.invited)
             with self._lock:
                 card = self._cards.get(action.id)
                 if card is None:
