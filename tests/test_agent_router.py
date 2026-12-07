@@ -29,7 +29,7 @@ PLAIN = {"say": "It's at two.", "question": "", "lines": []}
 # "frames" (tests/test_ask_frames.py holds their words and fields), and part 6's fixes (2026-11-16), which tell the
 # model a table's cells are text, a figure too ("3,400"): in the FRAMES section and in the rows' description, so a
 # numeric cell no longer costs a schema retry. Off, not a word of the agent reaches them.
-OFF_FILES = {cli.PROMPT_FILE: "f8c1dbf39e7f9264cc5c136c1734acbac78d146fed5ed7adefba370f0fd90a2d",   # mail extras: Unsubscribe
+OFF_FILES = {cli.PROMPT_FILE: "923ed369722a5abdd2b1390139ef777eb6ec52c4c1f33f7e215a230bc4a4fe8b",   # Ask reads a named file
              cli.DESKTOP_PROMPT_FILE: "e75ccd9eeef12187d192d3030973004b5f43111cedd0527cbb2c041aebbfc8b8",
              cli.SCHEMA_FILE: "6a4ceb66202d0e53ef9f3d437623f691dea9b8a5ea515084ecc9959c5309f811",
              cli.DESKTOP_SCHEMA_FILE: "a7f840a4251b93d04fb0b5f2c6e9131c52e43c6528421b3e098c71caa8890b84"}
@@ -46,7 +46,7 @@ ON_SCHEMAS = {(False, False): (3695, "719fee874b5e4b3c43d0298f0925c924679b8adcad
               (True, False): (4191, "97261e145609f975bc2e911a8f63e5cce0f4545bbaa4526cbd119a84ddee0c50"),
               (True, True): (4878, "92be9be5c32948474c436be1019deb016e8be936ee7dc62618e835cbbe1e1813")}
 ON_DESKTOP_SCHEMA = (2743, "f9e3f8f1e7462fc1e8cd2efbed0944bbc138c22f340690c2fc6cab51c289c682")
-ON_PROMPTS = {cli.PROMPT_FILE_AGENT: "2f02b66f81d384fc76584dd0f23d012898ccb30da45d5a2b0d4faadf05b6cdb3",   # mail extras, live browser offer
+ON_PROMPTS = {cli.PROMPT_FILE_AGENT: "431081a2e3bc3a61473dd887b4eb4e95a158319ec22fc9e902ab20ca72172529",   # Ask reads a named file
               cli.DESKTOP_PROMPT_FILE_AGENT: "bb68ecf3db2688ed2c428c897b238f9b4f9d17669fd428b7f26b8328b8ec5af5"}
 
 
