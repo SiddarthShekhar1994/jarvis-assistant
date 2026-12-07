@@ -155,6 +155,7 @@ from .ask import desktop_mode
 from .ask import planner as ask_planner
 from .ask import prestart as ask_prestart
 from .ask.context import COMMAND_CAP, MEMORY_PROMPT_CAP, conversation_exchanges, kept_lines
+from .ask.files import default_reader
 from .ask.modes import (MODE_CAPTURE, MODE_DESKTOP, MODE_DOC, MODE_MEETING, MODE_NUDGE, MODE_PLAN, MODE_PREP,
                         MODE_REVISE, MODE_TASKS,
                         MODE_TITLES, ORIGIN_AUTO, ORIGIN_CHOICE, ORIGIN_TYPED, ModeInputs, ModeRequest)
@@ -1771,19 +1772,5 @@ def default_planner(config: Config, calendars: Mapping[str, Any], senders: Mappi
     planner.local = local_llm.LocalModel.from_config(config)
     # A file the owner names by its full path is read for <files> (the desktop feature's path checks; the Jarvis
     # project and its data folder never). The backend is made at the first named path, never before.
-    planner.file_reader = _file_reader(config, PROJECT_ROOT)
+    planner.file_reader = default_reader(config, PROJECT_ROOT)
     return planner
-
-
-def _file_reader(config: Config, project_root: Any) -> Any:
-    from .ask.files import FileReader
-    from .desktop.backend import Win32Backend
-
-    def read_pdf(path: str) -> Any:
-        from .capture_files import read_pdf as capture_read_pdf
-
-        return capture_read_pdf(path)
-
-    excluded = [str(path) for path in (project_root, getattr(config, "project_root", None),
-                                       getattr(config, "data_dir", None)) if path]
-    return FileReader(Win32Backend, excluded=excluded, pdf_reader=read_pdf)

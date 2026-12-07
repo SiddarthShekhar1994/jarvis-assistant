@@ -257,3 +257,20 @@ def files_block(files: Sequence[NamedFile], *, redact: bool = False) -> str:
         kept = text[:MAX_BLOCK_CHARS - 60].rsplit("\n", 1)[0]
         text = kept + f"\n  [{text.count(chr(10)) - kept.count(chr(10))} more line(s) left out]"
     return text
+
+
+def default_reader(config: Any, project_root: Any = None) -> FileReader:
+    """The app's reader (the window's Ask and ``--ask-text``): the real Windows backend, made at the
+    first named path and never before; never the Jarvis project or its data folder; PDF text through
+    capture_files (imported only when a PDF is read)."""
+    from ..config import PROJECT_ROOT
+    from ..desktop.backend import Win32Backend
+
+    def read_pdf(path: str) -> Any:
+        from ..capture_files import read_pdf as capture_read_pdf
+
+        return capture_read_pdf(path)
+
+    roots = (project_root if project_root is not None else PROJECT_ROOT, getattr(config, "project_root", None),
+             getattr(config, "data_dir", None))
+    return FileReader(Win32Backend, excluded=[str(path) for path in roots if path], pdf_reader=read_pdf)

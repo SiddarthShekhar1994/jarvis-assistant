@@ -7,14 +7,18 @@ file is touched).
 
 from __future__ import annotations
 
+import io
 import tempfile
 import unittest
 from datetime import datetime, timezone
 
-from briefing_reader.ask import cli, files
+from briefing_reader.ask import cli, commands, files
 from briefing_reader.ask.context import AskContext, build_prompt
 from briefing_reader.ask.files import FileReader, NamedFile, files_block, named_paths
+from briefing_reader.config import PROJECT_ROOT
+from tests.ask_fakes import NOW, plan_stream
 from tests.desktop_fakes import KNOWN, OWNER, FakeDesktopBackend
+from tests.test_ask_planner import PlannerTestCase
 
 DOCS = KNOWN["documents"]
 APPDATA = KNOWN["local_appdata"]
@@ -225,6 +229,30 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(planner._named_files("read C:\\a.md")[0].text, "hi")
         planner.file_reader = Reader(RuntimeError("boom"))
         self.assertEqual(planner._named_files("read C:\\a.md"), ())
+
+
+
+class DefaultReaderTests(PlannerTestCase):
+    """The window's Ask and --ask-text share one reader (files.default_reader)."""
+
+    def test_it_never_reads_jarvis_and_makes_no_backend_before_a_path(self) -> None:
+        reader = files.default_reader(self.config)
+        self.assertIn(str(PROJECT_ROOT), reader._excluded)
+        self.assertIn(str(self.config.data_dir), reader._excluded)
+        self.assertIsNone(reader._backend)
+        self.assertEqual(reader.read("what is on today?"), ())
+        self.assertIsNone(reader._backend)
+
+    def test_ask_text_reads_a_named_file_too(self) -> None:
+        self.make(plan_stream({"say": "It was not read.", "lines": []}))
+        environ = dict(self.environ, JARVIS_CLAUDE_EXE=str(self.exe.path))
+        out = io.StringIO()
+        self.assertEqual(commands.ask_once(r"Read C:\work\notes.txt and sum it up", self.config, out, briefing=None,
+                                           environ=environ, runner=self.runner, sources=self.sources,
+                                           now=lambda: NOW), 0)
+        # The test guard keeps the real Windows backend from starting, so the file is refused: but it got a block.
+        self.assertIn("<files>\nfile: notes.txt", self.stdin())
+        self.assertIn("NOT READ", self.stdin())
 
 
 if __name__ == "__main__":
