@@ -522,6 +522,7 @@ class ClaudeEngine:
                     result.stats.turns, result.stats.input_tokens, result.stats.output_tokens,
                     result.stats.cache_read_tokens, ",".join(init.tools) if init else "-",
                     "yes" if init and init.structured_tool else "no", result.stats.exit_code)
+        _trace(result, "planner:" + str(slot))
         if result.failure is not None and result.failure.kind != CANCELLED:
             self.forget()
         return result
@@ -634,6 +635,7 @@ class ClaudeEngine:
                     result.stats.turns, result.stats.input_tokens, result.stats.output_tokens,
                     result.stats.cache_read_tokens, ",".join(init.tools) if init else "-",
                     "yes" if init and init.structured_tool else "no", result.stats.exit_code, mode)
+        _trace(result, "planner:" + str(mode))
         if result.failure is not None and result.failure.kind != CANCELLED:
             self.forget()
         return result
@@ -670,6 +672,7 @@ class ClaudeEngine:
                     "exit %s)", what, result.outcome, result.stats.duration_ms / 1000, result.stats.turns,
                     result.stats.input_tokens, result.stats.output_tokens, result.stats.cache_read_tokens,
                     "yes" if init and init.structured_tool else "no", result.stats.exit_code)
+        _trace(result, str(what))
         if result.failure is not None and result.failure.kind != CANCELLED:
             self.forget()
         return result
@@ -4491,3 +4494,14 @@ def briefing_from_page(page: Any, *, config: Config, now: datetime, decided: Cal
     actions, lines = extract_actions(lines, headings, link_hosts=config.actions.link_hosts)
     pending = [action for action in actions if action.decidable and not decided(action.id)]
     return briefing_context(replace(page, lines=tuple(lines)), pending, deadlines, config=config, now=now)
+
+
+def _trace(result: Any, what: str) -> None:
+    """The run's row in traces.py: codes and numbers only (never the prompt, the reply or a tool's input)."""
+    from .. import traces
+
+    init = result.init
+    traces.record("ask", what, ms=result.stats.duration_ms, turns=result.stats.turns,
+                  tools=init.tools if init else (), tokens_in=result.stats.input_tokens,
+                  tokens_out=result.stats.output_tokens, result=result.outcome,
+                  error=result.failure.kind if result.failure is not None else "")

@@ -467,7 +467,7 @@ changed; to keep existing setups working, the internals keep the old name:
 - the Python package and the command: `briefing_reader`,
   `py -3.13 -m briefing_reader ...` (also in shortcuts and scheduled tasks);
 - the data folder `%LOCALAPPDATA%\briefing-reader` (sign-ins, decisions and
-  the log, `briefing-reader.log`) and the audio folder `%TEMP%\briefing-reader`;
+  the log, `logs\briefing-reader-<date>.log`, and the run record `traces`) and the audio folder `%TEMP%\briefing-reader`;
 - the scheduled tasks "Briefing AM", "Briefing PM", "Briefing catch-up",
   "Briefing hotkey" and "Briefing agents", and the names of the app's
   single-instance locks;
@@ -6515,11 +6515,15 @@ time.
 The folders and the log file keep the project's first name, briefing-reader
 (see [About the name](#about-the-name)).
 
-`%LOCALAPPDATA%\briefing-reader\logs\briefing-reader.log`, rotated at 1 MB with 5
-old files kept (`briefing-reader.log.1` to `.5`). If that folder cannot be
-created, the log goes to `%TEMP%\briefing-reader\logs`. The catch-up launches and
-the hotkey agent write to the same file (the agent opens it only for each line,
-so it never keeps the app from rotating it). Run with `py` instead of
+`%LOCALAPPDATA%\briefing-reader\logs\briefing-reader-YYYY-MM-DD.log`, one file
+a day, kept 14 days (a day past 25 MB keeps only warnings and errors). Files are
+never renamed: every process (the app, the catch-up launches, the hotkey agent,
+standing runs) appends to the day's file at once, with Windows' append-only
+access, so none can lose another's lines. If that folder cannot be created, the
+log goes to `%TEMP%\briefing-reader\logs`. Beside it, `traces\traces-YYYY-MM-DD.jsonl`
+keeps one line per Ask, agent task and standing run for 30 days: when, its kind,
+how long, turns, tool names, tokens, result and error codes, never what was
+asked or found (`traces.py`). Run with `py` instead of
 `pythonw` to see the log in the console too, and add `--debug` for more detail. The
 Notion token is never logged; as a safeguard, the token and anything shaped like
 a Notion secret are also replaced with `[REDACTED]` before a line is written. The
@@ -6646,7 +6650,7 @@ in 4.1 s (1 turn(s), 2210 in / 140 out tokens, exit 0)", "Standing: the line
 for 1 run(s) waits (quiet hours)", "Standing: no scheduled check lately; Jarvis
 started one". Never a job's name, your sentence, a filter, a report, a
 subject, a sender, an address or a label. The background check writes to the
-same log file, one line at a time, so the app can still rotate it.
+same day's log file, one line at a time.
 
 The [board](#frames-on-the-canvas) logs only kinds, counts, frame ids (the
 app's own numbers, such as `f3`), durations and reason words: "Board: made and

@@ -259,6 +259,9 @@ def _run(args: argparse.Namespace) -> int:
         return mcp_server.run(load_config(environ=os.environ))
     config = load_config()
     _log_config(config)
+    from . import traces
+
+    traces.configure(getattr(config, "data_dir", None))   # a row per Ask / agent / standing run (codes only)
     if (getattr(args, "ask_check", False) or getattr(args, "ask_text", None) is not None
             or getattr(args, "plan_dry_run", None) is not None or getattr(args, "followups_check", False)
             or getattr(args, "desktop_dry_run", None) is not None):

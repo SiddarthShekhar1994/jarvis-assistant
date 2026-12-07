@@ -859,6 +859,11 @@ class AgentRun:
                     self.run_id, outcome, code, end.turns, end.tools, end.worked_s,
                     end.input_tokens + end.cache_read_tokens + end.cache_write_tokens, end.cache_read_tokens,
                     end.output_tokens)
+        from .. import traces
+
+        traces.record("agent", "task", ms=end.worked_s * 1000, turns=end.turns, tools=end.tools,
+                      tokens_in=end.input_tokens + end.cache_read_tokens + end.cache_write_tokens,
+                      tokens_out=end.output_tokens, result=outcome, error="" if outcome == OUTCOME_DONE else code)
         self._emit(AgentEvent(E_ENDED, end=end))
 
     def _emit(self, event: AgentEvent) -> None:

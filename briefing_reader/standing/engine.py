@@ -106,6 +106,11 @@ class StandingEngine:
         logger.info("Standing: a %s run %s in %.1f s (%d turn(s), %d in / %d out tokens, exit %s)", kind,
                     result.outcome, result.stats.duration_ms / 1000, result.stats.turns, result.stats.input_tokens,
                     result.stats.output_tokens, result.stats.exit_code)
+        from .. import traces
+
+        traces.record("standing", str(kind), ms=result.stats.duration_ms, turns=result.stats.turns,
+                      tokens_in=result.stats.input_tokens, tokens_out=result.stats.output_tokens,
+                      result=result.outcome, error=result.failure.kind if result.failure is not None else "")
         if result.failure is not None and result.failure.kind != stream.CANCELLED:
             self.claude.forget()
         return StandingResult(answer=result.answer, failure=result.failure, stats=result.stats, limit=result.limit,

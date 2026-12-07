@@ -34,15 +34,15 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
-import logging.handlers
 import math
 import os
 import re
 import sys
 import tempfile
 import threading
+import time
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType, TracebackType
@@ -66,8 +66,15 @@ CONFIG_FILE_NAME = "config.toml"
 ENV_FILE_NAME = ".env"
 LOG_FILE_NAME = "briefing-reader.log"
 LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s [%(threadName)s] %(message)s"
-LOG_MAX_BYTES = 1_000_000
-LOG_BACKUP_COUNT = 5
+# Quick fixes 2026-12-06: one file a day (briefing-reader-YYYY-MM-DD.log), never renamed, kept LOG_KEEP_DAYS. The old
+# 1 MB x 6 rotation lost its backups when ~300 process starts a day each tried to rename the same open file, and it
+# kept only ~55 h. Past LOG_DAY_MAX_BYTES in one day (a runaway) only warnings and errors are still written.
+LOG_KEEP_DAYS = 14
+LOG_DAY_MAX_BYTES = 25_000_000
+_FILE_APPEND_DATA = 0x0004                          # Windows access: append only (DailyFileHandler._open)
+_FILE_SHARE_ALL = 0x0001 | 0x0002 | 0x0004          # share read, write, delete: no process ever blocks another
+_OPEN_ALWAYS = 4
+_FILE_ATTRIBUTE_NORMAL = 0x80
 REDACTED = "[REDACTED]"
 
 # Edge neural voices accept roughly half to double speed; SAPI clamps on its own.
@@ -2090,20 +2097,22 @@ def _render_message(record: logging.LogRecord) -> str:
 
 def setup_logging(log_dir: Path | None = None, *, debug: bool = False,
                   keep_open: bool = True) -> Path:
-    """Log to a rotating file (and stderr when there is one). Idempotent.
+    """Log to today's file (and stderr when there is one). Idempotent.
 
-    Returns the path of the log file. If ``log_dir`` cannot be created the
-    log goes to %TEMP%\\briefing-reader\\logs instead. ``keep_open=False``
-    opens the file only while writing a record: for a process that runs all
-    day (the hotkey agent), so it never keeps the app from rotating the log.
+    Returns the path of today's log file (``DailyFileHandler``). If ``log_dir``
+    cannot be created the log goes to %TEMP%\\briefing-reader\\logs instead.
+    ``keep_open=False`` opens the file only while writing a record: for a
+    process that runs all day (the hotkey agent). Files older than
+    LOG_KEEP_DAYS are deleted here (whatever can't be is left for next time).
     """
     root = logging.getLogger()
     _remove_own_handlers(root)
 
     wanted = Path(log_dir) if log_dir is not None else default_data_dir() / "logs"
     fallback = Path(tempfile.gettempdir()) / APP_NAME / "logs"
-    handler_class = logging.handlers.RotatingFileHandler if keep_open else _ClosingRotatingFileHandler
-    file_handler, used_dir = _open_log_file((wanted, fallback), handler_class)
+    file_handler, used_dir = _open_log_file((wanted, fallback), keep_open=keep_open)
+    if used_dir is not None:
+        prune_logs(used_dir)
 
     handlers: list[logging.Handler] = [] if file_handler is None else [file_handler]
     if sys.stderr is not None:   # None under pythonw
@@ -2137,23 +2146,83 @@ def _remove_own_handlers(root: logging.Logger) -> None:
             handler.close()
 
 
-class _ClosingRotatingFileHandler(logging.handlers.RotatingFileHandler):
-    """A rotating file handler that closes the file after every record.
+def open_for_append(path: str | Path, *, encoding: str = "utf-8", errors: str | None = None) -> Any:
+    """A text file opened to append, safe for several processes at once (the log, traces.py).
 
-    On Windows a file that another process holds open cannot be renamed, so a
-    process that kept the log open all day would stop the app's rotation (and
-    the app would lose the lines it tried to rotate for).
-    """
+    Python's "a" mode on Windows seeks to the end and then writes, so two
+    processes writing at once can overwrite each other's lines. A handle with
+    only FILE_APPEND_DATA access makes Windows itself put every write at the
+    end, so no line is lost (each flush is one write). Shared for read, write
+    and delete, so it never blocks another process either."""
+    if os.name != "nt":
+        return open(path, "a", encoding=encoding, errors=errors)  # noqa: SIM115 - the caller closes it
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)   # opens the file once: proves the folder is usable
-        self._close_stream()
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                       wintypes.DWORD, wintypes.HANDLE)
+    create.restype = ctypes.c_void_p
+    handle = create(str(path), _FILE_APPEND_DATA, _FILE_SHARE_ALL, None, _OPEN_ALWAYS, _FILE_ATTRIBUTE_NORMAL, None)
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    except OSError:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        raise
+    return open(fd, "a", encoding=encoding, errors=errors)  # noqa: SIM115 - the caller closes it
+
+
+def log_file_for(directory: Path, day: str) -> Path:
+    """The log file of one day ("YYYY-MM-DD", local time): briefing-reader-2026-12-06.log."""
+    stem, suffix = os.path.splitext(LOG_FILE_NAME)
+    return Path(directory) / f"{stem}-{day}{suffix}"
+
+
+class DailyFileHandler(logging.FileHandler):
+    """Appends each record to its day's file (log_file_for), opened in append mode and never renamed, so any number
+    of processes can write side by side: none can lose another's lines the way renaming rotation did on Windows.
+    ``keep_open=False`` closes the file after every record (a process that runs all day). Past LOG_DAY_MAX_BYTES in a
+    day only WARNING and above are written."""
+
+    def __init__(self, directory: Path, *, keep_open: bool = True, encoding: str = "utf-8",
+                 day: Callable[[float], str] | None = None) -> None:
+        self.directory = Path(directory)
+        self._day_of = day or (lambda created: time.strftime("%Y-%m-%d", time.localtime(created)))
+        self.day = self._day_of(time.time())
+        self.keep_open = keep_open
+        super().__init__(log_file_for(self.directory, self.day), mode="a", encoding=encoding)  # proves the folder
+        if not keep_open:
+            self._close_stream()
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            day = self._day_of(record.created)
+            if day != self.day:                          # past midnight: the next day's file
+                self._close_stream()
+                self.day = day
+                self.baseFilename = os.path.abspath(log_file_for(self.directory, day))
+            if record.levelno < logging.WARNING and self._size() > LOG_DAY_MAX_BYTES:
+                return
             super().emit(record)
         finally:
-            self._close_stream()
+            if not self.keep_open:
+                self._close_stream()
+
+    def _open(self) -> Any:
+        return open_for_append(self.baseFilename, encoding=self.encoding or "utf-8", errors=self.errors)
+
+    def _size(self) -> int:
+        stream = self.stream
+        try:
+            if stream is not None:
+                stream.flush()
+            return os.path.getsize(self.baseFilename)
+        except (OSError, ValueError):
+            return 0
 
     def _close_stream(self) -> None:
         stream, self.stream = self.stream, None
@@ -2164,15 +2233,32 @@ class _ClosingRotatingFileHandler(logging.handlers.RotatingFileHandler):
                 pass
 
 
-def _open_log_file(directories: Sequence[Path],
-                   handler_class: type[logging.handlers.RotatingFileHandler]
-                   = logging.handlers.RotatingFileHandler,
-                   ) -> tuple[logging.handlers.RotatingFileHandler | None, Path | None]:
+def prune_logs(directory: Path, *, keep_days: int = LOG_KEEP_DAYS, now: float | None = None) -> int:
+    """Deletes this app's log files (briefing-reader*.log*, the old rotation's names too) last written more than
+    ``keep_days`` ago. Returns how many went; a file another process holds is left for next time."""
+    stem = os.path.splitext(LOG_FILE_NAME)[0]
+    cutoff = (time.time() if now is None else now) - keep_days * 86400.0
+    gone = 0
+    try:
+        entries = list(Path(directory).glob(f"{stem}*.log*"))
+    except OSError:
+        return 0
+    for path in entries:
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+                gone += 1
+        except OSError:
+            continue
+    return gone
+
+
+def _open_log_file(directories: Sequence[Path], *, keep_open: bool = True,
+                   ) -> tuple[DailyFileHandler | None, Path | None]:
     for directory in directories:
         try:
             directory.mkdir(parents=True, exist_ok=True)
-            handler = handler_class(directory / LOG_FILE_NAME, maxBytes=LOG_MAX_BYTES,
-                                    backupCount=LOG_BACKUP_COUNT, encoding="utf-8")
+            handler = DailyFileHandler(directory, keep_open=keep_open)
         except OSError:
             continue
         return handler, directory

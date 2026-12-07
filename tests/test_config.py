@@ -12,7 +12,6 @@ import dataclasses
 import io
 import json
 import logging
-import logging.handlers
 import os
 import sys
 import tempfile
@@ -1396,6 +1395,11 @@ def _restore_logging(snapshot: tuple[Any, ...]) -> None:
         logging.getLogger(name).setLevel(value)
 
 
+def _today() -> str:
+    import time
+    return time.strftime("%Y-%m-%d")
+
+
 class SetupLoggingTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -1414,9 +1418,9 @@ class SetupLoggingTests(unittest.TestCase):
         return [h for h in logging.getLogger().handlers
                 if getattr(h, config._HANDLER_TAG, False)]
 
-    def file_handler(self) -> logging.handlers.RotatingFileHandler:
+    def file_handler(self) -> config.DailyFileHandler:
         handlers = [h for h in self.own_handlers()
-                    if isinstance(h, logging.handlers.RotatingFileHandler)]
+                    if isinstance(h, config.DailyFileHandler)]
         self.assertEqual(len(handlers), 1)
         return handlers[0]
 
@@ -1427,28 +1431,78 @@ class SetupLoggingTests(unittest.TestCase):
 
     def test_writes_to_given_directory(self) -> None:
         path = setup_logging(self.log_dir)
-        self.assertTrue(_same_path(path, self.log_dir / "briefing-reader.log"))
+        self.assertTrue(_same_path(path, self.log_dir / f"briefing-reader-{_today()}.log"))
         logging.getLogger("briefing_reader.test").info("hello from the test")
         text = self.read_log(path)
         self.assertIn("INFO    briefing_reader.test [MainThread] hello from the test", text)
 
-    def test_rotation_settings(self) -> None:
+    def test_daily_file_settings(self) -> None:
         setup_logging(self.log_dir)
         handler = self.file_handler()
-        self.assertEqual(handler.maxBytes, 1_000_000)
-        self.assertEqual(handler.backupCount, 5)
+        self.assertTrue(handler.keep_open)
         self.assertEqual(handler.encoding, "utf-8")
+        self.assertEqual(handler.mode, "a")
         for own in self.own_handlers():
             self.assertEqual(own.formatter._fmt, LOG_FORMAT)  # type: ignore[union-attr]
             self.assertTrue(any(isinstance(f, RedactingFilter) for f in own.filters))
 
-    def test_file_rotates(self) -> None:
+    def test_the_next_day_goes_to_its_own_file_and_nothing_is_renamed(self) -> None:
         path = setup_logging(self.log_dir)
-        self.file_handler().maxBytes = 300
-        for i in range(20):
-            logging.getLogger("briefing_reader.test").info("line %d with some padding text", i)
-        self.assertTrue((self.log_dir / "briefing-reader.log.1").exists())
-        self.assertTrue(path.exists())
+        handler = self.file_handler()
+        logging.getLogger("briefing_reader.test").info("today's line")
+        handler._day_of = lambda _created: "2099-01-02"
+        logging.getLogger("briefing_reader.test").info("tomorrow's line")
+        tomorrow = self.log_dir / "briefing-reader-2099-01-02.log"
+        self.assertIn("today's line", self.read_log(path))
+        self.assertNotIn("tomorrow's line", path.read_text(encoding="utf-8"))
+        self.assertIn("tomorrow's line", self.read_log(tomorrow))
+        self.assertEqual(sorted(p.name for p in self.log_dir.iterdir()),
+                         sorted([path.name, tomorrow.name]))
+
+    def test_a_runaway_day_keeps_only_warnings(self) -> None:
+        with mock.patch.object(sys, "stderr", None), mock.patch.object(config, "LOG_DAY_MAX_BYTES", 300):
+            path = setup_logging(self.log_dir, keep_open=False)
+            for i in range(20):
+                logging.getLogger("briefing_reader.test").info("line %d with some padding text", i)
+            logging.getLogger("briefing_reader.test").warning("still a warning")
+        text = path.read_text(encoding="utf-8")
+        self.assertLess(len(text), 600)
+        self.assertNotIn("line 19 ", text)
+        self.assertIn("still a warning", text)
+
+    def test_old_logs_are_pruned_after_14_days(self) -> None:
+        self.log_dir.mkdir(parents=True)
+        now = 2_000_000_000.0
+        names = {"briefing-reader-2026-11-01.log": 20, "briefing-reader.log.3": 15, "briefing-reader.log": 13,
+                 "briefing-reader-2026-11-30.log": 1, "other.log": 30}
+        for name, days in names.items():
+            path = self.log_dir / name
+            path.write_text("x", encoding="utf-8")
+            os.utime(path, (now - days * 86400, now - days * 86400))
+        self.assertEqual(config.prune_logs(self.log_dir, now=now), 2)
+        self.assertEqual(sorted(p.name for p in self.log_dir.iterdir()),
+                         ["briefing-reader-2026-11-30.log", "briefing-reader.log", "other.log"])
+
+    def test_several_processes_write_side_by_side_and_lose_nothing(self) -> None:
+        """The real cause of the lost backups: many processes on one file. Four processes now write at once."""
+        import subprocess
+        code = ("import logging, sys\n"
+                "from pathlib import Path\n"
+                "from briefing_reader.config import setup_logging\n"
+                "setup_logging(Path(sys.argv[1]), keep_open=sys.argv[3] == '1')\n"
+                "for i in range(300):\n"
+                "    logging.getLogger('briefing_reader.t').info('proc %s line %d', sys.argv[2], i)\n")
+        root = Path(config.__file__).resolve().parent.parent
+        procs = [subprocess.Popen([sys.executable, "-B", "-c", code, str(self.log_dir), str(n), str(n % 2)],
+                                  cwd=str(root), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                 for n in range(4)]
+        for proc in procs:
+            self.assertEqual(proc.wait(timeout=120), 0)
+        text = config.log_file_for(self.log_dir, _today()).read_text(encoding="utf-8")
+        for n in range(4):
+            for i in range(300):
+                self.assertIn(f"proc {n} line {i}\n", text)
+        self.assertEqual([p.name for p in self.log_dir.iterdir()], [f"briefing-reader-{_today()}.log"])
 
     def test_idempotent(self) -> None:
         before = len(logging.getLogger().handlers)
@@ -1462,7 +1516,7 @@ class SetupLoggingTests(unittest.TestCase):
         path = setup_logging(other)
         self.assertEqual(len(self.own_handlers()), 2)
         self.assertTrue(_same_path(self.file_handler().baseFilename, path))
-        self.assertTrue(_same_path(path, other / "briefing-reader.log"))
+        self.assertTrue(_same_path(path, other / f"briefing-reader-{_today()}.log"))
 
         logging.getLogger("briefing_reader.test").warning("only once")
         self.assertEqual(self.read_log(path).count("only once"), 1)
@@ -1482,15 +1536,6 @@ class SetupLoggingTests(unittest.TestCase):
         logging.getLogger("briefing_reader.test").info("agent line two")
         self.assertIn("agent line two", path.read_text(encoding="utf-8"))
         self.assertNotIn("agent line one", path.read_text(encoding="utf-8"))
-
-    def test_keep_open_false_still_rotates(self) -> None:
-        with mock.patch.object(sys, "stderr", None):
-            path = setup_logging(self.log_dir, keep_open=False)
-        self.file_handler().maxBytes = 300
-        for i in range(20):
-            logging.getLogger("briefing_reader.test").info("line %d with some padding text", i)
-        self.assertTrue((self.log_dir / "briefing-reader.log.1").exists())
-        self.assertTrue(path.exists())
 
     def test_works_without_stderr(self) -> None:
         with mock.patch.object(sys, "stderr", None):
@@ -1553,7 +1598,7 @@ class SetupLoggingTests(unittest.TestCase):
     def test_default_directory(self) -> None:
         with mock.patch.object(config, "default_data_dir", return_value=self.tmp / "data"):
             path = setup_logging()
-        self.assertTrue(_same_path(path, self.tmp / "data" / "logs" / "briefing-reader.log"))
+        self.assertTrue(_same_path(path, self.tmp / "data" / "logs" / f"briefing-reader-{_today()}.log"))
 
     def test_falls_back_to_temp_when_directory_unusable(self) -> None:
         blocker = self.tmp / "blocker"
@@ -1561,7 +1606,7 @@ class SetupLoggingTests(unittest.TestCase):
         with mock.patch.object(config.tempfile, "gettempdir",
                                return_value=str(self.tmp / "temp")):
             path = setup_logging(blocker / "logs")
-        expected = self.tmp / "temp" / "briefing-reader" / "logs" / "briefing-reader.log"
+        expected = self.tmp / "temp" / "briefing-reader" / "logs" / f"briefing-reader-{_today()}.log"
         self.assertTrue(_same_path(path, expected))
         self.assertIn("Could not use the log folder", self.read_log(path))
 
