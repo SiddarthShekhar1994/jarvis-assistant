@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "Jarvis",
+  "description": "Lets the Jarvis assistant on this PC use named, safe steps in its own Chrome window. Talks only to Jarvis on this PC.",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx8ZvlPmcUt+CdcCKGoTDyGoirKhkEHebO8Gp10c1jRegf4rSmqCiJIRgLxfqZqzWnTIAZMj29EwgQzOvdJjewGgFfSP+nIpJf+rWiJYtML7hRSgZltlfW1IXSw470fvZdhc4bJKUSIO6Eyh0MZjYX8f0IV1oyLzruhxMbbqQU4KQTmVkl2D3vWsIgkkJMS2XfYJXnMjx5a7XzG72hNhfagPpBm3eYJHrvTCe3Ibw2Nt4zuXCRfSyiPBisU5UvrtZpDyTws7BzN8ODxpYLb5m/MUrm0NIKl4e5P3knyjsAZ+onyc8v93UwxJ20q2owuaBzcu67HTLCYBkE4acqVwP+wIDAQAB",
+  "background": {
+    "service_worker": "sw.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Jarvis",
+    "default_icon": {
+      "16": "icons/grey-16.png",
+      "32": "icons/grey-32.png",
+      "48": "icons/grey-48.png",
+      "128": "icons/grey-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/grey-16.png",
+    "32": "icons/grey-32.png",
+    "48": "icons/grey-48.png",
+    "128": "icons/grey-128.png"
+  },
+  "permissions": [
+    "tabs",
+    "tabGroups",
+    "scripting",
+    "webNavigation",
+    "webRequest",
+    "declarativeNetRequest",
+    "downloads"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ]
+}

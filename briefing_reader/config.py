@@ -523,6 +523,7 @@ class AgentConfig:
     max_pages: int = 80            # pages a task opens before "Keep going?" (5..400)
     max_actions: int = 300         # ... page actions: typing, choosing, clicking, scrolling, tabs (10..1000)
     max_sends: int = 5             # ... Send cards (1..50)
+    chrome_extension: bool = True  # false: no link to the Jarvis Chrome extension (no server, no working copy)
 
 
 # Standing agents and rules ([standing], owner answers 2026-11-12): jobs that wake on their own and only propose.
@@ -1780,7 +1781,8 @@ def _parse_agent(doc: Mapping[str, Any], environ: Mapping[str, str] | None = Non
                        drive=r.boolean("drive", d.drive),
                        max_pages=r.integer("max_pages", d.max_pages, *AGENT_RANGES["max_pages"]),
                        max_actions=r.integer("max_actions", d.max_actions, *AGENT_RANGES["max_actions"]),
-                       max_sends=r.integer("max_sends", d.max_sends, *AGENT_RANGES["max_sends"]))
+                       max_sends=r.integer("max_sends", d.max_sends, *AGENT_RANGES["max_sends"]),
+                       chrome_extension=r.boolean("chrome_extension", d.chrome_extension))
 
 
 TALK_ENABLED_ENV = "JARVIS_TALK_ENABLED"

@@ -1,0 +1,755 @@
+"""The Jarvis Chrome extension, part 1: the bridge (briefing_reader.chrome_bridge), the extension template
+(chrome-extension/), the Settings line and the config switch.
+
+The server is the real one, on a loopback port picked free for each test; the extension's side is a real QWebSocket
+client in the test, with the origin it is given, in a temporary data folder. Nothing touches the owner's data folder
+or the network. The extension's own service worker is checked by reading its source (and ``node --check`` in the
+check command of the build), not by running Chrome.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QUrl
+from PySide6.QtWebSockets import QWebSocket
+from PySide6.QtWidgets import QApplication
+
+from briefing_reader import chrome_bridge, site_signins_ui, ui
+from briefing_reader.chrome_bridge import (EXTENSION_ID, ORIGIN, TEMPLATE_DIR, ChromeBridge, load_secret,
+                                           write_working_copy)
+from briefing_reader.config import load_config
+from tests.ui_fakes import fonts
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+LOGGER = "briefing_reader.chrome_bridge"
+_app: QApplication | None = None
+
+
+def setUpModule() -> None:
+    global _app
+    _app = QApplication.instance() or QApplication(["test_chrome_bridge", "-platform", "offscreen"])
+    fonts()
+
+
+def _spin_until(condition: Any, seconds: float = 5.0) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        QCoreApplication.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+        if condition():
+            return True
+        time.sleep(0.005)
+    QCoreApplication.processEvents()
+    return bool(condition())
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def _code(value: Any) -> int:
+    return int(getattr(value, "value", value))
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Extension(QObject):
+    """A real websocket client standing in for the extension."""
+
+    def __init__(self, port: int, origin: str = ORIGIN) -> None:
+        super().__init__()
+        self.port = port
+        self.socket = QWebSocket(origin)
+        self.messages: list[dict[str, Any]] = []
+        self.raw: list[str] = []
+        self.closed = False
+        self.answers: dict[str, dict[str, Any]] = {}      # op -> the answer's fields (a request is answered at once)
+        self.socket.textMessageReceived.connect(self._on_text)
+        self.socket.disconnected.connect(self._on_closed)
+
+    def open(self) -> "Extension":
+        self.socket.open(QUrl(f"ws://127.0.0.1:{self.port}"))
+        return self
+
+    def _on_text(self, text: str) -> None:
+        self.raw.append(text)
+        message = json.loads(text)
+        self.messages.append(message)
+        if message.get("t") == "req" and message.get("op") in self.answers:
+            self.send({"t": "res", "id": message["id"], **self.answers[message["op"]]})
+
+    def _on_closed(self) -> None:
+        self.closed = True
+
+    def send(self, message: dict[str, Any]) -> None:
+        self.socket.sendTextMessage(json.dumps(message))
+
+    def code(self) -> int:
+        return _code(self.socket.closeCode())
+
+    def challenge(self) -> dict[str, Any] | None:
+        _spin_until(lambda: any(m.get("t") == "challenge" for m in self.messages) or self.closed)
+        return next((m for m in self.messages if m.get("t") == "challenge"), None)
+
+    def hello(self, secret: bytes, *, mac: str | None = None) -> None:
+        nonce = self.challenge()["nonce"]
+        good = hmac.new(secret, nonce.encode("ascii"), hashlib.sha256).hexdigest()
+        self.send({"t": "hello", "mac": good if mac is None else mac, "ext": "0.1.0", "scripts": ""})
+
+    def paired(self) -> bool:
+        return any(m.get("t") == "ok" for m in self.messages)
+
+    def wait_closed(self) -> bool:
+        return _spin_until(lambda: self.closed)
+
+    def end(self) -> None:
+        if not self.closed:
+            self.socket.close()
+            _spin_until(lambda: self.closed, 2.0)
+
+
+class BridgeCase(unittest.TestCase):
+    hello_wait_s = 5.0
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        self.port = _free_port()
+        self.clock = FakeClock()
+        self.bridge = ChromeBridge(self.data, ports=(self.port,), clock=self.clock, hello_wait_s=self.hello_wait_s)
+        self.addCleanup(self.bridge.shutdown)
+        self.states: list[bool] = []
+        self.bridge.connectedChanged.connect(self.states.append)
+        self.assertEqual(self.bridge.start(), self.port)
+        self.secret = load_secret(self.data)
+        self.clients: list[Extension] = []
+        self.addCleanup(self._end_clients)
+
+    def _end_clients(self) -> None:
+        for client in self.clients:
+            client.end()
+
+    def client(self, origin: str = ORIGIN) -> Extension:
+        made = Extension(self.port, origin).open()
+        self.clients.append(made)
+        return made
+
+    def pair(self) -> Extension:
+        made = self.client()
+        made.hello(self.secret)
+        self.assertTrue(_spin_until(lambda: self.bridge.connected))
+        return made
+
+    def call(self, op: str, timeout_s: float = 5.0, cancelled: Any = lambda: False, **args: Any) -> dict[str, Any]:
+        box: list[dict[str, Any]] = []
+        worker = threading.Thread(target=lambda: box.append(self.bridge.request(op, timeout_s, cancelled, **args)))
+        worker.start()
+        self.assertTrue(_spin_until(lambda: bool(box), timeout_s + 3))
+        worker.join(2)
+        return box[0]
+
+
+class TestPairing(BridgeCase):
+    def test_right_answer_pairs(self) -> None:
+        client = self.client()
+        challenge = client.challenge()
+        self.assertEqual(challenge["t"], "challenge")
+        self.assertEqual(challenge["v"], 1)
+        self.assertRegex(challenge["nonce"], r"^[0-9a-f]{64}$")
+        client.hello(self.secret)
+        self.assertTrue(_spin_until(lambda: self.bridge.connected))
+        self.assertTrue(_spin_until(client.paired))
+        self.assertEqual(self.states, [True])
+        self.assertFalse(client.closed)
+
+    def test_each_connection_gets_its_own_nonce(self) -> None:
+        first = self.client()
+        nonce = first.challenge()["nonce"]
+        first.end()
+        self.assertTrue(_spin_until(lambda: self.bridge.port == self.port))
+        second = self.client()
+        self.assertNotEqual(second.challenge()["nonce"], nonce)
+
+    def test_wrong_answer_is_4401(self) -> None:
+        client = self.client()
+        client.hello(self.secret, mac="00" * 32)
+        self.assertTrue(client.wait_closed())
+        self.assertEqual(client.code(), 4401)
+        self.assertFalse(self.bridge.connected)
+        self.assertEqual(self.states, [])
+
+    def test_a_message_that_is_not_a_hello_is_4401(self) -> None:
+        client = self.client()
+        client.challenge()
+        client.send({"t": "req", "id": 1, "op": "ping"})
+        self.assertTrue(client.wait_closed())
+        self.assertEqual(client.code(), 4401)
+
+    def test_junk_is_4401(self) -> None:
+        client = self.client()
+        client.challenge()
+        client.socket.sendTextMessage("not json")
+        self.assertTrue(client.wait_closed())
+        self.assertEqual(client.code(), 4401)
+
+    def test_a_wrong_origin_is_4403(self) -> None:
+        for origin in ("https://example.com", "chrome-extension://" + "a" * 32, ""):
+            client = self.client(origin)
+            self.assertTrue(client.wait_closed(), origin)
+            self.assertEqual(client.code(), 4403, origin)
+        self.assertFalse(self.bridge.connected)
+
+    def test_a_wrong_origin_never_locks_the_extension_out(self) -> None:
+        for _ in range(5):
+            self.assertTrue(self.client("https://example.com").wait_closed())
+        self.pair()
+
+    def test_a_second_client_while_paired_is_4409(self) -> None:
+        first = self.pair()
+        second = self.client()
+        self.assertTrue(second.wait_closed())
+        self.assertEqual(second.code(), 4409)
+        self.assertFalse(first.closed)
+        self.assertTrue(self.bridge.connected)
+
+    def test_three_bad_tries_in_a_minute_lock_out_for_a_minute(self) -> None:
+        for _ in range(3):
+            client = self.client()
+            client.hello(self.secret, mac="ff" * 32)
+            self.assertTrue(client.wait_closed())
+            self.assertEqual(client.code(), 4401)
+            self.clock.now += 5
+        locked = self.client()
+        # the door is shut: no challenge is even sent
+        self.assertTrue(locked.wait_closed())
+        self.assertEqual(locked.code(), 4429)
+        self.assertFalse(self.bridge.connected)
+        self.clock.now += 50                # 55 s after the third bad try: still shut
+        again = self.client()
+        self.assertTrue(again.wait_closed())
+        self.assertEqual(again.code(), 4429)
+        self.clock.now += 10                # 65 s after it: open again
+        self.pair()
+
+    def test_bad_tries_older_than_a_minute_do_not_add_up(self) -> None:
+        for _ in range(2):
+            client = self.client()
+            client.hello(self.secret, mac="ff" * 32)
+            self.assertTrue(client.wait_closed())
+        self.clock.now += 61
+        client = self.client()
+        client.hello(self.secret, mac="ff" * 32)
+        self.assertTrue(client.wait_closed())
+        self.assertEqual(client.code(), 4401)
+        self.pair()                         # three tries in all, but not within a minute: no lockout
+
+    def test_a_client_that_drops_frees_the_place(self) -> None:
+        first = self.pair()
+        first.end()
+        self.assertTrue(_spin_until(lambda: not self.bridge.connected))
+        self.assertEqual(self.states, [True, False])
+        self.pair()
+        self.assertEqual(self.states, [True, False, True])
+
+    def test_the_secret_never_crosses_the_socket(self) -> None:
+        client = self.pair()
+        self.call("ping")
+        text = " ".join(client.raw)
+        self.assertNotIn(self.secret.hex(), text)
+
+
+class TestLateHello(BridgeCase):
+    hello_wait_s = 0.2
+
+    def test_no_answer_in_time_is_4401(self) -> None:
+        client = self.client()
+        client.challenge()
+        self.assertTrue(client.wait_closed())
+        self.assertEqual(client.code(), 4401)
+        self.assertFalse(self.bridge.connected)
+
+    def test_late_tries_count_toward_the_lockout(self) -> None:
+        for _ in range(3):
+            client = self.client()
+            self.assertTrue(client.wait_closed())
+        locked = self.client()
+        self.assertTrue(locked.wait_closed())
+        self.assertEqual(locked.code(), 4429)
+
+
+class TestRequests(BridgeCase):
+    def test_ping_round_trip(self) -> None:
+        client = self.pair()
+        client.answers["ping"] = {"ok": True, "kind": "pong"}
+        answer = self.call("ping")
+        self.assertEqual(answer, {"ok": True, "kind": "pong"})
+        sent = [m for m in client.messages if m.get("t") == "req"]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[0]["op"], sent[0]["id"]), ("ping", 1))
+
+    def test_arguments_and_ids(self) -> None:
+        client = self.pair()
+        client.answers["open"] = {"ok": False, "kind": "not_yet", "extra": 3}
+        first = self.call("open", tab=2)
+        second = self.call("open", tab=3)
+        self.assertEqual(first, {"ok": False, "kind": "not_yet", "extra": 3})
+        self.assertEqual(second, first)
+        sent = [m for m in client.messages if m.get("t") == "req"]
+        self.assertEqual([(m["id"], m["tab"]) for m in sent], [(1, 2), (2, 3)])
+
+    def test_ping_frames_are_answered_with_pong(self) -> None:
+        client = self.pair()
+        client.send({"t": "ping"})
+        self.assertTrue(_spin_until(lambda: any(m.get("t") == "pong" for m in client.messages)))
+
+    def test_a_reply_that_is_not_an_answer_is_bad_reply(self) -> None:
+        client = self.pair()
+        client.answers["ping"] = {"ok": "yes"}
+        self.assertEqual(self.call("ping"), {"ok": False, "kind": "bad_reply"})
+
+    def test_not_connected_is_gone_at_once(self) -> None:
+        began = time.monotonic()
+        self.assertEqual(self.bridge.request("ping", 5.0, lambda: False), {"ok": False, "kind": "gone"})
+        self.assertLess(time.monotonic() - began, 1.0)
+
+    def test_a_drop_fails_every_waiting_request_as_gone(self) -> None:
+        client = self.pair()
+        boxes: list[list[dict[str, Any]]] = []
+        for _ in range(2):
+            box: list[dict[str, Any]] = []
+            boxes.append(box)
+            threading.Thread(target=lambda b=box: b.append(self.bridge.request("ping", 10.0, lambda: False))).start()
+        self.assertTrue(_spin_until(lambda: len([m for m in client.messages if m.get("t") == "req"]) == 2))
+        client.end()
+        self.assertTrue(_spin_until(lambda: all(boxes), 5.0))
+        self.assertEqual([box[0] for box in boxes], [{"ok": False, "kind": "gone"}] * 2)
+
+    def test_a_timeout(self) -> None:
+        self.pair()
+        began = time.monotonic()
+        self.assertEqual(self.call("ping", timeout_s=0.3), {"ok": False, "kind": "timeout"})
+        self.assertLess(time.monotonic() - began, 3.0)
+        # the give-up reaches the GUI thread as a queued signal: let it land
+        self.assertTrue(_spin_until(lambda: len(self.bridge._waiting) == 0))
+
+    def test_a_late_answer_after_a_timeout_is_ignored(self) -> None:
+        client = self.pair()
+        self.assertEqual(self.call("ping", timeout_s=0.2), {"ok": False, "kind": "timeout"})
+        req = next(m for m in client.messages if m.get("t") == "req")
+        client.send({"t": "res", "id": req["id"], "ok": True, "kind": "pong"})
+        _spin_until(lambda: False, 0.2)
+        self.assertTrue(self.bridge.connected)
+
+    def test_cancel(self) -> None:
+        self.pair()
+        flag = threading.Event()
+        threading.Timer(0.2, flag.set).start()
+        self.assertEqual(self.call("ping", timeout_s=10.0, cancelled=flag.is_set), {"ok": False, "kind": "cancelled"})
+        self.assertEqual(self.bridge.request("ping", 5.0, lambda: True), {"ok": False, "kind": "cancelled"})
+
+    def test_t_and_id_are_the_bridges_own(self) -> None:
+        with self.assertRaises(ValueError):
+            self.bridge.request("ping", 1.0, lambda: False, id=7)
+        with self.assertRaises(ValueError):
+            self.bridge.request("ping", 1.0, lambda: False, t="res")
+
+    def test_shutdown_fails_waiting_requests_and_frees_the_port(self) -> None:
+        self.pair()
+        box: list[dict[str, Any]] = []
+        threading.Thread(target=lambda: box.append(self.bridge.request("ping", 10.0, lambda: False))).start()
+        _spin_until(lambda: len(self.bridge._waiting) == 1)
+        self.bridge.shutdown()
+        self.assertTrue(_spin_until(lambda: bool(box)))
+        self.assertEqual(box[0], {"ok": False, "kind": "gone"})
+        self.assertFalse(self.bridge.connected)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", self.port))
+
+
+class TestStart(unittest.TestCase):
+    def test_the_first_free_port_wins(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        first, second = _free_port(), _free_port()
+        with socket.socket() as blocker:
+            blocker.bind(("127.0.0.1", first))
+            blocker.listen(1)
+            bridge = ChromeBridge(Path(tmp.name), ports=(first, second))
+            self.addCleanup(bridge.shutdown)
+            self.assertEqual(bridge.start(), second)
+            self.assertEqual(bridge.start(), second)      # again: the port it has
+
+    def test_no_free_port_is_0(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        port = _free_port()
+        with socket.socket() as blocker:
+            blocker.bind(("127.0.0.1", port))
+            blocker.listen(1)
+            bridge = ChromeBridge(Path(tmp.name), ports=(port,))
+            self.addCleanup(bridge.shutdown)
+            self.assertEqual(bridge.start(), 0)
+            self.assertFalse(bridge.connected)
+
+    def test_it_listens_on_this_pc_alone_and_the_ports_are_the_planned_ones(self) -> None:
+        self.assertEqual(chrome_bridge.PORTS, (47613, 47614, 47615, 47616, 47617))
+        source = (PROJECT_ROOT / "briefing_reader" / "chrome_bridge.py").read_text(encoding="utf-8")
+        self.assertIn("SpecialAddress.LocalHost", source)
+        self.assertNotIn("SpecialAddress.Any", source)
+
+
+class TestSecret(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name) / "data"          # does not exist yet
+
+    def test_made_once_and_reused(self) -> None:
+        first = load_secret(self.data)
+        self.assertEqual(len(first), 32)
+        path = self.data / "chrome_bridge.key"
+        self.assertEqual(path.read_bytes(), first)
+        self.assertEqual(load_secret(self.data), first)
+        self.assertEqual(path.read_bytes(), first)
+        bridge = ChromeBridge(self.data, ports=(_free_port(),))
+        self.addCleanup(bridge.shutdown)
+        self.assertEqual(path.read_bytes(), first)
+        self.assertEqual([p.name for p in self.data.iterdir()], ["chrome_bridge.key"])
+
+    def test_a_damaged_file_is_made_again(self) -> None:
+        self.data.mkdir(parents=True)
+        (self.data / "chrome_bridge.key").write_bytes(b"short")
+        made = load_secret(self.data)
+        self.assertEqual(len(made), 32)
+        self.assertEqual(load_secret(self.data), made)
+
+    def test_two_folders_two_secrets(self) -> None:
+        other = self.data.parent / "other"
+        self.assertNotEqual(load_secret(self.data), load_secret(other))
+
+    def test_never_in_a_repr_or_a_log(self) -> None:
+        port = _free_port()
+        bridge = ChromeBridge(self.data, ports=(port,), clock=FakeClock())
+        self.addCleanup(bridge.shutdown)
+        secret = load_secret(self.data)
+        marks = (secret.hex(), base64.b64encode(secret).decode(), repr(secret))
+        with self.assertLogs(LOGGER, logging.DEBUG) as logs:
+            bridge.start()
+            good = Extension(port).open()
+            self.addCleanup(good.end)
+            good.hello(secret)
+            _spin_until(lambda: bridge.connected)
+            nonce = good.challenge()["nonce"]
+            box: list[Any] = []
+            threading.Thread(target=lambda: box.append(bridge.request("ping", 0.2, lambda: False))).start()
+            _spin_until(lambda: bool(box))
+            bad = Extension(port).open()
+            self.addCleanup(bad.end)
+            bad.wait_closed()
+            wrong = Extension(port, "https://example.com").open()
+            self.addCleanup(wrong.end)
+            wrong.wait_closed()
+            good.end()
+            _spin_until(lambda: not bridge.connected)
+            texts = [repr(bridge), str(bridge)]
+        shown = "\n".join(logs.output + texts)
+        for mark in marks + (nonce,):
+            self.assertNotIn(mark, shown)
+        words = [record.getMessage() for record in logs.records]
+        self.assertEqual(words[0], f"Chrome bridge: listening (port {port})")
+        self.assertIn("Chrome bridge: connected", words)
+        self.assertIn("Chrome bridge: refused (busy)", words)
+        self.assertIn("Chrome bridge: refused (origin)", words)
+        self.assertIn("Chrome bridge: gone", words)
+        for word in words:
+            self.assertTrue(word.startswith("Chrome bridge: "), word)
+
+
+class TestWorkingCopy(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.template = self.root / "template"
+        (self.template / "icons").mkdir(parents=True)
+        (self.template / "sw.js").write_bytes(b"// worker\n")
+        (self.template / "manifest.json").write_bytes(b"{}\n")
+        (self.template / "icons" / "a.png").write_bytes(b"png")
+        self.data = self.root / "data"
+
+    def written(self, **patches: Any) -> list[str]:
+        """The files write_working_copy writes, as names relative to the working copy."""
+        seen: list[str] = []
+        real = Path.write_bytes
+
+        def spy(path: Path, data: bytes) -> int:
+            seen.append(path.name)
+            return real(path, data)
+
+        with mock.patch.object(Path, "write_bytes", spy):
+            write_working_copy(self.template, self.data)
+        return sorted(seen)
+
+    def test_the_folder_and_pair_js(self) -> None:
+        folder = write_working_copy(self.template, self.data)
+        self.assertEqual(folder, self.data / "chrome-extension")
+        self.assertEqual((folder / "sw.js").read_bytes(), b"// worker\n")
+        self.assertEqual((folder / "icons" / "a.png").read_bytes(), b"png")
+        secret = load_secret(self.data)
+        pair = (folder / "pair.js").read_bytes()
+        self.assertEqual(pair, (f'export const SECRET_HEX = "{secret.hex()}";\n'
+                                "export const PORTS = [47613, 47614, 47615, 47616, 47617];\n").encode())
+        self.assertNotIn(b"\r", pair)
+
+    def test_only_files_that_differ_are_rewritten(self) -> None:
+        write_working_copy(self.template, self.data)
+        self.assertEqual(self.written(), [])
+        (self.template / "sw.js").write_bytes(b"// worker 2\n")
+        self.assertEqual(self.written(), ["sw.js"])
+        (self.data / "chrome-extension" / "manifest.json").write_bytes(b"changed in the copy")
+        self.assertEqual(self.written(), ["manifest.json"])
+        (self.data / "chrome-extension" / "pair.js").write_bytes(b"old")
+        self.assertEqual(self.written(), ["pair.js"])
+
+    def test_files_not_in_the_template_are_removed_but_pair_js(self) -> None:
+        folder = write_working_copy(self.template, self.data)
+        (folder / "old.js").write_bytes(b"x")
+        (folder / "gone").mkdir()
+        (folder / "gone" / "deeper.js").write_bytes(b"x")
+        write_working_copy(self.template, self.data)
+        names = sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
+        self.assertEqual(names, ["icons/a.png", "manifest.json", "pair.js", "sw.js"])
+        self.assertFalse((folder / "gone").exists())
+
+    def test_a_pair_js_in_the_template_is_never_copied(self) -> None:
+        (self.template / "pair.js").write_bytes(b"export const SECRET_HEX = 'template';\n")
+        folder = write_working_copy(self.template, self.data)
+        self.assertNotIn(b"template", (folder / "pair.js").read_bytes())
+
+    def test_the_real_template(self) -> None:
+        folder = write_working_copy(TEMPLATE_DIR, self.data)
+        for name in ("manifest.json", "sw.js", "README.md", "pair.js", "icons/grey-16.png", "icons/green-128.png"):
+            self.assertTrue((folder / name).is_file(), name)
+        self.assertIn(load_secret(self.data).hex().encode(), (folder / "pair.js").read_bytes())
+        self.assertEqual((folder / "sw.js").read_bytes(), (TEMPLATE_DIR / "sw.js").read_bytes())
+
+
+class TestTemplate(unittest.TestCase):
+    def manifest(self) -> dict[str, Any]:
+        return json.loads((TEMPLATE_DIR / "manifest.json").read_text(encoding="utf-8"))
+
+    def test_the_manifest(self) -> None:
+        manifest = self.manifest()
+        self.assertEqual(manifest["manifest_version"], 3)
+        self.assertEqual(manifest["name"], "Jarvis")
+        self.assertEqual(manifest["version"], "0.1.0")
+        self.assertEqual(manifest["background"], {"service_worker": "sw.js", "type": "module"})
+        self.assertEqual(manifest["action"]["default_title"], "Jarvis")
+        self.assertEqual(manifest["permissions"], ["tabs", "tabGroups", "scripting", "webNavigation", "webRequest",
+                                                   "declarativeNetRequest", "downloads"])
+        self.assertEqual(manifest["host_permissions"], ["<all_urls>"])
+        for banned in ("debugger", "cookies", "history", "bookmarks"):
+            self.assertNotIn(banned, manifest["permissions"])
+            self.assertNotIn(banned, manifest.get("optional_permissions", []))
+        for path in list(manifest["action"]["default_icon"].values()) + list(manifest["icons"].values()):
+            self.assertTrue((TEMPLATE_DIR / path).is_file(), path)
+
+    def test_the_key_gives_the_extension_id(self) -> None:
+        der = base64.b64decode(self.manifest()["key"], validate=True)
+        digits = hashlib.sha256(der).hexdigest()[:32]
+        made = "".join(chr(ord("a") + int(digit, 16)) for digit in digits)
+        self.assertEqual(made, EXTENSION_ID)
+        self.assertEqual(ORIGIN, f"chrome-extension://{EXTENSION_ID}")
+        self.assertEqual(der[:4], bytes.fromhex("30820122"))     # a 2048-bit RSA SubjectPublicKeyInfo
+        self.assertNotIn(b"PRIVATE", der)
+
+    def test_the_template_holds_no_secret(self) -> None:
+        self.assertFalse((TEMPLATE_DIR / "pair.js").exists())
+        ignored = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn("chrome-extension/pair.js", ignored)
+        for path in TEMPLATE_DIR.rglob("*"):
+            self.assertNotIn("key", path.suffix.lower(), path.name)
+            self.assertNotEqual(path.name, "chrome_bridge.key")
+
+    def test_the_icons_are_pngs(self) -> None:
+        for colour in ("grey", "green"):
+            for size in (16, 32, 48, 128):
+                data = (TEMPLATE_DIR / "icons" / f"{colour}-{size}.png").read_bytes()
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(int.from_bytes(data[16:20], "big"), size)
+
+    def test_the_service_worker_runs_no_text_as_code(self) -> None:
+        source = (TEMPLATE_DIR / "sw.js").read_text(encoding="utf-8")
+        for banned in ("eval(", "new Function", "importScripts", "import(", "innerHTML", "document.write"):
+            self.assertNotIn(banned, source)
+        self.assertIn('from "./pair.js"', source)
+        for op in ("ping", "reload", "open", "close", "run", "picture", "seal", "unseal"):
+            self.assertIn(f'"{op}"', source)
+        self.assertIn("unknown_op", source)
+        self.assertIn("not_yet", source)
+        self.assertIn("Jarvis: connected", source)
+        self.assertIn("Jarvis: not connected", source)
+
+    def test_no_file_has_a_carriage_return(self) -> None:
+        mine = [PROJECT_ROOT / "briefing_reader" / "chrome_bridge.py", Path(__file__)]
+        for path in list(TEMPLATE_DIR.rglob("*")) + mine:
+            if path.is_file() and path.suffix != ".png":
+                self.assertNotIn(b"\r", path.read_bytes(), path.name)
+
+
+class TestSettingsLine(unittest.TestCase):
+    def setUp(self) -> None:
+        self.panel = site_signins_ui.SitesPanel()
+        self.addCleanup(self.panel.deleteLater)
+        self.panel.show()
+
+    def test_it_is_not_there_until_asked_for(self) -> None:
+        self.assertFalse(self.panel._chrome_box.isVisible())
+
+    def test_not_connected_then_connected(self) -> None:
+        self.panel.show_chrome(False)
+        self.assertTrue(self.panel._chrome_box.isVisible())
+        self.assertEqual(self.panel.chrome_line.text(), "Chrome: not connected.")
+        self.assertEqual(self.panel.chrome_how.text(), "How to add it")
+        self.assertTrue(self.panel.chrome_how.isVisible())
+        self.panel.show_chrome(True)
+        self.assertEqual(self.panel.chrome_line.text(), "Chrome: connected")
+        self.assertFalse(self.panel.chrome_how.isVisible())
+
+    def test_how_to_add_it_shows_the_eight_steps(self) -> None:
+        self.panel.show_chrome(False)
+        self.assertFalse(self.panel.chrome_steps.isVisible())
+        self.panel.chrome_how.click()
+        self.assertTrue(self.panel.chrome_steps.isVisible())
+        text = self.panel.chrome_steps.text()
+        for number in range(1, 9):
+            self.assertIn(f"{number}. ", text)
+        self.assertIn("chrome://extensions", text)
+        self.assertIn("Developer mode", text)
+        self.assertIn("Load unpacked", text)
+        self.assertIn("%LOCALAPPDATA%\\briefing-reader\\chrome-extension", text)
+        self.panel.chrome_how.click()
+        self.assertFalse(self.panel.chrome_steps.isVisible())
+
+    def test_it_follows_the_bridge_live(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        port = _free_port()
+        bridge = ChromeBridge(Path(tmp.name), ports=(port,))
+        self.addCleanup(bridge.shutdown)
+        bridge.connectedChanged.connect(self.panel.show_chrome)
+        bridge.start()
+        self.panel.show_chrome(bridge.connected)
+        self.assertEqual(self.panel.chrome_line.text(), "Chrome: not connected.")
+        client = Extension(port).open()
+        self.addCleanup(client.end)
+        client.hello(load_secret(Path(tmp.name)))
+        self.assertTrue(_spin_until(lambda: self.panel.chrome_line.text() == "Chrome: connected"))
+        client.end()
+        self.assertTrue(_spin_until(lambda: self.panel.chrome_line.text() == "Chrome: not connected."))
+
+
+class TestAppWiring(unittest.TestCase):
+    """AppController._create_chrome_bridge on a stand-in (the real controller is far heavier than this)."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        self.panel = site_signins_ui.SitesPanel()
+        self.addCleanup(self.panel.deleteLater)
+        self.owner = QObject()
+        self.owner.site_signins = SimpleNamespace(panel=self.panel)
+        self.port = _free_port()
+        real = ChromeBridge
+        patch = mock.patch.object(chrome_bridge, "ChromeBridge",
+                                  lambda data_dir, parent=None: real(data_dir, ports=(self.port,), parent=parent))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def make(self, *, on: bool = True, guard: str | None = None) -> Any:
+        self.owner.config = SimpleNamespace(agent=SimpleNamespace(chrome_extension=on), data_dir=self.data)
+        env = {k: v for k, v in os.environ.items() if k != "JARVIS_DESKTOP_TEST_GUARD"}
+        if guard is not None:
+            env["JARVIS_DESKTOP_TEST_GUARD"] = guard
+        with mock.patch.dict(os.environ, env, clear=True):
+            return ui.AppController._create_chrome_bridge(self.owner)
+
+    def test_off_means_no_server_and_no_folder(self) -> None:
+        self.assertIsNone(self.make(on=False))
+        self.assertFalse((self.data / "chrome-extension").exists())
+        self.assertFalse((self.data / "chrome_bridge.key").exists())
+        self.assertFalse(self.panel._chrome_box.isVisible())
+
+    def test_the_tests_guard_means_none_too(self) -> None:
+        self.assertIsNone(self.make(guard="1"))
+        self.assertFalse((self.data / "chrome-extension").exists())
+
+    def test_on_listens_writes_the_copy_and_shows_the_line(self) -> None:
+        self.panel.show()
+        bridge = self.make()
+        self.assertIsNotNone(bridge)
+        self.addCleanup(bridge.shutdown)
+        self.assertEqual(bridge.port, self.port)
+        self.assertTrue((self.data / "chrome-extension" / "sw.js").is_file())
+        self.assertTrue((self.data / "chrome-extension" / "pair.js").is_file())
+        self.assertEqual(self.panel.chrome_line.text(), "Chrome: not connected.")
+        client = Extension(self.port).open()
+        self.addCleanup(client.end)
+        client.hello(load_secret(self.data))
+        self.assertTrue(_spin_until(lambda: self.panel.chrome_line.text() == "Chrome: connected"))
+
+    def test_the_app_shuts_it_down_with_the_sign_in_profile(self) -> None:
+        source = (PROJECT_ROOT / "briefing_reader" / "ui.py").read_text(encoding="utf-8")
+        self.assertIn("self.chrome_bridge.shutdown()", source)
+        self.assertIn("self.chrome_bridge: Any = self._create_chrome_bridge()", source)
+
+
+class TestConfigKey(unittest.TestCase):
+    def read(self, text: str) -> Any:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "config.toml").write_text(text, encoding="utf-8")
+        return load_config(root, environ={"LOCALAPPDATA": str(root / "local")}).agent
+
+    def test_true_by_default(self) -> None:
+        self.assertTrue(self.read("").chrome_extension)
+        self.assertTrue(self.read("[agent]\nmax_pages = 7\n").chrome_extension)
+
+    def test_false_when_set(self) -> None:
+        self.assertFalse(self.read("[agent]\nchrome_extension = false\n").chrome_extension)
+
+    def test_true_when_set(self) -> None:
+        self.assertTrue(self.read("[agent]\nchrome_extension = true\n").chrome_extension)
+
+    def test_a_bad_value_is_the_default(self) -> None:
+        self.assertTrue(self.read('[agent]\nchrome_extension = "no"\n').chrome_extension)
+
+
+if __name__ == "__main__":
+    unittest.main()

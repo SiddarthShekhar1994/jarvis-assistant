@@ -3729,6 +3729,24 @@ anything can use it. The list itself is kept in `site_signins.json` in the data 
 file means no sites at all. The logs say only how many sites there are and why something was
 refused, never a site's name or an address.
 
+### The Jarvis Chrome extension
+
+A small extension, `chrome-extension/` in the repository, that lets Jarvis work in your own Chrome later (part 1 of 4:
+only the link and the pairing are built; no tab is touched yet). Jarvis listens on this PC alone (`127.0.0.1`, the first
+free port of 47613-47617) and takes one connection, from his own extension only: the extension's id is fixed by a public
+key in its `manifest.json`, a web page cannot fake that, and the extension proves it holds a secret that never crosses the
+socket (a keyed hash of a fresh random number; three wrong answers in a minute shut the door for a minute). The secret is
+32 random bytes in `chrome_bridge.key` in the data folder and is never logged. Jarvis keeps a working copy of the
+extension, with the secret in its `pair.js`, in `chrome-extension` in the data folder (`%LOCALAPPDATA%\briefing-reader`).
+
+**Adding it (once).** Settings › LIVE and privacy shows "Chrome: not connected" with **How to add it**, which lists the
+steps: open `chrome://extensions`, turn on Developer mode, **Load unpacked**, pick the `chrome-extension` folder in the
+data folder, and pin the Jarvis icon. The icon turns green and Settings says "Chrome: connected". Chrome may show a
+"Disable developer mode extensions" bubble at start-up: close it with the X. `[agent] chrome_extension = false` turns the
+whole thing off (no listening, no folder). The extension has a fixed list of named commands and never runs code Jarvis
+sends it; its permissions leave out the debugger, cookies, history and bookmarks. The logs say only "listening",
+"connected", "refused (kind)" and "gone".
+
 ### Capture: pictures, PDFs, text and calendar files
 
 Drop a screenshot, a photo, a PDF, a text file or a calendar file (`.ics`) on
@@ -6260,6 +6278,7 @@ file to go back to `config.toml` for all of them.
 | `[agent] tasks_per_day` | `20` | How many tasks may start in 24 hours (1-200). |
 | `[agent] drive` | `true` | [Filling in pages](#filling-in-pages): a task may type into public pages in its own window, each submit on a Send card for your click; only once your **Turn on** covers it. `false`: a task never types into a page. |
 | `[agent] max_pages`, `max_actions`, `max_sends` | `40`, `150`, `5` | A task's pages opened (5-400), page actions (10-1000) and Send cards (1-50); reaching one asks "Keep going?". |
+| `[agent] chrome_extension` | `true` | The [Jarvis Chrome extension](#the-jarvis-chrome-extension): Jarvis listens on this PC alone (`127.0.0.1`) for his own extension in your Chrome and keeps its folder up to date. `false`: no link and no folder. |
 | `[agent] search_engine` | `"duckduckgo"` | Where his searches go first: `"duckduckgo"`, `"bing"` or `"google"`, then the others if a page gives nothing or shows a wall. The words of each search go there, and the Turn on card names it. |
 | `[docs] enabled` | `true` | [Documents and datasheets](#documents-and-datasheets): the Dock's Documents (Ctrl+0). `false`: none of it shows (what is kept in the data folder stays). The repository's `config.toml` has no `[docs]` table: these defaults hold until you add one. |
 | `[docs] export_folder` | `""` | Where an export's picker starts: `""` = `Jarvis\Exports` in your user folder, else a full folder path. A folder OneDrive syncs is asked about before a file is saved there. |
@@ -7784,6 +7803,7 @@ briefing_reader/ask/          Ask Jarvis (no Qt): Claude Code checks and runs (c
                               answer formats and settings
 briefing_reader/live.py       the LIVE view's event stream (no Qt): every step Jarvis takes, in memory only, bounded
 briefing_reader/pictures.py   LIVE's pictures as data (no Qt): an email, what a card sends, a calendar change on its day, the week, a day plan, a page
+briefing_reader/chrome_bridge.py  the link to the Jarvis Chrome extension: a websocket server on this PC alone, the pairing, the extension's working copy
 briefing_reader/snapshots.py  page pictures' rules (no Qt): which pages may be opened, what the hidden window may load, the per-research cap
 briefing_reader/snapshot_engine.py  page pictures on this PC: the hidden private window (QtWebEngine, loaded on first use) and LIVE's side of it
 briefing_reader/snapshot_gate.py  the hidden window's network gate (no Qt): every connection it makes, to public IPv4 addresses on port 443 only
