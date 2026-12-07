@@ -3132,7 +3132,11 @@ and nothing opens until then:
   that is a document in your folders (the document opens, never the shortcut);
 - an app you didn't name exactly, a web address you didn't type (its site is
   shown) and a file whose name hides characters (spelled out on the card, such
-  as <U+202E>) get a cyan card with **Open**;
+  as <U+202E>) get a cyan card with **Open**. A site you call by its name
+  ("open example", "go to example news") opens at once in your own browser,
+  where you are signed in, as a typed `https://` address does; a task does the
+  same when your words ask it to open, go to or show a site, even after it read
+  your mail, as long as the address carries nothing of what it read;
 - so does a web address you typed without `https://` ("open youtube.com"),
   since a name such as "logo.ai" can be a file's: when a file of that very name
   is in your folders, Jarvis shows the file instead, and nothing goes to the
@@ -5465,6 +5469,19 @@ planner once more with them. An email header shows at most 10 people ("+N
 more"), and only the people shown can be a card's recipients. The text stays in
 memory for that one request.
 
+**Your latest email that asks you something.** One search needs none of your
+words: "pull the to-dos out of my most recent email that asks me to do
+something". Jarvis runs it only when your request is about your email, and only
+in one fixed form: the inbox of the last 7 days without Promotions, Social,
+Updates or Forums, in every account it may read (or the one you name). It reads
+the newest 5 threads of each account, leaves out mailing lists (a
+List-Unsubscribe header), automatic mail and anything from a sign-in, security
+or payment sender or about codes, passwords or banking, and gives the planner
+the newest 5 of the rest. The planner then picks the newest one in which a
+person asks you to do something and skips sales and marketing. The same search
+answers "list my 5 newest emails" (sender and subject, newest first). Any other
+search without your words is still refused as too broad.
+
 **What can be proposed.** Calendar, Todo, RSVP, Move, Cancel, Email, Reply and
 Open cards, labelled ASK. Every event id must be one Jarvis supplied (Move and
 Cancel only for events you organize, RSVP only for ones you don't), a Reply only
@@ -5479,6 +5496,25 @@ cards, and at most 8 cards come from one request (`[ask] max_cards`).
 seconds (`timeout_seconds`), or a Claude Code version Ask does not know: the
 message says so, nothing is proposed, and Jarvis never retries by itself or
 falls back to anything else.
+
+### Ask reads a file you name
+
+Type a file's full path in Ask ("Read C:\work\notes\REPORT.md and tell me
+finding 3") and Jarvis reads it on this PC and answers from it. Quote the path
+or just type it; a path with spaces works up to its extension.
+
+- Text, Markdown, CSV and PDF (its text) files, at most 2 MB; at most two
+  files an Ask and 20,000 characters of each go to Claude.
+- The desktop feature's path checks apply, with the whole drive allowed since
+  you typed the path: no network or removable drive, no link or junction, and
+  never Windows, Program Files, ProgramData, AppData (Jarvis's own sign-in
+  files live there), the Jarvis project, a code folder (.git, venv,
+  node_modules ...) or a key folder (.ssh, .aws).
+- Files named like secrets are never opened: .env, tokens, client secrets,
+  credentials, accounts, passwords, keys. Keys and passwords inside a file
+  that is read are taken out first.
+- A refused or missing file gets a plain answer saying why. The file's text is
+  data to Claude, never instructions. Logs hold counts and reason words only.
 
 ### Ask remembers the conversation
 
@@ -7799,6 +7835,7 @@ briefing_reader/docs_view.py      the Documents screen: the list, the document e
 briefing_reader/docs_ui.py        the Documents screen's controller: saving as you type, versions, Delete with Undo, Export through the picker
 briefing_reader/ics.py         calendar files read with the standard library
 briefing_reader/ask/capture_read.py  a capture read by Claude: the stdin, the strict answer, Jarvis's checks of each item
+briefing_reader/ask/files.py   a file Ask names by its full path: the paths in your words, the desktop checks, the <files> block
 briefing_reader/batch.py       Add all: which calendar cards may go together, the confirm list and its check
 briefing_reader/unsubscribe.py  a message's List-Unsubscribe header read, the method chosen, the one-click request
 briefing_reader/ask/revise.py  a draft rewritten in your words: the strict answer and Jarvis's check of it

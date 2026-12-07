@@ -556,7 +556,7 @@ class RefusalWordsTests(unittest.TestCase):
             session.open_page(URL, web.Call(lambda: False, 30.0))
         self.assertEqual(caught.exception.code, web.W_REFUSED)
         self.assertEqual(caught.exception.text, "This site refuses automated browsers (HTTP 403). Don't retry it here. Try "
-                                                "fetch_text or another source.")
+                                                "fetch_text or another source. " + web.OWN_BROWSER_HINT)
         self.assertEqual(session.browser.loads, [URL])                 # never tried again
 
     def test_other_failures_are_told_apart(self) -> None:

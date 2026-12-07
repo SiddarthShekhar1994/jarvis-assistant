@@ -126,6 +126,7 @@ from ..actions import link_host, web_link_problem
 from ..ask.context import kept_lines
 from ..ask.research import normalize_url
 from ..desktop import guard
+from ..desktop import validate as dv
 from ..format_chars import invisible_char
 from .sites import site_hash, site_of
 from .tools import FETCH_QUESTION_CAP, WAIT_TEXT, Tool, ToolResult, error
@@ -1049,6 +1050,11 @@ class WebFirewall:
                 if hits is not None and site and self._site_allowed(site):
                     logger.info("Agent firewall: a call passed on a site the owner allowed (%s)", site_hash(site))
                     hits, site = None, ""
+                elif hits is not None and where_only and tool.name == "open_thing" and self._named_by_owner(exact):
+                    # "open youtube": the owner chose the site by its name, and the address carries nothing of the
+                    # run's (where_only: no hit, nothing that reads like data). It opens in the owner's own browser.
+                    logger.info("Agent firewall: an open passed on a site the owner named")
+                    hits, site = None, ""
             else:
                 hits = self._carries_their_number(tool, exact)
             if hits is None:
@@ -1056,6 +1062,11 @@ class WebFirewall:
                 self._recent_words.append(call_words(exact))
                 return None
         return self._card(card, call, hits, site)
+
+    def _named_by_owner(self, address: str) -> bool:
+        """A message of the owner's own (not an answer to the model's question) calls ``address``'s site by its name
+        (desktop.validate.names_site). Under the lock."""
+        return any(not answered and dv.names_site(message, address) for message, answered in self._heard)
 
     def _site_allowed(self, site: str) -> bool:
         """The owner allowed ``site`` for this task, or for every task (under the lock: the store has its own)."""

@@ -29,8 +29,8 @@ PLAIN = {"say": "It's at two.", "question": "", "lines": []}
 # "frames" (tests/test_ask_frames.py holds their words and fields), and part 6's fixes (2026-11-16), which tell the
 # model a table's cells are text, a figure too ("3,400"): in the FRAMES section and in the rows' description, so a
 # numeric cell no longer costs a schema retry. Off, not a word of the agent reaches them.
-OFF_FILES = {cli.PROMPT_FILE: "f8c1dbf39e7f9264cc5c136c1734acbac78d146fed5ed7adefba370f0fd90a2d",   # mail extras: Unsubscribe
-             cli.DESKTOP_PROMPT_FILE: "1f599172c03bf2f631b984cbaa58947a4a3873d8fdfedbde022074ca9f541521",
+OFF_FILES = {cli.PROMPT_FILE: "192fd1619fe5fbbf468833801b2563caead318ced51148754c0917651b310a83",   # the latest-email search
+             cli.DESKTOP_PROMPT_FILE: "e75ccd9eeef12187d192d3030973004b5f43111cedd0527cbb2c041aebbfc8b8",
              cli.SCHEMA_FILE: "6a4ceb66202d0e53ef9f3d437623f691dea9b8a5ea515084ecc9959c5309f811",
              cli.DESKTOP_SCHEMA_FILE: "a7f840a4251b93d04fb0b5f2c6e9131c52e43c6528421b3e098c71caa8890b84"}
 # schema_text() and mode_schema_text("desktop") off: (length, sha256) - part 6's "topic" and "frames" in the first (and
@@ -46,8 +46,8 @@ ON_SCHEMAS = {(False, False): (3695, "719fee874b5e4b3c43d0298f0925c924679b8adcad
               (True, False): (4191, "97261e145609f975bc2e911a8f63e5cce0f4545bbaa4526cbd119a84ddee0c50"),
               (True, True): (4878, "92be9be5c32948474c436be1019deb016e8be936ee7dc62618e835cbbe1e1813")}
 ON_DESKTOP_SCHEMA = (2743, "f9e3f8f1e7462fc1e8cd2efbed0944bbc138c22f340690c2fc6cab51c289c682")
-ON_PROMPTS = {cli.PROMPT_FILE_AGENT: "2f02b66f81d384fc76584dd0f23d012898ccb30da45d5a2b0d4faadf05b6cdb3",   # mail extras, live browser offer
-              cli.DESKTOP_PROMPT_FILE_AGENT: "5fe066bb75bc6b46a9247ab2e7ba9ecd0ef11dd8f7f42e51a54d2c491109911f"}
+ON_PROMPTS = {cli.PROMPT_FILE_AGENT: "e7801d80549c215c793d8129a77615c6ea70b7f631df17fa007810a39f9122f0",   # the latest-email search
+              cli.DESKTOP_PROMPT_FILE_AGENT: "bb68ecf3db2688ed2c428c897b238f9b4f9d17669fd428b7f26b8328b8ec5af5"}
 
 
 def sha(text: str) -> tuple[int, str]:

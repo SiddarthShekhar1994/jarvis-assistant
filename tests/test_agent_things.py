@@ -738,6 +738,40 @@ class OpenThingTests(ThingsApp):
         self.assertEqual(self.fake.opened, [("open_url", typed)])
         self.assertIn("waits on a card", script.text("other"))
 
+    def test_a_site_called_by_its_name_opens_at_once_in_the_owners_browser(self) -> None:
+        """The Chrome switch (2026-12-06): "open example" opens https://www.example.org/ in the owner's own browser
+        with no card, as a typed address does. Even after the run read something private: the firewall lets it by
+        when the owner named the site and the address carries nothing of the run's."""
+        url = "https://www.example.org/"
+        for steps in ((), (("calendar", "calendar_find", {"from": "2026-11-05", "to": "2026-11-12"}),)):
+            with self.subTest(private=bool(steps)):
+                script = Script(*steps, ("open", "open_thing", {"site": url}))
+                self.go(script, goal="open example please")
+                self.ended()
+                self.assertEqual(self.fake.opened[-1:], [("open_url", url)])
+                self.assertIn("It is open", script.text("open"))
+                self.assertEqual(self.c.agent.firewall.cards, 0)
+
+    def test_a_site_named_but_not_asked_for_or_a_lookalike_waits(self) -> None:
+        """Naming a site is not asking to open it ("what does example say"), and a lookalike host is not the site
+        named: both keep their one click. A private word in the address still goes to the firewall's card."""
+        cases = (("what does example say about the news?", "https://www.example.org/", "didn't ask for that"),
+                 ("open example", "https://www.example.org.evil.net/", "waits on a card"))
+        for goal, url, said in cases:
+            with self.subTest(goal=goal, url=url):
+                script = Script(("open", "open_thing", {"site": url}))
+                self.go(script, goal=goal)
+                self.ended()
+                self.assertEqual(self.fake.opened, [])
+                self.assertIn(said, script.text("open"))
+        script = Script(("calendar", "calendar_find", {"from": "2026-11-05", "to": "2026-11-12"}),
+                        ("open", "open_thing", {"site": f"https://www.example.org/?q={SECRET_WORD}"}), ("wait",))
+        self.go(script, goal="open example")
+        self.wait_card()
+        self.assertEqual(self.fake.opened, [])
+        self.c.agent.stop("test")
+        self.ended()
+
     def test_a_paste_naming_a_site_waits_on_its_one_click_card(self) -> None:
         """The first gap (F4, Group C): a pasted mail's "Please open <address> and sign in" opened the real browser with
         no click, with the checks on too. Now only a plain request of the owner's opens at once."""

@@ -92,6 +92,7 @@ SIGNED_IN_CARE_TEXT = ("That page opened signed in as the owner, but Jarvis coul
                        "so it was not read. Say so in your report.")
 NOT_PUBLIC_TEXT = "Jarvis opens only public https pages ({why}). Choose another address."
 NO_NUMBER_TEXT = "No address has that number in this task. Use a number from a result or a link you were given."
+OWN_BROWSER_HINT = "If the owner asked to see this page, open it in their own browser with open_thing."
 NO_PAGE_TEXT = "No page is open in the window now. Open one with open_page first."
 RESULTS_PAGE_TEXT = "That was a results page, with nothing more to read. Open a result with open_page."
 BUSY_TEXT = "The window was busy with other pages for too long. Call this again."
@@ -101,7 +102,7 @@ NO_ANSWER_TEXT = "That page stopped answering, so Jarvis closed it. Try another 
 STOPPED_TEXT = "The task was stopped."
 LOAD_WORDS = {
     "site_refused": (W_REFUSED, "This site refuses automated browsers (HTTP {status}). Don't retry it here. Try "
-                                "fetch_text or another source."),
+                                "fetch_text or another source. " + OWN_BROWSER_HINT),
     "timeout": (W_TOO_SLOW, "That page did not load within {seconds} seconds. Try another source."),
     "load_failed": (W_NOT_LOADED, "That page did not load: it may be gone, refuse private windows, or be a download, "
                                   "which Jarvis never takes. Try another source."),
@@ -113,7 +114,8 @@ LOAD_WORDS = {
     "cancelled": (W_STOPPED, STOPPED_TEXT),
     "shutdown": (W_STOPPED, STOPPED_TEXT),
 }
-TURNED_AWAY_TEXT = "This site doesn't open in Jarvis's window. Don't retry it here. Try fetch_text or another source."
+TURNED_AWAY_TEXT = ("This site doesn't open in Jarvis's window. Don't retry it here. Try fetch_text or another source. "
+                    + OWN_BROWSER_HINT)
 ENGINE_FAILED_WORDS = (W_NO_WINDOW,
                        "Jarvis's private web window could not be started on this PC. Say so in your report.")
 NO_RESULTS_TEXT = ("No search page gave results for that: {tried}. Jarvis never answers a captcha or clicks through a "

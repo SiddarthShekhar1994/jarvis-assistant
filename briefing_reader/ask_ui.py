@@ -155,6 +155,7 @@ from .ask import desktop_mode
 from .ask import planner as ask_planner
 from .ask import prestart as ask_prestart
 from .ask.context import COMMAND_CAP, MEMORY_PROMPT_CAP, conversation_exchanges, kept_lines
+from .ask.files import default_reader
 from .ask.modes import (MODE_CAPTURE, MODE_DESKTOP, MODE_DOC, MODE_MEETING, MODE_NUDGE, MODE_PLAN, MODE_PREP,
                         MODE_REVISE, MODE_TASKS,
                         MODE_TITLES, ORIGIN_AUTO, ORIGIN_CHOICE, ORIGIN_TYPED, ModeInputs, ModeRequest)
@@ -1769,4 +1770,7 @@ def default_planner(config: Config, calendars: Mapping[str, Any], senders: Mappi
     planner = ask_planner.AskPlanner(config, engine, sources)
     # The simpler model on this PC ([local_model]; None while it is off): nothing loads before its first answer.
     planner.local = local_llm.LocalModel.from_config(config)
+    # A file the owner names by its full path is read for <files> (the desktop feature's path checks; the Jarvis
+    # project and its data folder never). The backend is made at the first named path, never before.
+    planner.file_reader = default_reader(config, PROJECT_ROOT)
     return planner

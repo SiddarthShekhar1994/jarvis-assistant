@@ -19,7 +19,8 @@ line breaks too except inside quoted email text (indented, one line per line), a
 capped: titles 120 characters, names 60, at most 10 guests an event ("+N more"), at most 200 events
 (the next 7 days first), the briefing 8 KB, everything but the mail 40 KB, the mail's text 16 KB
 (ask.mail.trim_threads) and its whole block, headers included, 24 KB (older messages, then whole
-threads, left out until it fits): the stdin is never over MAX_STDIN_CHARS. Within the 40 KB the
+threads, left out until it fits), <files> (only when the owner named a file by its full path: ask.files,
+at most 30 KB): the stdin is never over MAX_STDIN_CHARS. Within the 40 KB the
 calendar rows give way first; when the owner's words leave no room even without them, the
 conversation's oldest exchanges, then the oldest notes given. An email header shows
 at most 10 people ("+N more"; ask.mail.MAX_PEOPLE). Events carry no description, location or
@@ -56,7 +57,8 @@ from .mail import MailMessage, MailPerson, MailThread, SearchGrounding, address_
 
 MAX_PROMPT_CHARS = 40_000          # everything but <mail>
 MAX_MAIL_BLOCK_CHARS = 24_000      # the whole <mail> block: the text (16 KB) and the headers
-MAX_STDIN_CHARS = MAX_PROMPT_CHARS + MAX_MAIL_BLOCK_CHARS + 200
+MAX_FILES_BLOCK_CHARS = 30_000     # the <files> block (ask.files.MAX_BLOCK_CHARS)
+MAX_STDIN_CHARS = MAX_PROMPT_CHARS + MAX_MAIL_BLOCK_CHARS + MAX_FILES_BLOCK_CHARS + 200
 MAX_BRIEFING_CHARS = 8_000
 MAX_EVENTS = 200
 CALENDAR_WORDS = 72                # the calendar block's own words: its tags, "no events", the left-out line
@@ -137,6 +139,8 @@ class AskContext:
     memory: tuple[str, ...] = ()                    # the owner's notes, newest first (productivity bundle)
     # What was said before this request (conversation.Turn: role, text, at), oldest first: an Ask's only.
     conversation: tuple[Any, ...] = ()
+    # Files the owner named by their full path, read on this PC (ask.files.NamedFile), in the order said.
+    files: tuple[Any, ...] = ()
 
 
 # --------------------------------------------------------------------------
@@ -726,6 +730,10 @@ def build_prompt(ctx: AskContext, *, redact_mail: bool = False) -> tuple[str, Co
         _contacts(ctx, shown, pending))
     if ctx.mail:
         blocks.append(f"<mail>\n{_mail_block(ctx.mail, redact=redact_mail)}\n</mail>")
+    if ctx.files:
+        from .files import files_block
+
+        blocks.append(f"<files>\n{files_block(ctx.files, redact=redact_mail)}\n</files>")
     blocks += extras(redact_mail)
     blocks.append(command)
     text = "\n".join(blocks) + "\n"
