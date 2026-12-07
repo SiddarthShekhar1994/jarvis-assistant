@@ -5477,9 +5477,10 @@ Updates or Forums, in every account it may read (or the one you name). It reads
 the newest 5 threads of each account, leaves out mailing lists (a
 List-Unsubscribe header), automatic mail and anything from a sign-in, security
 or payment sender or about codes, passwords or banking, and gives the planner
-the newest 3 of the rest. The planner then picks the newest one in which a
-person asks you to do something and skips sales and marketing. Any other search
-without your words is still refused as too broad.
+the newest 5 of the rest. The planner then picks the newest one in which a
+person asks you to do something and skips sales and marketing. The same search
+answers "list my 5 newest emails" (sender and subject, newest first). Any other
+search without your words is still refused as too broad.
 
 **What can be proposed.** Calendar, Todo, RSVP, Move, Cancel, Email, Reply and
 Open cards, labelled ASK. Every event id must be one Jarvis supplied (Move and

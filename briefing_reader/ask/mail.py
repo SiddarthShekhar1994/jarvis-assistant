@@ -64,9 +64,11 @@ CUT_MARK = " [...]"
 # The one search that names nothing the owner typed, for "my latest email that asks me to do something": the
 # inbox's last week without promotions, social, updates or forums. Only an Ask may run it (check_query's
 # ``recent``), only in exactly this form, and only when the command is about mail; Jarvis reads at most
-# RECENT_MAX_IDS of each account's newest matches and leaves out mailing lists and automatic mail.
+# RECENT_MAX_IDS of each account's newest matches, leaves out mailing lists and automatic mail and gives
+# the planner the newest RECENT_KEEP (for that ask, or for "list my newest 5 emails").
 RECENT_QUERY = "in:inbox newer_than:7d -category:promotions -category:social -category:updates -category:forums"
 RECENT_MAX_IDS = 5
+RECENT_KEEP = 5                # threads of that search the planner gets (a "newest 5 emails" list)
 ALL_ACCOUNTS = "all"           # a recent-mail search's account: every account Jarvis may read
 _RECENT_TOKENS = frozenset(RECENT_QUERY.casefold().split())
 _MAIL_COMMAND_WORDS = frozenset({"email", "emails", "mail", "mails", "inbox", "message", "messages", "gmail"})

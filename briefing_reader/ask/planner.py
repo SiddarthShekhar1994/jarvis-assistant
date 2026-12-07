@@ -46,7 +46,7 @@ accounts with "gmail_read"). The first run may ask to search mail instead of pla
 that account, takes at most 3 threads, trims them and runs the planner once more with them as
 quoted data (both runs count against the caps). The one search that names nothing (ask.mail.RECENT_QUERY,
 "my latest email that asks me to do something") may run on every readable account ("all"): each one's 5
-newest inbox threads of the week, mailing-list, automatic and security mail left out, the newest 3 kept.
+newest inbox threads of the week, mailing-list, automatic and security mail left out, the newest 5 kept (also for "list my newest emails").
 Every line becomes a card through
 validate.to_cards. Thread text lives only in this call's memory: it is never logged, saved or
 returned; with [live] text on, the LIVE view shows it on screen (memory only, this session).
@@ -218,6 +218,7 @@ from .context import (
 from .mail import (
     ALL_ACCOUNTS,
     MAX_THREADS,
+    RECENT_KEEP,
     RECENT_MAX_IDS,
     RECENT_QUERY,
     MailPerson,
@@ -1835,7 +1836,8 @@ class AskPlanner:
                     live.step(ASK_CHECKS, "Second planner run", status=STATUS_WARN, status_text="SKIPPED",
                               summary=caps.message)
                 else:
-                    mail_threads = trim_threads(list(ctx.mail) + found)
+                    mail_threads = trim_threads(list(ctx.mail) + found,
+                                                 max_threads=RECENT_KEEP if ran == RECENT_QUERY else MAX_THREADS)
                     second_ctx = replace(ctx, mail=tuple(mail_threads), accounts=tuple(
                         replace(account, read_mail="no (mail already read for this request)")
                         if account.read_mail == "yes" else account for account in ctx.accounts))
@@ -3176,7 +3178,7 @@ class AskPlanner:
                        threads_shown: dict[tuple[str, str], LiveStep] | None) -> tuple[str, list[MailThread], str]:
         """The fixed latest-mail search (mail.RECENT_QUERY) on ``account`` or, for ALL_ACCOUNTS, on every
         account Jarvis may read: each account's RECENT_MAX_IDS newest matches are read, mailing-list and
-        automatic mail is left out, and the newest MAX_THREADS of the rest go to the planner."""
+        automatic mail is left out, and the newest RECENT_KEEP of the rest go to the planner."""
         aliases = ([item.alias for item in ctx.accounts if item.alias in searchable]
                    if account == ALL_ACCOUNTS else [account])
         if not aliases:
@@ -3190,7 +3192,7 @@ class AskPlanner:
         seen = {(thread.account, thread.thread_id) for thread in ctx.mail}
         step.field("Gmail query (exact)", RECENT_QUERY, mono=True)
         step.field("Rules", f"read only - never spam or trash - your latest {RECENT_MAX_IDS} per account, "
-                            f"mailing lists and automatic mail left out - at most {MAX_THREADS} threads kept")
+                            f"mailing lists and automatic mail left out - at most {RECENT_KEEP} threads kept")
         step.note("Sent to Gmail (read only)")
         notes: list[str] = []
         candidates: list[MailThread] = []
@@ -3224,13 +3226,13 @@ class AskPlanner:
                     continue
                 candidates.append(thread)
         candidates.sort(key=_newest_sent, reverse=True)
-        found = candidates[:max(0, MAX_THREADS - len(ctx.mail))]
+        found = candidates[:max(0, RECENT_KEEP - len(ctx.mail))]
         if listed:
             step.note(f"{_count_words(listed, 'mailing-list or automatic thread')} left out")
         if guarded:
             step.note(f"{_count_words(guarded, 'account, security or payment thread')} left out")
         if len(candidates) > len(found):
-            step.note(f"{MAX_THREADS}-thread limit reached")
+            step.note(f"{RECENT_KEEP}-thread limit reached")
         if not found:
             note = (notes[0] if notes and not ran
                     else "Jarvis found no email from a person in your inbox in the last 7 days")

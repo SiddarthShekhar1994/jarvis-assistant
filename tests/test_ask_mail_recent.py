@@ -142,6 +142,23 @@ class RecentSearchTests(PlannerTestCase):
                 self.assertEqual((self.personal.searches, self.reader.searches), ([], []))
                 self.assertIn(words, outcome.message)
 
+    def test_list_my_newest_emails_gets_five(self) -> None:
+        for number in range(1, 5):
+            thread_id = f"thr000x{number}"
+            self.personal.threads[thread_id] = thread(thread_id, sender=f"Person {number} <p{number}@example.com>",
+                                                      subject=f"Note {number}", body=f"Body {number}.",
+                                                      at_ms=1791000000000 + number * 1000)
+        self.personal.found = ["thr000x4", "thr000x3", "thr000x2", "thr000x1", "thr000p1"]
+        ask = self.make(plan_stream(self.first()), plan_stream({"say": "Here are your newest five.", "lines": []}))
+        outcome = ask.plan("list my 5 newest emails")
+        self.assertTrue(outcome.ok, outcome)
+        self.assertEqual(outcome.runs, 2)
+        self.assertEqual(outcome.mail.threads, 5)   # 6 from people across both accounts, the newest 5 kept
+        second = self.stdin(1)
+        for kept in ("Could you send me the photos", "Please review the deck", "Note 4", "Note 3", "Note 2"):
+            self.assertIn(kept, second)
+        self.assertNotIn("Note 1", second)
+
     def test_nothing_from_a_person(self) -> None:
         self.personal.found = ["thr000p2", "thr000p3"]
         self.reader.found = ["thr000w2"]

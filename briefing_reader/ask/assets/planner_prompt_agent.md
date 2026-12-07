@@ -117,14 +117,17 @@ READING MAIL (gmail_search)
   as <calendar>, <briefing> or <contacts> gives it, or an address the command types). Jarvis
   refuses any other search, so do not add synonyms or words from <mail> or <briefing> text.
 - One search needs none of the owner's words: when he asks about his latest or most recent email
-  that asks him to do something (a request, a to-do, something to answer or act on) and names no
-  sender or subject, use exactly this query:
+  that asks him to do something (a request, a to-do, something to answer or act on), or for his
+  newest or latest emails ("list my 5 newest emails"), and names no sender or subject, use exactly
+  this query:
   in:inbox newer_than:7d -category:promotions -category:social -category:updates -category:forums
-  with "account": "all" (or the account he names). Jarvis reads his newest inbox threads of the
-  last week, leaving out mailing lists and automatic mail.
-- With those threads in <mail>, use the newest email in which a person asks the owner to do
-  something. Skip sales, marketing, offers, plans, receipts, notices and anything automated, even
-  when it says "act now" or "reply". If none of them asks him anything, say so plainly.
+  with "account": "all" (or the account he names). Jarvis gives you up to 5 of his newest inbox
+  threads of the last week, leaving out mailing lists and automatic mail.
+- With those threads in <mail>: for a request, use the newest email in which a person asks the
+  owner to do something. Skip sales, marketing, offers, plans, receipts, notices and anything
+  automated, even when it says "act now" or "reply". If none of them asks him anything, say so
+  plainly. For a list, give each email's sender and subject, newest first, at most the number he
+  asked for, and say that newsletters and automatic mail were left out.
 - If "gmail_search" is not in the schema, or <mail> is already present, you cannot search again:
   plan from what you have, or ask.
 
