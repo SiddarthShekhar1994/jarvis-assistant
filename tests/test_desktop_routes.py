@@ -43,7 +43,8 @@ DESKTOP_REQUESTS = (
     "show me the photos from Sunday", "locate my CV", "where are my lecture notes?", "Jarvis, open my essay",
     "please open the budget.", "OPEN SPOTIFY", "open   my   LING   essay",
     "volume 30", "mute", "louder", "pause", "next song", "set a timer for 10 minutes",
-    "remind me in 5 minutes to stretch", "take a screenshot", "focus mode for 45 minutes")
+    "remind me in 5 minutes to stretch", "take a screenshot", "focus mode for 45 minutes",
+    "open my gmail inbox", "open google calendar", "Jarvis, open gmail")
 ASKS = (
     "open my email", "open the briefing", "open my calendar", "open my inbox", "open settings", "open the Approvals screen",
     "open Live", "start recording", "start over", "start my day", "start reading", "find a time for lunch",
@@ -213,6 +214,27 @@ class LocalRouteTests(unittest.TestCase):
                      "open https://owner:secret@example.org/"):
             with self.subTest(text=text):
                 self.assertIsNone(self.local(text))                    # not on this PC: the planner, then the checks
+
+    def test_googles_web_apps_open_at_once(self) -> None:
+        """Round 2 of the Chrome switch: "open my gmail inbox" opens Gmail in his own browser at once, with or without
+        a context; "open my inbox" and "open my calendar" without gmail / google stay Jarvis's own (ASKS)."""
+        cases = (("open my gmail inbox", "https://mail.google.com/mail/u/0/#inbox"),
+                 ("Jarvis, open gmail.", "https://mail.google.com/mail/u/0/#inbox"),
+                 ("open google calendar", "https://calendar.google.com/"),
+                 ("open my Google Calendar", "https://calendar.google.com/"),
+                 ("go to google maps", "https://www.google.com/maps"),
+                 ("open google docs", "https://docs.google.com/document/"))
+        for text, url in cases:
+            with self.subTest(text=text):
+                found = self.local(text)
+                self.assertEqual((found.kind, found.tier, found.target, found.flags),
+                                 (dv.OPEN_URL, dv.INSTANT, url, frozenset()))
+                self.assertEqual(self.local(text, context=None), found)
+                self.assertTrue(dr.desktop_request(text))
+        for text in ("open my inbox", "open my calendar", "open google", "open gmail and reply to Ana",
+                     "open google calendar for Friday"):
+            with self.subTest(text=text):
+                self.assertEqual(dr.google_app(text), "")
 
     def test_a_files_name_never_goes_to_the_web_without_a_click(self) -> None:
         """P1.R (p1r-2): "open logo.ai" (an Illustrator file), "open song.ly" (LilyPond), "open track.it" (Impulse
