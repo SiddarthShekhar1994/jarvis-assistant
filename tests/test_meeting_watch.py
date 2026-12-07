@@ -329,21 +329,43 @@ class CheckerTests(unittest.TestCase):
         self.assertTrue(hang.killed)
         self.assertFalse((self.folder / mc.NOTES_FILE).exists())
 
-    def test_the_caps_twenty_an_hour_and_forty_a_call(self) -> None:
+    def test_checks_are_paced_and_the_call_cap_still_stops_them(self) -> None:
         checker = self.checker(*[stream("meeting_live_nothing")] * 41)
         with self.assertLogs("briefing_reader.meeting_watch", "INFO") as logs:
-            for n in range(25):
+            for n in range(25):                                    # a mark every 46 s for about 19 minutes
                 self.say(checker, "let's do it", n * 50.0, n * 50.0 + 1)
                 self.advance(46.0)
                 checker.maybe_run()
-        self.assertEqual(len(checker.runs), 20)
-        self.assertEqual(sum("stopped at the cap" in line for line in logs.output), 1)
-        self.advance(3600.0)
-        for n in range(30):
-            self.say(checker, "let's do it", 9000 + n * 50.0, 9000 + n * 50.0 + 1)
-            self.advance(46.0)
-            checker.maybe_run()
+            first = len(checker.runs)
+            self.assertEqual(first, mw.BURST + int((checker.runs[-1] - checker.runs[0]) // mw.PACE_S))
+            self.assertLess(first, mw.HOUR_MAX, "paced, not spent in 16 minutes")
+            self.advance(7200.0)
+            for n in range(400):                                   # marks keep coming: the call cap stops it
+                self.say(checker, "let's do it", 9000 + n * 50.0, 9000 + n * 50.0 + 1)
+                self.advance(46.0)
+                checker.maybe_run()
         self.assertEqual(len(checker.runs), mw.CALL_MAX)
+        self.assertEqual(sum("stopped at the cap" in line for line in logs.output), 1)
+
+    def test_a_90_minute_call_is_never_blind_and_never_over_the_hour_cap(self) -> None:
+        """The real call of 2026-12-05: marks all through (a line every 15 s, each one marked). Before, checks ran
+        only in the first 16 minutes of each hour; now the longest gap between checks is about PACE_S."""
+        checker = self.checker(*[stream("meeting_live_nothing")] * 41)
+        began = self.t
+        for n in range(90 * 4):
+            self.say(checker, "let's do it", n * 15.0, n * 15.0 + 1)
+            self.advance(15.0)
+            checker.maybe_run()
+        runs = checker.runs
+        gaps = [later - earlier for earlier, later in zip(runs, runs[1:])]
+        self.assertLessEqual(max(gaps), mw.PACE_S + 15.0)          # one line's wait at most past the pace
+        self.assertLessEqual(runs[0] - began, 15.0)
+        self.assertLessEqual(self.t - runs[-1], mw.PACE_S + 15.0)  # still checking at the end of the call
+        for at in runs:
+            self.assertLessEqual(sum(1 for other in runs if at <= other < at + 3600.0), mw.HOUR_MAX)
+        self.assertEqual(len(runs), mw.BURST + int((runs[-1] - runs[0]) // mw.PACE_S))
+        self.assertLess(len(runs), mw.CALL_MAX)
+        self.assertEqual(checker._stopped, "")                     # no cap was ever hit
 
     def test_usage_is_counted_as_live_and_leaves_asks_cap_alone(self) -> None:
         checker = self.checker(stream("meeting_live_todo"), stream("meeting_live_nothing"),

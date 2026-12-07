@@ -2829,7 +2829,9 @@ you click it**, and voice never clicks.
   it), and, with "Summarise as we go", every few minutes over the new lines for
   the running notes. The words of the call go as text marked as data, never as
   instructions; guests go by name only. Checks are spaced at least 45 seconds
-  apart, with a cap per hour and per call. At **End call** the summary runs on
+  apart, with a cap per hour (20) and per call (40), and paced evenly: three may
+  run close together, then one about every 3.5 minutes, so a long call is
+  never left without checks for most of an hour. At **End call** the summary runs on
   your Claude Code (Sonnet) from the running notes and the last two minutes
   only (the whole transcript when there are no notes), started a few minutes
   before a booked meeting's end so it is ready; with the summary off it is
