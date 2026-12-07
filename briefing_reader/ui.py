@@ -691,6 +691,10 @@ def _set_status_style(label: QLabel, is_error: bool, normal: str) -> None:
     label.setProperty("error", is_error)
 
 
+# Quick fixes 2026-12-06: how long after the window opens the talk key's speech model starts loading (worker thread)
+TALK_WARM_DELAY_MS = 5000
+
+
 class _ElidedLabel(QLabel):
     """One line of plain text, elided at its width (the whole text is the tooltip then); it never
     asks for more width than it gets, so a toolbar never pushes its window wider."""
@@ -7031,6 +7035,8 @@ class AppController(QObject):
         self.blocks: Any = blocks_ui.BlocksController(self)   # the rundown as blocks on the BRIEFING screen (blocks_ui)
         self.agent: Any = self._create_agent(agent_factory)   # [agent]: a task worked through, or None while it is off
         self.talk: Any = self._create_talk()            # [talk]: the talk key's listening, or None while it is off
+        if self.talk is not None:                       # quick fixes 2026-12-06: the speech model loads in the background
+            QTimer.singleShot(TALK_WARM_DELAY_MS, self, self.talk.warm_up)   # soon after opening, not on the first talk
         self.wake: Any = self._create_wake()            # "Hey Jarvis" (wake_ui) beside the talk, or None without it
         self.voice_download: Any = self._create_voice_settings()   # [voice] engine "local": Settings > Voice's part
         self.outlook_connect: Any = self._create_outlook_settings()   # Settings > Accounts' Outlook part, or None

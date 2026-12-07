@@ -45,6 +45,9 @@ from . import gpu, talk
 
 MAX_CLIP_BYTES = talk.SAMPLE_RATE * talk.BYTES_PER_SAMPLE * int(talk.MAX_TALK_S + 5)
 IDLE_S = 600.0
+# [talk] warm_at_open: the process stays while Jarvis is open (it ends when his side closes its input, as he exits).
+# 30 days, under threading.TIMEOUT_MAX on Windows (about 49 days).
+KEEP_WHILE_OPEN_S = 30 * 24 * 3600.0
 THREADS = 4
 READY_TIMEOUT_S = 90.0            # loading the model (the first talk after a while; a slow disk)
 ANSWER_TIMEOUT_S = 60.0           # understanding one clip (at most MAX_TALK_S of speech)
@@ -226,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
     inp = open(0, "rb", buffering=0, closefd=False)  # noqa: SIM115
     return serve(inp, out, lambda: FasterWhisperTalk(Path(args.model), threads=args.threads, hints=args.hints,
                                                      device=args.device),
-                 idle_s=max(5.0, args.idle_s))
+                 idle_s=min(max(5.0, args.idle_s), KEEP_WHILE_OPEN_S))
 
 
 # --------------------------------------------------------------------------
@@ -350,6 +353,18 @@ class SpeechClient:
             self._kill()
             return {"ok": False, "error": ERR_TIMEOUT}
         return answer if isinstance(answer, dict) else None    # its output ended: it went idle, or failed
+
+    def warm(self) -> tuple[str, int]:
+        """Starts the process and waits until its model is loaded, so the next talk starts at once (quick fixes
+        2026-12-06: the first talk waited 72-82 s). ("" or an error code, load_ms; 0 when it was running already).
+        Blocking: a worker thread, never the GUI's. A talk that comes meanwhile waits for this load, not a second one."""
+        with self._lock:
+            if self.running():
+                return "", 0
+            error, load_ms = self._start()
+            if not error:
+                self._last_used = time.monotonic()     # warm from now: the idle time counts from here
+            return error, load_ms
 
     def understand(self, pcm: bytes) -> Heard:
         if not pcm:

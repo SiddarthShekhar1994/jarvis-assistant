@@ -4355,9 +4355,11 @@ as typed words do, and "stop" stops it.
   (faster-whisper `small.en`, about 480 MB) downloaded only when you click
   Download in Settings > Talk; the sound is kept in memory for the moment it
   takes, never saved, and no log holds what you said (only how long and how
-  many characters). The model stays loaded for 10 minutes after a talk
-  (`[talk] keep_warm_minutes`), so the next one starts at once; the first after
-  a while takes a few seconds while it loads.
+  many characters). The model loads in the background a few seconds after
+  Jarvis opens and stays loaded while he is open (`[talk] warm_at_open`), so
+  even the first talk starts at once; with `warm_at_open = false` it loads on
+  the first talk and stays for 10 minutes after one
+  (`[talk] keep_warm_minutes`).
 - **Live captions.** While you talk, the words he has heard so far show on the
   bar's status line (in the window and on the HUD) and as Home's dim caption
   line, the newest eight words in quotes, a little behind you. They are on screen
@@ -6274,6 +6276,7 @@ file to go back to `config.toml` for all of them.
 | `[meetings] live_model` | `"distil-large-v3"` | The helper's speech model (as `[talk] model`); never downloaded by the helper. |
 | `[meetings] live_claude` | `true` | Live checks and running notes may use your Claude Code (Haiku). `false`: nothing about the call goes to Claude during it. |
 | `[talk] keep_warm_minutes` | `10` | How long the speech model stays loaded after a talk, so the next starts at once (1..120). |
+| `[talk] warm_at_open` | `true` | Load the speech model in the background as Jarvis opens and keep it while he is open (keep_warm_minutes then doesn't apply). |
 | `[talk] quiet_ms` | `500` | How much quiet after you speak ends a talk, in milliseconds (300..2000). |
 | `[talk] live_captions` | `"auto"` | [Live captions](#talk-to-jarvis-the-talk-key) while you talk, on screen only: `"auto"` while talk's speech runs on the graphics card, `"on"` on the processor too (there a caption can take seconds and the final words wait for the one being made; after one slower than 1.5 s none more that talk), `"off"`. Not in the shipped `config.toml` (the code default holds); Settings > Talk's Change sets it too. |
 | `[talk] hints` | `[]` | Names Jarvis should expect to hear, e.g. `["Spotify", "Notion"]` ("Jarvis" always is); at most 20 short names. |

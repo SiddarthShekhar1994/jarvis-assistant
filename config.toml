@@ -435,6 +435,7 @@ key = "ctrl+alt+space"        # the talk key; never the [hotkey] combo or the [d
 model = "small.en"            # "small.en" (about 480 MB), "base.en" (145 MB, quicker, less sure), "medium.en" (1.5 GB, the meetings' model) or "distil-large-v3" (1.5 GB, the most accurate: best on an NVIDIA GPU)
 device = "auto"               # "auto": an NVIDIA GPU when it works (README "Speech on an NVIDIA GPU"), else the CPU; "cpu": never the GPU
 keep_warm_minutes = 10        # the speech model stays loaded this long after a talk, so the next starts at once (1..120)
+warm_at_open = true           # load the speech model in the background as Jarvis opens and keep it while he is open, so the first talk starts at once; false: only on a talk, then let go after keep_warm_minutes
 quiet_ms = 500                # this much quiet after you speak ends a talk, in milliseconds (300..2000)
 hints = []                    # names he should expect to hear, e.g. ["Spotify", "Notion"] ("Jarvis" always is)
 # "Hey Jarvis" (hands-free) is turned on in Settings > Talk or the tray menu, not here; its wake model is downloaded

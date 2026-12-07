@@ -605,6 +605,7 @@ class TalkConfig:
     model: str = "small.en"         # one of TALK_MODELS
     device: str = "auto"            # one of SPEECH_DEVICES
     keep_warm_minutes: int = 10     # the speech model stays loaded this long after the last talk (1..120)
+    warm_at_open: bool = True       # load it in the background as Jarvis opens and keep it while he is open
     quiet_ms: int = 500             # this much quiet after speech ends a talk (300..2000 ms)
     hints: tuple[str, ...] = ()     # names the speech model should expect, besides "Jarvis" (at most 20)
     live_captions: str = "auto"     # one of LIVE_CAPTIONS: partial words on screen while the owner talks
@@ -1813,6 +1814,7 @@ def _parse_talk(doc: Mapping[str, Any], environ: Mapping[str, str] | None = None
                       device=r.choice("device", d.device, SPEECH_DEVICES),
                       keep_warm_minutes=r.integer("keep_warm_minutes", d.keep_warm_minutes,
                                                   *TALK_RANGES["keep_warm_minutes"]),
+                      warm_at_open=r.boolean("warm_at_open", d.warm_at_open),
                       quiet_ms=r.integer("quiet_ms", d.quiet_ms, *TALK_RANGES["quiet_ms"]),
                       hints=tuple(hints), live_captions=r.choice("live_captions", d.live_captions, LIVE_CAPTIONS))
 

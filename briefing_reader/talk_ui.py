@@ -569,11 +569,52 @@ class TalkController(QObject):
         return SpeechClient(folder, hints=hints, idle_s=idle_s, device=getattr(self._cfg, "device", "auto"))
 
     def _ensure_client(self) -> Any:
-        """The speech process's client (made once; making it starts no process)."""
+        """The speech process's client (made once; making it starts no process). With [talk] warm_at_open it keeps
+        the model while Jarvis is open, else for keep_warm_minutes after a talk."""
         if self._client is None:
-            self._client = self._client_factory(self._folder, talk.hint_prompt(self._cfg.hints),
-                                                float(self._cfg.keep_warm_minutes * 60))
+            from .talk_speech import KEEP_WHILE_OPEN_S
+
+            idle_s = KEEP_WHILE_OPEN_S if self._warm_at_open() else float(self._cfg.keep_warm_minutes * 60)
+            self._client = self._client_factory(self._folder, talk.hint_prompt(self._cfg.hints), idle_s)
         return self._client
+
+    def _warm_at_open(self) -> bool:
+        return bool(getattr(self._cfg, "warm_at_open", False))
+
+    def warm_up(self) -> None:
+        """Quick fixes 2026-12-06: loads the speech model in the background as Jarvis opens (the first talk waited
+        72-82 s for it), on a worker thread: the window and the talk key never wait for it, and a talk that comes
+        meanwhile waits only for this same load. Nothing happens with [talk] warm_at_open off, while closing, or when
+        a talk could not run anyway (an add-on or the model missing). Logs only how long it took and where it runs."""
+        if self._closing or not self._warm_at_open():
+            return
+        if self._speech_missing() or not self._model_ready():
+            logger.info("Talk: the speech model is not warmed at open (%s)",
+                        "add-on missing" if self._speech_missing() else "model not downloaded")
+            return
+        client = self._ensure_client()
+        warm = getattr(client, "warm", None)
+        if warm is None:
+            return
+
+        def work() -> None:
+            began = time.monotonic()
+            try:
+                error, load_ms = warm()
+            except Exception as exc:  # noqa: BLE001 - a failed warm-up leaves the first talk to load it, as before
+                logger.warning("Talk: warming the speech model failed (%s)", type(exc).__name__)
+                return
+            took = int((time.monotonic() - began) * 1000)
+            if error:
+                logger.warning("Talk: warming the speech model failed (%s) after %d ms", error, took)
+            else:
+                logger.info("Talk: speech model warm at open in %d ms (model load %d ms, %s)", took, load_ms,
+                            str(getattr(client, "device", "") or "?"))
+
+        if self._threaded:
+            threading.Thread(target=work, name="talk-warm", daemon=True).start()
+        else:
+            work()
 
     def _understand(self, clip: bytes) -> None:
         client = self._ensure_client()
@@ -765,7 +806,9 @@ class TalkController(QObject):
                 ("Add-ons", "installed" if not missing else "missing: " + ", ".join(missing)),
                 ("Last talk used", self._microphone_row()),
                 ("Quiet that ends a talk", f"{self._cfg.quiet_ms} ms"),
-                ("Model kept loaded", f"{self._cfg.keep_warm_minutes} min after a talk"),
+                # warm_at_open: the minutes don't apply, so that row (and its Change button) gives way to this one
+                ("Model loaded", "as Jarvis opens, kept while he is open") if self._warm_at_open()
+                else ("Model kept loaded", f"{self._cfg.keep_warm_minutes} min after a talk"),
                 ("Live captions", settings_edit.value_words("talk.live_captions", self._captions_setting()))]
         if self.extra_rows is not None:
             try:
@@ -831,6 +874,8 @@ class TalkController(QObject):
         logger.info("Talk: the model download ended (%s)", error or "ready")
         self._show_panel()
         self._refresh_settings()
+        if not error:
+            self.warm_up()                          # warm_at_open: loaded now, not on the first talk
 
     # ---- the app closing ------------------------------------------------------------------------------------
 
