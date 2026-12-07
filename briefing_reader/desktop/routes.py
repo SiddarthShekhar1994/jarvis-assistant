@@ -128,6 +128,27 @@ _FINDING_RE = _pattern(r"(?:find|locate|look\s+for|where\s+(?:is|are|did\s+i\s+(
 _ORGANISING_RE = _pattern(r"(?:tidy(?:\s+up)?|organi[sz]e|sort(?:\s+out)?|file(?:\s+away)?|move|put|rename|"
                           r"zip(?:\s+up)?|compress|copy|duplicate|delete|remove|bin|trash|get\s+rid\s+of)"
                           r"\s+(?P<what>\S.*?)[.!?]?")
+# Google's own web apps by the names the owner calls them ("open my gmail inbox", "open google calendar"): they open at
+# once in his own browser (the Chrome switch, round 2, 2026-12-06), even with a Jarvis word in them - "open my calendar"
+# or "open my inbox" without "gmail" / "google" stays Jarvis's own. Chrome's first signed-in account (/u/0) is shown.
+GOOGLE_APPS = {"gmail": "https://mail.google.com/mail/u/0/#inbox", "mail": "https://mail.google.com/mail/u/0/#inbox",
+               "calendar": "https://calendar.google.com/", "drive": "https://drive.google.com/",
+               "docs": "https://docs.google.com/document/", "sheets": "https://docs.google.com/spreadsheets/",
+               "slides": "https://docs.google.com/presentation/", "maps": "https://www.google.com/maps",
+               "meet": "https://meet.google.com/", "photos": "https://photos.google.com/"}
+_OPEN_GOOGLE_RE = _pattern(r"(?:open|launch|go\s+to|pull\s+up|bring\s+up)\s+(?:up\s+)?(?:my\s+|the\s+)?"
+                           r"(?:(?P<gmail>gmail)|google\s+(?P<app>mail|calendar|drive|docs|sheets|slides|maps|meet|photos))"
+                           r"(?:\s+(?:inbox|calendar))?(?:\s+(?:site|website|page|tab|in\s+chrome))?")
+
+
+def google_app(text: Any) -> str:
+    """The https address of the Google web app ``text`` asks to open ("open my gmail inbox"), or ""."""
+    match = _OPEN_GOOGLE_RE.fullmatch(" ".join(str(text or "").split()))
+    if not match:
+        return ""
+    return GOOGLE_APPS["gmail" if match.group("gmail") else match.group("app").casefold()]
+
+
 # Jarvis's own things and screens: never a desktop request.
 _JARVIS_THINGS_RE = re.compile(
     r"\b(?:e-?mails?|g?mail|inbox|messages?|threads?|repl(?:y|ies)|calendar|events?|meetings?|invites?|"
@@ -154,6 +175,8 @@ def desktop_request(text: Any) -> bool:
     if not text:
         return False
     if any(pattern.fullmatch(text) for _kind, pattern in _PC + _NOT_YET) or _UNDO_RE.fullmatch(text):
+        return True
+    if google_app(text):
         return True
     match = _OPENING_RE.fullmatch(text)
     if match:
@@ -272,6 +295,9 @@ def route(text: Any, context: DesktopContext | None = None, *,
     match = _OPEN_URL_RE.fullmatch(text)
     if match and not guard.url_problem(match.group("url")):
         return LocalRoute(dv.OPEN_URL, dv.INSTANT, target=match.group("url"))      # typed word for word
+    url = google_app(text)
+    if url:                                             # "open my gmail inbox": at once, in his own browser
+        return LocalRoute(dv.OPEN_URL, dv.INSTANT, target=url)
     match = _OPEN_HOST_RE.fullmatch(text)
     if match and match.group("end").casefold() in WEB_ENDINGS:
         url = "https://" + match.group("host") + (match.group("path") or "")

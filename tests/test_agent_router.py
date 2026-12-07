@@ -30,7 +30,7 @@ PLAIN = {"say": "It's at two.", "question": "", "lines": []}
 # model a table's cells are text, a figure too ("3,400"): in the FRAMES section and in the rows' description, so a
 # numeric cell no longer costs a schema retry. Off, not a word of the agent reaches them.
 OFF_FILES = {cli.PROMPT_FILE: "192fd1619fe5fbbf468833801b2563caead318ced51148754c0917651b310a83",   # the latest-email search
-             cli.DESKTOP_PROMPT_FILE: "e75ccd9eeef12187d192d3030973004b5f43111cedd0527cbb2c041aebbfc8b8",
+             cli.DESKTOP_PROMPT_FILE: "3cc727e597d2b098cb5307b67397183309bc933189e83eeb36fba819c5f111ca",
              cli.SCHEMA_FILE: "6a4ceb66202d0e53ef9f3d437623f691dea9b8a5ea515084ecc9959c5309f811",
              cli.DESKTOP_SCHEMA_FILE: "a7f840a4251b93d04fb0b5f2c6e9131c52e43c6528421b3e098c71caa8890b84"}
 # schema_text() and mode_schema_text("desktop") off: (length, sha256) - part 6's "topic" and "frames" in the first (and
@@ -47,7 +47,7 @@ ON_SCHEMAS = {(False, False): (3695, "719fee874b5e4b3c43d0298f0925c924679b8adcad
               (True, True): (4878, "92be9be5c32948474c436be1019deb016e8be936ee7dc62618e835cbbe1e1813")}
 ON_DESKTOP_SCHEMA = (2743, "f9e3f8f1e7462fc1e8cd2efbed0944bbc138c22f340690c2fc6cab51c289c682")
 ON_PROMPTS = {cli.PROMPT_FILE_AGENT: "e7801d80549c215c793d8129a77615c6ea70b7f631df17fa007810a39f9122f0",   # the latest-email search
-              cli.DESKTOP_PROMPT_FILE_AGENT: "bb68ecf3db2688ed2c428c897b238f9b4f9d17669fd428b7f26b8328b8ec5af5"}
+              cli.DESKTOP_PROMPT_FILE_AGENT: "750f1739982c3542471bd0e6109c687b9c2c14b115c313799183d8943dae8bcc"}
 
 
 def sha(text: str) -> tuple[int, str]:
