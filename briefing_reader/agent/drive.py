@@ -13,6 +13,8 @@ typed, what the owner's Send card shows, and one run's use of the window with ta
                                     itself, and the note that only a click sends
     DriveCaps                       one task's pages, page actions and Send cards: reaching one asks "Keep going?"
                                     (agent.runner), as the turn and minute budget does
+    chrome_scripts()                the seven scripts above as the Chrome extension ships them (``drive_controls`` ...), each
+                                    a NamedScript (its ``name`` and JSON ``args``) in the window as well
     DriveBrowser                    the seam agent.web's Browser grows for this (part 2 builds it in agent.browser)
     DriveSession(browser, engine, caps)   agent.web's WebSession with up to MAX_TABS tabs and the seal
 
@@ -30,13 +32,32 @@ as the owner (site_signins: a site he listed) is read only: every button there p
 words would sign out, delete, unsubscribe or commit is not followed (D_SIGNED_IN); agent.browser refuses its form
 submits and its writes unless the card's click presses them.
 
-Nothing here logs anything; no repr holds a value, a label, a name, an address or a host.
+In the owner's own Chrome (the extension: agent.chrome; part 3 of its build). A page that agent.web read there, because the
+window was turned away from it (the fall-through, WebSession._open_in), is a Chrome tab: its controls, typing, choosing,
+clicks, presses and scrolls go to Chrome by named script (``drive_*``, chrome_scripts()), and the rules above hold
+unchanged, every page counting as signed in as the owner: every button press puts the Send card up, a link whose words
+would sign out, delete, unsubscribe or commit is not followed (D_SIGNED_IN), and only the owner's click presses. A drive
+run uses Chrome for at most one tab at a time: the one that fell through last (its page is the only one in Chrome's one
+Jarvis tab; another tab falling through takes the place and loses its page, unless a Send card waits there). Added for
+Chrome:
+  - Jarvis types there only the owner's own words. A value (typed, or an option chosen) that the run's taint set hits (from
+    his mail, files, calendar or the conversation: ``taint_hits``, the one the Send card tags values with) is never put into
+    a Chrome tab: D_TAINT_VALUE, a fixed code and words, nothing sent to Chrome. With no ``taint_hits`` to ask nothing is
+    typed there. Those runs use Jarvis's own sealed window.
+  - The seal is the extension's, per tab: before the first value the tab's network is blocked by a session rule, and
+    Jarvis types nothing until the extension says that rule is in (no answer: D_NO_SEAL, nothing typed). press_approved
+    lifts it for the card's hosts alone around the owner's press. Known gap: a connection the page opened BEFORE the seal
+    is not cut here (it is in Jarvis's own window): that is why Jarvis types only the owner's own words there.
+  - The extension refuses password, file, card-number and one-time-code fields itself too (the scripts answer ``refused``).
+
+Logs hold kinds only ("Chrome: refused (taint_value)"); no repr holds a value, a label, a name, an address or a host.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 import secrets
@@ -49,14 +70,17 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from .. import site_signins
+from .. import site_signins, snapshots
 from ..actions import link_host, web_link_problem
 from ..desktop import guard
 from ..snapshots import LOCAL_BASE_URL
 from ..format_chars import drop_invisible, invisible_char
 from . import web
-from .web import _JS_HELPERS, _JS_UNSEEN, NO_PAGE, Browser, Call, Opened, WebRefused, WebSession
+from .web import _JS_HELPERS, _JS_UNSEEN, NO_PAGE, Browser, Call, NamedScript, Opened, WebRefused, WebSession
 
+logger = logging.getLogger(__name__)
+
+CHROME_PREFIX = "drive_"          # a script's name in the Chrome extension: drive_controls, drive_type, drive_press ...
 MAX_CONTROLS = 150                # controls list_controls gives, at most
 MAX_OPTIONS = 30                  # a list's options it names, at most
 NAME_CAP = 120
@@ -102,8 +126,9 @@ D_WRONG_KIND, D_NO_OPTION, D_NO_LINK, D_BAD_INPUT = "wrong_kind", "no_option", "
 D_TYPED_ONCE, D_MISSING, D_MOVED, D_OTHER_WINDOW = "typed_once", "field_gone", "page_moved", "other_window"
 D_TOO_LONG, D_TOO_MANY, D_NOT_CLOSED = "too_long", "too_many_values", "not_closed"
 D_SIGNED_IN = "signed_in_read_only"   # a link that would change the owner's account, on a page signed in as him
+D_TAINT_VALUE = "taint_value"         # a value from the owner's private data, for a page in his own Chrome
 REFUSAL_CODES = frozenset({D_SECRET_FIELD, D_FILE_FIELD, D_PAYMENT, D_SECRET_VALUE, D_CARD_NUMBER, D_IBAN,
-                           D_NATIONAL_ID})
+                           D_NATIONAL_ID, D_TAINT_VALUE})
 # What came of an approved Send (SendOutcome.code).
 S_SENT, S_CHANGED, S_GONE, S_UNKNOWN = "sent", "changed", "gone", "unknown"
 S_NOT_SENT, S_STAYED = "not_sent", "stayed"   # no new page: the form did not go / the page kept it (sealed again)
@@ -153,6 +178,8 @@ TOO_MANY_TEXT = ("That form carries more values the page set itself than a card 
                  "send it. Leave it for the owner and say so in your report.")
 NOT_CLOSED_TEXT = ("Tab {tab} could not be closed just now, so it still holds what Jarvis typed and the window stays "
                    "sealed. Call close_tab {tab} again.")
+TAINT_VALUE_TEXT = ("That value came from the owner's private data, and Jarvis never types such values into the owner's "
+                    "Chrome. Leave the field for the owner, or say so in your report.")
 SIGNED_IN_LINK_TEXT = ("This page is signed in as the owner, and Jarvis only reads there: he doesn't follow a link "
                        "that would sign out, delete, unsubscribe or change something. Leave it for the owner and say "
                        "so in your report.")
@@ -231,6 +258,14 @@ function submitterOf(el) {
   return (tag === 'button' && (attr(el, 'type') || 'submit').toLowerCase() === 'submit')
     || (tag === 'input' && (type === 'submit' || type === 'image'));
 }
+function secretField(el) {
+  var type = typeOf(el), tokens = attr(el, 'autocomplete').toLowerCase().split(/\\s+/);
+  if (type === 'password' || type === 'file') { return true; }
+  for (var i = 0; i < tokens.length; i++) {
+    if (/^(?:cc-.*|one-time-code|.*-password|password)$/.test(tokens[i])) { return true; }
+  }
+  return false;
+}
 function howOf(el) {
   var form = formOf(el), tag = tagOf(el), type = typeOf(el), submitter = submitterOf(el);
   var field = tag === 'textarea' || (tag === 'input' && !submitter && ['checkbox', 'radio', 'button', 'reset', 'file']
@@ -285,17 +320,7 @@ function snapshotOf(el, keys) {{
 """
 
 
-def _script(op: str, args: dict[str, Any], body: str) -> str:
-    """One drive script: its op as a mark (the fakes read it), its arguments as JSON on a line of their own, the helpers,
-    then its body. It answers JSON text."""
-    return (f"(function () {{/*drive:{op}*/\nvar ARGS = {json.dumps(args)};\n" + _JS_HELPERS + _JS_UNSEEN + _JS_DRIVE
-            + _JS_FORM + body + "\n})()")
-
-
-def controls_script(gen: str) -> str:
-    """The page's visible controls, as JSON text, and the elements kept in the isolated world under ``gen`` for the
-    refs. What the owner can't see is counted, never listed."""
-    return _script("controls", {"gen": gen, "max": MAX_CONTROLS, "options": MAX_OPTIONS}, f"""
+_CONTROLS_BODY = f"""
 var found = all('a[href], button, input, select, textarea, [role="button"], [role="link"]');
 var els = [], rows = [], forms = [], formIndex = new Map(), left = 0, above = 0, more = false;
 function nameOf(el, tag, type, role) {{
@@ -352,29 +377,12 @@ for (var i = 0; i < found.length; i++) {{
 }}
 window['{STORE}'] = {{gen: ARGS.gen, els: els}};
 return JSON.stringify({{gen: ARGS.gen, url: String(location.href), title: title().slice(0, {web.TITLE_CAP * 2}),
-                       controls: rows, forms: forms, left: left, above: above, more: more}});""")
+                       controls: rows, forms: forms, left: left, above: above, more: more}});"""
 
-
-def _typing(text: str) -> tuple[int, int, int]:
-    """(characters a step, milliseconds between steps, the whole time): ~TYPE_MS_PER_CHAR a character, TYPE_MAX_MS at
-    most."""
-    size = len(text)
-    if not size:
-        return 1, 0, 0
-    total = min(TYPE_MS_PER_CHAR * size, TYPE_MAX_MS)
-    ticks = min(size, TYPE_TICKS)
-    return math.ceil(size / ticks), max(1, total // ticks), total
-
-
-def type_script(gen: str, n: int, text: str, key: int = 0) -> str:
-    """``text`` typed into control ``n`` as the owner can watch it: focus, the value emptied, then a few characters at
-    a time through the native setter with an input event each, and a change event at the end. The element is kept in
-    the MINE store under ``key`` first. It answers at once with how long the typing takes ({"stale": 1}: the ref is not
-    this page's; {"again": 1}: Jarvis set that element already, and nothing was typed)."""
-    per, step, total = _typing(text)
-    return _script("type", {"gen": gen, "n": n, "text": text, "per": per, "step": step, "ms": total, "key": key}, """
+_TYPE_BODY = """
 var el = refOf(ARGS.n);
 if (!el) { return stale(); }
+if (secretField(el)) { return JSON.stringify({refused: 1}); }
 var mine = mineStore();
 if (mine.keys.has(el)) { return JSON.stringify({again: 1}); }
 mine.keys.set(el, ARGS.key); mine.els[ARGS.key] = el;
@@ -388,15 +396,12 @@ function next() {
   if (at < text.length) { window.setTimeout(next, ARGS.step); } else { fire(el, 'change'); }
 }
 if (text.length) { window.setTimeout(next, ARGS.step); } else { fire(el, 'change'); }
-return JSON.stringify({ok: 1, ms: ARGS.ms});""")
+return JSON.stringify({ok: 1, ms: ARGS.ms});"""
 
-
-def choose_script(gen: str, n: int, option: str | None = None, checked: bool | None = None, key: int = 0) -> str:
-    """A list's option chosen by its words or value, or a box ticked or not, with input and change events. The element
-    is kept in the MINE store under ``key``, or the key it has already (the answer's "key")."""
-    return _script("choose", {"gen": gen, "n": n, "option": option, "checked": checked, "key": key}, """
+_CHOOSE_BODY = """
 var el = refOf(ARGS.n);
 if (!el) { return stale(); }
+if (secretField(el)) { return JSON.stringify({refused: 1}); }
 var mine = mineStore(), key = mine.keys.has(el) ? mine.keys.get(el) : ARGS.key;
 if (tagOf(el) === 'select') {
   var wanted = String(ARGS.option || '').trim().toLowerCase(), at = -1;
@@ -412,25 +417,15 @@ if (tagOf(el) === 'select') {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked').set.call(el, !!ARGS.checked);
 }
 fire(el, 'input'); fire(el, 'change');
-return JSON.stringify({ok: 1, value: valueOf(el), key: key});""")
+return JSON.stringify({ok: 1, value: valueOf(el), key: key});"""
 
-
-def click_script(gen: str, n: int) -> str:
-    """A button clicked (never a link: Jarvis opens a link's address himself, as open_page does)."""
-    return _script("click", {"gen": gen, "n": n}, """
+_CLICK_BODY = """
 var el = refOf(ARGS.n);
 if (!el) { return stale(); }
 HTML.click.call(el);
-return JSON.stringify({ok: 1});""")
+return JSON.stringify({ok: 1});"""
 
-
-def press_script(gen: str, n: int, mine: Sequence[int] = (), expect: str = "") -> str:
-    """The press the owner's Send allowed: a submit button submits its form with itself as the submitter, Enter in a
-    field submits its form, and anything else is clicked. First, in the same task, what the press would send is read
-    once more (form_script's very answer, ``expect``): anything else answers {"changed": 1} and nothing is pressed. The
-    answer says how it pressed and whether the form's submit event came (``fired``: none when the form is invalid) and
-    a script of the page took it over (``prevented``). Only ever run by DriveBrowser.press_approved."""
-    return _script("press", {"gen": gen, "n": n, "mine": list(mine), "expect": expect}, """
+_PRESS_BODY = """
 var el = refOf(ARGS.n);
 if (!el) { return stale(); }
 if (JSON.stringify(snapshotOf(el, ARGS.mine)) !== ARGS.expect) { return JSON.stringify({changed: 1}); }
@@ -446,23 +441,14 @@ try {
     });
   } else { HTML.click.call(el); }
 } finally { window.removeEventListener('submit', noted, true); }
-return JSON.stringify({ok: 1, how: how, fired: !!seen, prevented: !!(seen && seen.defaultPrevented)});""")
+return JSON.stringify({ok: 1, how: how, fired: !!seen, prevented: !!(seen && seen.defaultPrevented)});"""
 
-
-def form_script(gen: str, n: int, mine: Sequence[int]) -> str:
-    """What a press of control ``n`` would send, as JSON text (_JS_FORM's snapshotOf): its words, what the press does
-    (``how``: submit, enter, key or click), its form's method, action and target as its submitter sends it, every named
-    field of that form with its value (whole in length and hash) and whether the owner can see it, and the values of
-    the elements Jarvis set (``mine``, by their MINE keys; ``missing``: keys whose element is gone)."""
-    return _script("form", {"gen": gen, "n": n, "mine": list(mine)}, """
+_FORM_BODY = """
 var el = refOf(ARGS.n);
 if (!el) { return stale(); }
-return JSON.stringify(snapshotOf(el, ARGS.mine));""")
+return JSON.stringify(snapshotOf(el, ARGS.mine));"""
 
-
-def scroll_script(gen: str, where: str = "", n: int = 0) -> str:
-    """The window scrolls up or down most of a screen, to the top, or to control ``n``."""
-    return _script("scroll", {"gen": gen, "where": where, "n": n}, """
+_SCROLL_BODY = """
 var box = got(DOC, 'scrollingElement', document) || got(DOC, 'documentElement', document);
 if (ARGS.n) {
   var el = refOf(ARGS.n);
@@ -470,7 +456,85 @@ if (ARGS.n) {
   ELEMENT.scrollIntoView.call(el, {block: 'center'});
 } else if (ARGS.where === 'top') { window.scrollTo(0, 0); }
 else { window.scrollBy(0, Math.round(window.innerHeight * 0.8) * (ARGS.where === 'up' ? -1 : 1)); }
-return JSON.stringify({top: window.scrollY, height: box.scrollHeight});""")
+return JSON.stringify({top: window.scrollY, height: box.scrollHeight});"""
+
+_BODIES = {"controls": _CONTROLS_BODY, "type": _TYPE_BODY, "choose": _CHOOSE_BODY, "click": _CLICK_BODY,
+           "press": _PRESS_BODY, "form": _FORM_BODY, "scroll": _SCROLL_BODY}
+
+
+def _script(op: str, args: dict[str, Any], body: str) -> NamedScript:
+    """One drive script: its op as a mark (the fakes read it), its arguments as JSON on a line of their own, the helpers,
+    then its body. It answers JSON text. The window runs the source as it is; the Chrome extension, which runs no string,
+    runs the shipped function ``drive_<op>`` (chrome_scripts) with ``args`` (the NamedScript's)."""
+    source = (f"(function () {{/*drive:{op}*/\nvar ARGS = {json.dumps(args)};\n" + _JS_HELPERS + _JS_UNSEEN
+              + _JS_DRIVE + _JS_FORM + body + "\n})()")
+    return NamedScript(source, CHROME_PREFIX + op, args)
+
+
+def chrome_scripts() -> dict[str, str]:
+    """The seven scripts as the Chrome extension ships them: ``drive_<op>`` -> ``function (A) { ... }``, the same text as
+    the window runs with its arguments in the one argument ``A`` instead of a line of JSON. Nothing per call is in them."""
+    return {CHROME_PREFIX + op: ("function (A) {var ARGS = A;\n" + _JS_HELPERS + _JS_UNSEEN + _JS_DRIVE + _JS_FORM
+                                 + body + "\n}") for op, body in _BODIES.items()}
+
+
+def controls_script(gen: str) -> NamedScript:
+    """The page's visible controls, as JSON text, and the elements kept in the isolated world under ``gen`` for the
+    refs. What the owner can't see is counted, never listed."""
+    return _script("controls", {"gen": gen, "max": MAX_CONTROLS, "options": MAX_OPTIONS}, _CONTROLS_BODY)
+
+
+def _typing(text: str) -> tuple[int, int, int]:
+    """(characters a step, milliseconds between steps, the whole time): ~TYPE_MS_PER_CHAR a character, TYPE_MAX_MS at
+    most."""
+    size = len(text)
+    if not size:
+        return 1, 0, 0
+    total = min(TYPE_MS_PER_CHAR * size, TYPE_MAX_MS)
+    ticks = min(size, TYPE_TICKS)
+    return math.ceil(size / ticks), max(1, total // ticks), total
+
+
+def type_script(gen: str, n: int, text: str, key: int = 0) -> NamedScript:
+    """``text`` typed into control ``n`` as the owner can watch it: focus, the value emptied, then a few characters at
+    a time through the native setter with an input event each, and a change event at the end. The element is kept in
+    the MINE store under ``key`` first. It answers at once with how long the typing takes ({"stale": 1}: the ref is not
+    this page's; {"again": 1}: Jarvis set that element already, and nothing was typed)."""
+    per, step, total = _typing(text)
+    return _script("type", {"gen": gen, "n": n, "text": text, "per": per, "step": step, "ms": total, "key": key}, _TYPE_BODY)
+
+
+def choose_script(gen: str, n: int, option: str | None = None, checked: bool | None = None, key: int = 0) -> NamedScript:
+    """A list's option chosen by its words or value, or a box ticked or not, with input and change events. The element
+    is kept in the MINE store under ``key``, or the key it has already (the answer's "key")."""
+    return _script("choose", {"gen": gen, "n": n, "option": option, "checked": checked, "key": key}, _CHOOSE_BODY)
+
+
+def click_script(gen: str, n: int) -> NamedScript:
+    """A button clicked (never a link: Jarvis opens a link's address himself, as open_page does)."""
+    return _script("click", {"gen": gen, "n": n}, _CLICK_BODY)
+
+
+def press_script(gen: str, n: int, mine: Sequence[int] = (), expect: str = "") -> NamedScript:
+    """The press the owner's Send allowed: a submit button submits its form with itself as the submitter, Enter in a
+    field submits its form, and anything else is clicked. First, in the same task, what the press would send is read
+    once more (form_script's very answer, ``expect``): anything else answers {"changed": 1} and nothing is pressed. The
+    answer says how it pressed and whether the form's submit event came (``fired``: none when the form is invalid) and
+    a script of the page took it over (``prevented``). Only ever run by DriveBrowser.press_approved."""
+    return _script("press", {"gen": gen, "n": n, "mine": list(mine), "expect": expect}, _PRESS_BODY)
+
+
+def form_script(gen: str, n: int, mine: Sequence[int]) -> NamedScript:
+    """What a press of control ``n`` would send, as JSON text (_JS_FORM's snapshotOf): its words, what the press does
+    (``how``: submit, enter, key or click), its form's method, action and target as its submitter sends it, every named
+    field of that form with its value (whole in length and hash) and whether the owner can see it, and the values of
+    the elements Jarvis set (``mine``, by their MINE keys; ``missing``: keys whose element is gone)."""
+    return _script("form", {"gen": gen, "n": n, "mine": list(mine)}, _FORM_BODY)
+
+
+def scroll_script(gen: str, where: str = "", n: int = 0) -> NamedScript:
+    """The window scrolls up or down most of a screen, to the top, or to control ``n``."""
+    return _script("scroll", {"gen": gen, "where": where, "n": n}, _SCROLL_BODY)
 
 
 # --------------------------------------------------------------------------
@@ -983,9 +1047,7 @@ class DriveSession(WebSession):
         self._active: _Tab | None = self._tabs[0]
         self._next_id = 2
         self._blank = _Tab(0)
-        super().__init__(browser, engine)
-        self.chrome_held = chrome         # the owner's Chrome, held for filling in pages there (a later part): the
-                                          # session reads nothing in it now (WebSession.chrome stays None)
+        super().__init__(browser, engine, chrome)   # the owner's Chrome: a page the window is turned away from is read there
         self.caps = caps if caps is not None else DriveCaps()
         self._declined: set[str] = set()
         self._typed_values: list[str] = []
@@ -1060,6 +1122,30 @@ class DriveSession(WebSession):
     def _number(self, tab: _Tab) -> int:
         return self._tabs.index(tab) + 1 if tab in self._tabs else 0
 
+    # ---- the owner's Chrome: a tab whose page was read there is a Chrome tab ---------------------------------
+
+    def _in_chrome(self, tab: _Tab) -> bool:
+        page = tab.page
+        return self.chrome is not None and page is not None and page.via_chrome
+
+    def _where(self, tab: _Tab, browser: DriveBrowser) -> tuple[DriveBrowser, int]:
+        """The browser that holds ``tab``'s page and the tab's number there: Chrome (its one Jarvis tab) for a Chrome
+        tab, else the window and the tab's own id."""
+        if self._in_chrome(tab):
+            return self.chrome, int(getattr(self.chrome, "tab", 1))      # type: ignore[return-value]
+        return browser, tab.id
+
+    def _chrome_try(self, chrome: Browser, address: str, call: Call) -> Opened | snapshots.ShotResult | None:
+        """The fall-through into Chrome, for a drive run: Chrome has one Jarvis tab, so another tab that is in Chrome
+        loses its page to this one (no Send card may wait on it: the card's page would be gone)."""
+        mine = self._active
+        for other in self._tabs:
+            if other is not mine and self._in_chrome(other):
+                if other.pending is not None:
+                    raise WebRefused(D_CARD_UP, CARD_UP_TEXT)
+                other.page, other.book = None, None
+        return super()._chrome_try(chrome, address, call)
+
     # ---- checks -------------------------------------------------------------------------------------------
 
     def _no_loads(self) -> None:
@@ -1122,8 +1208,9 @@ class DriveSession(WebSession):
                  settle_s: float = 0.0) -> tuple[dict[str, Any], str]:
         """``source`` in ``tab``; its answer as a dict, and as the text it came as. A ref the page no longer has:
         STALE; no page: NO_PAGE."""
-        done = browser.act(tab.id, source, settle_s=settle_s, timeout_s=self._wait(call, web.SCRIPT_TIMEOUT_S + settle_s),
-                           cancelled=call.cancelled)
+        where, number = self._where(tab, browser)
+        done = where.act(number, source, settle_s=settle_s, timeout_s=self._wait(call, web.SCRIPT_TIMEOUT_S + settle_s),
+                         cancelled=call.cancelled)
         call.check()
         if not done.ok or done.answer == NO_PAGE:
             tab.book = None
@@ -1145,7 +1232,8 @@ class DriveSession(WebSession):
         """The first value into ``tab``: the window is sealed, its open connections cut, before anything is typed."""
         if tab.held:
             return
-        if not browser.seal(True, timeout_s=self._wait(call, web.SCRIPT_TIMEOUT_S), cancelled=call.cancelled):
+        where, _number = self._where(tab, browser)       # a Chrome tab: that tab's network, by the extension
+        if not where.seal(True, timeout_s=self._wait(call, web.SCRIPT_TIMEOUT_S), cancelled=call.cancelled):
             call.check()
             raise WebRefused(D_NO_SEAL, NO_SEAL_TEXT)
         tab.held = True
@@ -1244,6 +1332,15 @@ class DriveSession(WebSession):
         """True once the tab's page went (and, when it held values, the seal lifted). False: it stays as it was, held
         and sealed if it was."""
         held = tab.held
+        if self._in_chrome(tab):
+            # The page in Chrome goes first (its network rules with it); the window's own tab for it was never sealed.
+            assert self.chrome is not None
+            if not self.chrome.close_tab(int(getattr(self.chrome, "tab", 1)), unseal=held,    # type: ignore[attr-defined]
+                                         timeout_s=self._wait(call, DESTROY_S), cancelled=call.cancelled):
+                return False
+            tab.forget()
+            tab.page = None
+            held = False
         if not browser.close_tab(tab.id, unseal=held, timeout_s=self._wait(call, DESTROY_S), cancelled=call.cancelled):
             return False
         tab.forget()
@@ -1279,9 +1376,25 @@ class DriveSession(WebSession):
             self.caps.action()
             return self._number(tab), found
 
-    def type_text(self, ref: Any, text: str, call: Call) -> Typed:
+    def _owner_words_only(self, tab: _Tab, taint_hits: Callable[[str], Sequence[str]] | None, text: str) -> None:
+        """In a Chrome tab Jarvis types only the owner's own words: a value the run's taint set hits (private data: his
+        mail, files, calendar, the conversation) is refused, and so is any value when there is no set to ask. Nothing has
+        been sent to Chrome yet when this raises."""
+        if not self._in_chrome(tab) or not text:
+            return
+        try:
+            hit = taint_hits is None or bool(taint_hits(text))
+        except Exception:  # noqa: BLE001 - unknown: refused
+            hit = True
+        if hit:
+            logger.info("Chrome: refused (%s)", D_TAINT_VALUE)
+            raise WebRefused(D_TAINT_VALUE, TAINT_VALUE_TEXT)
+
+    def type_text(self, ref: Any, text: str, call: Call,
+                  taint_hits: Callable[[str], Sequence[str]] | None = None) -> Typed:
         """``text`` typed into a field of the tab shown, in place of what it held; the window is sealed first. A field
-        takes one value a page: typing into it again is refused."""
+        takes one value a page: typing into it again is refused. In a Chrome tab only the owner's own words (``taint_hits``:
+        the run's taint set; a value it hits, or no set, is refused)."""
         refused = value_refused(text)
         if refused:
             raise WebRefused(*refused)
@@ -1297,6 +1410,7 @@ class DriveSession(WebSession):
             refused = field_refused(control, book.url, book.title)
             if refused:
                 raise WebRefused(*refused)
+            self._owner_words_only(tab, taint_hits, text)
             self._seal(browser, tab, call)
             _per, _step, total = _typing(text)
             key = self._record(tab, control.name, False, text)
@@ -1310,11 +1424,16 @@ class DriveSession(WebSession):
             if answer.get("again"):
                 self._unrecord(tab, key, text)
                 raise WebRefused(D_TYPED_ONCE, TYPED_ONCE_TEXT.format(tab=self._number(tab)))
+            if answer.get("refused"):         # the page's own script found a secret field the listing did not
+                self._unrecord(tab, key, text)
+                raise WebRefused(D_SECRET_FIELD, SECRET_FIELD_TEXT)
             self.caps.action()
             return Typed(self._number(tab), control.name, len(text))
 
-    def choose(self, ref: Any, call: Call, *, option: str | None = None, checked: bool | None = None) -> Typed:
-        """A list's option or a box of the tab shown; the window is sealed first."""
+    def choose(self, ref: Any, call: Call, *, option: str | None = None, checked: bool | None = None,
+               taint_hits: Callable[[str], Sequence[str]] | None = None) -> Typed:
+        """A list's option or a box of the tab shown; the window is sealed first. In a Chrome tab the option's words are
+        the owner's own (as type_text)."""
         if (option is None) == (checked is None):
             raise WebRefused(D_BAD_INPUT, CHOOSE_INPUT_TEXT)
         with self._turn_for(call) as browser:
@@ -1334,6 +1453,7 @@ class DriveSession(WebSession):
             refused = field_refused(control, book.url, book.title)
             if refused:
                 raise WebRefused(*refused)
+            self._owner_words_only(tab, taint_hits, option or "")
             self._seal(browser, tab, call)
             key = self._record(tab, control.name, True, "")
             try:
@@ -1345,6 +1465,9 @@ class DriveSession(WebSession):
             if answer.get("missing"):
                 self._unrecord(tab, key, "")
                 raise WebRefused(D_NO_OPTION, NO_OPTION_TEXT)
+            if answer.get("refused"):
+                self._unrecord(tab, key, "")
+                raise WebRefused(D_SECRET_FIELD, SECRET_FIELD_TEXT)
             kept = answer.get("key")
             if isinstance(kept, int) and not isinstance(kept, bool) and kept != key:   # chosen before: its key holds
                 self._unrecord(tab, key, "")
@@ -1383,14 +1506,16 @@ class DriveSession(WebSession):
                     raise WebRefused(D_NO_LINK, NO_LINK_TEXT)
                 if self._links_judged and judged != control.href:   # the tab or the page changed since the check
                     raise WebRefused(D_STALE, STALE_TEXT)
-                if signed_in and (commits(control.name) or site_signins.signs_out(control.name)):
+                if (signed_in or self._in_chrome(tab)) and (commits(control.name)
+                                                            or site_signins.signs_out(control.name)):
                     raise WebRefused(D_SIGNED_IN, SIGNED_IN_LINK_TEXT)   # read only, signed in as the owner
                 opened = self._load(browser, control.href, call, control.blank)
                 return Clicked(opened=opened, label=control.name)
             if control.role not in (R_BUTTON, R_SUBMIT):
                 raise WebRefused(D_WRONG_KIND, WRONG_KIND_TEXT["click"])
-            # Signed in as the owner the page is read only: every button goes to the owner's Send card.
-            if control.role == R_SUBMIT or tab.held or commits(control.name) or signed_in:
+            # Signed in as the owner the page is read only: every button goes to the owner's Send card. Every page in
+            # his Chrome counts as signed in, whatever the page's host says.
+            if control.role == R_SUBMIT or tab.held or commits(control.name) or signed_in or self._in_chrome(tab):
                 return Clicked(plan=self._plan(browser, tab, control, call, taint_hits), label=control.name)
             gen = tab.book.gen if tab.book is not None else ""
             done = browser.act(tab.id, click_script(gen, control.n), settle_s=CLICK_SETTLE_S,
@@ -1597,9 +1722,11 @@ class DriveSession(WebSession):
                 tab.pending = None
                 return SendOutcome(S_CHANGED)
             signed_in = tab.page.signed_in if tab.page is not None else ""
-            done = browser.press_approved(tab.id, press_script(plan.gen, plan.ref, plan.keys, raw), plan.hosts,
-                                          settle_s=SETTLE_S, timeout_s=self._wait(call, SETTLE_S + web.SCRIPT_TIMEOUT_S),
-                                          cancelled=call.cancelled)
+            in_chrome = self._in_chrome(tab)
+            where, number = self._where(tab, browser)
+            done = where.press_approved(number, press_script(plan.gen, plan.ref, plan.keys, raw), plan.hosts,
+                                        settle_s=SETTLE_S, timeout_s=self._wait(call, SETTLE_S + web.SCRIPT_TIMEOUT_S),
+                                        cancelled=call.cancelled)
             tab.pending = None
             answer = _json(done.answer) if done.ok else {}
             if answer.get("stale"):           # the page changed at the very last: nothing pressed, and it goes
@@ -1623,13 +1750,14 @@ class DriveSession(WebSession):
             if final and not web_link_problem(final):
                 self.book.see(final)
             tab.page = web._Page(read.title, final, read.text, read.length, False, final, read.hidden,
-                                 _signed_in_on(signed_in, final))
+                                 _signed_in_on(signed_in, final), via_chrome=in_chrome)
             return SendOutcome(S_SENT, read.title, final, read.text[:AFTER_SEND_CHARS], read.hidden)
 
     def _read_tab(self, browser: DriveBrowser, tab: _Tab, call: Call) -> web.PageRead | None:
         try:
-            done = browser.act(tab.id, web.read_script(), settle_s=0.0,
-                               timeout_s=self._wait(call, web.SCRIPT_TIMEOUT_S), cancelled=call.cancelled)
+            where, number = self._where(tab, browser)
+            done = where.act(number, web.read_script(), settle_s=0.0,
+                             timeout_s=self._wait(call, web.SCRIPT_TIMEOUT_S), cancelled=call.cancelled)
         except Exception:  # noqa: BLE001 - what was sent went: only the read failed
             return None
         return web.read_page(done.answer) if done.ok else None

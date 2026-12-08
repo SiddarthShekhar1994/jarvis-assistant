@@ -621,13 +621,15 @@ class TestTemplate(unittest.TestCase):
         for op in ("ping", "reload", "open", "close", "run", "picture", "seal", "unseal"):
             self.assertIn(f'"{op}"', source)
         self.assertIn("unknown_op", source)
-        self.assertIn("not_yet", source)
+        self.assertNotIn("not_yet", source)             # seal and unseal are real now
         self.assertIn("Jarvis: connected", source)
         self.assertIn("Jarvis: not connected", source)
 
     def test_no_file_has_a_carriage_return(self) -> None:
         mine = [PROJECT_ROOT / "briefing_reader" / "chrome_bridge.py", Path(__file__),
-                PROJECT_ROOT / "briefing_reader" / "agent" / "chrome.py"]
+                PROJECT_ROOT / "briefing_reader" / "agent" / "chrome.py",
+                PROJECT_ROOT / "briefing_reader" / "agent" / "drive.py", PROJECT_ROOT / "briefing_reader" / "agent" / "web.py",
+                PROJECT_ROOT / "tests" / "chrome_sw_probe.mjs", PROJECT_ROOT / "tests" / "agent_fakes.py"]
         for path in list(TEMPLATE_DIR.rglob("*")) + mine:
             if path.is_file() and path.suffix != ".png":
                 self.assertNotIn(b"\r", path.read_bytes(), path.name)
@@ -643,9 +645,11 @@ class TestScriptsFile(BridgeCase):
         self.assertIn(f'export const SCRIPTS_HASH = "{web.chrome_scripts_hash()}";', text)
         self.assertRegex(web.chrome_scripts_hash(), r"^[0-9a-f]{64}$")
         self.assertTrue(text.startswith("export const SCRIPTS = {"))
-        for name in ("read", "results", "scroll"):
+        names = ["read", "results", "scroll", "drive_controls", "drive_type", "drive_choose", "drive_click", "drive_press",
+                 "drive_form", "drive_scroll"]
+        for name in names:
             self.assertIn(f"\n{name}: function (A) {{", text)
-        self.assertEqual(sorted(web.chrome_scripts()), ["read", "results", "scroll"])
+        self.assertEqual(sorted(web.chrome_scripts()), sorted(names))
         self.assertTrue(text.isascii())
         self.assertNotIn("\r", text)
 
@@ -775,6 +779,40 @@ class TestServiceWorkerSource(unittest.TestCase):
         self.assertIn("chrome.downloads.erase({ id: item.id })", self.source)
         self.assertIn("DOWNLOAD_MS = 5000", self.source)
 
+    def test_every_network_rule_it_adds_is_for_one_tab(self) -> None:
+        """Part 3: the seal. Rules are made in one place, and the condition they are made with names a tab."""
+        self.assertEqual(self.source.count("addRules:"), 1)
+        self.assertIn("addRules: [rule]", self.source)
+        self.assertIn("const rule = sessionRule(tabId, kind, hosts);", self.source)
+        conditions = [found.start() for found in re.finditer(r"const condition = \{", self.source)]
+        self.assertEqual(len(conditions), 1)
+        self.assertIn("tabIds: [tabId]", self.source[conditions[0]:conditions[0] + 120])
+        calls = re.findall(r"updateSessionRules\(\{([^}]*)\}", self.source)
+        self.assertTrue(calls)
+        for arguments in calls:
+            self.assertTrue(arguments.strip().startswith(("removeRuleIds", "removeRuleIds: [rule.id], addRules")), arguments)
+        self.assertNotIn("updateDynamicRules", self.source)
+        self.assertNotIn("updateEnabledRulesets", self.source)
+        self.assertNotIn("regexFilter", self.source)
+
+    def test_the_seal_covers_every_resource_type_and_the_press_lets_hosts_through_above_it(self) -> None:
+        self.assertIn("chrome.declarativeNetRequest.ResourceType", self.source)
+        for kind in ("main_frame", "websocket", "xmlhttprequest", "sub_frame", "other"):
+            self.assertIn(f'"{kind}"', self.source)
+        self.assertIn("requestDomains = hosts", self.source)
+        self.assertIn('priority: kind === "allow" ? 2 : 1', self.source)
+        self.assertIn("block 4 * id + 1", self.source)
+
+    def test_the_new_commands_are_listed_and_the_press_has_one_way_in(self) -> None:
+        for op in ("new_tab", "switch_tab", "close_tab", "act", "seal", "unseal", "press"):
+            self.assertIn(f'"{op}"', self.source)
+        self.assertIn('PRESS_SCRIPT = "drive_press"', self.source)
+        self.assertIn('return fail("use_press")', self.source)
+        self.assertIn('SEALED_SCRIPTS = ["drive_type", "drive_choose"]', self.source)
+        self.assertIn('fail("not_sealed")', self.source)
+        self.assertIn("READ_SCRIPTS.includes(name)", self.source)
+        self.assertIn("chrome.runtime.reload()", self.source)
+
 
 @unittest.skipUnless(shutil.which("node"), "node is not on this PC")
 class TestUnderNode(unittest.TestCase):
@@ -829,9 +867,153 @@ class TestUnderNode(unittest.TestCase):
         found = json.loads(done.stdout)
         for url, problem in zip(self.URLS, found["problems"]):
             self.assertEqual(problem == "", web_link_problem(url) == "", (url, problem))
-        self.assertEqual(found["names"], ["read", "results", "scroll"])
-        self.assertEqual(found["kinds"], ["function"] * 3)
+        self.assertEqual(found["names"], list(web.chrome_scripts()))
+        self.assertEqual(found["kinds"], ["function"] * len(web.chrome_scripts()))
         self.assertEqual(found["hash"], web.chrome_scripts_hash())
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not on this PC")
+class TestServiceWorkerUnderNode(unittest.TestCase):
+    """Part 3: the service worker's own logic (the seal's rules, acts and presses) run under node against a fake chrome
+    (tests/chrome_sw_probe.mjs): no browser, no network. The rules are read back from the fake's session-rule store."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.folder = write_working_copy(TEMPLATE_DIR, Path(cls.tmp.name))
+        (cls.folder / "package.json").write_text('{"type": "module"}\n', encoding="utf-8")
+        shutil.copy(PROJECT_ROOT / "tests" / "chrome_sw_probe.mjs", cls.folder / "probe.mjs")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def probe(self, scenario: str, start: Any = None) -> dict[str, Any]:
+        args = ["node", "probe.mjs", scenario] + ([json.dumps(start)] if start is not None else [])
+        done = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False, cwd=self.folder)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        found = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertNotIn("crashed", found, found.get("crashed"))
+        return found
+
+    def kinds(self, found: dict[str, Any], *names: str) -> list[tuple[str, bool, str]]:
+        return [(name, ok, kind) for event, name, ok, kind in (e for e in found["events"] if e[0] == "answer")
+                if not names or name in names]
+
+    def test_a_seal_is_acknowledged_with_its_rule_in_place_before_anything_is_typed(self) -> None:
+        found = self.probe("seal_order")
+        self.assertEqual(found["early"]["kind"], "not_sealed")        # no seal yet: nothing typed
+        self.assertEqual(found["sealed"]["kind"], "sealed")
+        (rule,) = found["standing"]
+        tab_id = rule["tabIds"][0]
+        self.assertEqual((rule["id"], rule["type"], rule["priority"], rule["tabIds"]), (4 * tab_id + 1, "block", 1, [tab_id]))
+        for kind in ("main_frame", "sub_frame", "xmlhttprequest", "websocket", "image", "script", "other"):
+            self.assertIn(kind, rule["types"])
+        self.assertIsNone(rule["domains"])
+        self.assertEqual(found["typed"]["kind"], "ran")
+        scripts = [event for event in found["events"] if event[0] == "script"]
+        self.assertEqual([(event[1], event[3]) for event in scripts], [("drive_type", [rule["id"]])])   # the rule was up
+        order = [event[0] if event[0] != "answer" else event[1] for event in found["events"]]
+        self.assertLess(order.index("rules"), order.index("script"))
+
+    def test_a_seal_that_cannot_be_made_is_not_ok_and_nothing_is_typed_after_it(self) -> None:
+        found = self.probe("seal_fails")
+        self.assertEqual((found["sealed"]["ok"], found["sealed"]["kind"]), (False, "seal_failed"))
+        self.assertEqual(found["standing"], [])
+        self.assertEqual((found["typed"]["ok"], found["typed"]["kind"]), (False, "not_sealed"))
+        self.assertEqual([event for event in found["events"] if event[0] == "script"], [])
+
+    def test_only_jarvis_tabs_can_be_sealed_or_acted_on(self) -> None:
+        found = self.probe("not_ours")
+        self.assertEqual((found["sealed"]["kind"], found["acted"]["kind"]), ("not_ours", "not_ours"))
+        self.assertEqual(found["standing"], [])
+
+    def test_a_press_runs_only_through_press_and_run_never_runs_a_typing_script(self) -> None:
+        found = self.probe("script_gates")
+        self.assertEqual(found["press"]["kind"], "use_press")           # act refuses drive_press
+        self.assertEqual(found["runType"]["kind"], "unknown_script")    # run: the read scripts only
+        self.assertEqual(found["runRead"]["kind"], "ran")
+        self.assertEqual(found["unknown"]["kind"], "unknown_script")
+        self.assertEqual(found["badArgs"]["kind"], "bad_args")
+        self.assertEqual(found["pressRead"]["kind"], "unknown_script")  # press runs drive_press and nothing else
+        self.assertEqual([event[1] for event in found["events"] if event[0] == "script"], ["read"])
+
+    def test_a_press_lets_the_cards_hosts_through_for_its_own_duration_and_the_block_stays(self) -> None:
+        found = self.probe("press_stays")
+        self.assertEqual((found["pressed"]["ok"], found["pressed"]["navigated"]), (True, False))
+        block, allow = found["during"]
+        self.assertEqual((block["type"], allow["type"]), ("block", "allow"))
+        self.assertGreater(allow["priority"], block["priority"])
+        self.assertEqual(allow["tabIds"], block["tabIds"])
+        self.assertEqual(allow["domains"], ["www.example.org", "forms.example.net"])
+        self.assertEqual(allow["id"], block["id"] + 1)
+        self.assertEqual([rule["id"] for rule in found["after"]], [block["id"]])      # only the allow rule went
+
+    def test_a_press_that_brings_a_new_page_lifts_both_rules(self) -> None:
+        found = self.probe("press_navigates")
+        self.assertEqual((found["pressed"]["ok"], found["pressed"]["navigated"]), (True, True))
+        self.assertEqual(found["pressed"]["final_url"], "https://www.example.org/thanks")
+        self.assertEqual(len(found["during"]), 2)
+        self.assertEqual(found["after"], [])
+
+    def test_a_press_that_lands_on_a_private_address_ends_on_a_blank_page_with_the_rules_gone(self) -> None:
+        found = self.probe("press_goes_somewhere_private")
+        self.assertEqual((found["pressed"]["ok"], found["pressed"]["kind"]), (False, "not_public"))
+        self.assertEqual(found["after"], [])
+        self.assertIn(["tabs.update", 100, ["url"]], found["events"])
+
+    def test_a_press_with_no_good_host_is_not_run(self) -> None:
+        found = self.probe("press_bad_hosts")
+        self.assertEqual([answer["kind"] for answer in found["answers"]], ["bad_args"] * 6)
+        self.assertEqual([event for event in found["events"] if event[0] == "script"], [])
+        self.assertEqual(len(found["standing"]), 1)
+
+    def test_a_press_whose_allow_rule_cannot_be_made_is_not_pressed(self) -> None:
+        found = self.probe("press_cannot_allow")
+        self.assertEqual((found["pressed"]["ok"], found["pressed"]["kind"]), (False, "seal_failed"))
+        self.assertEqual([event for event in found["events"] if event[0] == "script"], [])
+        self.assertEqual(len(found["standing"]), 1)
+
+    def test_a_press_in_a_tab_that_holds_nothing_adds_no_rule(self) -> None:
+        found = self.probe("unsealed_press")
+        self.assertEqual(found["pressed"]["kind"], "ran")
+        self.assertEqual(found["standing"], [])
+        self.assertNotIn("rules", [event[0] for event in found["events"]])
+
+    def test_closing_a_tab_drops_its_rules_and_only_its_own(self) -> None:
+        found = self.probe("close_drops_rules")
+        self.assertEqual(len(found["before"]), 2)
+        self.assertEqual(found["closed"]["kind"], "closed")
+        self.assertEqual([rule["tabIds"] for rule in found["mid"]], [found["before"][1]["tabIds"]])
+        self.assertEqual(found["again"]["ok"], True)                    # closing it twice is nothing
+        self.assertEqual(found["after"], [])                            # the end of the run drops the rest
+
+    def test_the_owner_closing_a_jarvis_tab_drops_its_rules(self) -> None:
+        self.assertEqual(self.probe("owner_closes_the_tab")["standing"], [])
+
+    def test_at_start_allow_rules_and_rules_of_forgotten_tabs_go(self) -> None:
+        block = {"action": {"type": "block"}, "condition": {"resourceTypes": ["main_frame"]}, "priority": 1}
+        start = {"reg": {"windowId": 1, "groupId": 7, "tabs": {"1": 100}},
+                 "rules": [{**block, "id": 401, "condition": {**block["condition"], "tabIds": [100]}},
+                           {**block, "id": 402, "action": {"type": "allow"}, "condition": {**block["condition"], "tabIds": [100]}},
+                           {**block, "id": 801, "condition": {**block["condition"], "tabIds": [200]}},
+                           {**block, "id": 7, "condition": {**block["condition"], "tabIds": [1]}}]}
+        found = self.probe("start_cleans", start)
+        self.assertEqual([rule["id"] for rule in found["standing"]], [401])      # a held tab keeps its seal
+
+    def test_tabs_are_numbered_one_to_eight_and_unknown_commands_are_refused(self) -> None:
+        found = self.probe("switch_and_picture_gates")
+        self.assertEqual((found["switched"]["kind"], found["missing"]["kind"], found["bad"]["kind"]),
+                         ("switched", "not_ours", "bad_args"))
+        self.assertEqual(found["unknown"]["kind"], "unknown_op")
+
+    def test_an_act_waits_out_its_settle_or_a_navigation_it_started(self) -> None:
+        waited = self.probe("act_waits_for_the_settle")
+        self.assertGreaterEqual(waited["waited"], 250)                           # typing's time is waited for
+        self.assertEqual(waited["done"]["navigated"], False)
+        went = self.probe("act_with_a_click_that_navigates")
+        self.assertEqual((went["done"]["navigated"], went["done"]["final_url"]), (True, "https://www.example.org/next"))
+        self.assertLess(went["waited"], 3000)                                    # not the whole 5 s settle
 
 
 class TestSettingsLine(unittest.TestCase):

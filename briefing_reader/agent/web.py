@@ -12,8 +12,9 @@ are.
                                     normal)
                                     Each returns a NamedScript (a str that knows its ``name`` and JSON ``args``): in the
                                     window it is the function called at once with its args; the Chrome extension, which
-                                    can run no string, runs the shipped function of that name (chrome_scripts(),
-                                    chrome_scripts_js(), chrome_scripts_hash(): the extension's scripts.js)
+                                    can run no string, runs the shipped function of that name (chrome_scripts() holds
+                                    these three and agent.drive's seven; chrome_scripts_js(), chrome_scripts_hash(): the
+                                    extension's scripts.js)
     read_page(raw), read_results(raw)   what those scripts gave back, checked and capped
     wall_kind(text, url)            a captcha, a consent wall or a block: never answered, Jarvis moves on
     AddressBook                     the run's numbered addresses (results and links keep their number for the whole
@@ -278,8 +279,8 @@ _JS_UNSEEN = _JS_UNSEEN.replace("{share}", str(HIDDEN_MIN_SHARE))
 
 
 class NamedScript(str):
-    """A script's source that knows its name and its arguments (``name``: "read", "results" or "scroll"; ``args``: a
-    JSON-able dict). In Jarvis's own window it is just the source (a str); the Chrome extension has no way to run a
+    """A script's source that knows its name and its arguments (``name``: "read", "results", "scroll" or one of agent.drive's
+    ``drive_*``; ``args``: a JSON-able dict). In Jarvis's own window it is just the source (a str); the Chrome extension has no way to run a
     string, so it runs the shipped function of that name with ``args`` instead (chrome_scripts), and refuses any source
     that has no name."""
 
@@ -362,10 +363,13 @@ def scroll_script(fraction: float) -> NamedScript:
 
 
 def chrome_scripts() -> dict[str, str]:
-    """The same three scripts as the Chrome extension ships them: name -> ``function (A) { ... }`` (a self-contained
-    function: the extension runs it in the page's isolated world with the call's arguments as ``A``)."""
+    """Every script the Chrome extension ships: name -> ``function (A) { ... }`` (a self-contained function: the extension
+    runs it in the page's isolated world with the call's arguments as ``A``). The three reading ones are here, the seven
+    that fill pages in are agent.drive's (``drive_controls``, ``drive_type`` ...)."""
+    from . import drive          # late: it imports this module
+
     return {"read": _function(_READ_BODY, unseen=True), "results": _function(_RESULTS_BODY),
-            "scroll": _function(_SCROLL_BODY)}
+            "scroll": _function(_SCROLL_BODY), **drive.chrome_scripts()}
 
 
 def _chrome_scripts_part() -> str:

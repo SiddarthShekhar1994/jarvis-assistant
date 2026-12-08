@@ -777,7 +777,8 @@ class NamedScriptTests(unittest.TestCase):
 
     def test_the_functions_are_whole_and_hold_no_per_call_value(self) -> None:
         functions = web.chrome_scripts()
-        self.assertEqual(sorted(functions), ["read", "results", "scroll"])
+        self.assertEqual(sorted(functions), ["drive_choose", "drive_click", "drive_controls", "drive_form", "drive_press",
+                                             "drive_scroll", "drive_type", "read", "results", "scroll"])
         for name, source in functions.items():
             self.assertTrue(source.startswith("function (A) {"), name)
             self.assertTrue(source.endswith("}"), name)
@@ -1050,12 +1051,25 @@ class ChromeRoutingTests(WebCase):
         self.assertNotIn("Chrome", result.note)
         self.assertNotIn(tools.CHROME_TEXT, result.text)
 
-    def test_the_drive_session_holds_chrome_but_does_not_use_it(self) -> None:
+    def test_the_drive_session_reads_in_chrome_too(self) -> None:
         from briefing_reader.agent import drive
 
         session = drive.DriveSession(self.browser, "duckduckgo", None, chrome=self.chrome)
+        self.assertIs(session.chrome, self.chrome)
+        session.use_signins(lambda: (), self.go_strict)
+        self.refused_here()
+        self.chrome_page(title="News", text="Top story today.")
+        opened = session.open_page(self.URL, web.Call(lambda: False, 45.0))
+        self.assertTrue(opened.via_chrome)
+        self.assertEqual(opened.text, "Top story today.")
+        self.assertEqual(self.chrome.loads, [self.URL])
+        self.assertEqual(self.strict, 1)
+
+    def test_a_drive_session_with_no_chrome_is_as_before(self) -> None:
+        from briefing_reader.agent import drive
+
+        session = drive.DriveSession(self.browser, "duckduckgo", None)
         self.assertIsNone(session.chrome)
-        self.assertIs(session.chrome_held, self.chrome)
         session.use_signins(lambda: (), self.go_strict)
         self.refused_here()
         with self.assertRaises(web.WebRefused) as raised:

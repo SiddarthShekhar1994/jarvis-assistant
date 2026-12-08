@@ -1021,7 +1021,7 @@ def _type_text(args: Mapping[str, Any], ctx: RunContext) -> ToolResult:
     text = args["text"]
     said = _narrate(ctx, args, text)
     try:
-        typed = session.type_text(args["ref"], text, _web_call(ctx))
+        typed = session.type_text(args["ref"], text, _web_call(ctx), ctx.taint_hits)
     except web.WebRefused as refused:
         return _drive_refusal(refused, said)
     return ToolResult(f"Typed {typed.chars:,} characters into {args['ref']}. The window is sealed: nothing leaves this "
@@ -1038,7 +1038,8 @@ def _choose(args: Mapping[str, Any], ctx: RunContext) -> ToolResult:
         return error(drive.CHOOSE_INPUT_TEXT, BAD_INPUT)
     said = _narrate(ctx, args, *([args["option"]] if "option" in args else []))
     try:
-        typed = session.choose(args["ref"], _web_call(ctx), option=args.get("option"), checked=args.get("checked"))
+        typed = session.choose(args["ref"], _web_call(ctx), option=args.get("option"), checked=args.get("checked"),
+                               taint_hits=ctx.taint_hits)
     except web.WebRefused as refused:
         return _drive_refusal(refused, said)
     now = f'it now reads "{data(typed.value, drive.VALUE_CAP)}"' if typed.value else "it is now empty or unticked"

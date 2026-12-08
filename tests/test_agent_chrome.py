@@ -1,5 +1,5 @@
-"""The Jarvis Chrome extension, part 2: agent.chrome.ChromeBrowser (the owner's own Chrome as a web.Browser) over a fake
-bridge. No Chrome, no socket: the fake records each request and answers as scripted. What the extension itself does is
+"""The Jarvis Chrome extension, parts 2 and 3: agent.chrome.ChromeBrowser (the owner's own Chrome as a web.Browser, and as
+agent.drive's DriveBrowser for filling in pages) over a fake bridge. No Chrome, no socket: the fake records each request and answers as scripted. What the extension itself does is
 in the node checks of tests/test_chrome_bridge.py; what web.WebSession does with a Chrome browser is in
 tests/test_agent_web.py (ChromeRoutingTests).
 
@@ -10,14 +10,15 @@ from __future__ import annotations
 
 import base64
 import logging
+import threading
 import time
 import unittest
 from collections.abc import Callable
 from typing import Any
 
 from briefing_reader import snapshots
-from briefing_reader.agent import web
-from briefing_reader.agent.chrome import LOAD_MARGIN_S, ChromeBrowser
+from briefing_reader.agent import drive, web
+from briefing_reader.agent.chrome import ACT_MARGIN_S, LOAD_MARGIN_S, ChromeBrowser
 
 LOGGER = "briefing_reader.agent.chrome"
 Answer = dict[str, Any] | Callable[[dict[str, Any]], dict[str, Any]]
@@ -279,6 +280,230 @@ class BoundTests(ChromeCase):
         self.load(seconds=-5)
         self.assertEqual(self.bridge.requests[0][1], LOAD_MARGIN_S)
         self.assertEqual(self.bridge.requests[0][2]["timeout_ms"], 0)
+
+
+class DriveOpsTests(ChromeCase):
+    """Part 3: agent.drive's DriveBrowser methods over the extension's tab, act, seal and press ops."""
+
+    def test_tab_ops(self) -> None:
+        for op, call in (("new_tab", lambda: self.chrome.new_tab(1, timeout_s=3, cancelled=never)),
+                         ("switch_tab", lambda: self.chrome.switch_tab(2, timeout_s=3, cancelled=never)),
+                         ("close_tab", lambda: self.chrome.close_tab(2, unseal=True, timeout_s=3, cancelled=never))):
+            self.bridge.answers[op] = {"ok": True, "kind": "x"}
+            self.assertTrue(call(), op)
+            self.bridge.answers[op] = {"ok": False, "kind": "not_ours"}
+            self.assertFalse(call(), op)
+        self.assertEqual([(op, args) for op, _wait, args in self.bridge.requests],
+                         [("new_tab", {"tab": 1})] * 2 + [("switch_tab", {"tab": 2})] * 2 + [("close_tab", {"tab": 2})] * 2)
+
+    def test_the_tab_is_jarvis_s_one_chrome_tab(self) -> None:
+        self.assertEqual(self.chrome.tab, 1)
+        self.assertEqual(ChromeBrowser(self.bridge, tab=3).tab, 3)
+
+    def test_a_seal_is_true_only_when_the_extension_says_sealed(self) -> None:
+        self.bridge.answers["seal"] = {"ok": True, "kind": "sealed"}
+        with self.assertLogs(LOGGER, logging.INFO) as logs:
+            self.assertTrue(self.chrome.seal(True, timeout_s=3, cancelled=never))
+        self.assertEqual(logs.output, [f"INFO:{LOGGER}:Chrome: sealed tab"])
+        self.assertEqual(self.bridge.requests[0], ("seal", 3.0, {"tab": 1}))
+        for answer in ({"ok": True, "kind": "ran"}, {"ok": True}, {"ok": False, "kind": "seal_failed"},
+                       {"ok": False, "kind": "not_ours"}, {"ok": False, "kind": "gone"}, {"ok": False, "kind": "timeout"}):
+            self.bridge.answers["seal"] = answer
+            self.assertFalse(self.chrome.seal(True, timeout_s=3, cancelled=never), answer)
+
+    def test_a_seal_that_is_not_answered_is_not_a_seal(self) -> None:
+        self.bridge.answers["seal"] = "hang"
+        started = time.monotonic()
+        self.assertFalse(self.chrome.seal(True, timeout_s=0.1, cancelled=never))
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_the_seal_log_holds_a_kind_only(self) -> None:
+        self.bridge.answers["seal"] = {"ok": False, "kind": "seal_failed"}
+        with self.assertLogs(LOGGER, logging.INFO) as logs:
+            self.chrome.seal(True, timeout_s=3, cancelled=never)
+        self.assertEqual(logs.output, [f"INFO:{LOGGER}:Chrome: a seal did not hold (seal_failed)"])
+
+    def test_unseal(self) -> None:
+        self.bridge.answers["unseal"] = {"ok": True, "kind": "unsealed"}
+        self.assertTrue(self.chrome.unseal(timeout_s=3, cancelled=never))
+        self.assertEqual(self.bridge.requests[0], ("unseal", 3.0, {"tab": 1}))
+
+    def test_an_act_sends_the_name_and_args_and_never_source(self) -> None:
+        self.bridge.answers["act"] = {"ok": True, "kind": "ran", "value": '{"ok": 1}', "navigated": False, "final_url": ""}
+        script = drive.type_script("g1", 3, "hello there", 5)
+        done = self.chrome.act(1, script, settle_s=1.5, timeout_s=6.0, cancelled=never)
+        self.assertEqual((done.ok, done.answer, done.navigated, done.final_url), (True, '{"ok": 1}', False, ""))
+        op, wait, args = self.bridge.requests[0]
+        self.assertEqual(op, "act")
+        self.assertAlmostEqual(wait, 6.0 + ACT_MARGIN_S)
+        self.assertEqual(args, {"tab": 1, "name": "drive_type", "args": script.args, "settle_ms": 1500, "timeout_ms": 6000})
+        self.assertNotIn("function", repr(args))
+
+    def test_an_act_that_brought_a_new_page(self) -> None:
+        self.bridge.answers["act"] = {"ok": True, "kind": "ran", "value": "{}", "navigated": True,
+                                      "final_url": "https://www.example.org/next"}
+        done = self.chrome.act(1, drive.click_script("g1", 2), settle_s=2.0, timeout_s=7.0, cancelled=never)
+        self.assertEqual((done.ok, done.navigated, done.final_url), (True, True, "https://www.example.org/next"))
+
+    def test_an_act_refuses_a_plain_string_and_never_sends_it(self) -> None:
+        with self.assertLogs(LOGGER, logging.INFO) as logs:
+            done = self.chrome.act(1, "document.title", settle_s=0, timeout_s=5, cancelled=never)
+        self.assertFalse(done.ok)
+        self.assertEqual(logs.output, [f"INFO:{LOGGER}:Chrome: refused (unnamed_script)"])
+        self.assertEqual(self.bridge.requests, [])
+        plain = str(drive.click_script("g1", 2))                          # the same words, no name
+        self.assertFalse(self.chrome.act(1, plain, settle_s=0, timeout_s=5, cancelled=never).ok)
+        self.assertEqual(self.bridge.requests, [])
+
+    def test_an_act_never_runs_a_press(self) -> None:
+        with self.assertLogs(LOGGER, logging.INFO) as logs:
+            done = self.chrome.act(1, drive.press_script("g1", 2, [1], "{}"), settle_s=0, timeout_s=5, cancelled=never)
+        self.assertFalse(done.ok)
+        self.assertEqual(logs.output, [f"INFO:{LOGGER}:Chrome: refused (press_not_approved)"])
+        self.assertEqual(self.bridge.requests, [])
+
+    def test_an_acts_failures(self) -> None:
+        for kind in ("no_page", "not_ours"):
+            self.bridge.answers["act"] = {"ok": False, "kind": kind}
+            done = self.chrome.act(1, drive.controls_script("g1"), settle_s=0, timeout_s=5, cancelled=never)
+            self.assertEqual((done.ok, done.answer), (True, web.NO_PAGE))
+        for kind in ("not_sealed", "gone", "timeout", "unknown_script"):
+            self.bridge.answers["act"] = {"ok": False, "kind": kind}
+            done = self.chrome.act(1, drive.controls_script("g1"), settle_s=0, timeout_s=5, cancelled=never)
+            self.assertFalse(done.ok, kind)
+        self.bridge.answers["act"] = {"ok": True, "kind": "ran", "value": 7, "navigated": "yes", "final_url": 5}
+        done = self.chrome.act(1, drive.controls_script("g1"), settle_s=0, timeout_s=5, cancelled=never)
+        self.assertEqual((done.answer, done.navigated, done.final_url), (None, False, ""))
+
+    def test_a_press_goes_only_through_press_approved_with_the_hosts(self) -> None:
+        self.bridge.answers["press"] = {"ok": True, "kind": "ran", "value": '{"ok": 1}', "navigated": True,
+                                        "final_url": "https://www.example.org/thanks"}
+        script = drive.press_script("g1", 5, [1, 2], "expect")
+        with self.assertLogs(LOGGER, logging.INFO) as logs:
+            done = self.chrome.press_approved(1, script, ("www.example.org", "forms.example.net"), settle_s=25.0,
+                                              timeout_s=30.0, cancelled=never)
+        self.assertEqual((done.ok, done.navigated, done.final_url), (True, True, "https://www.example.org/thanks"))
+        self.assertEqual(logs.output, [f"INFO:{LOGGER}:Chrome: approved press done"])
+        op, wait, args = self.bridge.requests[0]
+        self.assertEqual((op, wait), ("press", 30.0 + ACT_MARGIN_S))
+        self.assertEqual(args, {"tab": 1, "name": "drive_press", "args": script.args,
+                                "hosts": ["www.example.org", "forms.example.net"], "settle_ms": 25000, "timeout_ms": 30000})
+        self.assertLess(wait, 45.0)
+
+    def test_a_press_that_is_not_the_press_script_or_has_no_host_is_never_sent(self) -> None:
+        for source, hosts in ((drive.click_script("g1", 5), ("www.example.org",)),
+                              (str(drive.press_script("g1", 5)), ("www.example.org",)),
+                              (drive.press_script("g1", 5), ()), (drive.press_script("g1", 5), ("", None))):
+            done = self.chrome.press_approved(1, source, hosts, settle_s=1, timeout_s=5, cancelled=never)  # type: ignore[arg-type]
+            self.assertFalse(done.ok)
+        self.assertEqual(self.bridge.requests, [])
+
+    def test_a_press_failure_is_not_ok(self) -> None:
+        for answer in ({"ok": False, "kind": "seal_failed"}, {"ok": False, "kind": "not_public", "navigated": True},
+                       {"ok": False, "kind": "gone"}):
+            self.bridge.answers["press"] = answer
+            done = self.chrome.press_approved(1, drive.press_script("g1", 5), ("www.example.org",), settle_s=1,
+                                              timeout_s=5, cancelled=never)
+            self.assertFalse(done.ok)
+
+    def test_every_drive_call_ends_at_its_limit_and_at_a_cancel(self) -> None:
+        for op in ("act", "press", "seal", "close_tab", "new_tab"):
+            self.bridge.answers[op] = "hang"
+        calls = (lambda c: self.chrome.act(1, drive.controls_script("g"), settle_s=0, timeout_s=0.1, cancelled=c),
+                 lambda c: self.chrome.press_approved(1, drive.press_script("g", 1), ("a.example.org",), settle_s=0,
+                                                      timeout_s=0.1, cancelled=c),
+                 lambda c: self.chrome.seal(True, timeout_s=0.1, cancelled=c),
+                 lambda c: self.chrome.close_tab(1, unseal=True, timeout_s=0.1, cancelled=c),
+                 lambda c: self.chrome.new_tab(1, timeout_s=0.1, cancelled=c))
+        started = time.monotonic()
+        for call in calls:
+            call(never)
+        self.assertLess(time.monotonic() - started, 4 * ACT_MARGIN_S + 2.0)
+        stop = time.monotonic()
+        for call in calls:
+            call(lambda: True)                 # cancelled from the start: the fake ends at its first look
+        self.assertLess(time.monotonic() - stop, 4.0)
+
+    def test_no_drive_wait_is_over_the_forty_five_second_rule(self) -> None:
+        self.bridge.answers["act"] = {"ok": True, "kind": "ran", "value": "{}"}
+        self.bridge.answers["press"] = {"ok": True, "kind": "ran", "value": "{}"}
+        self.chrome.act(1, drive.controls_script("g"), settle_s=0, timeout_s=web.SCRIPT_TIMEOUT_S, cancelled=never)
+        self.chrome.press_approved(1, drive.press_script("g", 1), ("a.example.org",), settle_s=drive.SETTLE_S,
+                                   timeout_s=drive.SETTLE_S + web.SCRIPT_TIMEOUT_S, cancelled=never)
+        for _op, wait, _args in self.bridge.requests:
+            self.assertLess(wait, 45.0 - 5.0)
+
+
+class DriveOverChromeTests(unittest.TestCase):
+    """agent.drive.DriveSession over a real ChromeBrowser and a fake extension: the seal comes first, always."""
+
+    URL = "https://www.example.org/apply"
+
+    def setUp(self) -> None:
+        from tests.agent_fakes import FakeChromeExtension, FakeControl, FakeDriveBrowser, FakePage
+
+        form = FakePage(title="Apply", text="Fill this in.", final=self.URL, forms=[("post", self.URL + "/send")],
+                        controls=[FakeControl("textbox", "Full name", kind="text", form=1, field="name"),
+                                  FakeControl("submit", "Apply now", form=1)])
+        self.ext = FakeChromeExtension({self.URL: form})
+        self.own = FakeDriveBrowser({self.URL: FakePage(fails=snapshots.R_SITE_REFUSED)})
+        self.session = drive.DriveSession(self.own, caps=drive.DriveCaps(), chrome=ChromeBrowser(self.ext))
+        self.session.use_signins(lambda: (), lambda: None)
+        self.call = web.Call(lambda: False, 45.0)
+        self.session.open_page(self.URL, self.call)
+        self.session.list_controls(self.call)
+
+    def ops(self) -> list[tuple[str, str]]:
+        return [(op, args.get("name", "")) for op, _wait, args in self.ext.requests if op in ("seal", "act", "press")]
+
+    def test_the_seal_is_asked_for_and_answered_before_a_type_is_sent(self) -> None:
+        self.session.type_text("e1", "Jordan", self.call, lambda _text: ())
+        self.assertEqual(self.ops(), [("act", "drive_controls"), ("seal", ""), ("act", "drive_type")])
+        self.assertEqual(self.ext.inner.typed_sealed, [True])
+
+    def test_a_failed_seal_means_no_type_is_ever_sent(self) -> None:
+        self.ext.inner.seal_ok = False
+        for _ in range(2):
+            with self.assertRaises(web.WebRefused) as raised:
+                self.session.type_text("e1", "Jordan", self.call, lambda _text: ())
+            self.assertEqual(raised.exception.code, drive.D_NO_SEAL)
+        self.assertEqual(self.ops(), [("act", "drive_controls"), ("seal", ""), ("seal", "")])
+        self.assertEqual(self.ext.acts("drive_type"), [])
+        self.assertEqual(self.ext.inner.tabs[1].controls[0].value, "")
+
+    def test_a_seal_the_extension_could_not_answer_is_no_seal(self) -> None:
+        real = self.ext.request
+
+        def silent(op: str, timeout_s: float, cancelled: Callable[[], bool], **args: Any) -> dict[str, Any]:
+            if op == "seal":
+                self.ext.requests.append((op, timeout_s, args))
+                return {"ok": False, "kind": "timeout"}
+            return real(op, timeout_s, cancelled, **args)
+
+        self.ext.request = silent                                          # type: ignore[method-assign]
+        with self.assertRaises(web.WebRefused) as raised:
+            self.session.type_text("e1", "Jordan", self.call, lambda _text: ())
+        self.assertEqual(raised.exception.code, drive.D_NO_SEAL)
+        self.assertEqual(self.ext.acts("drive_type"), [])
+
+    def test_a_press_is_never_an_act_and_carries_the_hosts(self) -> None:
+        self.session.type_text("e1", "Jordan", self.call, lambda _text: ())
+        plan = self.session.press("e2", self.call, lambda _text: ())
+        self.assertEqual(self.ext.acts("drive_press"), [])
+        outcomes: list[drive.SendOutcome] = []
+        done = threading.Event()
+        plan.decide(True, lambda outcome: (outcomes.append(outcome), done.set()), lambda: False)
+        self.assertTrue(done.wait(5))
+        self.assertEqual(self.ext.hosts, [("www.example.org",)])
+        self.assertEqual(self.ext.refused, [])
+        self.assertEqual([op for op, _name in self.ops()].count("press"), 1)
+
+    def test_closing_the_tab_closes_it_in_chrome_and_unseals(self) -> None:
+        self.session.type_text("e1", "Jordan", self.call, lambda _text: ())
+        self.assertTrue(self.ext.inner.sealed)
+        self.session.close_tab(1, self.call)
+        self.assertIn("close_tab", [op for op, _wait, _args in self.ext.requests])
+        self.assertFalse(self.ext.inner.sealed)
 
 
 class CloseTests(ChromeCase):

@@ -10,6 +10,7 @@ temporary folders.
 
 from __future__ import annotations
 
+import json
 import logging
 import tempfile
 import threading
@@ -20,14 +21,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
+from briefing_reader import snapshots
 from briefing_reader.agent import drive, policy, tools, web
+from briefing_reader.agent.chrome import ChromeBrowser
 from briefing_reader.agent import runner as ar
 from briefing_reader.agent.firewall import ReadWords, WebFirewall
 from briefing_reader.agent.tools import Registry, RunContext
 from briefing_reader.agent.workspace import TaskFolder
 from briefing_reader.config import AGENT_PRIVATE
-from tests.agent_fakes import FAST, FakeControl, FakeDriveBrowser, FakeEngine, FakePage
+from tests.agent_fakes import FAST, FakeChromeExtension, FakeControl, FakeDriveBrowser, FakeEngine, FakePage
 from tests.test_agent_run import RunCase
 
 WHEN = datetime(2026, 11, 23, 9, 30, tzinfo=timezone.utc)
@@ -1096,6 +1100,303 @@ class SubmitRunTests(RunCase):
         for word in ("Okafor", "Ada", "example.org", "Full name", "Apply now", "Thanks", "apply"):
             self.assertNotIn(word, text)
         self.assertIn("submit", text)
+
+
+# --------------------------------------------------------------------------
+# The owner's own Chrome (part 3 of the Chrome extension)
+# --------------------------------------------------------------------------
+
+OWN_NAME, OWN_MAIL = "Jordan Lee", "jordan.lee@example.org"
+OWN_URL = "https://www.example.org/apply-own"
+
+
+class NamedDriveScriptTests(unittest.TestCase):
+    """The seven drive scripts are named, and what the window runs is what the extension ships, as before."""
+
+    CALLS = (("controls", lambda: drive.controls_script("g1")), ("type", lambda: drive.type_script("g1", 2, "hello", 3)),
+             ("choose", lambda: drive.choose_script("g1", 2, "Kenya", None, 1)),
+             ("click", lambda: drive.click_script("g1", 4)), ("press", lambda: drive.press_script("g1", 4, [1, 2], "{}")),
+             ("form", lambda: drive.form_script("g1", 4, [1])), ("scroll", lambda: drive.scroll_script("g1", "down")))
+
+    def test_each_is_a_named_script_with_its_args_and_the_windows_source_as_before(self) -> None:
+        for op, make in self.CALLS:
+            script = make()
+            with self.subTest(op=op):
+                self.assertIsInstance(script, web.NamedScript)
+                self.assertEqual(script.name, "drive_" + op)
+                self.assertTrue(script.startswith(f"(function () {{/*drive:{op}*/\nvar ARGS = {json.dumps(script.args)};\n"))
+                self.assertTrue(script.endswith("\n})()"))
+                self.assertEqual(json.loads(json.dumps(script.args)), script.args)
+
+    def test_the_extension_ships_the_same_text_with_its_arguments_in_one_argument(self) -> None:
+        shipped = drive.chrome_scripts()
+        self.assertEqual(sorted(shipped), sorted("drive_" + op for op, _make in self.CALLS))
+        for op, make in self.CALLS:
+            script = make()
+            head = f"(function () {{/*drive:{op}*/\nvar ARGS = {json.dumps(script.args)};\n"
+            inside = str(script)[len(head):-len("\n})()")]
+            function = shipped["drive_" + op]
+            with self.subTest(op=op):
+                self.assertTrue(function.startswith("function (A) {var ARGS = A;\n"))
+                self.assertEqual(function[len("function (A) {var ARGS = A;\n"):-len("\n}")], inside)
+                self.assertEqual(function.count("{"), function.count("}"))
+                self.assertNotIn("hello", function)             # nothing of a call is in the shipped function
+                self.assertNotIn("g1", function)
+
+    def test_the_pages_own_script_refuses_secret_fields_too(self) -> None:
+        for name in ("drive_type", "drive_choose"):
+            source = drive.chrome_scripts()[name]
+            self.assertIn("if (secretField(el)) { return JSON.stringify({refused: 1}); }", source)
+        for needle in ("'password'", "'file'", "cc-.*", "one-time-code", "-password"):
+            self.assertIn(needle, drive.chrome_scripts()["drive_type"])
+
+
+class ChromeTabTests(DriveCase):
+    """A page the window was turned away from and Chrome read is a Chrome tab: typed into only with the owner's own words,
+    after the extension says the tab's network is cut, every button through the Send card, read only where he is signed
+    in. Jarvis's own window and the real ChromeBrowser, over a fake extension (no browser, no socket)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        own = {FORM_URL: FakePage(fails=snapshots.R_SITE_REFUSED), OTHER_URL: FakePage(fails=snapshots.R_SITE_REFUSED),
+               HELP_URL: FakePage(title="Help", text="How to apply.", final=HELP_URL), OWN_URL: form_page(final=OWN_URL),
+               DONE_URL: FakePage(title="Thanks", text="We have your application.", final=DONE_URL)}
+        self.browser = FakeDriveBrowser(own)
+        self.ext = FakeChromeExtension(pages())
+        self.chrome = ChromeBrowser(self.ext)
+        self.strict = 0
+        self.session = drive.DriveSession(self.browser, caps=drive.DriveCaps(), chrome=self.chrome)
+        self.session.use_signins(lambda: (), self.go_strict)
+        self.context = RunContext(run_id="r1", web=self.session, tool_s=45.0, on_submit=self.submit, taint_hits=tainted,
+                                  on_say=self.said.append, on_shown=self.shown.append, read_words=ReadWords(),
+                                  clock=lambda: self.clock[0])
+
+    def go_strict(self) -> None:
+        self.strict += 1
+
+    def chrome_page(self, address: str = FORM_URL) -> FakePage:
+        return self.ext.inner.pages[address]
+
+    def steps(self) -> list[tuple[str, str]]:
+        """The seal and act requests Chrome heard, in order."""
+        return [(op, args.get("name", "")) for op, _wait, args in self.ext.requests if op in ("seal", "act", "press")]
+
+    def test_a_refused_page_is_read_in_chrome_with_the_firewall_strict_first(self) -> None:
+        result = self.opened()
+        self.assertIn("Fill this in.", result.text)
+        self.assertEqual(self.strict, 1)
+        self.assertEqual(self.browser.loads, [FORM_URL])
+        self.assertEqual(self.ext.ops()[:2], ["open", "run"])
+        self.assertTrue(self.session._tabs[0].page.via_chrome)
+
+    def test_the_owners_own_words_are_typed_only_after_the_extension_says_the_tab_is_sealed(self) -> None:
+        self.ready()
+        with self.assertLogs("briefing_reader.agent.chrome", logging.INFO) as logs:
+            result = self.call("type_text", ref="e1", text=OWN_NAME)
+        self.assertFalse(result.is_error, result.text)
+        self.assertEqual(self.steps(), [("act", "drive_controls"), ("seal", ""), ("act", "drive_type")])
+        self.assertEqual(self.ext.inner.typed_sealed, [True])
+        self.assertEqual(self.chrome_page().controls[0].value, OWN_NAME)
+        self.assertIn("INFO:briefing_reader.agent.chrome:Chrome: sealed tab", logs.output)
+        self.assertEqual(self.session.holding(), 1)
+        self.call("type_text", ref="e2", text=OWN_MAIL)
+        self.assertEqual([op for op, _name in self.steps()].count("seal"), 1)          # once
+        self.assertEqual((self.browser.seals, self.browser.acts, self.ext.refused), ([], [], []))   # his own window: untouched
+
+    def test_no_seal_no_typing(self) -> None:
+        self.ext.inner.seal_ok = False
+        self.ready()
+        result = self.call("type_text", ref="e1", text=OWN_NAME)
+        self.assertEqual(result.code, drive.D_NO_SEAL)
+        self.assertEqual(self.steps(), [("act", "drive_controls"), ("seal", "")])
+        self.assertEqual(self.ext.inner.typed_sealed, [])
+        self.assertEqual(self.chrome_page().controls[0].value, "")
+        self.assertEqual(self.session.holding(), 0)
+
+    def test_a_value_from_private_data_never_reaches_chrome(self) -> None:
+        self.ready()
+        before = list(self.ext.requests)
+        with self.assertLogs("briefing_reader.agent.drive", logging.INFO) as logs:
+            result = self.call("type_text", ref="e1", text=NAME)
+        self.assertEqual(result.code, drive.D_TAINT_VALUE)
+        self.assertEqual(drive.D_TAINT_VALUE, "taint_value")
+        self.assertTrue(result.is_error and result.warn)
+        self.assertEqual(result.text, drive.TAINT_VALUE_TEXT)
+        self.assertIn("never types such values into the owner's Chrome", result.text)
+        self.assertEqual(logs.output, ["INFO:briefing_reader.agent.drive:Chrome: refused (taint_value)"])
+        self.assertEqual(self.ext.requests, before)                    # not even a seal
+        self.assertEqual(self.session.holding(), 0)
+        self.assertEqual(self.chrome_page().controls[0].value, "")
+
+    def test_a_chosen_option_from_private_data_is_refused_too_and_another_is_not(self) -> None:
+        self.chrome_page().controls[2].options.append("Okafor Island")
+        self.ready()
+        before = list(self.ext.requests)
+        self.assertEqual(self.call("choose", ref="e3", option="Okafor Island").code, drive.D_TAINT_VALUE)
+        self.assertEqual(self.ext.requests, before)
+        self.assertFalse(self.call("choose", ref="e3", option="Kenya").is_error)
+        self.assertFalse(self.call("choose", ref="e4", checked=True).is_error)
+        self.assertEqual(self.steps()[-3:], [("seal", ""), ("act", "drive_choose"), ("act", "drive_choose")])
+
+    def test_with_no_taint_set_to_ask_nothing_is_typed_in_chrome_and_a_failing_one_refuses(self) -> None:
+        self.ready()
+        call = web.Call(lambda: False, 45.0)
+        for hits in (None, lambda _text: 1 / 0):
+            with self.subTest(hits=hits):
+                with self.assertRaises(web.WebRefused) as raised:
+                    self.session.type_text("e1", OWN_NAME, call, hits)
+                self.assertEqual(raised.exception.code, drive.D_TAINT_VALUE)
+        self.assertNotIn("seal", self.ext.ops())
+        self.assertEqual(self.session.type_text("e1", OWN_NAME, call, lambda _text: ()).chars, len(OWN_NAME))
+
+    def test_secret_fields_and_values_are_refused_before_anything_is_sent(self) -> None:
+        self.ready()
+        before = list(self.ext.requests)
+        for name, args, code in (("type_text", {"ref": "e8", "text": "Correct horse"}, drive.D_SECRET_FIELD),
+                                 ("type_text", {"ref": "e1", "text": "4111 1111 1111 1111"}, drive.D_CARD_NUMBER),
+                                 ("type_text", {"ref": "e1", "text": "GB82 WEST 1234 5698 7654 32"}, drive.D_IBAN)):
+            with self.subTest(code=code):
+                result = self.call(name, **args)
+                self.assertEqual(result.code, code)
+                self.assertTrue(result.is_error and result.warn)
+        self.assertEqual(self.ext.requests, before)
+
+    def test_a_secret_field_the_listing_missed_is_refused_by_the_pages_own_script(self) -> None:
+        self.ready()
+        real = self.ext.inner.act
+
+        def act(tab: int, source: str, **more: Any) -> Any:
+            if "/*drive:type*/" in str(source):
+                return drive.ActResult(json.dumps({"refused": 1}))
+            return real(tab, source, **more)
+
+        with mock.patch.object(self.ext.inner, "act", act):
+            result = self.call("type_text", ref="e1", text=OWN_NAME)
+        self.assertEqual(result.code, drive.D_SECRET_FIELD)
+        self.assertEqual(self.chrome_page().controls[0].value, "")
+
+    def test_a_payment_page_is_read_only(self) -> None:
+        self.chrome_page().final = "https://www.example.org/checkout"
+        self.ready()
+        before = list(self.ext.requests)
+        self.assertEqual(self.call("type_text", ref="e1", text=OWN_NAME).code, drive.D_PAYMENT)
+        self.assertEqual(self.call("choose", ref="e3", option="Kenya").code, drive.D_PAYMENT)
+        self.assertEqual(self.call("press", ref="e5").code, drive.D_PAYMENT)
+        self.assertEqual(self.call("click", ref="e7").code, drive.D_PAYMENT)
+        self.assertEqual(self.call("click", ref="e5").code, drive.D_PAYMENT)
+        self.assertEqual(self.plans, [])
+        self.assertEqual(self.ext.requests, before)
+
+    def test_every_button_in_chrome_is_the_owners_to_press(self) -> None:
+        self.ready()
+        result = self.call("click", ref="e7")               # "Show more": free in Jarvis's own window
+        self.assertEqual(result.code, "waiting")
+        self.assertEqual(len(self.plans), 1)
+        self.assertEqual(self.plans[0].hosts, ("www.example.org",))
+        self.assertEqual(self.steps(), [("act", "drive_controls"), ("act", "drive_form")])     # looked, never clicked
+        self.assertEqual(self.ext.acts("drive_click"), [])
+        self.assertEqual(self.ext.acts("drive_press"), [])
+        self.assertEqual((self.ext.inner.presses, self.ext.inner.clicks, self.ext.hosts), ([], [], []))
+
+    def test_a_link_that_would_sign_out_or_delete_is_not_followed(self) -> None:
+        page = self.chrome_page()
+        page.controls += [FakeControl("link", "Sign out", href=OTHER_URL), FakeControl("link", "Delete my account",
+                                                                                      href=OTHER_URL),
+                          FakeControl("link", "Subscribe", href=OTHER_URL)]
+        self.ready()
+        loads = list(self.browser.loads) + list(self.ext.inner.loads)
+        for ref in ("e9", "e10", "e11"):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.call("click", ref=ref).code, drive.D_SIGNED_IN)
+        self.assertEqual(list(self.browser.loads) + list(self.ext.inner.loads), loads)
+
+    def test_an_ordinary_link_opens_as_open_page_would(self) -> None:
+        self.ready()
+        result = self.call("click", ref="e6")
+        self.assertFalse(result.is_error, result.text)
+        self.assertIn("How to apply.", result.text)
+        self.assertEqual(self.browser.loads[-1], HELP_URL)
+
+    def test_the_card_press_goes_through_press_with_the_cards_hosts_and_the_seal_lifts_on_the_new_page(self) -> None:
+        self.ready()
+        self.call("type_text", ref="e1", text=OWN_NAME)
+        self.assertEqual(self.call("press", ref="e5").code, "waiting")
+        plan = self.plans[-1]
+        self.assertEqual(self.ext.hosts, [])                           # nothing pressed yet
+        outcome = self.decided(plan, True)
+        self.assertEqual(outcome.code, drive.S_SENT)
+        self.assertIn("We have your application.", outcome.text)
+        self.assertEqual(self.ext.hosts, [("www.example.org",)])
+        self.assertEqual([op for op, _name in self.steps()].count("press"), 1)
+        self.assertEqual(self.ext.refused, [])
+        self.assertFalse(self.ext.inner.sealed)
+        self.assertEqual(len(self.ext.inner.presses), 1)
+        self.assertEqual(self.browser.presses, [])                     # never in Jarvis's own window
+        self.assertTrue(self.session._tabs[0].page.via_chrome)         # the next page is still in Chrome
+        self.assertEqual(self.session.holding(), 0)
+
+    def test_a_no_closes_the_chrome_tab_and_presses_nothing(self) -> None:
+        self.ready()
+        self.call("type_text", ref="e1", text=OWN_NAME)
+        self.call("press", ref="e5")
+        self.decided(self.plans[-1], False)
+        self.assertIn("close_tab", self.ext.ops())
+        self.assertEqual((self.ext.hosts, self.ext.inner.presses), ([], []))
+        self.assertFalse(self.ext.inner.sealed)
+        self.assertEqual(self.session.holding(), 0)
+
+    def test_close_tab_closes_it_in_chrome_and_lifts_its_seal(self) -> None:
+        self.ready()
+        self.call("type_text", ref="e1", text=OWN_NAME)
+        self.assertTrue(self.ext.inner.sealed)
+        result = self.call("close_tab", tab=1)
+        self.assertFalse(result.is_error, result.text)
+        self.assertIn("close_tab", self.ext.ops())
+        self.assertFalse(self.ext.inner.sealed)
+        self.assertEqual(self.session.holding(), 0)
+        self.assertIsNone(self.session._tabs[0].page)
+
+    def test_a_tab_in_jarvis_s_own_window_is_what_it_was(self) -> None:
+        self.opened(OWN_URL)
+        self.listed()
+        before = list(self.ext.requests)
+        self.assertFalse(self.call("type_text", ref="e1", text=NAME).is_error)       # a private value: card-tagged, as before
+        self.assertEqual(self.browser.seals, [True])
+        self.assertEqual(self.browser.typed_sealed, [True])
+        self.assertEqual(self.call("click", ref="e7").code, "waiting")             # holding values: a card, as before
+        self.assertEqual(self.ext.requests, before)                    # Chrome heard nothing
+        self.assertEqual(self.strict, 0)
+
+    def test_chrome_holds_one_tab_of_the_run_at_a_time(self) -> None:
+        self.opened()
+        self.ext.inner.pages[OTHER_URL] = FakePage(title="Other", text="Another page.", final=OTHER_URL)
+        second = self.call("open_page", url=OTHER_URL, tab="new")
+        self.assertFalse(second.is_error, second.text)
+        self.assertIsNone(self.session._tabs[0].page)                  # the first lost its page to the second
+        self.assertTrue(self.session._tabs[1].page.via_chrome)
+        self.assertEqual(self.call("switch_tab", tab=1).is_error, False)
+        self.assertTrue(self.call("list_controls").is_error)
+
+    def test_a_tab_with_a_card_up_is_not_taken_over(self) -> None:
+        self.ready()
+        self.assertEqual(self.call("click", ref="e7").code, "waiting")
+        self.ext.inner.pages[OTHER_URL] = FakePage(title="Other", text="Another page.", final=OTHER_URL)
+        result = self.call("open_page", url=OTHER_URL, tab="new")
+        self.assertEqual(result.code, drive.D_CARD_UP)
+        self.assertIsNotNone(self.session._tabs[0].page)
+
+    def test_the_logs_hold_kinds_only(self) -> None:
+        with self.assertLogs("briefing_reader", logging.INFO) as logs:
+            self.ready()
+            self.call("type_text", ref="e1", text=OWN_NAME)
+            self.call("type_text", ref="e2", text=EMAIL)
+            self.call("press", ref="e5")
+            self.decided(self.plans[-1], True)
+        text = "\n".join(logs.output)
+        for word in (OWN_NAME, "Jordan", "Okafor", "example.org", "Full name", "Apply now", "Fill this in", "okafor"):
+            self.assertNotIn(word, text)
+        self.assertIn("Chrome: sealed tab", text)
+        self.assertIn("Chrome: refused (taint_value)", text)
 
 
 if __name__ == "__main__":
