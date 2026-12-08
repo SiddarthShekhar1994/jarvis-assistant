@@ -4,10 +4,33 @@ A small Manifest V3 extension that links your own Chrome to the Jarvis assistant
 `127.0.0.1`. This folder is the template: it holds no secret. Jarvis copies it into a working copy and adds `pair.js`
 there (the pairing secret and the ports), so never load this folder itself into Chrome.
 
-Part 1 of the build: the link and the pairing only. The extension answers `ping` and `reload`; the commands for tabs
-(`open`, `close`, `run`, `picture`, `seal`, `unseal`) answer `not_yet` until the next parts. Any other command answers
-`unknown_op`. It never runs code Jarvis sends it. Its permissions leave out `debugger`, `cookies`, `history` and
-`bookmarks`.
+Part 2 of the build: the link and the pairing, and reading pages. The extension answers `ping` and `reload`, and it
+opens, reads and pictures pages in a window of its own: `open`, `run`, `picture` and `close`. `seal` and `unseal` answer
+`not_yet` until the next part. Any other command answers `unknown_op`. It never runs code Jarvis sends it: `run` names
+one of the three functions in `scripts.js` (`read`, `results`, `scroll`), which Jarvis generates into the working copy
+(like `pair.js`, the template has none), and passes its arguments as data. Its permissions leave out `debugger`,
+`cookies`, `history` and `bookmarks`; `storage` keeps the list of its own tabs while Chrome puts the worker to sleep, and
+`alarms` wakes it every minute to connect again.
+
+## What it touches
+
+The first `open` makes one normal window that is not brought to the front, with its tab in a blue tab group named
+"Jarvis". Jarvis names its own tabs by number; the extension keeps the map of numbers to the tabs it opened and answers
+`not_ours` for anything else. It calls `chrome.tabs.query` only with that window's id and never reads a tab it did not
+open. If you close one of its tabs, or drag it out of the group, it is forgotten. `open` refuses anything that is not a
+public https address (the rule of Jarvis's `actions.web_link_problem`), also after a redirect. A download that starts
+within 5 s of a Jarvis navigation is cancelled and erased. `close` closes its tabs, and its window when no tab of yours is
+in it.
+
+| command | arguments | answer |
+|---|---|---|
+| `open` | `tab`, `url`, `timeout_ms` | `ok`, `kind`, `final_url`, `status`, `still_loading`; `site_refused` (401, 403, 429), `load_failed`, `timeout`, `not_public` |
+| `run` | `tab`, `name`, `args` | `ok`, `kind`, `value` (the script's text); `unknown_script`, `no_page`, `not_ours` |
+| `picture` | `tab`, `max_width`, `max_bytes` | `ok`, `kind`, `image` (base64 JPEG), `width`, `height`; `blank` (a minimized window), `too_large` |
+| `close` | none | `ok` |
+
+The hello's `scripts` is the hash of `scripts.js`. If it is not the one Jarvis expects, Jarvis answers `ok` and then
+`{"t":"req","op":"reload"}` (it has already rewritten the working copy), and the extension restarts on the new scripts.
 
 ## Adding it (once)
 

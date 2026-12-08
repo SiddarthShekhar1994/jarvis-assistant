@@ -1,5 +1,6 @@
 """The link between Jarvis and his Chrome extension (Qt, GUI thread): a websocket server on this PC alone, the pairing
-and the working copy of the extension. Part 1 of the extension build: hello and ping only; no tab is touched yet.
+and the working copy of the extension. Part 1 of the extension build was hello and ping; part 2 adds the page scripts
+(scripts.js and the reload when the extension holds old ones) and the requests that read pages (agent.chrome).
 
 ``ChromeBridge(data_dir, *, ports=PORTS, clock=time.monotonic, hello_wait_s=5.0, parent=None)``
     A ``QWebSocketServer`` (not secure; there is no network in it) listening on ``127.0.0.1`` only, on the first free
@@ -18,11 +19,21 @@ and the working copy of the extension. Part 1 of the extension build: hello and 
        "ok":true|false,"kind":"<word>",...}``, and ``{"t":"ping"}`` / ``{"t":"pong"}`` either way. A paired client
        that is silent for ``SILENT_S`` is dropped.
 
+    The hello's ``scripts`` is the hash of the extension's scripts.js. When it is not the one Jarvis expects
+    (``scripts_hash``, by default ``agent.web.chrome_scripts_hash()``; empty when the extension has none), the
+    pairing is answered ``ok`` and then ``{"t":"req","op":"reload"}`` is sent (the working copy was rewritten when Jarvis
+    started, so the extension restarts with the new scripts and says hello again): "Chrome bridge: reloading
+    (old_scripts)". That connection is not ``connected`` and takes no request. A second reload within RELOAD_GAP_S of
+    the last one is not sent: the client is let go ("Chrome bridge: refused (old_scripts)"), so a working copy that
+    cannot be fixed never makes a loop.
+
     ``connected`` (a bool) and ``connectedChanged(bool)``. ``request(op, timeout_s, cancelled, **args)`` is called from
     any worker thread: it blocks that thread until the answer, the timeout or ``cancelled()``, and returns the answer
     without its ``t`` and ``id`` (``{"ok": ..., "kind": ..., ...}``); ``{"ok": False, "kind": "gone"}`` when no
     extension is paired, or it drops while the request waits, ``"timeout"`` and ``"cancelled"`` otherwise. The socket
     lives on the GUI thread; the call crosses to it by a queued signal (as agent.browser's BrowserClient does).
+    ``notify(op, **args)`` is the same from any thread (the GUI thread too) and never waits: the answer is not wanted
+    (the run's end closes Jarvis's Chrome tabs so).
 
 ``load_secret(data_dir)``
     The pairing secret: 32 random bytes (``secrets.token_bytes``) in ``chrome_bridge.key`` in the data folder, made
@@ -31,8 +42,9 @@ and the working copy of the extension. Part 1 of the extension build: hello and 
 
 ``write_working_copy(template_dir, data_dir)``
     The folder the owner loads into Chrome: ``<data_dir>/chrome-extension``, the repo's template plus ``pair.js``
-    (``export const SECRET_HEX``, ``export const PORTS``). Only files whose bytes differ are written; a file in it that
-    is not in the template is removed (but ``pair.js``).
+    (``export const SECRET_HEX``, ``export const PORTS``) and ``scripts.js`` (agent.web.chrome_scripts_js(): the page
+    scripts the extension runs by name, and their hash). Only files whose bytes differ are written; a file in it that
+    is not in the template is removed (but ``pair.js`` and ``scripts.js``).
 
 Logs: ids, kinds and counts only ("Chrome bridge: listening (port n)", "connected", "refused (kind)", "gone"); never
 an address, a page, a title, a secret.
@@ -57,6 +69,8 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtNetwork import QHostAddress
 from PySide6.QtWebSockets import QWebSocketProtocol, QWebSocketServer
 
+from .agent import web
+
 logger = logging.getLogger(__name__)
 
 # The extension's id, fixed by the public key in chrome-extension/manifest.json (sha256 of the key's DER bytes, the
@@ -70,6 +84,7 @@ KEY_FILE = "chrome_bridge.key"
 SECRET_BYTES = 32
 WORKING_FOLDER = "chrome-extension"
 PAIR_FILE = "pair.js"
+SCRIPTS_FILE = "scripts.js"
 TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "chrome-extension"
 
 # Why a connection was closed (the close codes of the protocol).
@@ -83,6 +98,7 @@ WATCH_MS = 10000                  # how often that is checked
 UNPAIRED_MAX_BYTES = 64 * 1024    # one message, before pairing
 PAIRED_MAX_BYTES = 16 * 1024 * 1024
 POLL_S = 0.02                     # a waiting worker looks at cancelled() this often
+RELOAD_GAP_S = 30.0               # an extension is asked to reload for old scripts at most this often
 
 # Kinds of an answer that never came from the extension.
 K_GONE, K_TIMEOUT, K_CANCELLED, K_BAD_REPLY = "gone", "timeout", "cancelled", "bad_reply"
@@ -111,6 +127,11 @@ def pair_js(secret: bytes, ports: tuple[int, ...] = PORTS) -> bytes:
             f"export const PORTS = [{', '.join(str(port) for port in ports)}];\n").encode("ascii")
 
 
+def scripts_js() -> bytes:
+    """The text of scripts.js (the page scripts and their hash). LF line ends."""
+    return web.chrome_scripts_js().encode("utf-8")
+
+
 def _write_if_different(path: Path, data: bytes) -> bool:
     try:
         if path.read_bytes() == data:
@@ -130,14 +151,16 @@ def write_working_copy(template_dir: Path | str, data_dir: Path | str, *, ports:
     wanted: set[Path] = set()
     for source in sorted(template.rglob("*")):
         relative = source.relative_to(template)
-        if not source.is_file() or relative.name == PAIR_FILE or "__pycache__" in relative.parts:
+        if (not source.is_file() or relative in (Path(PAIR_FILE), Path(SCRIPTS_FILE))
+                or "__pycache__" in relative.parts):
             continue
         wanted.add(relative)
         _write_if_different(folder / relative, source.read_bytes())
     _write_if_different(folder / PAIR_FILE, pair_js(load_secret(data_dir), ports))
+    _write_if_different(folder / SCRIPTS_FILE, scripts_js())
     for found in sorted(folder.rglob("*"), reverse=True):
         relative = found.relative_to(folder)
-        if found.is_file() and relative not in wanted and relative != Path(PAIR_FILE):
+        if found.is_file() and relative not in wanted and relative not in (Path(PAIR_FILE), Path(SCRIPTS_FILE)):
             found.unlink()
         elif found.is_dir() and not any(found.iterdir()):
             found.rmdir()
@@ -154,6 +177,7 @@ class _Job:
         self.value: dict[str, Any] = {"ok": False, "kind": K_GONE}
         self.done = threading.Event()
         self.dropped = False
+        self.quiet = False            # notify: no answer is wanted
 
 
 class _Peer:
@@ -163,6 +187,7 @@ class _Peer:
         self.socket = socket
         self.nonce = nonce
         self.paired = False
+        self.stale = False            # paired, but holding old page scripts: it is reloading, so it takes no request
         self.closed = False
         self.heard = 0.0
         self.deadline = QTimer()
@@ -178,9 +203,11 @@ class ChromeBridge(QObject):
 
     def __init__(self, data_dir: Path | str, *, ports: tuple[int, ...] = PORTS,
                  clock: Callable[[], float] = time.monotonic, hello_wait_s: float = HELLO_WAIT_S,
-                 parent: QObject | None = None) -> None:
+                 scripts_hash: str | None = None, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._secret = load_secret(data_dir)
+        self._scripts_hash = web.chrome_scripts_hash() if scripts_hash is None else str(scripts_hash)
+        self._reloaded_at: float | None = None
         self._ports = tuple(ports)
         self._clock = clock
         self._hello_wait_ms = max(1, int(hello_wait_s * 1000))
@@ -343,8 +370,25 @@ class ChromeBridge(QObject):
         peer.socket.setMaxAllowedIncomingMessageSize(PAIRED_MAX_BYTES)
         self._bad = []
         self._send(peer, {"t": "ok"})
+        scripts = message.get("scripts")
+        if scripts != self._scripts_hash:
+            self._reload(peer)
+            return
         logger.info("Chrome bridge: connected")
         self._set_connected(True)
+
+    def _reload(self, peer: _Peer) -> None:
+        """The extension holds old page scripts (or none): it is asked to restart on the working copy, which Jarvis
+        rewrote at its own start. Not twice in a row within RELOAD_GAP_S."""
+        now = self._clock()
+        if self._reloaded_at is not None and now - self._reloaded_at < RELOAD_GAP_S:
+            logger.info("Chrome bridge: refused (old_scripts)")
+            self._close(peer, QWebSocketProtocol.CloseCode.CloseCodeGoingAway, "old_scripts")
+            return
+        self._reloaded_at = now
+        peer.stale = True
+        logger.info("Chrome bridge: reloading (old_scripts)")
+        self._send(peer, {"t": "req", "op": "reload"})
 
     def _on_disconnected(self, peer: _Peer) -> None:
         peer.closed = True
@@ -354,7 +398,7 @@ class ChromeBridge(QObject):
             self._peer = None
         if shiboken6.isValid(peer.socket):
             peer.socket.deleteLater()
-        if was_paired:
+        if was_paired and not peer.stale:
             logger.info("Chrome bridge: gone")
             self._set_connected(False)
             self._fail_all()
@@ -389,12 +433,13 @@ class ChromeBridge(QObject):
         peer = self._peer
         if job.dropped:
             return
-        if peer is None or not peer.paired or peer.closed:
+        if peer is None or not peer.paired or peer.stale or peer.closed:
             job.done.set()            # its value is already "gone"
             return
         self._next_id += 1
         job.id = self._next_id
-        self._waiting[job.id] = job
+        if not job.quiet:
+            self._waiting[job.id] = job
         self._send(peer, {"t": "req", "id": job.id, "op": job.op, **job.args})
 
     def _dropped(self, job: _Job) -> None:
@@ -425,6 +470,19 @@ class ChromeBridge(QObject):
                 return {"ok": False, "kind": K_TIMEOUT}
         return job.value
 
+    def notify(self, op: str, **args: Any) -> None:
+        """Ask the extension to do ``op`` and do not wait: no answer is wanted (a no-op when none is connected)."""
+        if "t" in args or "id" in args:
+            raise ValueError("a request's t and id are the bridge's own")
+        if not self._connected:
+            return
+        job = _Job(str(op), args)
+        job.quiet = True
+        try:
+            self._post.emit(job)
+        except RuntimeError:           # the bridge went with the app
+            return
+
     def _give_up(self, job: _Job) -> None:
         job.dropped = True
         try:
@@ -433,4 +491,5 @@ class ChromeBridge(QObject):
             pass
 
 
-__all__ = ["EXTENSION_ID", "ORIGIN", "PORTS", "TEMPLATE_DIR", "ChromeBridge", "load_secret", "write_working_copy"]
+__all__ = ["EXTENSION_ID", "ORIGIN", "PORTS", "TEMPLATE_DIR", "ChromeBridge", "load_secret", "scripts_js",
+           "write_working_copy"]

@@ -3731,8 +3731,8 @@ refused, never a site's name or an address.
 
 ### The Jarvis Chrome extension
 
-A small extension, `chrome-extension/` in the repository, that lets Jarvis work in your own Chrome later (part 1 of 4:
-only the link and the pairing are built; no tab is touched yet). Jarvis listens on this PC alone (`127.0.0.1`, the first
+A small extension, `chrome-extension/` in the repository, that lets Jarvis read pages in your own Chrome (part 2 of 4:
+the link, the pairing and reading; filling in pages there comes later). Jarvis listens on this PC alone (`127.0.0.1`, the first
 free port of 47613-47617) and takes one connection, from his own extension only: the extension's id is fixed by a public
 key in its `manifest.json`, a web page cannot fake that, and the extension proves it holds a secret that never crosses the
 socket (a keyed hash of a fresh random number; three wrong answers in a minute shut the door for a minute). The secret is
@@ -3745,7 +3745,17 @@ data folder, and pin the Jarvis icon. The icon turns green and Settings says "Ch
 "Disable developer mode extensions" bubble at start-up: close it with the X. `[agent] chrome_extension = false` turns the
 whole thing off (no listening, no folder). The extension has a fixed list of named commands and never runs code Jarvis
 sends it; its permissions leave out the debugger, cookies, history and bookmarks. The logs say only "listening",
-"connected", "refused (kind)" and "gone".
+"connected", "reloading (old_scripts)", "refused (kind)" and "gone".
+
+**Reading in Chrome.** A task opens a page in Jarvis's own window first, as always. If the site turns that window away
+(HTTP 401, 403 or 429) or shows a captcha or a block (not a cookie consent wall), and the extension is connected, the
+same step opens the address once in your Chrome and reads it there; the step says "Read in your Chrome". Jarvis's
+Chrome tabs live in one extra window that is never brought to the front, in a blue tab group named "Jarvis"; the
+extension touches only tabs it opened itself, opens only public https addresses, cancels any download one of them
+starts, and closes them when the task ends. Every page read there carries your own sign-ins, so the task's web firewall
+goes strict before a word of it is read (an address with words Jarvis has not seen then needs your card). The page
+scripts Jarvis runs are shipped in the working copy's `scripts.js`; if the extension holds old ones, Jarvis rewrites the
+copy and the extension reloads itself, so updates need no step. Searching stays in Jarvis's own window.
 
 ### Capture: pictures, PDFs, text and calendar files
 

@@ -404,8 +404,8 @@ class FakeBrowser:
         page = self.current
         if page is None or self.gone:
             return web.NO_PAGE
-        if "scrollTo" in source:
-            self.scrolls.append(float(source.split("* ")[1].split(")")[0]))
+        if getattr(source, "name", "") == "scroll":       # a named script: its share is in its arguments
+            self.scrolls.append(float(source.args["share"]))
             return json.dumps({"top": 100, "height": 1000})
         address = page.final or (self.loads[-1] if self.loads else "")
         if "marks" in source:

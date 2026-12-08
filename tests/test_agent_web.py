@@ -111,9 +111,11 @@ class ScriptTests(unittest.TestCase):
             self.assertTrue(script.isascii())
 
     def test_scroll_is_a_number_and_only_a_number(self) -> None:
-        self.assertIn("* 0.250000", web.scroll_script(0.25))
-        self.assertIn("* 1.000000", web.scroll_script(7))
-        self.assertIn("* 0.000000", web.scroll_script(-1))
+        # (its share is the one argument A.share: a number in the JSON the function is called with)
+        self.assertEqual(web.scroll_script(0.25).args, {"share": 0.25})
+        self.assertEqual(web.scroll_script(7).args, {"share": 1.0})
+        self.assertEqual(web.scroll_script(-1).args, {"share": 0.0})
+        self.assertTrue(web.scroll_script(0.25).endswith('})({"share": 0.25})'))
         with self.assertRaises((TypeError, ValueError)):
             web.scroll_script("0); alert(1); (0")  # type: ignore[arg-type]
 
@@ -743,6 +745,330 @@ class CallTests(WebCase):
         result = self.call("open_page", url=self.URL)
         self.assertEqual(result.code, tools.RAISED)
         self.assertNotIn("example", result.text)
+
+
+class NamedScriptTests(unittest.TestCase):
+    """The scripts carry their names and arguments (what the Chrome extension runs); in the window they are the same
+    source as before: a function called at once with its arguments as JSON."""
+
+    def test_each_script_knows_its_name_and_args(self) -> None:
+        engine = web.ENGINES[2]
+        found = {"read": web.read_script(), "results": web.results_script(engine), "scroll": web.scroll_script(0.5)}
+        for name, script in found.items():
+            self.assertIsInstance(script, str)
+            self.assertIsInstance(script, web.NamedScript)
+            self.assertEqual(script.name, name)
+            self.assertIsInstance(json.dumps(script.args), str)
+        self.assertEqual(found["read"].args, {})
+        self.assertEqual(found["results"].args,
+                         {"results": engine.results, "title": engine.title, "box": engine.box, "snippet": engine.snippet})
+        self.assertEqual(found["scroll"].args, {"share": 0.5})
+
+    def test_the_window_runs_a_function_called_with_its_args(self) -> None:
+        for script in (web.read_script(), web.results_script(web.ENGINES[1]), web.scroll_script(0.3)):
+            self.assertTrue(script.startswith("(function (A) {"), script[:30])
+            self.assertTrue(script.endswith("})(" + json.dumps(script.args) + ")"))
+            self.assertEqual(script.count("(function (A) {"), 1)
+
+    def test_the_window_source_is_the_chrome_function_called_at_once(self) -> None:
+        functions = web.chrome_scripts()
+        for script in (web.read_script(), web.results_script(web.ENGINES[0]), web.scroll_script(1)):
+            self.assertEqual(script, "(" + functions[script.name] + ")(" + json.dumps(script.args) + ")")
+
+    def test_the_functions_are_whole_and_hold_no_per_call_value(self) -> None:
+        functions = web.chrome_scripts()
+        self.assertEqual(sorted(functions), ["read", "results", "scroll"])
+        for name, source in functions.items():
+            self.assertTrue(source.startswith("function (A) {"), name)
+            self.assertTrue(source.endswith("}"), name)
+            self.assertEqual(source.count("{"), source.count("}"), name)
+            self.assertNotIn("{ms}", source)
+        for engine in web.ENGINES:        # the selectors are arguments, never in the function
+            self.assertNotIn(engine.results, functions["results"])
+        self.assertNotIn("0.250000", functions["scroll"])
+        self.assertIn("A.share", functions["scroll"])
+        self.assertIn("marks = A", functions["results"])
+
+    def test_the_hash_is_of_the_scripts_and_is_steady(self) -> None:
+        self.assertEqual(web.chrome_scripts_hash(), web.chrome_scripts_hash())
+        self.assertRegex(web.chrome_scripts_hash(), r"^[0-9a-f]{64}$")
+        self.assertTrue(web.chrome_scripts_js().endswith(f'export const SCRIPTS_HASH = "{web.chrome_scripts_hash()}";\n'))
+
+    def test_a_drive_script_keeps_working(self) -> None:
+        from briefing_reader.agent import drive
+
+        self.assertIs(drive._JS_HELPERS if hasattr(drive, "_JS_HELPERS") else web._JS_HELPERS, web._JS_HELPERS)
+        self.assertTrue(drive.scroll_script("g1", "down").startswith("(function () {"))
+
+
+class ChromeRoutingTests(WebCase):
+    """A site that turns Jarvis's window away is read once in the owner's own Chrome: strict first, then there."""
+
+    URL = "https://www.example.org/page"
+    CAPTCHA = "Please verify you are human. Captcha."
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.events: list[str] = []
+        self.chrome = FakeBrowser(before=lambda name: self.events.append(f"chrome:{name}"))
+        self.strict = 0
+        self.session = web.WebSession(self.browser, chrome=self.chrome)
+        self.session.use_signins(lambda: (), self.go_strict)
+        self.context = RunContext(run_id="r1", folder=self.folder, web=self.session, tool_s=45.0,
+                                  cancelled=lambda: self.cancelled)
+
+    def go_strict(self) -> None:
+        self.strict += 1
+        self.events.append("strict")
+
+    def chrome_page(self, address: str | None = None, **details: Any) -> FakePage:
+        made = self.chrome.pages[address or self.URL] = FakePage(**details)
+        return made
+
+    def open_page(self, address: str | None = None) -> web.Opened:
+        return self.session.open_page(address or self.URL, web.Call(lambda: self.cancelled, 45.0))
+
+    def refused_here(self, **details: Any) -> None:
+        self.page(self.URL, fails=snapshots.R_SITE_REFUSED, **details)
+
+    def test_a_refused_site_is_read_in_chrome(self) -> None:
+        self.refused_here()
+        self.chrome_page(title="News", text="Top story today.", links=[("One", "https://www.example.org/a")])
+        opened = self.open_page()
+        self.assertTrue(opened.via_chrome)
+        self.assertEqual((opened.title, opened.text), ("News", "Top story today."))
+        self.assertEqual(self.browser.loads, [self.URL])
+        self.assertEqual(self.chrome.loads, [self.URL])        # once
+        self.assertEqual(opened.links, ((1, "One", "https://www.example.org/a"),))
+        self.assertIsNotNone(opened.shot)
+
+    def test_the_firewall_goes_strict_before_a_word_is_read_in_chrome(self) -> None:
+        self.refused_here()
+        self.chrome_page()
+        self.open_page()
+        self.assertEqual(self.strict, 1)
+        self.assertEqual(self.events[:3], ["chrome:load", "strict", "chrome:script"])
+        self.assertEqual(self.browser.loads, [self.URL])
+
+    def test_a_page_in_chrome_is_signed_in_whatever_the_browser_says(self) -> None:
+        self.refused_here()
+        self.chrome_page()
+        self.assertTrue(self.open_page().signed_in)          # the host: "www.example.org"
+
+    def test_when_the_care_cannot_be_taken_nothing_is_read_in_chrome(self) -> None:
+        def broken() -> None:
+            raise RuntimeError("no care")
+
+        self.session.use_signins(lambda: (), broken)
+        self.refused_here()
+        self.chrome_page(text="secret words")
+        with self.assertRaises(web.WebRefused) as raised:
+            self.open_page()
+        self.assertEqual(raised.exception.code, web.W_SIGNED_IN)
+        self.assertNotIn("chrome:script", self.events)
+
+    def test_more_and_look_go_to_the_browser_that_holds_the_page(self) -> None:
+        self.refused_here()
+        self.chrome_page(text="word " * 6000)
+        opened = self.open_page()
+        self.assertTrue(opened.more)
+        before = len(self.chrome.pictures)
+        part = self.session.more(web.Call(lambda: False, 45.0))
+        self.assertTrue(part.via_chrome)
+        self.assertEqual(len(self.chrome.scrolls), 1)
+        self.assertEqual(self.browser.scrolls, [])
+        self.assertGreater(len(self.chrome.pictures), before)
+        taken = self.session.look(web.Call(lambda: False, 45.0))
+        self.assertTrue(taken.ok)
+        self.assertEqual(self.browser.pictures, [])           # the window took no picture of it, ever
+
+    def test_the_next_page_in_the_window_is_the_windows_again(self) -> None:
+        self.refused_here()
+        self.chrome_page()
+        self.open_page()
+        other = "https://www.example.net/other"
+        self.page(other, text="Plain words.")
+        opened = self.open_page(other)
+        self.assertFalse(opened.via_chrome)
+        self.session.look(web.Call(lambda: False, 45.0))
+        self.assertEqual(len(self.browser.pictures), 2)       # the page's own shot and look
+        self.assertEqual(self.chrome.loads, [self.URL])
+
+    def test_a_search_stays_in_the_window(self) -> None:
+        self.page(DDG, results=ROWS)
+        self.session.search(QUERY, web.Call(lambda: False, 45.0))
+        self.assertEqual(self.chrome.loads, [])
+        self.assertEqual(self.strict, 0)
+
+    def test_a_captcha_or_a_block_goes_to_chrome(self) -> None:
+        for wall in (self.CAPTCHA, "Access denied. You have been blocked."):
+            with self.subTest(wall=wall):
+                self.browser.loads.clear()
+                self.chrome.loads.clear()
+                self.strict = 0
+                self.page(self.URL, text=wall)
+                self.chrome_page(text="The real page.")
+                opened = self.open_page()
+                self.assertTrue(opened.via_chrome)
+                self.assertEqual(opened.text, "The real page.")
+                self.assertFalse(opened.wall)
+                self.assertEqual((len(self.browser.loads), len(self.chrome.loads), self.strict), (1, 1, 1))
+
+    def test_a_consent_wall_stays_where_it_is(self) -> None:
+        self.page(self.URL, text="Before you continue, accept all cookies.")
+        self.chrome_page(text="The real page.")
+        opened = self.open_page()
+        self.assertFalse(opened.via_chrome)
+        self.assertTrue(opened.wall)
+        self.assertEqual(self.chrome.loads, [])
+        self.assertEqual(self.strict, 0)
+
+    def test_a_long_page_that_only_mentions_a_captcha_stays(self) -> None:
+        self.page(self.URL, text="An article about the captcha. " + "More words here. " * 400)
+        self.chrome_page()
+        self.assertFalse(self.open_page().via_chrome)
+        self.assertEqual(self.chrome.loads, [])
+
+    def test_a_wall_that_chrome_cannot_open_stays_the_windows_page(self) -> None:
+        self.page(self.URL, text=self.CAPTCHA)
+        opened = self.open_page()                             # Chrome has no such page: its load fails
+        self.assertEqual(self.chrome.loads, [self.URL])
+        self.assertFalse(opened.via_chrome)
+        self.assertTrue(opened.wall)
+        self.assertEqual(self.strict, 0)
+
+    def test_a_wall_in_chrome_too_is_said_so(self) -> None:
+        self.page(self.URL, text=self.CAPTCHA)
+        self.chrome_page(text=self.CAPTCHA)
+        opened = self.open_page()
+        self.assertTrue(opened.via_chrome)
+        self.assertTrue(opened.wall)
+
+    def test_a_page_that_loads_is_not_taken_to_chrome(self) -> None:
+        self.page(self.URL, text="Fine words.")
+        self.chrome_page()
+        opened = self.open_page()
+        self.assertFalse(opened.via_chrome)
+        self.assertEqual((self.chrome.loads, self.strict), ([], 0))
+
+    def test_with_no_chrome_it_is_today(self) -> None:
+        for session in (web.WebSession(self.browser), web.WebSession(self.browser, chrome=None)):
+            self.refused_here()
+            with self.assertRaises(web.WebRefused) as raised:
+                session.open_page(self.URL, web.Call(lambda: False, 45.0))
+            self.assertEqual((raised.exception.code, raised.exception.text), (web.W_REFUSED, web.TURNED_AWAY_TEXT))
+            self.page(self.URL, text=self.CAPTCHA)
+            opened = session.open_page(self.URL, web.Call(lambda: False, 45.0))
+            self.assertTrue(opened.wall)
+            self.assertFalse(opened.via_chrome)
+
+    def test_without_a_way_to_go_strict_chrome_is_not_used(self) -> None:
+        session = web.WebSession(self.browser, chrome=self.chrome)        # use_signins never called
+        self.refused_here()
+        with self.assertRaises(web.WebRefused) as raised:
+            session.open_page(self.URL, web.Call(lambda: False, 45.0))
+        self.assertEqual(raised.exception.text, web.TURNED_AWAY_TEXT)
+        self.assertEqual(self.chrome.loads, [])
+
+    def test_chrome_refusing_too_says_both_refused(self) -> None:
+        self.refused_here()
+        self.chrome_page(fails=snapshots.R_SITE_REFUSED)
+        with self.assertRaises(web.WebRefused) as raised:
+            self.open_page()
+        self.assertEqual(raised.exception.code, web.W_REFUSED)
+        self.assertEqual(raised.exception.text, web.BOTH_REFUSED_TEXT)
+        self.assertIn("window", raised.exception.text)
+        self.assertIn("Chrome", raised.exception.text)
+        self.assertIn(web.OWN_BROWSER_HINT, raised.exception.text)
+        self.assertEqual(self.strict, 0)                       # nothing was opened there, so nothing needed care
+
+    def test_chrome_failing_otherwise_has_its_own_words(self) -> None:
+        self.refused_here()
+        self.chrome_page(fails=snapshots.R_LOAD_FAILED)
+        with self.assertRaises(web.WebRefused) as raised:
+            self.open_page()
+        self.assertEqual(raised.exception.code, web.W_NOT_LOADED)
+
+    def test_chrome_gone_leaves_the_windows_own_words(self) -> None:
+        self.refused_here()
+        self.chrome_page(fails=snapshots.R_CHROME_GONE)
+        with self.assertRaises(web.WebRefused) as raised:
+            self.open_page()
+        self.assertEqual((raised.exception.code, raised.exception.text), (web.W_REFUSED, web.TURNED_AWAY_TEXT))
+
+    def test_a_listed_signed_in_site_keeps_its_own_path(self) -> None:
+        self.session.use_signins(lambda: ("www.example.org",), self.go_strict)
+        self.refused_here()
+        self.chrome_page()
+        with self.assertRaises(web.WebRefused) as raised:
+            self.open_page()
+        self.assertEqual(raised.exception.text, web.TURNED_AWAY_TEXT)
+        self.assertEqual(self.chrome.loads, [])
+        self.page(self.URL, text=self.CAPTCHA)
+        self.assertFalse(self.open_page().via_chrome)
+        self.assertEqual(self.chrome.loads, [])
+
+    def test_a_stop_during_the_chrome_load_stops(self) -> None:
+        self.refused_here()
+        self.chrome_page()
+        self.chrome.before = lambda name: setattr(self, "cancelled", name == "load")
+        with self.assertRaises(web.WebRefused) as raised:
+            self.open_page()
+        self.assertEqual(raised.exception.code, web.W_STOPPED)
+
+    def test_no_time_left_is_the_windows_own_words(self) -> None:
+        self.refused_here()
+        self.chrome_page()
+        clock = {"now": 0.0}
+        call = web.Call(lambda: False, 45.0, clock=lambda: clock["now"])
+        real = self.browser.load
+
+        def slow(url: str, *, timeout_s: float, cancelled: Any) -> snapshots.ShotResult:
+            clock["now"] += 41.0                              # the window took nearly all the call's time
+            return real(url, timeout_s=timeout_s, cancelled=cancelled)
+
+        self.browser.load = slow                             # type: ignore[method-assign]
+        with self.assertRaises(web.WebRefused) as raised:
+            self.session.open_page(self.URL, call)
+        self.assertEqual(self.chrome.loads, [])
+        self.assertEqual((raised.exception.code, raised.exception.text), (web.W_REFUSED, web.TURNED_AWAY_TEXT))
+
+    def test_the_step_says_it_was_read_in_chrome(self) -> None:
+        self.refused_here()
+        self.chrome_page(title="News", text="Top story today.")
+        result = self.call("open_page", url=self.URL)
+        self.assertFalse(result.is_error)
+        self.assertTrue(result.note.startswith(tools.CHROME_NOTE + "; "), result.note)
+        self.assertEqual(tools.CHROME_NOTE, "Read in your Chrome")
+        self.assertIn(tools.CHROME_TEXT, result.text)
+        self.assertNotIn("signed in as you", result.note)       # one note, no host
+        self.assertNotIn("www.example.org", result.note)
+
+    def test_a_page_in_the_window_has_no_such_note(self) -> None:
+        self.page(self.URL, text="Fine words.")
+        result = self.call("open_page", url=self.URL)
+        self.assertNotIn("Chrome", result.note)
+        self.assertNotIn(tools.CHROME_TEXT, result.text)
+
+    def test_the_drive_session_holds_chrome_but_does_not_use_it(self) -> None:
+        from briefing_reader.agent import drive
+
+        session = drive.DriveSession(self.browser, "duckduckgo", None, chrome=self.chrome)
+        self.assertIsNone(session.chrome)
+        self.assertIs(session.chrome_held, self.chrome)
+        session.use_signins(lambda: (), self.go_strict)
+        self.refused_here()
+        with self.assertRaises(web.WebRefused) as raised:
+            session.open_page(self.URL, web.Call(lambda: False, 45.0))
+        self.assertEqual(raised.exception.text, web.TURNED_AWAY_TEXT)
+        self.assertEqual(self.chrome.loads, [])
+
+    def test_a_repr_holds_no_address(self) -> None:
+        self.refused_here()
+        self.chrome_page()
+        opened = self.open_page()
+        self.assertNotIn("example.org", repr(opened))
+        self.assertNotIn("example.org", repr(self.session))
 
 
 class OwnerAddressTests(unittest.TestCase):

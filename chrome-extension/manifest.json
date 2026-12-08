@@ -30,7 +30,9 @@
     "webNavigation",
     "webRequest",
     "declarativeNetRequest",
-    "downloads"
+    "downloads",
+    "storage",
+    "alarms"
   ],
   "host_permissions": [
     "<all_urls>"

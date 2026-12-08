@@ -69,3 +69,4 @@ desktop.ini
 
 # The Chrome extension's working copy gets its pairing secret in pair.js; the repo's template never has one.
 chrome-extension/pair.js
+chrome-extension/scripts.js

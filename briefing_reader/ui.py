@@ -7693,6 +7693,11 @@ class AppController(QObject):
             return None
         return bridge
 
+    def _chrome_option(self) -> dict[str, Any]:
+        """The agent's ``chrome`` (the link to the Chrome extension), when there is one."""
+        bridge = getattr(self, "chrome_bridge", None)
+        return {"chrome": bridge} if bridge is not None else {}
+
     def _signins_option(self) -> dict[str, Any]:
         """The agent's ``signins`` (the sign-in profile's lender), when Settings' part is there."""
         control = getattr(self, "site_signins", None)
@@ -14271,7 +14276,7 @@ class AppController(QObject):
                                                                tasks_consent=desktop.consent_for_tasks,
                                                                drive_consent=desktop.consent_for_drive, parent=self,
                                                                window_avoid=self._hud_reach, things=things,
-                                                               **self._signins_option())
+                                                               **self._signins_option(), **self._chrome_option())
         except Exception as exc:  # noqa: BLE001 - Jarvis works without tasks
             logger.warning("Could not set up tasks (%s)", type(exc).__name__)
             return None

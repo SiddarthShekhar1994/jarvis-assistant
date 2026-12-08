@@ -977,12 +977,15 @@ class DriveSession(WebSession):
     """See the module docs. Tabs are numbered for the model 1, 2, 3 in the order they opened; their ids are this
     session's own (the first is 1, as the window's first page). Thread-safe, one call at a time, as WebSession is."""
 
-    def __init__(self, browser: DriveBrowser | None, engine: str = "duckduckgo", caps: DriveCaps | None = None) -> None:
+    def __init__(self, browser: DriveBrowser | None, engine: str = "duckduckgo", caps: DriveCaps | None = None,
+                 chrome: Any = None) -> None:
         self._tabs: list[_Tab] = [_Tab(1)]
         self._active: _Tab | None = self._tabs[0]
         self._next_id = 2
         self._blank = _Tab(0)
         super().__init__(browser, engine)
+        self.chrome_held = chrome         # the owner's Chrome, held for filling in pages there (a later part): the
+                                          # session reads nothing in it now (WebSession.chrome stays None)
         self.caps = caps if caps is not None else DriveCaps()
         self._declined: set[str] = set()
         self._typed_values: list[str] = []

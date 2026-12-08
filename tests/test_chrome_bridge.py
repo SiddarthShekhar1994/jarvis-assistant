@@ -1,5 +1,6 @@
-"""The Jarvis Chrome extension, part 1: the bridge (briefing_reader.chrome_bridge), the extension template
-(chrome-extension/), the Settings line and the config switch.
+"""The Jarvis Chrome extension, parts 1 and 2: the bridge (briefing_reader.chrome_bridge), the extension template
+(chrome-extension/) with its page scripts (scripts.js) and what it does with a Jarvis tab (read from its source; its
+pure functions also run under node when node is on this PC), the Settings line and the config switch.
 
 The server is the real one, on a loopback port picked free for each test; the extension's side is a real QWebSocket
 client in the test, with the origin it is given, in a temporary data folder. Nothing touches the owner's data folder
@@ -15,7 +16,10 @@ import hmac
 import json
 import logging
 import os
+import re
+import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -30,6 +34,8 @@ from PySide6.QtWebSockets import QWebSocket
 from PySide6.QtWidgets import QApplication
 
 from briefing_reader import chrome_bridge, site_signins_ui, ui
+from briefing_reader.actions import web_link_problem
+from briefing_reader.agent import web
 from briefing_reader.chrome_bridge import (EXTENSION_ID, ORIGIN, TEMPLATE_DIR, ChromeBridge, load_secret,
                                            write_working_copy)
 from briefing_reader.config import load_config
@@ -114,10 +120,12 @@ class Extension(QObject):
         _spin_until(lambda: any(m.get("t") == "challenge" for m in self.messages) or self.closed)
         return next((m for m in self.messages if m.get("t") == "challenge"), None)
 
-    def hello(self, secret: bytes, *, mac: str | None = None) -> None:
+    def hello(self, secret: bytes, *, mac: str | None = None, scripts: str | None = None) -> None:
+        """The answer to the challenge; ``scripts`` is the hash of the extension's scripts.js (Jarvis's own by default)."""
         nonce = self.challenge()["nonce"]
         good = hmac.new(secret, nonce.encode("ascii"), hashlib.sha256).hexdigest()
-        self.send({"t": "hello", "mac": good if mac is None else mac, "ext": "0.1.0", "scripts": ""})
+        self.send({"t": "hello", "mac": good if mac is None else mac, "ext": "0.1.0",
+                   "scripts": web.chrome_scripts_hash() if scripts is None else scripts})
 
     def paired(self) -> bool:
         return any(m.get("t") == "ok" for m in self.messages)
@@ -542,7 +550,7 @@ class TestWorkingCopy(unittest.TestCase):
         (folder / "gone" / "deeper.js").write_bytes(b"x")
         write_working_copy(self.template, self.data)
         names = sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
-        self.assertEqual(names, ["icons/a.png", "manifest.json", "pair.js", "sw.js"])
+        self.assertEqual(names, ["icons/a.png", "manifest.json", "pair.js", "scripts.js", "sw.js"])
         self.assertFalse((folder / "gone").exists())
 
     def test_a_pair_js_in_the_template_is_never_copied(self) -> None:
@@ -552,7 +560,8 @@ class TestWorkingCopy(unittest.TestCase):
 
     def test_the_real_template(self) -> None:
         folder = write_working_copy(TEMPLATE_DIR, self.data)
-        for name in ("manifest.json", "sw.js", "README.md", "pair.js", "icons/grey-16.png", "icons/green-128.png"):
+        for name in ("manifest.json", "sw.js", "README.md", "pair.js", "scripts.js", "icons/grey-16.png",
+                     "icons/green-128.png"):
             self.assertTrue((folder / name).is_file(), name)
         self.assertIn(load_secret(self.data).hex().encode(), (folder / "pair.js").read_bytes())
         self.assertEqual((folder / "sw.js").read_bytes(), (TEMPLATE_DIR / "sw.js").read_bytes())
@@ -570,7 +579,7 @@ class TestTemplate(unittest.TestCase):
         self.assertEqual(manifest["background"], {"service_worker": "sw.js", "type": "module"})
         self.assertEqual(manifest["action"]["default_title"], "Jarvis")
         self.assertEqual(manifest["permissions"], ["tabs", "tabGroups", "scripting", "webNavigation", "webRequest",
-                                                   "declarativeNetRequest", "downloads"])
+                                                   "declarativeNetRequest", "downloads", "storage", "alarms"])
         self.assertEqual(manifest["host_permissions"], ["<all_urls>"])
         for banned in ("debugger", "cookies", "history", "bookmarks"):
             self.assertNotIn(banned, manifest["permissions"])
@@ -589,8 +598,10 @@ class TestTemplate(unittest.TestCase):
 
     def test_the_template_holds_no_secret(self) -> None:
         self.assertFalse((TEMPLATE_DIR / "pair.js").exists())
+        self.assertFalse((TEMPLATE_DIR / "scripts.js").exists())
         ignored = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
         self.assertIn("chrome-extension/pair.js", ignored)
+        self.assertIn("chrome-extension/scripts.js", ignored)
         for path in TEMPLATE_DIR.rglob("*"):
             self.assertNotIn("key", path.suffix.lower(), path.name)
             self.assertNotEqual(path.name, "chrome_bridge.key")
@@ -615,10 +626,212 @@ class TestTemplate(unittest.TestCase):
         self.assertIn("Jarvis: not connected", source)
 
     def test_no_file_has_a_carriage_return(self) -> None:
-        mine = [PROJECT_ROOT / "briefing_reader" / "chrome_bridge.py", Path(__file__)]
+        mine = [PROJECT_ROOT / "briefing_reader" / "chrome_bridge.py", Path(__file__),
+                PROJECT_ROOT / "briefing_reader" / "agent" / "chrome.py"]
         for path in list(TEMPLATE_DIR.rglob("*")) + mine:
             if path.is_file() and path.suffix != ".png":
                 self.assertNotIn(b"\r", path.read_bytes(), path.name)
+
+
+class TestScriptsFile(BridgeCase):
+    """Part 2: scripts.js in the working copy, and the reload when the extension holds old page scripts."""
+
+    def test_scripts_js_is_written_with_the_hash_of_the_python_scripts(self) -> None:
+        folder = write_working_copy(TEMPLATE_DIR, self.data)
+        text = (folder / "scripts.js").read_text(encoding="utf-8")
+        self.assertEqual(text, web.chrome_scripts_js())
+        self.assertIn(f'export const SCRIPTS_HASH = "{web.chrome_scripts_hash()}";', text)
+        self.assertRegex(web.chrome_scripts_hash(), r"^[0-9a-f]{64}$")
+        self.assertTrue(text.startswith("export const SCRIPTS = {"))
+        for name in ("read", "results", "scroll"):
+            self.assertIn(f"\n{name}: function (A) {{", text)
+        self.assertEqual(sorted(web.chrome_scripts()), ["read", "results", "scroll"])
+        self.assertTrue(text.isascii())
+        self.assertNotIn("\r", text)
+
+    def test_a_new_script_changes_the_hash(self) -> None:
+        before = web.chrome_scripts_hash()
+        with mock.patch.object(web, "_SCROLL_BODY", web._SCROLL_BODY + "\n"):
+            self.assertNotEqual(web.chrome_scripts_hash(), before)
+        self.assertEqual(web.chrome_scripts_hash(), before)
+
+    def test_the_right_hash_connects_and_no_reload_is_sent(self) -> None:
+        client = self.pair()
+        _spin_until(lambda: False, 0.2)
+        self.assertEqual([m for m in client.messages if m.get("t") == "req"], [])
+
+    def test_a_stale_hash_gets_a_reload_and_is_not_connected(self) -> None:
+        client = self.client()
+        with self.assertLogs(LOGGER, "INFO") as logs:
+            client.hello(self.secret, scripts="0" * 64)
+            self.assertTrue(_spin_until(lambda: any(m.get("op") == "reload" for m in client.messages)))
+        self.assertTrue(client.paired())
+        reload = next(m for m in client.messages if m.get("op") == "reload")
+        self.assertEqual(reload, {"t": "req", "op": "reload"})
+        self.assertIn(f"INFO:{LOGGER}:Chrome bridge: reloading (old_scripts)", logs.output)
+        self.assertFalse(self.bridge.connected)
+        self.assertEqual(self.states, [])
+        self.assertEqual(self.bridge.request("ping", 1.0, lambda: False), {"ok": False, "kind": "gone"})
+
+    def test_no_scripts_at_all_gets_a_reload_too(self) -> None:
+        client = self.client()
+        client.hello(self.secret, scripts="")
+        self.assertTrue(_spin_until(lambda: any(m.get("op") == "reload" for m in client.messages)))
+
+    def test_after_the_reload_the_new_hello_connects(self) -> None:
+        old = self.client()
+        old.hello(self.secret, scripts="1" * 64)
+        self.assertTrue(_spin_until(lambda: any(m.get("op") == "reload" for m in old.messages)))
+        old.end()
+        self.assertTrue(_spin_until(lambda: self.bridge._peer is None))
+        self.assertEqual(self.states, [])               # the old one was never connected, so it is not "gone" either
+        self.pair()
+        self.assertEqual(self.states, [True])
+
+    def test_a_second_reload_so_soon_is_not_sent(self) -> None:
+        first = self.client()
+        first.hello(self.secret, scripts="2" * 64)
+        self.assertTrue(_spin_until(lambda: any(m.get("op") == "reload" for m in first.messages)))
+        first.end()
+        self.assertTrue(_spin_until(lambda: self.bridge._peer is None))
+        second = self.client()
+        with self.assertLogs(LOGGER, "INFO") as logs:
+            second.hello(self.secret, scripts="2" * 64)
+            self.assertTrue(second.wait_closed())
+        self.assertIn(f"INFO:{LOGGER}:Chrome bridge: refused (old_scripts)", logs.output)
+        self.assertFalse(any(m.get("op") == "reload" for m in second.messages))
+        self.clock.now += 31                             # past the gap: it is asked again
+        third = self.client()
+        third.hello(self.secret, scripts="2" * 64)
+        self.assertTrue(_spin_until(lambda: any(m.get("op") == "reload" for m in third.messages)))
+
+    def test_a_stale_hash_is_not_a_bad_try(self) -> None:
+        for _ in range(4):
+            client = self.client()
+            client.hello(self.secret, scripts="3" * 64)
+            _spin_until(lambda: False, 0.1)
+            client.end()
+            self.clock.now += 31
+            _spin_until(lambda: self.bridge._peer is None)
+        self.pair()
+
+    def test_notify_sends_and_never_waits(self) -> None:
+        client = self.pair()
+        began = time.monotonic()
+        self.bridge.notify("close")
+        self.assertLess(time.monotonic() - began, 0.5)
+        self.assertTrue(_spin_until(lambda: any(m.get("op") == "close" for m in client.messages)))
+        sent = next(m for m in client.messages if m.get("op") == "close")
+        self.assertEqual((sent["t"], sent["op"]), ("req", "close"))
+        self.assertEqual(self.bridge._waiting, {})
+        client.send({"t": "res", "id": sent["id"], "ok": True, "kind": "closed"})      # its answer is let fall
+        _spin_until(lambda: False, 0.1)
+        self.assertTrue(self.bridge.connected)
+
+    def test_notify_with_no_extension_does_nothing(self) -> None:
+        self.bridge.notify("close")
+        with self.assertRaises(ValueError):
+            self.bridge.notify("close", id=3)
+
+
+class TestServiceWorkerSource(unittest.TestCase):
+    """The service worker, read as text (and checked by node when it is there)."""
+
+    source = (TEMPLATE_DIR / "sw.js").read_text(encoding="utf-8")
+
+    def test_every_tab_query_names_the_jarvis_window(self) -> None:
+        calls = re.findall(r"chrome\.tabs\.query\(([^)]*)\)", self.source)
+        self.assertTrue(calls)
+        for arguments in calls:
+            self.assertIn("windowId", arguments)
+
+    def test_it_reaches_a_tab_only_through_the_registry(self) -> None:
+        for banned in ("chrome.debugger", "eval(", "new Function", "chrome.cookies", "chrome.history"):
+            self.assertNotIn(banned, self.source)
+        self.assertNotIn("chrome.tabs.query({})", self.source)
+        self.assertNotIn("chrome.tabs.query({ active", self.source)
+        self.assertIn("not_ours", self.source)
+        self.assertIn('world: "ISOLATED"', self.source)
+        self.assertIn("func: SCRIPTS[name]", self.source)
+        self.assertIn("focused: false", self.source)
+        self.assertIn("GROUP_TITLE", self.source)
+        self.assertIn('"Jarvis"', self.source)
+        self.assertIn('"blue"', self.source)
+
+    def test_it_says_its_scripts_hash_in_the_hello(self) -> None:
+        self.assertIn('from "./scripts.js"', self.source)
+        self.assertIn("SCRIPTS_HASH))", self.source)
+
+    def test_it_keeps_itself_connected_by_an_alarm(self) -> None:
+        self.assertIn("chrome.alarms.create(ALARM_NAME, { periodInMinutes: ALARM_MINUTES })", self.source)
+        self.assertIn("ALARM_MINUTES = 1", self.source)
+        # the tab events only wake it: they are given no tab to read
+        self.assertIn("chrome.tabs.onActivated.addListener(() => connectLoop())", self.source)
+        self.assertIn("chrome.tabs.onCreated.addListener(() => connectLoop())", self.source)
+
+    def test_downloads_from_jarvis_tabs_are_cancelled_and_erased(self) -> None:
+        self.assertIn("chrome.downloads.onCreated.addListener(onDownload)", self.source)
+        self.assertIn("chrome.downloads.cancel(item.id)", self.source)
+        self.assertIn("chrome.downloads.erase({ id: item.id })", self.source)
+        self.assertIn("DOWNLOAD_MS = 5000", self.source)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not on this PC")
+class TestUnderNode(unittest.TestCase):
+    """The extension's files parse, and its address rule agrees with Jarvis's own (actions.web_link_problem)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.data = Path(cls.tmp.name)
+        cls.folder = write_working_copy(TEMPLATE_DIR, cls.data)
+        (cls.folder / "package.json").write_text('{"type": "module"}\n', encoding="utf-8")
+        (cls.folder / "probe.mjs").write_text(
+            'import { urlProblem } from "./sw.js";\n'
+            'import { SCRIPTS, SCRIPTS_HASH } from "./scripts.js";\n'
+            "const urls = JSON.parse(process.argv[2]);\n"
+            "console.log(JSON.stringify({problems: urls.map((u) => urlProblem(u)), "
+            "names: Object.keys(SCRIPTS), kinds: Object.values(SCRIPTS).map((f) => typeof f), "
+            "hash: SCRIPTS_HASH}));\n", encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def node(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["node", *args], capture_output=True, text=True, timeout=60, check=False,
+                              cwd=self.folder)
+
+    def test_the_service_worker_and_the_scripts_parse(self) -> None:
+        for name in ("sw.js", "scripts.js"):
+            done = self.node("--check", name)
+            self.assertEqual(done.returncode, 0, done.stderr)
+
+    URLS = [
+        "https://www.bbc.com/news", "https://example.com:443/x", "https://example.com:8443/", "http://example.com",
+        "https://user:pw@example.com/", "https://localhost/", "https://foo.local/", "https://a.internal/",
+        "https://127.0.0.1/", "https://10.0.0.1/", "https://169.254.169.254/", "https://[::1]/",
+        "https://192.168.1.1.nip.io/", "https://10.0.0.1.example.net/", "https://127-0-0-1.example.net/",
+        "https://example.com/a/../b", "https://example.com/a/%2e%2e/b", "https://EXAMPLE.com./x",
+        "https://m\u00fcnchen.de/", "https://xn--mnchen-3ya.de/", "https://example/", "https://example.c0m/",
+        "https://exa mple.com/", "https://example.com/<x>", "https://example.com/a|b", "https://fritz.box/",
+        "https://sub.routerlogin.net/", "https://a.b.com/?q=1#f", "https://example.com:/x", "https://2130706433/",
+        "https://example.com/\u200bx", "https://1.2.3.4.example.net/", "https://example.com\\evil.com/",
+        "https://172.16.0.1/", "https://100.64.0.1/", "https://printer.corp/", "https://x.home.arpa/",
+        "file:///c:/windows/win.ini", "chrome://settings", "javascript:alert(1)", "about:blank", "", "https://",
+    ]
+
+    def test_the_extension_and_jarvis_agree_on_which_addresses_open(self) -> None:
+        import json
+
+        done = self.node("probe.mjs", json.dumps(self.URLS))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        found = json.loads(done.stdout)
+        for url, problem in zip(self.URLS, found["problems"]):
+            self.assertEqual(problem == "", web_link_problem(url) == "", (url, problem))
+        self.assertEqual(found["names"], ["read", "results", "scroll"])
+        self.assertEqual(found["kinds"], ["function"] * 3)
+        self.assertEqual(found["hash"], web.chrome_scripts_hash())
 
 
 class TestSettingsLine(unittest.TestCase):

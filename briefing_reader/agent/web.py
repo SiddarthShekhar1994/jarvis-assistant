@@ -10,12 +10,20 @@ are.
                                     transparent, tiny, off the page or the colour of its ground gets no number, and a
                                     page with much of its text so is flagged (screen-reader labels and skip links are
                                     normal)
+                                    Each returns a NamedScript (a str that knows its ``name`` and JSON ``args``): in the
+                                    window it is the function called at once with its args; the Chrome extension, which
+                                    can run no string, runs the shipped function of that name (chrome_scripts(),
+                                    chrome_scripts_js(), chrome_scripts_hash(): the extension's scripts.js)
     read_page(raw), read_results(raw)   what those scripts gave back, checked and capped
     wall_kind(text, url)            a captcha, a consent wall or a block: never answered, Jarvis moves on
     AddressBook                     the run's numbered addresses (results and links keep their number for the whole
                                     run) and every address seen in it, as exact strings: the firewall's list
-    WebSession(browser, engine)     one run's use of the window: search, open_page, more, look, show. Thread-safe, one
-                                    page at a time (tool calls may come side by side: they wait their turn).
+    WebSession(browser, engine, chrome=None)   one run's use of the window: search, open_page, more, look, show.
+                                    Thread-safe, one page at a time (tool calls may come side by side: they wait their
+                                    turn). ``chrome``: the owner's own Chrome (agent.chrome.ChromeBrowser): a page the
+                                    window is turned away from (site_refused) or finds a captcha or a block on is opened
+                                    there once, in the same call, after the run's firewall goes strict (every page in
+                                    Chrome carries his sign-ins); more and look then use the browser that holds the page
                                     use_signins(hosts, on_signed_in): open_page on a site the owner listed asks the
                                     browser for it signed in (load_signed_in, never a search); a page that came so
                                     makes the run's firewall strict before a word of it is read (Opened.signed_in)
@@ -31,13 +39,14 @@ cancelled.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 from urllib.parse import quote, quote_plus, unquote, urlsplit
 
@@ -81,7 +90,7 @@ HIDDEN_MIN_SHARE = 0.10           # are normal) and this share of its text
 W_NOT_PUBLIC, W_NO_PAGE, W_NO_RESULTS, W_NOT_LOADED, W_TOO_SLOW, W_NO_ANSWER, W_STOPPED, W_BUSY, W_NO_NUMBER = (
     "not_public", "no_page", "no_results", "not_loaded", "too_slow", "no_answer", "stopped", "busy", "no_number")
 W_CRASHED, W_NO_ENGINE, W_TOO_BIG, W_NO_WINDOW, W_TEST_RUN = "crashed", "no_engine", "too_big", "no_window", "test_run"
-W_REFUSED, W_HIDDEN = "site_refused", "hidden"
+W_REFUSED, W_HIDDEN, W_CHROME_GONE = "site_refused", "hidden", "chrome_gone"
 W_SIGNED_IN = "signed_in_care"    # a page that came signed in, whose care could not be taken: not read
 # What a wall is (wall_kind), and how a search page fared.
 WALL_CAPTCHA, WALL_CONSENT, WALL_BLOCK = "captcha", "consent", "block"
@@ -111,11 +120,15 @@ LOAD_WORDS = {
     "no_engine": (W_NO_ENGINE, "This PC's Jarvis has no web engine (QtWebEngine), so it cannot open pages. Say so in "
                                "your report."),
     "test_run": (W_TEST_RUN, "No page is opened in a test run."),
+    "chrome_gone": (W_CHROME_GONE, "The link to the owner's Chrome went away, so that page was not read there. Try "
+                                   "another source, or say so in your report."),
     "cancelled": (W_STOPPED, STOPPED_TEXT),
     "shutdown": (W_STOPPED, STOPPED_TEXT),
 }
 TURNED_AWAY_TEXT = ("This site doesn't open in Jarvis's window. Don't retry it here. Try fetch_text or another source. "
                     + OWN_BROWSER_HINT)
+BOTH_REFUSED_TEXT = ("This site turned away both Jarvis's window and the owner's own Chrome. Don't retry it here. Try "
+                     "fetch_text or another source. " + OWN_BROWSER_HINT)
 ENGINE_FAILED_WORDS = (W_NO_WINDOW,
                        "Jarvis's private web window could not be started on this PC. Say so in your report.")
 NO_RESULTS_TEXT = ("No search page gave results for that: {tried}. Jarvis never answers a captcha or clicks through a "
@@ -264,9 +277,36 @@ function hiddenText(whole) {
 _JS_UNSEEN = _JS_UNSEEN.replace("{share}", str(HIDDEN_MIN_SHARE))
 
 
-def read_script() -> str:
-    """The page: its title, address, text and the links on show, as JSON text."""
-    return ("(function () {" + _JS_HELPERS + _JS_UNSEEN + f"""
+class NamedScript(str):
+    """A script's source that knows its name and its arguments (``name``: "read", "results" or "scroll"; ``args``: a
+    JSON-able dict). In Jarvis's own window it is just the source (a str); the Chrome extension has no way to run a
+    string, so it runs the shipped function of that name with ``args`` instead (chrome_scripts), and refuses any source
+    that has no name."""
+
+    name: str
+    args: dict[str, Any]
+
+    def __new__(cls, source: str, name: str, args: dict[str, Any]) -> NamedScript:
+        made = super().__new__(cls, source)
+        made.name = name
+        made.args = args
+        return made
+
+
+NL = chr(10)
+
+
+def _function(body: str, *, unseen: bool = False) -> str:
+    """``function (A) { ... }``: the script's helpers and body, its per-call values in the one argument ``A``."""
+    return "function (A) {" + _JS_HELPERS + (_JS_UNSEEN if unseen else "") + body + "}"
+
+
+def _named(name: str, body: str, args: dict[str, Any], *, unseen: bool = False) -> NamedScript:
+    """The function called at once with its arguments as JSON: what the window runs."""
+    return NamedScript("(" + _function(body, unseen=unseen) + ")(" + json.dumps(args) + ")", name, args)
+
+
+_READ_BODY = f"""
 var text = bodyText(), links = [], seen = {{}}, anchors = got(DOC, 'links', document);
 for (var i = 0; i < anchors.length && links.length < {LINKS_SEEN}; i++) {{
   var a = anchors[i], href = String(a.href || '');
@@ -281,15 +321,9 @@ var began = Date.now(), hidden = hiddenText(text.length);
 return JSON.stringify({{title: title().slice(0, {TITLE_CAP * 2}), url: String(location.href), length: text.length,
                        text: text.slice(0, {TEXT_KEEP}), links: links, hiddenText: hidden,
                        hiddenMs: Date.now() - began}});
-}})()""")
-
-
-def results_script(engine: SearchEngine) -> str:
-    """A results page: each result's title, address and snippet, its title and the first of its text, as JSON text."""
-    selectors = json.dumps({"results": engine.results, "title": engine.title, "box": engine.box,
-                            "snippet": engine.snippet})
-    return ("(function () {" + _JS_HELPERS + f"""
-var marks = {selectors}, results = [], seen = {{}}, anchors = all(marks.results);
+"""
+_RESULTS_BODY = f"""
+var marks = A, results = [], seen = {{}}, anchors = all(marks.results);
 for (var i = 0; i < anchors.length && results.length < {MAX_RESULTS * 2}; i++) {{
   var a = anchors[i], href = String(a.href || '');
   if (!href || seen[href]) {{ continue; }}
@@ -302,17 +336,51 @@ for (var i = 0; i < anchors.length && results.length < {MAX_RESULTS * 2}; i++) {
 }}
 return JSON.stringify({{title: title().slice(0, {TITLE_CAP * 2}), url: String(location.href),
                        text: bodyText().slice(0, {_WALL_SHORT * 2}), results: results}});
-}})()""")
+"""
+_SCROLL_BODY = """
+var box = got(DOC, 'scrollingElement', document) || got(DOC, 'documentElement', document);
+window.scrollTo(0, Math.round((box.scrollHeight - window.innerHeight) * A.share));
+return JSON.stringify({top: window.scrollY, height: box.scrollHeight});
+"""
 
 
-def scroll_script(fraction: float) -> str:
+def read_script() -> NamedScript:
+    """The page: its title, address, text and the links on show, as JSON text."""
+    return _named("read", _READ_BODY, {}, unseen=True)
+
+
+def results_script(engine: SearchEngine) -> NamedScript:
+    """A results page: each result's title, address and snippet, its title and the first of its text, as JSON text."""
+    return _named("results", _RESULTS_BODY, {"results": engine.results, "title": engine.title, "box": engine.box,
+                                             "snippet": engine.snippet})
+
+
+def scroll_script(fraction: float) -> NamedScript:
     """The window scrolls ``fraction`` of the way down the page: where it stands now, as JSON text."""
     share = max(0.0, min(1.0, float(fraction)))
-    return ("(function () {" + _JS_HELPERS + f"""
-var box = got(DOC, 'scrollingElement', document) || got(DOC, 'documentElement', document);
-window.scrollTo(0, Math.round((box.scrollHeight - window.innerHeight) * {share:.6f}));
-return JSON.stringify({{top: window.scrollY, height: box.scrollHeight}});
-}})()""")
+    return _named("scroll", _SCROLL_BODY, {"share": round(share, 6)})
+
+
+def chrome_scripts() -> dict[str, str]:
+    """The same three scripts as the Chrome extension ships them: name -> ``function (A) { ... }`` (a self-contained
+    function: the extension runs it in the page's isolated world with the call's arguments as ``A``)."""
+    return {"read": _function(_READ_BODY, unseen=True), "results": _function(_RESULTS_BODY),
+            "scroll": _function(_SCROLL_BODY)}
+
+
+def _chrome_scripts_part() -> str:
+    return "export const SCRIPTS = {" + NL + "".join(
+        f"{name}: {source}," + NL for name, source in chrome_scripts().items()) + "};" + NL
+
+
+def chrome_scripts_hash() -> str:
+    """sha256 (hex) of the SCRIPTS part of the extension's scripts.js: what the extension says it holds in its hello."""
+    return hashlib.sha256(_chrome_scripts_part().encode("utf-8")).hexdigest()
+
+
+def chrome_scripts_js() -> str:
+    """The text of the extension's scripts.js (LF line ends, ASCII): the scripts and their hash."""
+    return _chrome_scripts_part() + f'export const SCRIPTS_HASH = "{chrome_scripts_hash()}";' + NL
 
 
 # --------------------------------------------------------------------------
@@ -623,25 +691,45 @@ class Opened:
     live_address: str = field(default="", repr=False)
     hidden: bool = False          # the page holds a hidden message (guard.hidden_message)
     signed_in: str = field(default="", repr=False)   # the host it was read on signed in as the owner ("": not)
+    via_chrome: bool = False      # read in the owner's own Chrome (the extension), not in Jarvis's window
 
 
 class _Page:
     """The page in the window: what was read of it and how far."""
 
     __slots__ = ("title", "address", "text", "offset", "total", "still_loading", "live_address", "hidden",
-                 "signed_in")
+                 "signed_in", "via_chrome")
 
     def __init__(self, title: str, address: str, text: str, total: int, still_loading: bool, live_address: str,
-                 hidden: bool = False, signed_in: str = "") -> None:
+                 hidden: bool = False, signed_in: str = "", via_chrome: bool = False) -> None:
         self.title, self.address, self.text, self.total = title, address, text, total
         self.offset = 0
         self.still_loading = still_loading
         self.live_address = live_address
         self.hidden = hidden
         self.signed_in = signed_in        # the page's host when it opened signed in as the owner (site_signins)
+        self.via_chrome = via_chrome      # the page is in the owner's Chrome: more and look go there
 
     def __repr__(self) -> str:        # never its address or words
         return f"_Page({len(self.text)} characters, at {self.offset})"
+
+
+def _wall_to_leave(read: PageRead, final: str) -> bool:
+    """The page just read is a captcha or a block (not a consent wall: that one is the owner's to answer): the window
+    was turned away in a quieter way than a refusal. As short as Opened.wall asks, so a long page that only mentions the
+    words stays."""
+    return wall_kind(read.text if len(read.text) < _WALL_SHORT else "", final) in (WALL_CAPTCHA, WALL_BLOCK)
+
+
+def _both_refused(own: snapshots.ShotResult, chrome: snapshots.ShotResult | None, seconds: float) -> WebRefused:
+    """The window's refusal, and what the owner's Chrome made of the same address: both refused it, or Chrome did not
+    answer (no time, or its link went away: the window's own words stand), or Chrome failed in its own way."""
+    kind = snapshots.reason_kind(chrome.reason) if chrome is not None else ""
+    if not kind or kind in ("chrome_gone", "cancelled", "shutdown"):
+        return _load_failure(own, seconds)
+    if kind == "site_refused":
+        return WebRefused(W_REFUSED, BOTH_REFUSED_TEXT)
+    return _load_failure(chrome, seconds)
 
 
 def _load_failure(result: snapshots.ShotResult | None, seconds: float) -> WebRefused:
@@ -656,8 +744,9 @@ def _load_failure(result: snapshots.ShotResult | None, seconds: float) -> WebRef
 class WebSession:
     """See the module docs. ``browser`` is None on a PC whose window can't exist: every call says so."""
 
-    def __init__(self, browser: Browser | None, engine: str = "duckduckgo") -> None:
+    def __init__(self, browser: Browser | None, engine: str = "duckduckgo", chrome: Browser | None = None) -> None:
         self.browser = browser
+        self.chrome = chrome              # the owner's own Chrome (agent.chrome.ChromeBrowser), or None
         self.book = AddressBook()
         self.engines = engine_order(engine)
         self._turn = threading.Lock()
@@ -794,18 +883,35 @@ class WebSession:
             return self._open_in(browser, address, call)
 
     def _open_in(self, browser: Browser, address: str, call: Call) -> Opened:
-        """open_page's work, its address checked and its turn taken."""
+        """open_page's work, its address checked and its turn taken. The window first; a site that turns the window
+        away (or shows a captcha or a block) is tried once in the owner's own Chrome, when the run has one."""
         self._page = None
         self._results_shown = False
         seconds = min(LOAD_TIMEOUT_S, call.left())
-        load = getattr(browser, "load_signed_in", None) if self.signed_in_host(address) else None
+        listed = bool(self.signed_in_host(address))
+        load = getattr(browser, "load_signed_in", None) if listed else None
         loaded = (load if callable(load) else browser.load)(address, timeout_s=seconds, cancelled=call.cancelled)
         call.check()
+        chrome = self._chrome_for(listed)
         if not loaded.ok:
+            if chrome is not None and snapshots.reason_kind(loaded.reason) == "site_refused":
+                tried = self._chrome_try(chrome, address, call)
+                if isinstance(tried, Opened):
+                    return tried
+                raise _both_refused(loaded, tried, seconds)
             raise _load_failure(loaded, seconds)
         signed_in = self._care_for(loaded, loaded.final_url or address)
         read = self._read(browser, call)
         final = loaded.final_url or read.url or address
+        if chrome is not None and _wall_to_leave(read, final):
+            try:
+                tried = self._chrome_try(chrome, address, call)
+            except WebRefused as refused:
+                if refused.code not in (W_NO_PAGE, W_NO_ANSWER):
+                    raise
+                tried = None
+            if isinstance(tried, Opened):
+                return tried
         if not web_link_problem(final):
             self.book.see(final)
         page = _Page(read.title, final, read.text, read.length, loaded.still_loading, final, read.hidden, signed_in)
@@ -816,6 +922,44 @@ class WebSession:
             if number:
                 links.append((number, words, link))
         return self._part(page, tuple(links), self._shot(browser, call))
+
+    def _chrome_for(self, listed: bool) -> Browser | None:
+        """The owner's Chrome, when this page may go there: the run has one, the run's firewall can go strict (a page
+        in Chrome carries his sign-ins; with no care to take it is never opened there), and the site is not one the
+        owner listed (those keep their own path)."""
+        if self.chrome is None or self._on_signed_in is None or listed:
+            return None
+        return self.chrome
+
+    def _chrome_try(self, chrome: Browser, address: str, call: Call) -> Opened | snapshots.ShotResult | None:
+        """The page opened in the owner's own Chrome, read: its Opened; or the load that did not work (None: no time
+        was left). Every page there counts as signed in: the run's firewall goes strict before a word is read."""
+        left = call.left()
+        if left < MIN_TRY_S:
+            return None
+        seconds = min(LOAD_TIMEOUT_S, left)
+        loaded = chrome.load(address, timeout_s=seconds, cancelled=call.cancelled)
+        call.check()
+        if not loaded.ok:
+            return loaded
+        signed_in = self._care_for(replace(loaded, signed_in=True), loaded.final_url or address)
+        read = self._read(chrome, call)
+        final = loaded.final_url or read.url or address
+        if not web_link_problem(final):
+            self.book.see(final)
+        page = _Page(read.title, final, read.text, read.length, loaded.still_loading, final, read.hidden, signed_in,
+                     via_chrome=True)
+        self._page = page
+        links = []
+        for words, link in read.links[:MAX_LINKS]:
+            number = self.book.number(link)
+            if number:
+                links.append((number, words, link))
+        return self._part(page, tuple(links), self._shot(chrome, call))
+
+    def _holder(self, page: _Page | None, browser: Browser) -> Browser:
+        """The browser that holds ``page``: the owner's Chrome for a page read there, else the window."""
+        return self.chrome if page is not None and page.via_chrome and self.chrome is not None else browser
 
     def _read(self, browser: Browser, call: Call) -> PageRead:
         """The page as it is now; a page with nothing on it yet is given a moment."""
@@ -845,7 +989,7 @@ class WebSession:
         return Opened(page.title, page.address, page.text[first:last].strip("\n"), first + 1 if last > first else 0,
                       last, len(page.text), links, last < len(page.text), page.total > TEXT_KEEP, page.still_loading,
                       not first and len(page.text) < _WALL_SHORT and bool(wall_kind(page.text, page.address)), shot,
-                      page.live_address, page.hidden, page.signed_in)
+                      page.live_address, page.hidden, page.signed_in, page.via_chrome)
 
     def more(self, call: Call) -> Opened:
         """The next part of this page's text; the window really scrolls there. A page that grows as it scrolls is read
@@ -854,9 +998,10 @@ class WebSession:
             page = self._page
             if page is None:
                 raise WebRefused(W_NO_PAGE, RESULTS_PAGE_TEXT if self._results_shown else NO_PAGE_TEXT)
+            holder = self._holder(page, browser)
             done = page.offset / max(1, len(page.text))
-            scrolled = browser.script(scroll_script(done), timeout_s=min(SCRIPT_TIMEOUT_S, max(0.1, call.left())),
-                                      cancelled=call.cancelled)
+            scrolled = holder.script(scroll_script(done), timeout_s=min(SCRIPT_TIMEOUT_S, max(0.1, call.left())),
+                                     cancelled=call.cancelled)
             call.check()
             if scrolled == NO_PAGE:
                 self._page = None
@@ -864,13 +1009,13 @@ class WebSession:
             if scrolled is None:
                 self._page = None
                 raise WebRefused(W_NO_ANSWER, NO_ANSWER_TEXT)
-            raw = browser.script(read_script(), timeout_s=min(SCRIPT_TIMEOUT_S, max(0.1, call.left())),
-                                 cancelled=call.cancelled)
+            raw = holder.script(read_script(), timeout_s=min(SCRIPT_TIMEOUT_S, max(0.1, call.left())),
+                                cancelled=call.cancelled)
             call.check()
             read = read_page(raw) if raw != NO_PAGE else None
             if read is not None and len(read.text) > len(page.text):
                 page.text, page.total = read.text, read.length
-            return self._part(page, (), self._shot(browser, call))
+            return self._part(page, (), self._shot(holder, call))
 
     def other_way(self, host: str, reading: bool) -> None:
         """fetch_text starts or ends: the window's strip says this page is read another way. Never waits, never
@@ -887,7 +1032,7 @@ class WebSession:
     def look(self, call: Call) -> snapshots.ShotResult:
         """A picture of what the window shows, within the caps."""
         with self._one_at_a_time(call) as browser:
-            taken = browser.picture(PICTURE_WIDTH, PICTURE_BYTES,
+            taken = self._holder(self._page, browser).picture(PICTURE_WIDTH, PICTURE_BYTES,
                                     timeout_s=min(SCRIPT_TIMEOUT_S, max(0.1, call.left())), cancelled=call.cancelled)
             call.check()
             if taken.ok:
