@@ -231,6 +231,7 @@ class TalkController(QObject):
         self._session: talk.TalkSession | None = None
         self._backend: Any = None
         self._client: Any = None
+        self._logged_why = ""                 # the speech process's CPU-fallback reason last logged (talk GPU fix)
         self._began = 0.0
         self._watching_escape = False
         self._timer = QTimer(self)
@@ -605,11 +606,15 @@ class TalkController(QObject):
                 logger.warning("Talk: warming the speech model failed (%s)", type(exc).__name__)
                 return
             took = int((time.monotonic() - began) * 1000)
+            why = str(getattr(client, "fallback_reason", "") or "")
             if error:
-                logger.warning("Talk: warming the speech model failed (%s) after %d ms", error, took)
+                logger.warning("Talk: warming the speech model failed (%s) after %d ms%s", error, took,
+                               f"; {why}" if why else "")
             else:
-                logger.info("Talk: speech model warm at open in %d ms (model load %d ms, %s)", took, load_ms,
-                            str(getattr(client, "device", "") or "?"))
+                device = str(getattr(client, "device", "") or "?")
+                logger.info("Talk: speech model warm at open in %d ms (model load %d ms, %s%s)", took, load_ms,
+                            device, f"; why: {why}" if why and device != "cuda" else "")
+            self._logged_why = why
 
         if self._threaded:
             threading.Thread(target=work, name="talk-warm", daemon=True).start()
@@ -649,6 +654,10 @@ class TalkController(QObject):
         text = str(getattr(heard, "text", "") or "").strip()
         logger.info("Talk: understood in %d ms (model load %d ms): %s, %d characters", took_ms,
                     int(getattr(heard, "load_ms", 0) or 0), "ok" if heard.ok else heard.error, len(text))
+        why = str(getattr(self._client, "fallback_reason", "") or "")
+        if why and why != self._logged_why:              # a new CPU fallback since the warm-up (or the last talk)
+            logger.info("Talk: speech runs on the CPU; why: %s", why)
+        self._logged_why = why
         if not heard.ok:
             from . import talk_speech
 
