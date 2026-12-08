@@ -1146,5 +1146,20 @@ class TestConfigKey(unittest.TestCase):
         self.assertTrue(self.read('[agent]\nchrome_extension = "no"\n').chrome_extension)
 
 
+class WorkerStartsInChromeTest(unittest.TestCase):
+    """Chrome throws at start for a filter on an event that takes none; the worker then never connects."""
+
+    NO_FILTER_EVENTS = ("tabs.onUpdated", "tabs.onRemoved", "tabs.onCreated", "tabs.onActivated",
+                        "windows.onRemoved", "downloads.onCreated", "alarms.onAlarm", "action.onClicked",
+                        "runtime.onStartup", "runtime.onInstalled")
+
+    def test_no_filter_on_events_without_filters(self) -> None:
+        text = (TEMPLATE_DIR / "sw.js").read_text(encoding="utf-8")
+        for event in self.NO_FILTER_EVENTS:
+            for match in re.finditer(r"chrome\." + re.escape(event) + r"\.addListener\(([^;]*)\);", text):
+                with self.subTest(event=event):
+                    self.assertNotIn(",", match.group(1), f"{event} takes one listener and no filter")
+
+
 if __name__ == "__main__":
     unittest.main()

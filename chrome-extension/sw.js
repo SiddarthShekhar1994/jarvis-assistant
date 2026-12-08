@@ -1170,7 +1170,9 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
   });
   // Jarvis's own tabs: forgotten when the owner closes them or drags them out of the group.
   chrome.tabs.onRemoved.addListener(onTabRemoved);
-  chrome.tabs.onUpdated.addListener(onTabUngrouped, { properties: ["groupId"] });
+  // No filter argument: Chrome throws "This event does not support filters" for tabs.onUpdated, which stops the
+  // worker before it connects. onTabUngrouped looks at changeInfo.groupId itself.
+  chrome.tabs.onUpdated.addListener(onTabUngrouped);
   chrome.windows.onRemoved.addListener(onWindowRemoved);
   // How a Jarvis tab's load goes (each handler looks at the tab id first and drops any tab that is not Jarvis's).
   chrome.webNavigation.onBeforeNavigate.addListener(onBeforeNavigate);
