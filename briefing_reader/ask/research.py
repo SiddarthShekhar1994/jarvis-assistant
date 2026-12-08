@@ -565,6 +565,45 @@ class WebLog:
                 f"checkable={self.checkable})")
 
 
+_SECOND_LEVEL = frozenset({"co", "com", "org", "net", "gov", "ac", "edu"})   # bbc.co.uk: the name is the one before
+_OWNER_WORD_RE = re.compile(r"[^\W_]+")
+
+
+def site_name(url: str) -> str:
+    """The name part of a page's host, lower case: "bbc" for www.bbc.co.uk, "reuters" for reuters.com ("" if none)."""
+    try:
+        host = (urlsplit(url).hostname or "").casefold().rstrip(".")
+    except ValueError:
+        return ""
+    labels = [label for label in host.split(".") if label]
+    if len(labels) < 2 or host.replace(".", "").isdigit():
+        return ""
+    if len(labels) >= 3 and labels[-2] in _SECOND_LEVEL and len(labels[-1]) == 2:
+        return labels[-3]
+    return labels[-2]
+
+
+def turned_away(web: WebLog, words: str) -> tuple[str, ...]:
+    """The sites the owner named (a whole word of ``words``: "bbc" in "headlines on bbc news") whose every page read
+    this run failed with an HTTP error (never a permission refusal), in the order first tried. A named site that one
+    page read did return is not among them."""
+    named = set(_OWNER_WORD_RE.findall((words or "").casefold()))
+    failed: list[str] = []
+    read: set[str] = set()
+    for call in web.calls:
+        if call.kind != FETCH or not call.url:
+            continue
+        result = web.result_of(call.tool_id)
+        name = site_name(call.url)
+        if result is None or len(name) < 3 or name not in named:
+            continue
+        if result.status == RESULT_OK:
+            read.add(name)
+        elif result.status == RESULT_ERROR and name not in failed:
+            failed.append(name)
+    return tuple(name for name in failed if name not in read)
+
+
 def _ordinal(number: int) -> str:
     return _ORDINALS[number] if 0 <= number < len(_ORDINALS) else f"{number}th"
 
@@ -1053,5 +1092,6 @@ __all__ = [
     "FETCH", "FOUND_OTHER", "FOUND_OWNER", "FOUND_SEARCH", "NEUTRAL_WORDS", "QuestionCheck", "ResearchAnswer",
     "ResearchLimits", "SEARCH", "WebCall", "WebLog", "WebResult", "WebTracker", "build_research_prompt",
     "check_question", "check_research_init", "confirmation_extra", "confirmed_question", "fetch_url_problem",
-    "forced_question", "normalize_url", "owner_words", "read_research_result", "run_research",
+    "forced_question", "normalize_url", "owner_words", "read_research_result", "run_research", "site_name",
+    "turned_away",
 ]

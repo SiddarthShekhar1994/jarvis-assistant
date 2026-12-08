@@ -248,6 +248,7 @@ from .research import (
     question_text,
     run_research,
     same_question,
+    turned_away,
 )
 from .research_validate import ResearchReport
 from .research_validate import notes as research_notes
@@ -2998,16 +2999,20 @@ class AskPlanner:
         return self._research(question, hint, forced=False, page_ids=page_ids, cancel=cancel, on_stage=on_stage,
                               live=live, runs=1, stats=(first.stats,), init=first.init, mail=report(ctx.mail),
                               notes=notes, check=check, planner_question=plan.web.question,
-                              planner_why=plan.web.why, lines_left=len(plan.lines))
+                              planner_why=plan.web.why, lines_left=len(plan.lines),
+                              handover=question if self._agent_allowed() else "")
 
     def _research(self, question: str, hint: str, *, forced: bool, page_ids: Sequence[str],
                   cancel: threading.Event | None, on_stage: Callable[[str], None], live: LiveTask = NO_TASK,
                   runs: int = 0, stats: tuple[RunStats, ...] = (), init: InitSummary | None = None,
                   mail: MailReport | None = None, notes: Sequence[str] = (), check: Any = None,
-                  planner_question: str = "", planner_why: str = "", lines_left: int = 0) -> AskOutcome:
+                  planner_question: str = "", planner_why: str = "", lines_left: int = 0,
+                  handover: str = "") -> AskOutcome:
         """One web research (forced or routed): the caps, the isolated stdin (the question, the
         hint, today's date and zone, Jarvis's limits: nothing else), the run, then the answer's
-        check -> AskOutcome(research=ResearchReport, cards=...)."""
+        check -> AskOutcome(research=ResearchReport, cards=...). ``handover`` (a routed research while the agent is
+        on: the owner's words): when a site his words name turned every page read away, those words go to a task
+        instead (its browser reads in Jarvis's window, then in his own Chrome), and the research's answer is dropped."""
         mail = mail if mail is not None else MailReport()
         if cancel is not None and cancel.is_set():
             return AskOutcome(False, CANCELLED, "Cancelled; nothing was proposed", runs=runs, stats=stats, init=init,
@@ -3043,6 +3048,11 @@ class AskPlanner:
                                   failure.message if failure else "The web research's answer could not be read; "
                                                                   "nothing was proposed",
                                   runs=runs, stats=stats, init=init, mail=mail)
+            gone = turned_away(result.web, handover) if handover else ()
+            if gone:
+                logger.info("Research: %d named site(s) turned the page reader away; handed to a task", len(gone))
+                return AskOutcome(True, "ok", "", say=with_address(RESEARCH_TO_TASK_WORDS, self._owner()), runs=runs,
+                                  init=init, stats=stats, mail=mail, agent_task=handover)
             cards, found = validate_research(answer, result.web, now=now,
                                              max_sources=self.research.limits.max_sources,
                                              max_cards=self.config.ask.max_cards, page_ids=page_ids,
@@ -3320,6 +3330,8 @@ HANDOVER_WORDS = "asked for web research"   # planner run 1's summary when it ha
 AGENT_HANDED_WORDS = "asked to work through it as a task"
 AGENT_MAY_WORDS = "yes - Jarvis then works through it with your own words only"
 AGENT_TASK_WORDS = "I'll work through that as a task, {sir}."   # Jarvis's own words as a request is handed over
+# ... and as a research a named site turned away is handed over (the task's browser tries his Chrome too)
+RESEARCH_TO_TASK_WORDS = "That site turned my web reader away, {sir}. I'll open it in the browser instead."
 STANDING_SETUP_WORDS = "I'll set that up for you to check first, {sir}."   # ... and to the standing setup
 HANDOVER_WHY_CHARS = 80
 OVERAGE_WORDS = "Claude Code said this would use extra usage, so Ask stopped it"
