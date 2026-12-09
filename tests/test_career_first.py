@@ -79,6 +79,15 @@ def school_answer(**changes: Any) -> dict[str, Any]:
     return answer
 
 
+def later_answer(**changes: Any) -> dict[str, Any]:
+    """The same busy week with nothing due today: the homework is due tomorrow and on Thursday."""
+    answer = school_answer(**changes)
+    for item, when in zip(answer["items"], ("Tomorrow 11:59 PM", "Tomorrow", "Tomorrow", "Thu Dec 3", "Thu Dec 3")):
+        item["when"] = when
+    answer.setdefault("say", "Good morning. Worksheet 41 is due tomorrow night. More is on the board.")
+    return answer
+
+
 def claude(req: rundown.RundownRequest, answer: dict[str, Any]) -> rundown.Rundown:
     parsed = rundown.parse_answer(answer, req)
     assert parsed is not None
@@ -235,7 +244,7 @@ class RankingTests(unittest.TestCase):
 
     def test_claude_answer_without_career_gets_them_and_a_sentence(self) -> None:
         req = request()
-        made = claude(req, school_answer())
+        made = claude(req, later_answer())
         self.assertEqual(len(career_titles(made)), 3)
         self.assertEqual(len(made.items), rundown.MAX_ITEMS)
         self.assertTrue(made.say.startswith("Good morning. Career first: Fabrikam, complete the Early Careers"),
@@ -245,20 +254,40 @@ class RankingTests(unittest.TestCase):
 
     def test_an_exam_due_within_a_day_stays_first(self) -> None:
         req = request()
-        answer = school_answer()
+        answer = later_answer()
         answer["items"][1].update(title="MATH 10 final exam", when="Today 2 PM")
         made = claude(req, answer)
         self.assertEqual(made.items[0].title, "MATH 10 final exam")
         self.assertEqual([item.kind for item in made.items[1:4]], [rundown.KIND_CAREER] * 3)
 
+    def test_an_exam_first_then_what_is_due_today_then_career_due_later(self) -> None:
+        """No room for both on cards of their own: the two due today share one card, and no career action is lost."""
+        answer = school_answer()
+        answer["items"][1].update(title="MATH 10 final exam", when="Today 2 PM")
+        made = claude(request(), answer)
+        self.assertEqual(titles(made), ["MATH 10 final exam", "Two due today",
+                                        "Fabrikam: complete the Early Careers skills-based assessment",
+                                        "Contoso: acknowledge the Anti-Nepotism Policy task in Workday",
+                                        "Northwind: complete the Applicant Nationality Questionnaire in Workday"])
+        self.assertEqual(made.items[1].lines, ("MATH 10 Worksheet 41 at 11:59 PM", "HIST 3 Reading response"))
+        self.assertIn("Also due today: MATH 10 Worksheet 41 at 11:59 PM; HIST 3 Reading response.", made.say)
+
+    def test_room_for_each_keeps_a_card_each_ahead_of_career_due_later(self) -> None:
+        answer = school_answer()
+        answer["items"][1].update(title="MATH 10 final exam", when="Today 2 PM")
+        made = claude(request(CAREER_ROWS[:2]), answer)
+        self.assertEqual(titles(made), ["MATH 10 final exam", "MATH 10 Worksheet 41", "HIST 3 Reading response",
+                                        "Fabrikam: complete the Early Careers skills-based assessment",
+                                        "Contoso: acknowledge the Anti-Nepotism Policy task in Workday"])
+
     def test_homework_is_outranked_but_fills_the_last_slots(self) -> None:
-        made = claude(request(CAREER_ROWS[:1]), school_answer())
+        made = claude(request(CAREER_ROWS[:1]), later_answer())
         self.assertEqual(made.items[0].kind, rundown.KIND_CAREER)
         self.assertEqual([item.kind for item in made.items[1:]], [rundown.KIND_SCHOOL] * 4)
 
     def test_career_takes_at_most_four_slots(self) -> None:
         rows = tuple(todo(f"Org{n}: complete the assessment", days(1), number=n) for n in range(1, 7))
-        made = claude(request(rows), school_answer())
+        made = claude(request(rows), later_answer())
         self.assertEqual(len(career_titles(made)), career.SLOTS)
         self.assertEqual(made.items[-1].kind, rundown.KIND_SCHOOL)
 
@@ -277,7 +306,7 @@ class RankingTests(unittest.TestCase):
         self.assertEqual(made.say.count("Northwind"), 1)                            # named once: no extra sentence
 
     def test_the_models_other_career_items_rank_above_school(self) -> None:
-        answer = school_answer()
+        answer = later_answer()
         answer["items"][4] = {"key": "litware hack invite", "title": "Litware HACK 48 invite", "why": "Reply",
                               "when": "", "kind": "career", "action_ref": "", "link": "", "lines": []}
         made = claude(request(CAREER_ROWS[:1]), answer)
@@ -288,7 +317,7 @@ class RankingTests(unittest.TestCase):
         req = request()
         with tempfile.TemporaryDirectory() as folder:
             cache = rundown.RundownCache(Path(folder) / rundown.CACHE_FILE)
-            cache.put(rundown.parse_answer(school_answer(), req))
+            cache.put(rundown.parse_answer(later_answer(), req))
             made = rundown.cached_rundown(req, cache)
         self.assertIsNotNone(made)
         self.assertEqual(len(career_titles(made)), 3)
@@ -326,17 +355,17 @@ class OverdueTests(unittest.TestCase):
 
     def test_a_backlog_of_overdue_ones_never_pushes_out_an_upcoming_one(self) -> None:
         backlog = tuple(todo(f"Org{n}: complete the assessment", days(-n), number=10 + n) for n in range(1, 7))
-        made = claude(request(backlog + CAREER_ROWS), school_answer())
+        made = claude(request(backlog + CAREER_ROWS), later_answer())
         names = [item.title for item in made.items]
-        self.assertEqual(names[:4], ["Fabrikam: complete the Early Careers skills-based assessment",
+        self.assertEqual(names[:4], ["Six career tasks overdue",
+                                     "Fabrikam: complete the Early Careers skills-based assessment",
                                      "Contoso: acknowledge the Anti-Nepotism Policy task in Workday",
-                                     "Northwind: complete the Applicant Nationality Questionnaire in Workday",
-                                     "Six career tasks overdue"])
+                                     "Northwind: complete the Applicant Nationality Questionnaire in Workday"])
         self.assertIn("Overdue career tasks: Org1 assessment, 1 day; Org2 assessment, 2 days; Org3 assessment, 3 days; "
                       "and three more.", made.say)
 
     def test_without_a_greeting_career_comes_first(self) -> None:
-        made = claude(request(), school_answer(say="Worksheet 41 is due tonight. More is on the board."))
+        made = claude(request(), later_answer(say="Worksheet 41 is due tomorrow. More is on the board."))
         self.assertTrue(made.say.startswith("Career first: Fabrikam"), made.say)
 
     def test_overdue_stays_until_a_week_then_the_frame_and_rundown_let_it_go(self) -> None:
@@ -363,6 +392,89 @@ class OverdueTests(unittest.TestCase):
     def test_spoken_overdue_item_in_the_template(self) -> None:
         item = rundown.RundownItem(key="fabrikam", title="Fabrikam assessment", when="Overdue 3 days")
         self.assertEqual(rundown._spoken_item(item), "Fabrikam assessment, overdue 3 days")
+
+
+class DueTodayTests(unittest.TestCase):
+    """Anything due today keeps its slot ahead of a career action due later (2026-12-08: the first career-first build
+    traded a project due that night for three Workday tasks due on Thursday)."""
+
+    DEC8 = datetime(2026, 12, 8, 16, 18)          # a Tuesday afternoon of finals week
+
+    def dec8_rows(self) -> tuple[todo_notion.NotionTodo, ...]:
+        thursday = date(2026, 12, 10)
+        return (
+            todo("Fabrikam: submit the engineering internship form and demo video", thursday, number=1),
+            todo("Contoso: complete the online assessment", thursday, number=2),
+            todo("Tailspin: reply to the recruiter with times for a call", thursday, number=3),
+            todo("Northwind: complete the questionnaire in Workday", date(2026, 12, 4), number=4),
+            todo("Litware: acknowledge the policy task in Workday", date(2026, 12, 4), number=5),
+            todo("Wingtip: complete the skills-based assessment", date(2026, 12, 3), number=6),
+        )
+
+    def dec8_answer(self) -> dict[str, Any]:
+        """Claude's Dec 8 answer, names invented: a project due tonight, an exam tomorrow morning, school and one
+        career item later in the week."""
+        rows = (("CS 11: Module 13 project", "Today 11:59 PM", "school"),
+                ("MATH 10 final exam", "Tomorrow 10:45 AM", "school"),
+                ("Fabrikam internship form and demo", "Tomorrow", "career"),
+                ("CHEM 2: Lab report 12", "Thu Dec 10", "school"),
+                ("Contoso online assessment", "Thu Dec 10", "career"))
+        items = [{"key": title.casefold(), "title": title, "why": "Due soon", "when": when, "kind": kind,
+                  "action_ref": "", "link": "", "lines": []} for title, when, kind in rows]
+        return {"say": "Good afternoon. The Module 13 project is due tonight, the math final is tomorrow at 10:45, "
+                       "then the Fabrikam form and the lab report.",
+                "items": items, "opportunities": [], "newsletters": [], "questions": []}
+
+    def test_dec8_the_project_due_tonight_keeps_its_slot(self) -> None:
+        req = rundown.build_request(finals_page(), now=self.DEC8, todos=self.dec8_rows())
+        made = claude(req, self.dec8_answer())
+        names = titles(made)
+        self.assertEqual(len(names), rundown.MAX_ITEMS)
+        self.assertEqual(names[0], "MATH 10 final exam")                  # the exam within a day stays first
+        self.assertIn("CS 11: Module 13 project", names)                  # due tonight: kept
+        card = next(item for item in made.items if item.key == rundown.CAREER_GROUP_KEY)
+        self.assertEqual(card.title, "Three career tasks overdue")         # every overdue one on its card
+        self.assertLess(names.index("CS 11: Module 13 project"),
+                        names.index("Fabrikam internship form and demo"))  # due today ahead of due Thursday
+        self.assertEqual(len([item for item in made.items if item.kind == rundown.KIND_CAREER]), 3)
+        self.assertIn("Module 13 project", made.say)
+
+    def test_dec8_on_jarvis_own_ranking(self) -> None:
+        lines = list(finals_page().lines) + [FlatLine(BULLETED, "CS 11: Module 13 project due today 11:59 PM", 0)]
+        page = Briefing("0" * 32, finals_page().header, tuple(lines), self.DEC8)
+        made = rundown.fallback_rundown(rundown.build_request(page, now=self.DEC8, todos=self.dec8_rows()))
+        due_today = [item for item in made.items if item.when.startswith("Today")]
+        self.assertTrue(any("Module 13" in item.title for item in made.items)
+                        or any("Module 13" in line for item in due_today for line in item.lines), titles(made))
+        self.assertIn(rundown.CAREER_GROUP_KEY, [item.key for item in made.items])
+        self.assertIn("Module 13", made.say)
+
+    def test_no_room_for_each_shares_one_card_and_none_is_dropped(self) -> None:
+        rows = (todo("Fabrikam: complete the assessment", TODAY, number=1),
+                todo("Contoso: complete the questionnaire in Workday", days(-2), number=2),
+                todo("Northwind: acknowledge the policy task in Workday", days(-3), number=3))
+        answer = school_answer()
+        answer["items"][3]["when"] = "Today 5 PM"                    # four school items due today
+        made = claude(request(rows), answer)
+        self.assertEqual(len(made.items), rundown.MAX_ITEMS)
+        self.assertTrue(made.items[0].title.startswith("Fabrikam"))   # the career action due today
+        self.assertEqual(made.items[1].key, rundown.CAREER_GROUP_KEY)
+        own = [item.title for item in made.items if item.kind == rundown.KIND_SCHOOL and not item.is_group]
+        group = next(item for item in made.items if item.key == rundown.TODAY_GROUP_KEY)
+        self.assertEqual(group.title, "Two more due today")
+        self.assertEqual(len(own) + len(group.lines), 4)              # none of the four is dropped
+        self.assertEqual(group.lines, ("LING 5 Essay draft at 5 PM", "HIST 3 Reading response"))
+        self.assertTrue(group.is_group)
+        self.assertEqual(rundown_ui_acts(group), ("done",))
+        self.assertIn("Also due today:", made.say)
+
+    def test_the_shared_card_is_never_removed_by_a_saved_answer(self) -> None:
+        item = rundown.RundownItem(key=rundown.TODAY_GROUP_KEY, title="Two more due today", when="Today")
+        with tempfile.TemporaryDirectory() as folder:
+            prefs = BriefingPrefs(Path(folder) / "prefs.json")
+            prefs.answer("two more due today", "Two more due today", VERDICT_NOT_IMPORTANT)
+            made = rundown.apply_prefs(rundown.Rundown(say="", items=(item,)), prefs)
+        self.assertEqual([kept.key for kept in made.items], [rundown.TODAY_GROUP_KEY])
 
 
 # --------------------------------------------------------------------------

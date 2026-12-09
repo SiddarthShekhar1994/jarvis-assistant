@@ -67,7 +67,12 @@ go to the run fenced as CAREER and stay on the request. ``ensure_career(rundown,
 on the cached one and on the fallback - keeps them, whatever the model chose: an exam due within a day stays first,
 then up to career.SLOTS cards (career.pick: a card each for the upcoming ones, assessments and ATS tasks first, and
 ONE card, key CAREER_GROUP_KEY, for two or more overdue ones: "13 career tasks overdue", the best four as its lines),
-then the model's other career and job items, then the rest. What the say does not name of them is said first (after
+then the model's other career and job items, then the rest. Everything else due today (any kind) keeps one slot at
+least, ahead of the career actions due later (the career cards are one fewer when there is any): in the order, the
+career actions due today and the overdue card, then the rest due today, then the career actions due in the next two
+days; when there is no room for a card each, the last of the due-today items share ONE card, key TODAY_GROUP_KEY
+("Two more due today", each a line, Done only, said as "Also due today: ..."), so neither a homework due tonight
+nor a career action is dropped. What the say does not name of them is said first (after
 an opening greeting): "Career first: ..., due tomorrow." and "Overdue career tasks: Fabrikam assessment, 5 days; ...". A
 saved "done" / "not important" answer about one leaves it out (a card's Done / Not important buttons); the overdue
 card has Done only (this session), never a saved answer: each overdue row is ticked off in the To-dos frame.
@@ -86,6 +91,7 @@ import secrets
 import tempfile
 import threading
 import unicodedata
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
@@ -138,6 +144,8 @@ DEFAULT_IGNORE = ("Ignore",)
 DEFAULT_TIMEOUT_S = 90.0
 DAY_KEY_PREFIX = "day:"
 CAREER_GROUP_KEY = "career:overdue"   # the one card of the overdue career to-dos (career.GROUP_PREFIX)
+TODAY_GROUP_PREFIX = "today:"
+TODAY_GROUP_KEY = "today:more"        # the one card of the due-today items with no slot of their own (ensure_career)
 PACKED_EVENTS = 4            # timed meetings tomorrow that make it a packed day (the fallback's grouped item)
 
 MAX_ITEMS = 5
@@ -216,9 +224,10 @@ class RundownItem:
 
     @property
     def is_group(self) -> bool:
-        """The overdue career to-dos' one card: Done hides it for the session, never a saved answer (each row is ticked
-        off in the To-dos frame, or answered on a card of its own)."""
-        return self.key.startswith(career.GROUP_PREFIX)
+        """A shared card (the overdue career to-dos', the due-today items' with no slot of their own): Done hides it for
+        the session, never a saved answer (each row is ticked off in the To-dos frame, or answered on a card of its
+        own)."""
+        return self.key.startswith((career.GROUP_PREFIX, TODAY_GROUP_PREFIX))
 
 
 @dataclass(frozen=True)
@@ -1467,7 +1476,7 @@ def fallback_rundown(request: RundownRequest, *, reason: str = "") -> Rundown:
                       questions=tuple(questions), origin=ORIGIN_FALLBACK, page_stamp=request.page_stamp,
                       made_at=request.now, reason=reason, cache_key=request.cache_key)
     rundown = apply_prefs(rundown, request.prefs, say=False, max_questions=request.max_questions)
-    return ensure_career(replace(rundown, items=rundown.items[:request.max_items]), request, template=True)
+    return ensure_career(rundown, request, template=True)      # it keeps request.max_items of them
 
 
 # --------------------------------------------------------------------------
@@ -1555,38 +1564,73 @@ def _overdue_card(rows: Sequence[Any], today: date) -> RundownItem:
                        lines=lines)
 
 
-def _career_sentences(upcoming: Sequence[Any], group: Sequence[Any], today: date) -> list[str]:
-    """What Jarvis says about the career actions: one sentence each upcoming one, one for the overdue ones."""
+def _career_sentences(upcoming: Sequence[Any], group: Sequence[Any], today: date, *, first: bool = True) -> list[str]:
+    """What Jarvis says about the career actions: one sentence each upcoming one, one for the overdue ones; ``first``:
+    the first sentence starts "Career first: "."""
     lines = [f"{career.spoken_title(row.title)}, {career.when_words(row, today)}." for row in upcoming]
     if len(group) > 1:
         lines.append(f"Overdue career tasks: {career.overdue_list(group, today)}.")
     elif group:
         lines.append(f"{career.spoken_title(group[0].title)}, {career.when_words(group[0], today)}.")
-    if lines:
+    if lines and first:
         lines[0] = f"Career first: {lines[0]}"
     return lines
 
 
+def _due_today(item: RundownItem) -> bool:
+    """An item due (or happening) today, any kind: its date says "Today"."""
+    return not item.is_day and not item.is_group and item.when.partition(" ")[0] == "Today"
+
+
+def _today_words(item: RundownItem) -> str:
+    """"Worksheet 41 at 11:59 PM": a due-today item's title and its time, for a list of them."""
+    _, _, at = item.when.partition(" ")
+    return item.title.rstrip(" .!?") + (f" at {at}" if at.strip() else "")
+
+
+def _today_card(items: Sequence[RundownItem], *, more: bool) -> RundownItem:
+    """The one card of the due-today items there is no room for on cards of their own (two or more): each one a line.
+    ``more``: others due today have cards of their own ("Two more due today", else "Two due today")."""
+    kinds = Counter(item.kind for item in items)
+    lines = tuple(_clip(_today_words(item), LINE_CAP) for item in items[:MAX_LINES])
+    return RundownItem(key=TODAY_GROUP_KEY,
+                       title=f"{_number_word(len(items)).capitalize()}{' more' if more else ''} due today",
+                       why=_clip("Also due today: " + "; ".join(_today_words(item) for item in items), WHY_CAP),
+                       when="Today", kind=kinds.most_common(1)[0][0], lines=lines)
+
+
+def _also_today(items: Sequence[RundownItem]) -> list[str]:
+    return [f"Also due today: {'; '.join(_today_words(item) for item in items)}."] if items else []
+
+
 def ensure_career(rundown: Rundown, request: RundownRequest, *, template: bool = False) -> Rundown:
     """``rundown`` with the request's career actions kept (see the module docs): exams due within a day first, then the
-    upcoming career actions (the model's item about each, else a card of its own), the overdue ones' one card, the
-    model's other career and job items, the rest; at most request.max_items. ``template``: the say is made again (the
-    fallback's); else what the say does not name of them gets sentences after the first, and sentences about items that
-    fell off go."""
+    career actions due today and the overdue ones' one card, then everything else due today (any kind; when there is
+    no room for each, the last of them share one card, "Two more due today"), then the career actions due in the next
+    two days, the model's other career and job items, the rest; at most request.max_items. ``template``: the say is
+    made again (the fallback's); else what the say does not name of them gets sentences after the first, and
+    sentences about items that fell off go."""
     rows = request.career
     today = request.now.date()
     items = list(rundown.items)
+    limit = request.max_items
     if not rows:
         if not template:
             return rundown
-        return replace(rundown, say=_with_inbox(template_say(items, rundown.opportunities, rundown.questions,
-                                                             request.run, today), request.inbox_say))
-    exams = [item for item in items if _exam_soon(item, request.now)][:request.max_items]
+        kept = items[:limit]
+        return replace(rundown, items=tuple(kept), say=_with_inbox(template_say(
+            kept, rundown.opportunities, rundown.questions, request.run, today), request.inbox_say))
+    exams = [item for item in items if _exam_soon(item, request.now)][:limit]
     live = [row for row in rows
             if _verdict(request.prefs, normalise_key(career.display_title(row.title)),
                         career.display_title(row.title)) not in DROP_VERDICTS]
-    ahead, behind = career.pick(live, today, max(0, min(career.SLOTS, request.max_items - len(exams))))
+    # Whatever else is due today keeps one slot at least (its own cards, or one card they share), so the career cards
+    # never push it off the rundown, and it never pushes them off.
+    other_today = any(_due_today(item) and item not in exams and not any(_about_row(item, row) for row in live)
+                      for item in items)
+    ahead, behind = career.pick(live, today, max(0, min(career.SLOTS, limit - len(exams) - int(other_today))))
     taken: set[int] = {id(item) for item in exams}
+    sources: dict[str, list[int]] = {}          # a card's key -> the ids of the model's items it stands for
     twins = 0
 
     def twin_of(row: Any) -> RundownItem | None:
@@ -1598,15 +1642,39 @@ def ensure_career(rundown: Rundown, request: RundownRequest, *, template: bool =
             twins += 1
         return twin
 
-    cards = [_career_item(row, today, twin_of(row)) for row in ahead]
+    def card_of(row: Any) -> tuple[Any, RundownItem]:
+        twin = twin_of(row)
+        card = _career_item(row, today, twin)
+        if twin is not None:
+            sources.setdefault(card.key, []).append(id(twin))
+        return row, card
+
+    # Career actions due today and the overdue ones; then the rest due today, ahead of the career actions due later
+    # (a homework due tonight is never traded for a Workday task due on Thursday).
+    now_cards = [card_of(row) for row in ahead if row.due <= today]
+    group_rows: list[Any] = []
     if len(behind) > 1:
-        for row in behind[:career.GROUP_LINES]:
-            twin_of(row)                          # the model's own card about one of them: folded into the group's
-        cards.append(_overdue_card(behind, today))
+        folded_twins = [twin for row in behind[:career.GROUP_LINES] if (twin := twin_of(row)) is not None]
+        sources[CAREER_GROUP_KEY] = [id(twin) for twin in folded_twins]   # the model's card about one: in the group's
+        group_rows = list(behind)
+        now_cards.append((None, _overdue_card(behind, today)))
     elif behind:
-        cards.append(_career_item(behind[0], today, twin_of(behind[0])))
+        now_cards.append(card_of(behind[0]))
+    soon_cards = [card_of(row) for row in ahead if row.due > today]
+    due_today = [item for item in items if id(item) not in taken and _due_today(item)]
+    taken.update(id(item) for item in due_today)
+    room = limit - len(exams) - len(now_cards) - len(soon_cards)
+    today_cards, folded = list(due_today), []
+    if len(due_today) > room:
+        cut = max(0, room - 1)
+        today_cards, folded = due_today[:cut], due_today[cut:]
+        if room >= 1:
+            group = _today_card(folded, more=bool(today_cards))
+            sources[group.key] = [id(item) for item in folded]
+            today_cards.append(group)
     others = [item for item in items if id(item) not in taken]
-    ordered = (exams + cards + [item for item in others if item.kind in _CAREER_KINDS]
+    ordered = (exams + [card for _, card in now_cards] + today_cards + [card for _, card in soon_cards]
+               + [item for item in others if item.kind in _CAREER_KINDS]
                + [item for item in others if item.kind not in _CAREER_KINDS])
     final: list[RundownItem] = []
     seen: set[str] = set()
@@ -1614,24 +1682,40 @@ def ensure_career(rundown: Rundown, request: RundownRequest, *, template: bool =
         if item.key not in seen:
             seen.add(item.key)
             final.append(item)
-    final = [replace(item, rank=number) for number, item in enumerate(final[:request.max_items], start=1)]
+    final = [replace(item, rank=number) for number, item in enumerate(final[:limit], start=1)]
     kept_keys = {item.key for item in final}
-    dropped = [item for item in items if item.key not in kept_keys and id(item) not in taken]
+    covered = {ident for key in kept_keys for ident in sources.get(key, ())}
+    dropped = [item for item in items if item.key not in kept_keys and id(item) not in covered]
+    # Due today but no slot even for the shared card (an exam and four career cards): never dropped unsaid.
+    unplaced = [item for item in due_today if item.key not in kept_keys and id(item) not in covered]
+    now_rows = [row for row, card in now_cards if row is not None and card.key in kept_keys]
+    soon_rows = [row for row, card in soon_cards if card.key in kept_keys]
+    behind_kept = group_rows if CAREER_GROUP_KEY in kept_keys else []
     if template:
         lead = [f"{_spoken_item(item)}." for item in exams if item.key in kept_keys]
-        lines = lead + _career_sentences(ahead, behind, today)
-        rest = [item for item in final if item.kind not in _CAREER_KINDS and item not in exams]
+        now_lines = _career_sentences(now_rows, behind_kept, today)
+        today_lines = [f"{_spoken_item(item)}." for item in today_cards if not item.is_group and item.key in kept_keys]
+        lines = (lead + now_lines + today_lines + _also_today(folded if room >= 1 else unplaced)
+                 + _career_sentences(soon_rows, [], today, first=not now_lines))
+        rest = [item for item in final if item.kind not in _CAREER_KINDS and item not in exams
+                and item not in today_cards and not _due_today(item) and not item.is_group]
         tail = _sentences(template_say(rest, rundown.opportunities, rundown.questions, request.run, today))
         opener, tail = tail[:1], [sentence for sentence in tail[1:] if sentence != "Nothing urgent on the page."]
         tail = [re.sub(r"^First, ", "Also, ", sentence) for sentence in tail]
         say = _with_inbox(_trim_words(" ".join(opener + lines + tail)), request.inbox_say)
     else:
-        say = _drop_sentences(rundown.say, dropped) if dropped else rundown.say
+        gone = [item for item in dropped if item not in unplaced]
+        say = _drop_sentences(rundown.say, gone) if gone else rundown.say
         tokens = match_tokens(say, cap=TEXT_WORDS_CAP)
-        unsaid_ahead = [row for row in ahead if not _say_names_row(tokens, row)]
+        unsaid_now = [row for row in now_rows if not _say_names_row(tokens, row)]
         # The overdue ones are said together: again in full when the say misses one of the first GROUP_SAID.
-        unsaid_behind = behind if any(not _say_names_row(tokens, row) for row in behind[:career.GROUP_SAID]) else []
-        lines = _career_sentences(unsaid_ahead, unsaid_behind, today)
+        unsaid_behind = (behind_kept if any(not _say_names_row(tokens, row) for row in behind_kept[:career.GROUP_SAID])
+                         else [])
+        now_lines = _career_sentences(unsaid_now, unsaid_behind, today)
+        unsaid_today = [item for item in (folded if room >= 1 else unplaced) if not _names_item(tokens, item)]
+        lines = (now_lines + _also_today(unsaid_today)
+                 + _career_sentences([row for row in soon_rows if not _say_names_row(tokens, row)], [], today,
+                                     first=not now_lines))
         if lines:
             # Career first: at the very start, or right after an opening greeting ("Good morning.").
             sentences = _sentences(say)
@@ -1639,8 +1723,10 @@ def ensure_career(rundown: Rundown, request: RundownRequest, *, template: bool =
             say = " ".join(sentences[:lead] + lines + sentences[lead:])
         say = _trim_words(say)
     logger.info("Rundown: career first: %d career action(s) open (%d overdue), %d card(s) of upcoming ones%s, "
-                "%d of the model's folded in, %d exam(s) ahead of them, %d item(s) fell off", len(live), len(behind),
-                len(ahead), ", 1 overdue card" if len(behind) > 1 else "", twins, len(exams), len(dropped))
+                "%d of the model's folded in, %d exam(s) ahead of them, %d due today (%d on a shared card, %d with no "
+                "slot), %d item(s) fell off", len(live), len(behind), len(ahead),
+                ", 1 overdue card" if len(behind) > 1 else "", twins, len(exams), len(due_today),
+                len(folded) if room >= 1 else 0, len(unplaced), len(dropped))
     return replace(rundown, items=tuple(final), say=say)
 
 
