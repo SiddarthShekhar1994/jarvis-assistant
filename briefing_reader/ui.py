@@ -11428,6 +11428,19 @@ class AppController(QObject):
         self._render_agenda()
         if mine:
             self._rescan_answered(todo_rescan.SOURCE_CALENDAR, ok=not problem)
+        self.rundown.inputs_landed()     # a rundown waiting for the calendar (or made before it) goes on
+
+    def rundown_calendar_pending(self, *, ask: bool) -> bool:
+        """The window's first calendar read has not landed yet (rundown_ui waits a few seconds for it): ``ask``
+        starts it (quietly) when nobody has. False with the calendar off, after any answer (events, signed out, not set
+        up, an error) and when it cannot be started."""
+        if self.state == STATE_QUITTING or not self.config.calendar.enabled or self._agenda_events is not None:
+            return False
+        if self._agenda_status not in (_AGENDA_INIT, _AGENDA_LOADING):
+            return False
+        if self._agenda_job is None and ask:
+            self._request_agenda(quiet=True)
+        return self._agenda_job is not None
 
     def _agenda_covers(self, start: datetime, end: datetime) -> bool:
         """The last read covers the agenda day from ``start`` to ``end``."""
@@ -15648,6 +15661,7 @@ class AppController(QObject):
         self._render_followups()
         if view is None or view.scanning or view.scanned_at is None or view.off:
             return
+        self.rundown.inputs_landed()     # a rundown made before the first scan landed is made again with it (once)
         counts = (len(view.waiting), len(view.owed))
         if counts != self._followups_shown:
             self._followups_shown = counts

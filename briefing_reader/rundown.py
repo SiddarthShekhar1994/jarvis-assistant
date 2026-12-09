@@ -169,7 +169,7 @@ PAGE_CAP = 24_000            # characters of page text in one request
 DATA_LINE_CAP = 600          # characters of one data line
 UPDATED_CAP = 40             # the page's "Updated" stamp is said outside the fences only when it is a time this short
 CACHE_FILE = "rundown_cache.json"
-CACHE_KEEP = 4
+CACHE_KEEP = 8                 # two pages a day, each made blind (window start) and with the reads
 CACHE_VERSION = 2              # 2: keyed by cache_key (stamp, content hash, date)
 URGENT_HOURS = 48
 
@@ -339,6 +339,12 @@ class RundownRequest:
     link_sources: tuple[LinkSource, ...] = field(default=(), repr=False)
     inbox_say: str = field(default="", repr=False)    # the morning inbox run's sentence for the say ("" none)
     career: tuple[Any, ...] = field(default=(), repr=False)   # career.actions(the To-do's rows, today)
+    # What was not read yet when the request was made (BLIND_CALENDAR, BLIND_FOLLOWUPS): the window remakes the rundown
+    # once they land (rundown_ui.RundownController.inputs_landed).
+    blind: frozenset[str] = field(default=frozenset(), repr=False)
+
+
+BLIND_CALENDAR, BLIND_FOLLOWUPS = "calendar", "follow-ups"
 
 
 @dataclass(frozen=True)
@@ -867,11 +873,14 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
                   prefs: BriefingPrefs | Sequence[PrefEntry] | None = None, now: datetime | None = None,
                   max_items: int = MAX_ITEMS, max_questions: int = MAX_QUESTIONS,
                   ignore_names: Sequence[str] = DEFAULT_IGNORE, inbox: Any = None,
-                  todos: Sequence[Any] = ()) -> RundownRequest:
+                  todos: Sequence[Any] = (), calendar_read: bool = True,
+                  followups_read: bool = True) -> RundownRequest:
     """Everything one rundown needs, and the run's stdin with every piece of data fenced (see the module docs).
     ``inbox``: today's morning inbox run's InboxCounts (standing.inbox.latest_inbox_counts), None when it did not run.
     ``todos``: the Notion To-do's rows (todo_notion.NotionTodo; the store's, not only the frame's): its career actions
-    are fenced as CAREER and kept on the request (ensure_career)."""
+    are fenced as CAREER and kept on the request (ensure_career). ``calendar_read`` / ``followups_read`` False: the
+    window's first calendar read / follow-up scan has not landed yet (request.blind; the cache key then has no
+    follow-up part, and cached_rundown may take a rundown of the same page made with the follow-ups read)."""
     aware_now = now
     wall = _wall(now)
     today = wall.date()
@@ -916,6 +925,7 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
                 if isinstance(entry.start, datetime) else "all day")
         event_rows.append(f"{day} {when} | {entry.title}")
     followup_rows = []
+    followup_ids: list[str] = []          # the cache key's part: who and what, never the hours (they change all day)
     for item in followups:
         kind = str(getattr(item, "kind", "") or "").casefold()
         who = _one_line(getattr(item, "who", "") or "")
@@ -923,6 +933,7 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
         hours = getattr(item, "hours", 0)
         waiting = "they wait for his reply" if kind == "owed" else "he waits for their reply"
         followup_rows.append(f"{who or 'someone'} | {subject or '(no subject)'} | {waiting} | {hours} h")
+        followup_ids.append(repr((kind, who.casefold(), subject.casefold())))
     note_rows = [_one_line(note) for note in notes if isinstance(note, str) and note.strip()]
     career_rows = career.actions(todos, today)
     career_lines = [f"{row.due.isoformat()} | {career.when_words(row, today)} | {_one_line(row.title)}"
@@ -979,6 +990,12 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
                     if inbox is not None else "")
                  + " Answer with the JSON only."]
     prompt = "\n".join(intro) + "\n" + "\n\n".join(blocks) + "\n" + "\n".join(outro) + "\n"
+    blind = frozenset(name for name, read in ((BLIND_CALENDAR, calendar_read), (BLIND_FOLLOWUPS, followups_read))
+                      if not read)
+    # What changes the answer is in the key: the calendar's next two days and who waits on a reply (bug hunt T-B2:
+    # a rundown made blind before the reads landed was "kept" all slot). No follow-up part while the scan is out.
+    key_parts = f"|cal:{_short_hash(event_rows)}" + (f"|fu:{_short_hash(sorted(followup_ids))}"
+                                                     if followups_read else "")
     request = RundownRequest(prompt=prompt, nonce=nonce, page_stamp=stamp_of(header), run=run, now=wall,
                              sections=sections, deadlines=tuple(deadlines),
                              actions=usable_actions, events=soon, prefs=entries, links=frozenset(links),
@@ -987,14 +1004,22 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
                              cache_key=cache_key_of(briefing, today, deadlines=deadlines, actions=actions)
                              + (f"|inbox:{hashlib.sha256(inbox_say.encode()).hexdigest()[:8]}" if inbox_say else "")
                              + (f"|career:{hashlib.sha256(repr(career_lines).encode()).hexdigest()[:8]}"
-                                if career_lines else ""),
+                                if career_lines else "")
+                             + key_parts,
                              link_sources=_link_sources(sections, deadlines), inbox_say=inbox_say,
-                             career=career_rows)
+                             career=career_rows, blind=blind)
     logger.info("Rundown: request of %d page line(s), %d deadline(s), %d action(s), %d event(s), %d follow-up(s), "
-                "%d note(s), %d answer(s), %d career action(s) (%d characters)", len(briefing.lines), len(deadlines),
+                "%d note(s), %d answer(s), %d career action(s) (%d characters)%s", len(briefing.lines), len(deadlines),
                 len(usable_actions), len(soon), len(followup_rows), len(note_rows), len(entries), len(career_rows),
-                len(prompt))
+                len(prompt), f"; not read yet: {', '.join(sorted(blind))}" if blind else "")
     return request
+
+
+def _short_hash(rows: Sequence[str]) -> str:
+    return hashlib.sha256(repr(tuple(rows)).encode("utf-8", "surrogatepass")).hexdigest()[:8]
+
+
+NO_FOLLOWUPS_PART = f"|fu:{_short_hash([])}"     # the key's follow-up part when the scan found nobody
 
 
 # --------------------------------------------------------------------------
@@ -1968,11 +1993,19 @@ def cached_rundown(request: RundownRequest, cache: RundownCache | None, *, answe
     applied; None when there is none. A cheap file read: safe on the GUI thread."""
     if cache is None or not request.cache_key:
         return None
-    kept = cache.get(request.cache_key)
+    kept = None
+    if BLIND_FOLLOWUPS in request.blind:
+        # The follow-up scan is still out (a window that just opened): the same page's rundown made with the scan
+        # read (earlier today) beats one made blind; its own key says which (the window compares it when it lands).
+        kept = cache.newest(request.cache_key + "|fu:")
+    earlier = kept is not None
+    if kept is None:
+        kept = cache.get(request.cache_key)
     if kept is None:
         return None
     kept = ensure_career(replace(kept, deadlines=deadline_rows(request), made_at=request.now), request)
-    logger.info("Rundown: this page's rundown was kept (%s, %s)", kept.origin, kept.counts)
+    logger.info("Rundown: this page's rundown was kept (%s, %s)%s", kept.origin, kept.counts,
+                " (made with the follow-ups read earlier)" if earlier else "")
     return apply_prefs(kept, request.prefs, max_questions=request.max_questions) if answers else kept
 
 
@@ -2112,6 +2145,15 @@ class RundownCache:
         with self._lock:
             entries = self._read()
         entry = next((entry for entry in entries if entry["stamp"] == key), None)
+        return rundown_from_dict(entry["rundown"]) if entry is not None else None
+
+    def newest(self, prefix: str) -> Rundown | None:
+        """The newest rundown whose cache key starts with ``prefix``, or None."""
+        if not prefix:
+            return None
+        with self._lock:
+            entries = self._read()
+        entry = next((entry for entry in entries if entry["stamp"].startswith(prefix)), None)
         return rundown_from_dict(entry["rundown"]) if entry is not None else None
 
     def put(self, rundown: Rundown) -> bool:
