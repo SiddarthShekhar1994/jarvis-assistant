@@ -668,12 +668,24 @@ def todo_key(value: Any) -> str:
     return value if isinstance(value, str) and protocol.is_todo_key(value) else ""
 
 
+def looks_done_words(day: str) -> str:
+    """ "looks done (mail Dec 3)" for a row a mail shows done (career_done); "" for a day that does not parse."""
+    try:
+        when = date.fromisoformat(day)
+    except (TypeError, ValueError):
+        return ""
+    return f"looks done (mail {when.strftime('%b')} {when.day})"
+
+
 def _notion_meta(row: Any, now: datetime) -> str:
     """A Notion to-do's meta: its due words (the undated ones In progress say so), then its course code when both fit
     META_CAP."""
     due = getattr(row, "due", None)
     undated = "In progress" if getattr(row, "origin", "") == "In progress" else ""
     words = _due_words(due, now) if due is not None else undated
+    looks_done = str(getattr(row, "looks_done", "") or "")
+    if looks_done and not getattr(row, "done", False):
+        words = looks_done_words(looks_done) or words     # a mail shows it done: his tick marks it (career_done)
     code = clean(getattr(row, "course_code", "") or "", protocol.META_CAP)
     joined = f"{words}{DOT}{code}" if words and code else words or code
     return joined if code and protocol.units(joined) <= protocol.META_CAP else words

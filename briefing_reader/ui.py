@@ -126,8 +126,8 @@ from PySide6.QtWidgets import (
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_approve, voice_fx)
-from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, desk_view, digest, overrides,
-               owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan, trust)
+from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, career_done, desk_view, digest,
+               overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan, trust)
 from . import dock as dock_mod
 from .standing import inbox as inbox_run
 from . import holo, home, hud, window_chrome
@@ -6983,6 +6983,16 @@ class AppController(QObject):
         # Career to-do of the Notion database, once each (the data folder's career_nudges.json); held like the digest.
         self._career_nudges = career.NudgeLedger(Path(config.data_dir) / career.NUDGE_FILE)
         self._digest_timer.timeout.connect(self._career_tick)
+        # Bug hunt 2026-12-08 item 5: a career row a mail shows done (career_done.py: completion mail, a reply he sent)
+        # is never nagged; the To-dos frame says "looks done (mail Dec 3)". Gmail metadata, read-only, on a thread.
+        self._career_done = career_done.DoneStore(Path(config.data_dir) / career_done.DONE_FILE)
+        self._career_done_lock = threading.Lock()
+        self._career_done_result: dict[str, str] | None = None
+        self._career_done_busy = False
+        self._career_done_at: datetime | None = None
+        if self._tn is not None:
+            self._tn.apply_marks(self._career_done.marks(self._tn.rows))
+        self._digest_timer.timeout.connect(self._career_done_tick)
         # Bug hunt 2026-12-08: Claude Code's sign-in, watched on the same tick (signin_watch.py): told once when it is
         # signed out (held like the digest), and when it is back a fallback briefing is made again with Claude.
         self._signin = signin_watch.SigninWatch(Path(config.data_dir) / signin_watch.SIGNIN_FILE, self._signin_check)
@@ -12198,6 +12208,59 @@ class AppController(QObject):
                         sum(1 for nudge in nudges if nudge.phase == career.PHASE_DAY))
         except Exception as exc:  # noqa: BLE001 - a reminder never stops the app
             logger.warning("Career: the reminder check failed (%s)", type(exc).__name__)
+
+    def _career_done_readers(self) -> dict[str, Any]:
+        """The accounts whose mail Jarvis may read (Ask's readers: gmail_read); {} when there are none."""
+        sources = getattr(getattr(getattr(self, "ask", None), "planner", None), "sources", None)
+        readers = getattr(sources, "readers", None)
+        return dict(readers) if isinstance(readers, Mapping) else {}
+
+    def _career_done_tick(self) -> None:
+        """Every DIGEST_TICK_MS: a pass's answer is taken (the rows a mail shows done say so, the shown rundown is made
+        again when that changed what it says); at most every career_done.PASS_EVERY a new pass starts on a thread of its
+        own when a career row is due a look. Gmail metadata only; Notion is never written. Never raises."""
+        store = getattr(self, "_tn", None)
+        if self._shut_down or self.state == STATE_QUITTING or store is None or store.unshared:
+            return
+        try:
+            with self._career_done_lock:
+                result, self._career_done_result = self._career_done_result, None
+            if result is not None:
+                self._career_done_busy = False
+                if store.apply_marks(result):
+                    logger.info("Career done check: %d career row(s) look done; the briefing follows", len(result))
+                    self.rundown.remake_if_changed("a career to-do looks done")
+                return
+            now = self._now()
+            if self._career_done_busy or (self._career_done_at is not None
+                                          and now - self._career_done_at < career_done.PASS_EVERY):
+                return
+            self._career_done_at = now
+            rows = tuple(store.rows)
+            done_store = self._career_done
+            if not any(probe is not None and done_store.due(probe, now)
+                       for probe in (career_done.probe_of(row) for row in rows)):
+                return
+            readers = self._career_done_readers()
+            if not readers:
+                return
+            self._career_done_busy = True
+            lock = self._career_done_lock
+
+            def work() -> None:
+                marks: dict[str, str] | None
+                try:
+                    marks = career_done.run_pass(rows, readers, done_store, now)
+                except Exception as exc:  # noqa: BLE001 - nothing changes this time
+                    logger.warning("Career done check: the pass failed (%s)", type(exc).__name__)
+                    marks = done_store.marks(rows)
+                with lock:
+                    self._career_done_result = marks
+
+            threading.Thread(target=work, name="career-done", daemon=True).start()
+        except Exception as exc:  # noqa: BLE001 - the check never stops the app
+            self._career_done_busy = False
+            logger.warning("Career done check: not started (%s)", type(exc).__name__)
 
     def _signin_check(self) -> str:
         """On the watcher's thread: Claude Code's readiness problem ("" signed in; "skip" when Ask is off or the test

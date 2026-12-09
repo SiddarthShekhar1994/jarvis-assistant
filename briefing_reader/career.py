@@ -71,10 +71,11 @@ _WEIGHTS = (
 
 
 def is_action(row: Any) -> bool:
-    """An open Career row with a real Due date (see the module docs)."""
+    """An open Career row with a real Due date (see the module docs), that no mail shows done (``looks_done``:
+    career_done; such a row is never nagged)."""
     kind = getattr(row, "kind", "")
     return (isinstance(kind, str) and kind.strip().casefold() == CAREER_TYPE
-            and getattr(row, "status", "") != STATUS_DONE
+            and getattr(row, "status", "") != STATUS_DONE and not getattr(row, "looks_done", "")
             and getattr(row, "due", None) is not None and not getattr(row, "do_date_only", False)
             and bool(str(getattr(row, "title", "") or "").strip()))
 

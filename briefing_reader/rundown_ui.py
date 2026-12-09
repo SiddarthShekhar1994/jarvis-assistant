@@ -560,27 +560,41 @@ class RundownController(QObject):
             still.add(BLIND_FOLLOWUPS)
         if still == set(made.request.blind):
             return False
+        return self._remake(key, briefing, made, f"the {', '.join(sorted(set(made.request.blind) - still))} landed")
+
+    def remake_if_changed(self, why: str) -> bool:
+        """Something the rundown is made from changed (career_done: a career row a mail shows done): the shown page's
+        rundown is made again when its request's key differs (the cache first). True when it was."""
+        briefing = getattr(self.app, "_briefing", None)
+        if not self.enabled or briefing is None:
+            return False
+        key = self.key_of(briefing)
+        made = self._made.get(key)
+        if made is None or made.request is None or not made.final or self._running == key:
+            return False
+        return self._remake(key, briefing, made, why)
+
+    def _remake(self, key: str, briefing: Briefing, made: _Made, why: str) -> bool:
         try:
             request = self._request(briefing)
         except Exception as exc:  # noqa: BLE001 - the shown rundown stays
             logger.warning("Rundown: not made again (%s)", type(exc).__name__)
             return False
-        landed = ", ".join(sorted(set(made.request.blind) - still))
         shown_key = made.shown.cache_key or made.request.cache_key
         if request.cache_key in (shown_key, shown_key + NO_FOLLOWUPS_PART):   # nothing new (or nobody waits on one)
             made.request = request              # the same answer: nothing to make again
-            logger.info("Rundown: the %s landed; the rundown already has what they say", landed)
+            logger.info("Rundown: %s; the rundown already has what it says", why)
             return False
         try:
             kept = cached_rundown(request, self.cache, answers=False)
         except Exception:  # noqa: BLE001
             kept = None
         if kept is not None:
-            logger.info("Rundown: the %s landed; a kept rundown made with them shows", landed)
+            logger.info("Rundown: %s; a kept rundown made with it shows", why)
             self._keep(key, request, kept)
             self._ready_soon(key)
             return True
-        logger.info("Rundown: the %s landed; the rundown is made again with them", landed)
+        logger.info("Rundown: %s; the rundown is made again", why)
         self._start(key, request)
         return True
 
