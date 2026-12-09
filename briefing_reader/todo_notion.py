@@ -5,10 +5,12 @@ Jarvis's integration. While it is set:
 
 READ     ``query_body()`` is the one POST databases/{id}/query (a read in Notion's API): rows whose Status is not Done,
          by Due date ascending, page after page. ``parse_results`` turns the rows into ``NotionTodo`` (a row with no
-         ARCHIVE in its Year); ``visible`` keeps those due from PAST_DAYS ago to AHEAD_DAYS ahead (the due date, else
-         the To Do Date) and the undated ones In progress, in ``today_first`` order (the owner's choice, 2026-11-30): today's,
-         then the last week's overdue (newest first), then the coming ones by date, then the undated. A property
-         that is missing or renamed only leaves its field out and is counted in one log line; a row never raises.
+         ARCHIVE in its Year; its Type select, when the database has one, is ``kind``, and ``do_date_only`` says the
+         date is the To Do Date, the row having no Due date: career.py reads both); ``visible`` keeps those due from
+         PAST_DAYS ago to AHEAD_DAYS ahead (the due date, else the To Do Date) and the undated ones In progress, in
+         ``today_first`` order (the owner's choice, 2026-11-30): today's, then the last week's overdue (newest first),
+         then the coming ones by date, then the undated. A property that is missing or renamed only leaves its field
+         out and is counted in one log line; a row never raises.
 CACHE    the last good read is kept in ``todo_notion.json`` (``TodoNotionStore``); with Notion out of reach the frame
          shows it, and its "as of" is that read's time. Both files carry the database's id (normalized): a file of
          another database than ``[todo] notion_database`` now names is ignored whole (one log line, no id), so a change
@@ -69,6 +71,10 @@ PROPS = {
     "course_code": "Course code",  # rich text
     "year": "Year",              # multi-select; a row with ARCHIVE in it is left out
 }
+# Read when present, never required (no "missing" warning without it): the row's Type select ("Career", "Homework", ...).
+# career.py makes a Career row with a real Due date a career action the rundown keeps and the nudges remind of.
+TYPE_PROP = "Type"
+TYPE_CAP = 60
 STATUS_DONE = "Done"
 STATUS_NOT_STARTED = "Not started"
 STATUS_IN_PROGRESS = "In progress"
@@ -107,6 +113,8 @@ class NotionTodo:
     server: str = ""
     prior: str = ""
     unsaved: bool = False         # done here, not in Notion yet (the badge says NOT SAVED); never kept in a file
+    kind: str = ""                # the Type select's name ("Career", "Homework", ...); "" when it has none
+    do_date_only: bool = False    # ``due`` is the To Do Date (the row has no Due date): a plan, not a deadline
 
     @property
     def key(self) -> str:
@@ -219,10 +227,17 @@ def parse_results(results: Iterable[Any], today: date | None = None) -> Parsed:
             due = _day(found["do_date"].get("date"))
         title = _plain(found["title"].get("title")) if found["title"] else ""
         code = _plain(found["course_code"].get("rich_text")) if found["course_code"] else ""
+        has_due = found["due"] is not None and _day(found["due"].get("date")) is not None   # (not the To Do Date)
+        props = page.get("properties")
+        type_value = props.get(TYPE_PROP) if isinstance(props, Mapping) else None
+        type_select = type_value.get("select") if isinstance(type_value, Mapping) else None
+        type_name = type_select.get("name") if isinstance(type_select, Mapping) else None
+        kind = " ".join(type_name.split())[:TYPE_CAP] if isinstance(type_name, str) else ""
         if today is not None and not (low <= due <= high if due is not None else status_name == STATUS_IN_PROGRESS):
             outside += 1
             continue
-        rows.append(NotionTodo(page_id, title[:TITLE_CAP], status_name, due, code[:CODE_CAP], server=status_name))
+        rows.append(NotionTodo(page_id, title[:TITLE_CAP], status_name, due, code[:CODE_CAP], server=status_name,
+                               kind=kind, do_date_only=due is not None and not has_due))
         if len(rows) >= MAX_ROWS:
             break
     count = len(rows) + skipped + outside
@@ -316,7 +331,8 @@ def _status_name(value: object) -> str:
 
 def _row_to_json(row: NotionTodo) -> dict[str, str]:
     return {"id": row.page_id, "title": row.title, "status": row.status, "server": row.server, "prior": row.prior,
-            "due": row.due.isoformat() if row.due else "", "code": row.course_code}
+            "due": row.due.isoformat() if row.due else "", "code": row.course_code, "type": row.kind,
+            "do_date_only": row.do_date_only}
 
 
 def _row_from_json(value: object) -> NotionTodo | None:
@@ -332,8 +348,11 @@ def _row_from_json(value: object) -> NotionTodo | None:
     except ValueError:
         return None
     status = _status_name(value.get("status"))
+    kind = value.get("type")                      # (a file from before the Type was read: "", read again at once)
     return NotionTodo(page_id, title[:TITLE_CAP], status, due, code[:CODE_CAP],
-                      server=_status_name(value.get("server")) or status, prior=_status_name(value.get("prior")))
+                      server=_status_name(value.get("server")) or status, prior=_status_name(value.get("prior")),
+                      kind=" ".join(kind.split())[:TYPE_CAP] if isinstance(kind, str) else "",
+                      do_date_only=value.get("do_date_only") is True)
 
 
 # --------------------------------------------------------------------------

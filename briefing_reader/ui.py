@@ -126,8 +126,8 @@ from PySide6.QtWidgets import (
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_approve, voice_fx)
-from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, digest, overrides, owner_rules,
-               todo_auto, todo_done, todo_notion, todo_rescan, trust)
+from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, desk_view, digest, overrides,
+               owner_rules, todo_auto, todo_done, todo_notion, todo_rescan, trust)
 from . import dock as dock_mod
 from .standing import inbox as inbox_run
 from . import holo, home, hud, window_chrome
@@ -6978,6 +6978,10 @@ class AppController(QObject):
         self._digest_timer = QTimer(self)
         self._digest_timer.setInterval(DIGEST_TICK_MS)
         self._digest_timer.timeout.connect(self._digest_tick)
+        # Career first (career.py, 2026-12-08): on the same tick, a toast the day before and on the due day of each open
+        # Career to-do of the Notion database, once each (the data folder's career_nudges.json); held like the digest.
+        self._career_nudges = career.NudgeLedger(Path(config.data_dir) / career.NUDGE_FILE)
+        self._digest_timer.timeout.connect(self._career_tick)
         self._digest_timer.start()
         # Chief of staff part E5 (act_default.py): "I'll do this at 5 PM unless you say no". Once a minute the cards whose
         # default is due are carried out through the "on my own" path; ``_ad_off``: a card that was due but not done (a rule,
@@ -12156,6 +12160,25 @@ class AppController(QObject):
             self._say_digest(slot, now)
         except Exception as exc:  # noqa: BLE001 - a digest never stops the app
             logger.warning("Digest: the check failed (%s)", type(exc).__name__)
+
+    def _career_tick(self) -> None:
+        """Every DIGEST_TICK_MS: the day before and on the due day of each open Career to-do (career.due_nudges), one
+        toast naming them, given once each; held (and given at the next tick that may) while _digest_holds says so:
+        locked, a recording, focus mode, a call, the quiet hours. Never raises."""
+        store = getattr(self, "_tn", None)
+        if self.state != STATE_READING or self._shut_down or store is None or store.unshared:
+            return
+        try:
+            now = self._now()
+            nudges = career.due_nudges(store.rows, now.date(), self._career_nudges)
+            if not nudges or self._digest_holds(now):
+                return
+            self._post_toast(career.nudge_line(nudges, self._address()), states_view.VIEW_TEXT, TOAST_VIEW)
+            self._career_nudges.mark((nudge.key for nudge in nudges), now.date())
+            logger.info("Career: a reminder of %d career action(s) (%d due today)", len(nudges),
+                        sum(1 for nudge in nudges if nudge.phase == career.PHASE_DAY))
+        except Exception as exc:  # noqa: BLE001 - a reminder never stops the app
+            logger.warning("Career: the reminder check failed (%s)", type(exc).__name__)
 
     def _say_digest(self, slot: datetime, now: datetime) -> None:
         """The one line of the digest at ``slot``: how many waiting cards it tells (and the standing agents' other items),

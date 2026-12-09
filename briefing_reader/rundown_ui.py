@@ -171,6 +171,8 @@ def item_acts(item: RundownItem, action: ProposedAction | None, *, decided: bool
     acts: list[str] = []
     if item.is_day:
         return (ACT_PLAN_TOMORROW, ACT_DONE)
+    if item.is_group:
+        return (ACT_DONE,)          # the overdue career to-dos' card: each is ticked off in the To-dos frame
     if action is not None and not decided:
         if action.kind in (REPLY, EMAIL) and action.body:
             acts += [ACT_SEND, ACT_EDIT]
@@ -572,7 +574,16 @@ class RundownController(QObject):
             events=calendar_entries(getattr(app, "_agenda_events", None) or ()), followups=followups,
             notes=tuple(getattr(app, "_memory_all", ()) or ()), prefs=self.prefs, now=app._now(),
             max_items=self.max_items, max_questions=self.max_questions,
-            ignore_names=tuple(app.config.sections.ignore), inbox=self._inbox_counts())
+            ignore_names=tuple(app.config.sections.ignore), inbox=self._inbox_counts(), todos=self._todo_rows())
+
+    def _todo_rows(self) -> tuple[Any, ...]:
+        """The Notion To-do's rows the store holds (todo_notion.TodoNotionStore.rows; () when the database is off or
+        unread): the rundown keeps their career actions (rundown.ensure_career)."""
+        store = getattr(self.app, "_tn", None)
+        try:
+            return tuple(getattr(store, "rows", ()) or ()) if store is not None and not store.unshared else ()
+        except Exception:  # noqa: BLE001 - no rows then: the rundown is made from the page alone
+            return ()
 
     def _job(self, seq: int, key: str, request: RundownRequest, *, claude: bool) -> Callable[[], None]:
         maker = self.maker
@@ -710,8 +721,10 @@ class RundownController(QObject):
                 text = _excerpt(action.body) if waits and action is not None else item.why
                 opens = (action.link if action is not None and not decided and action.kind == OPEN else item.link)
                 token = row_token("item", item.key)
+                due = "" if not item.when or item.is_day else (
+                    item.when.upper() if item.when.startswith("Overdue") else f"DUE {item.when.upper()}")
                 rows.append(board_frames.BriefingRow(
-                    chip=item.kind.upper(), due=f"DUE {item.when.upper()}" if item.when and not item.is_day else "",
+                    chip=item.kind.upper(), due=due,
                     title=item.title, text=text, lines=item.lines, acts=acts, waits=waits, token=token,
                     host=link_note(opens) if ACT_OPEN in acts else ""))
                 keys.append(("item", item.key, token))
@@ -848,7 +861,7 @@ class RundownController(QObject):
                 self.open_link(item.link)
         elif act == ACT_PLAN_TOMORROW:
             app.plan_tomorrow_from_briefing()
-        elif act == ACT_DONE and item.is_day:
+        elif act == ACT_DONE and (item.is_day or item.is_group):
             self._hidden_days.add(item.key)
             self.reapply()
             app.on_rundown_answered()
