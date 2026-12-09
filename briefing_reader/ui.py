@@ -127,7 +127,7 @@ from . import (alive, approvals_view, batch, brief_view, briefing_view, context_
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_approve, voice_fx)
 from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, desk_view, digest, overrides,
-               owner_rules, todo_auto, todo_done, todo_notion, todo_rescan, trust)
+               owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan, trust)
 from . import dock as dock_mod
 from .standing import inbox as inbox_run
 from . import holo, home, hud, window_chrome
@@ -6983,6 +6983,10 @@ class AppController(QObject):
         # Career to-do of the Notion database, once each (the data folder's career_nudges.json); held like the digest.
         self._career_nudges = career.NudgeLedger(Path(config.data_dir) / career.NUDGE_FILE)
         self._digest_timer.timeout.connect(self._career_tick)
+        # Bug hunt 2026-12-08: Claude Code's sign-in, watched on the same tick (signin_watch.py): told once when it is
+        # signed out (held like the digest), and when it is back a fallback briefing is made again with Claude.
+        self._signin = signin_watch.SigninWatch(Path(config.data_dir) / signin_watch.SIGNIN_FILE, self._signin_check)
+        self._digest_timer.timeout.connect(self._signin_tick)
         self._digest_timer.start()
         # Chief of staff part E5 (act_default.py): "I'll do this at 5 PM unless you say no". Once a minute the cards whose
         # default is due are carried out through the "on my own" path; ``_ad_off``: a card that was due but not done (a rule,
@@ -12181,6 +12185,51 @@ class AppController(QObject):
                         sum(1 for nudge in nudges if nudge.phase == career.PHASE_DAY))
         except Exception as exc:  # noqa: BLE001 - a reminder never stops the app
             logger.warning("Career: the reminder check failed (%s)", type(exc).__name__)
+
+    def _signin_check(self) -> str:
+        """On the watcher's thread: Claude Code's readiness problem ("" signed in; "skip" when Ask is off or the test
+        guard is on: no change). --version, --help and auth status only, never a model request."""
+        from .ask import cli
+        from .desktop.backend import real_backend_blocked
+
+        ask = getattr(self, "ask", None)
+        engine = getattr(getattr(ask, "planner", None), "engine", None)
+        if engine is None or not bool(getattr(self.config.ask, "enabled", False)):
+            return "skip"
+        if isinstance(getattr(engine, "runner", None), cli.SubprocessRunner) and real_backend_blocked():
+            return "skip"
+        ready = engine.readiness(refresh=True)
+        return "" if getattr(ready, "ok", False) else str(getattr(ready, "problem", "") or "error")
+
+    def _signin_tick(self) -> None:
+        """Every DIGEST_TICK_MS: the sign-in watcher's news (signin_watch). Signed out: one line in the chat, a toast
+        and the line spoken, once (held while _digest_holds says so, then given at the next tick that may). Signed in
+        again: a line and a toast that replaces the old one (only when he was told), and the shown page's fallback
+        rundown made again with Claude. Never raises."""
+        watch = getattr(self, "_signin", None)
+        if watch is None or self.state != STATE_READING or self._shut_down:
+            return
+        try:
+            told = watch.told
+            change = watch.tick()
+            address = self._address()
+            if change == signin_watch.BACK:
+                if told:
+                    line = signin_watch.BACK_LINE.format(comma=f", {address}" if address else "")
+                    self._jarvis(line, tone=hud.TONE_IDLE, context=False)
+                    self._post_toast(line, TOAST_TIMER_TEXT, TOAST_TIMER)
+                remade = bool(self.rundown.remake_fallback()) if getattr(self, "rundown", None) is not None else False
+                logger.info("Claude sign-in: back (told before: %s; fallback briefing made again: %s)", told, remade)
+            if watch.out and not watch.told and not self._digest_holds(self._now()):
+                line = (signin_watch.OUT_LINE.format(address=address) if address
+                        else signin_watch.OUT_LINE.replace(", {address}", ""))
+                self._jarvis(line, tone=hud.TONE_IDLE, context=False)
+                self._post_toast(signin_watch.OUT_TOAST, TOAST_TIMER_TEXT, TOAST_TIMER)
+                spoken = self._say(KIND_NOTICE, line, key="signin:out")
+                watch.mark_told()
+                logger.info("Claude sign-in: the owner was told it is signed out (spoken: %s)", spoken)
+        except Exception as exc:  # noqa: BLE001 - the watcher never stops the app
+            logger.warning("Claude sign-in: the check failed (%s)", type(exc).__name__)
 
     def _say_digest(self, slot: datetime, now: datetime) -> None:
         """The one line of the digest at ``slot``: how many waiting cards it tells (and the standing agents' other items),

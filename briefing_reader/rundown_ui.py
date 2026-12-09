@@ -536,6 +536,27 @@ class RundownController(QObject):
             threading.Thread(target=self._job(seq, key, request, claude=False), name="rundown", daemon=True).start()
         logger.info("Rundown: started on the %s", where)
 
+    def remake_fallback(self) -> bool:
+        """Claude Code is signed in again (signin_watch): the shown page's rundown, when it is Jarvis's own ranking made
+        because Claude Code was not ready, is made again with Claude (one run on the ask thread; the fallback shows
+        meanwhile). True when a run started."""
+        briefing = getattr(self.app, "_briefing", None)
+        if not self.enabled or briefing is None:
+            return False
+        key = self.key_of(briefing)
+        made = self._made.get(key)
+        if (made is None or self._running == key or made.shown.origin == ORIGIN_CLAUDE
+                or made.shown.reason != "not_ready"):
+            return False
+        try:
+            request = self._request(briefing)
+        except Exception as exc:  # noqa: BLE001 - the fallback stays
+            logger.warning("Rundown: not made again (%s)", type(exc).__name__)
+            return False
+        logger.info("Rundown: Claude Code is back; the fallback rundown is made again")
+        self._start(key, request)
+        return True
+
     def fallback_now(self, briefing: Briefing | None) -> Rundown | None:
         """The rundown is still out (behind a long Ask): Jarvis's own ranking of this page shown at once, and Claude's
         in its place when it lands. None when nothing is pending for this page."""
