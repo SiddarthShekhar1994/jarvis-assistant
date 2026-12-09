@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from briefing_reader import career, rundown, todo_notion
+from briefing_reader.agenda import Deadline
 from briefing_reader.briefing_prefs import VERDICT_DONE, VERDICT_NOT_IMPORTANT, BriefingPrefs
 from briefing_reader.models import BULLETED, HEADING, Briefing, FlatLine
 from briefing_reader.notion_client import parse_header
@@ -467,6 +468,79 @@ class DueTodayTests(unittest.TestCase):
         self.assertTrue(group.is_group)
         self.assertEqual(rundown_ui_acts(group), ("done",))
         self.assertIn("Also due today:", made.say)
+
+    def dec8_evening(self, answer: dict[str, Any], *, prefs: Any = None) -> rundown.Rundown:
+        """Dec 8 at 6 PM, names invented: the model's answer left out all three of the page's deadlines due today."""
+        evening = datetime(2026, 12, 8, 18, 9)
+        deadlines = [Deadline("CS 11 Module 13 Reading", date(2026, 12, 8)),
+                     Deadline("LING 5 Factchecking extra credit (optional)", datetime(2026, 12, 8, 23, 59)),
+                     Deadline("CS 11 Module 13 Project", datetime(2026, 12, 8, 23, 59)),
+                     Deadline("CHEM 2 quiz", datetime(2026, 12, 8, 9, 0)),               # already past
+                     Deadline("LING 5 final exam and cheat sheet", datetime(2026, 12, 9, 10, 45))]
+        req = rundown.build_request(finals_page(), deadlines=deadlines, now=evening, todos=self.dec8_rows(),
+                                    prefs=prefs)
+        return claude(req, answer)
+
+    def evening_answer(self) -> dict[str, Any]:
+        rows = (("LING 5 final and cheat sheet", "Tomorrow 10:45 AM", "school"),
+                ("Overdue application tasks", "Overdue", "career"),
+                ("Tailspin call", "Thu Dec 10", "career"),
+                ("Fabrikam demo and Contoso assessment", "Thu Dec 10", "career"))
+        items = [{"key": title.casefold(), "title": title, "why": "Due soon", "when": when, "kind": kind,
+                  "action_ref": "", "link": "", "lines": []} for title, when, kind in rows]
+        return {"say": "Your LING 5 final is tomorrow at 10:45, so finish the cheat sheet. Three career tasks are "
+                       "overdue.", "items": items, "opportunities": [], "newsletters": [], "questions": []}
+
+    def test_the_pages_deadlines_due_today_are_added_when_the_model_left_them_out(self) -> None:
+        made = self.dec8_evening(self.evening_answer())
+        self.assertEqual(made.items[0].title, "LING 5 final and cheat sheet")      # the exam within a day first
+        group = next(item for item in made.items if item.key == rundown.TODAY_GROUP_KEY)
+        self.assertEqual(group.title, "Three due today")
+        self.assertEqual(group.lines, ("CS 11 Module 13 Reading", "LING 5 Factchecking extra credit (optional) at "
+                                       "11:59 PM", "CS 11 Module 13 Project at 11:59 PM"))
+        self.assertNotIn("CHEM 2 quiz", " ".join(group.lines))                 # its time has passed
+        self.assertIn(rundown.CAREER_GROUP_KEY, [item.key for item in made.items])
+        self.assertIn("Also due today: CS 11 Module 13 Reading;", made.say)
+        self.assertIn("CS 11 Module 13 Project at 11:59 PM.", made.say)
+
+    def test_a_quiz_due_tonight_from_the_page_is_first_and_said(self) -> None:
+        evening = datetime(2026, 12, 8, 18, 9)
+        req = rundown.build_request(finals_page(), now=evening, todos=self.dec8_rows(),
+                                    deadlines=[Deadline("CHEM 2 pre-lab quiz", datetime(2026, 12, 8, 23, 59))])
+        made = claude(req, self.evening_answer())
+        self.assertEqual(made.items[0].title, "CHEM 2 pre-lab quiz")
+        self.assertIn("CHEM 2 pre-lab quiz, today at 11:59 PM.", made.say)
+
+    def test_a_long_list_due_today_is_counted_not_crowding_the_say(self) -> None:
+        evening = datetime(2026, 12, 8, 18, 9)
+        deadlines = [Deadline(f"HIST 3 reading {n}", datetime(2026, 12, 8, 23, 0)) for n in range(1, 9)]
+        made = claude(rundown.build_request(finals_page(), now=evening, todos=self.dec8_rows(), deadlines=deadlines),
+                      self.evening_answer())
+        group = next(item for item in made.items if item.key == rundown.TODAY_GROUP_KEY)
+        self.assertEqual(group.title, "Eight due today")
+        self.assertEqual(len(group.lines), rundown.MAX_LINES)
+        self.assertTrue(group.lines[-1].startswith("and five more: HIST 3 reading 4 at 11 PM;"), group.lines)
+        self.assertIn("HIST 3 reading 4 at 11 PM; and four more on the deadline list.", made.say)
+        self.assertLessEqual(len(made.say.split()), rundown.SAY_WORD_CAP)
+
+    def test_a_page_deadline_the_model_has_is_not_doubled(self) -> None:
+        answer = self.evening_answer()
+        answer["items"][3] = {"key": "cs 11 module 13 project", "title": "CS 11 Module 13 project due tonight",
+                              "why": "Due tonight", "when": "Today 11:59 PM", "kind": "school", "action_ref": "",
+                              "link": "", "lines": []}
+        made = self.dec8_evening(answer)
+        text = " ".join(f"{item.title} {' '.join(item.lines)}" for item in made.items)
+        self.assertEqual(text.count("Module 13 Project") + text.count("Module 13 project"), 1, titles(made))
+
+    def test_a_page_deadline_answered_done_is_not_added(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            prefs = BriefingPrefs(Path(folder) / "prefs.json")
+            for title in ("CS 11 Module 13 Reading", "LING 5 Factchecking extra credit (optional)",
+                          "CS 11 Module 13 Project"):
+                prefs.answer(rundown.normalise_key(title), title, VERDICT_DONE)
+            made = self.dec8_evening(self.evening_answer(), prefs=prefs)
+        self.assertNotIn(rundown.TODAY_GROUP_KEY, [item.key for item in made.items])
+        self.assertFalse(any("Module 13" in item.title for item in made.items))
 
     def test_the_shared_card_is_never_removed_by_a_saved_answer(self) -> None:
         item = rundown.RundownItem(key=rundown.TODAY_GROUP_KEY, title="Two more due today", when="Today")

@@ -72,7 +72,10 @@ least, ahead of the career actions due later (the career cards are one fewer whe
 career actions due today and the overdue card, then the rest due today, then the career actions due in the next two
 days; when there is no room for a card each, the last of the due-today items share ONE card, key TODAY_GROUP_KEY
 ("Two more due today", each a line, Done only, said as "Also due today: ..."), so neither a homework due tonight
-nor a career action is dropped. What the say does not name of them is said first (after
+nor a career action is dropped. A deadline of the page due later today that the model left out (no item is about
+it, not answered done / not important, not a career to-do's) is added to them; past four on the shared card, its last
+line and the say count the rest ("and three more on the deadline list"). What the say does not name of them is said
+first (after
 an opening greeting): "Career first: ..., due tomorrow." and "Overdue career tasks: Fabrikam assessment, 5 days; ...". A
 saved "done" / "not important" answer about one leaves it out (a card's Done / Not important buttons); the overdue
 card has Done only (this session), never a saved answer: each overdue row is ticked off in the To-dos frame.
@@ -1592,15 +1595,70 @@ def _today_card(items: Sequence[RundownItem], *, more: bool) -> RundownItem:
     """The one card of the due-today items there is no room for on cards of their own (two or more): each one a line.
     ``more``: others due today have cards of their own ("Two more due today", else "Two due today")."""
     kinds = Counter(item.kind for item in items)
-    lines = tuple(_clip(_today_words(item), LINE_CAP) for item in items[:MAX_LINES])
+    words = [_today_words(item) for item in items]
+    if len(words) > MAX_LINES:            # the last line holds the rest; the board's deadline list has them all
+        words = words[:MAX_LINES - 1] + [f"and {_number_word(len(words) - MAX_LINES + 1)} more: "
+                                         + "; ".join(words[MAX_LINES - 1:])]
+    lines = tuple(_clip(line, LINE_CAP) for line in words)
     return RundownItem(key=TODAY_GROUP_KEY,
                        title=f"{_number_word(len(items)).capitalize()}{' more' if more else ''} due today",
                        why=_clip("Also due today: " + "; ".join(_today_words(item) for item in items), WHY_CAP),
                        when="Today", kind=kinds.most_common(1)[0][0], lines=lines)
 
 
+_NUMBER_RE = re.compile(r"\d+")
+
+
+def _covers(item: RundownItem, title: str) -> bool:
+    """``item`` is about the deadline ``title``: it has every one of its words, or all but one when its own title adds
+    no word of its own ("final and cheat sheet" covers "final exam and cheat sheet"), and every number ("Module 13
+    Reading" never covers "Module 13 Project", nor "Essay 2" "Essay 3"; the item's title has no other number)."""
+    words = match_tokens(title, cap=TEXT_WORDS_CAP)
+    text = f"{item.key} {item.title} {' '.join(item.lines)}"
+    numbers = set(_NUMBER_RE.findall(title))
+    if not numbers <= set(_NUMBER_RE.findall(text)) or not set(_NUMBER_RE.findall(item.title)) <= numbers:
+        return False
+    have = match_tokens(text, cap=TEXT_WORDS_CAP)
+    missing = words - have
+    if not words or len(words & have) < min(2, len(words)):
+        return False
+    return not missing or (len(missing) == 1 and not match_tokens(item.title, cap=TEXT_WORDS_CAP) - words)
+
+
+def _page_due_today(request: RundownRequest, items: Sequence[RundownItem], live: Sequence[Any]) -> list[RundownItem]:
+    """The page's deadlines due later today that no item is about (the model may leave them out): an item each, so a
+    homework due tonight is never missing from the rundown. Not one already past, answered done / not important, or
+    about a career to-do (its career card has it)."""
+    found: list[RundownItem] = []
+    for deadline in request.deadlines:
+        title = _clip(_plain(deadline.title), TITLE_CAP)
+        if not title or _day_of(deadline.due) != request.now.date():
+            continue
+        if isinstance(deadline.due, datetime) and _wall(deadline.due) < request.now:
+            continue
+        key = normalise_key(title) or title.casefold()
+        if _verdict(request.prefs, key, title) in DROP_VERDICTS:
+            continue
+        if any(item.key == key or _covers(item, title) for item in [*items, *found]):
+            continue
+        item = RundownItem(key=key, title=title, why="Due today", when=when_label(deadline.due, request.now.date()),
+                           kind=infer_kind(title), link=next(iter(_links_in(deadline.title)), ""))
+        if not any(_about_row(item, row) for row in live):
+            found.append(item)
+    return found
+
+
+TODAY_SAID = 4                     # due-today items named in the "Also due today" sentence; the rest are counted
+
+
 def _also_today(items: Sequence[RundownItem]) -> list[str]:
-    return [f"Also due today: {'; '.join(_today_words(item) for item in items)}."] if items else []
+    """"Also due today: A at 5 PM; B; and three more on the deadline list." (a long list never crowds the say)."""
+    if not items:
+        return []
+    names = [_today_words(item) for item in items[:TODAY_SAID]]
+    rest = len(items) - len(names)
+    tail = f"; and {_number_word(rest)} more on the deadline list" if rest else ""
+    return [f"Also due today: {'; '.join(names)}{tail}."]
 
 
 def ensure_career(rundown: Rundown, request: RundownRequest, *, template: bool = False) -> Rundown:
@@ -1620,10 +1678,13 @@ def ensure_career(rundown: Rundown, request: RundownRequest, *, template: bool =
         kept = items[:limit]
         return replace(rundown, items=tuple(kept), say=_with_inbox(template_say(
             kept, rundown.opportunities, rundown.questions, request.run, today), request.inbox_say))
-    exams = [item for item in items if _exam_soon(item, request.now)][:limit]
     live = [row for row in rows
             if _verdict(request.prefs, normalise_key(career.display_title(row.title)),
                         career.display_title(row.title)) not in DROP_VERDICTS]
+    added = _page_due_today(request, items, live)
+    items += added
+    exams = sorted((item for item in items if _exam_soon(item, request.now)),
+                   key=lambda item: item.when.partition(" ")[0] != "Today")[:limit]      # today's before tomorrow's
     # Whatever else is due today keeps one slot at least (its own cards, or one card they share), so the career cards
     # never push it off the rundown, and it never pushes them off.
     other_today = any(_due_today(item) and item not in exams and not any(_about_row(item, row) for row in live)
@@ -1685,7 +1746,7 @@ def ensure_career(rundown: Rundown, request: RundownRequest, *, template: bool =
     final = [replace(item, rank=number) for number, item in enumerate(final[:limit], start=1)]
     kept_keys = {item.key for item in final}
     covered = {ident for key in kept_keys for ident in sources.get(key, ())}
-    dropped = [item for item in items if item.key not in kept_keys and id(item) not in covered]
+    dropped = [item for item in items if item.key not in kept_keys and id(item) not in covered and item not in added]
     # Due today but no slot even for the shared card (an exam and four career cards): never dropped unsaid.
     unplaced = [item for item in due_today if item.key not in kept_keys and id(item) not in covered]
     now_rows = [row for row, card in now_cards if row is not None and card.key in kept_keys]
@@ -1704,7 +1765,7 @@ def ensure_career(rundown: Rundown, request: RundownRequest, *, template: bool =
         tail = [re.sub(r"^First, ", "Also, ", sentence) for sentence in tail]
         say = _with_inbox(_trim_words(" ".join(opener + lines + tail)), request.inbox_say)
     else:
-        gone = [item for item in dropped if item not in unplaced]
+        gone = [item for item in dropped if item not in unplaced and item not in added]
         say = _drop_sentences(rundown.say, gone) if gone else rundown.say
         tokens = match_tokens(say, cap=TEXT_WORDS_CAP)
         unsaid_now = [row for row in now_rows if not _say_names_row(tokens, row)]
@@ -1712,8 +1773,12 @@ def ensure_career(rundown: Rundown, request: RundownRequest, *, template: bool =
         unsaid_behind = (behind_kept if any(not _say_names_row(tokens, row) for row in behind_kept[:career.GROUP_SAID])
                          else [])
         now_lines = _career_sentences(unsaid_now, unsaid_behind, today)
-        unsaid_today = [item for item in (folded if room >= 1 else unplaced) if not _names_item(tokens, item)]
-        lines = (now_lines + _also_today(unsaid_today)
+        # Every item due today is said: the ones the say does not name yet (the page's, a shared card's).
+        unsaid_today = [item for item in due_today if not _names_item(tokens, item)
+                        and (item.key in kept_keys or id(item) in covered or item in unplaced)]
+        # An exam within a day the say does not name (the page's, or one the model left unsaid): said first.
+        lines = ([f"{_spoken_item(item)}." for item in exams if item.key in kept_keys and not _names_item(tokens, item)]
+                 + now_lines + _also_today(unsaid_today)
                  + _career_sentences([row for row in soon_rows if not _say_names_row(tokens, row)], [], today,
                                      first=not now_lines))
         if lines:
@@ -1723,9 +1788,9 @@ def ensure_career(rundown: Rundown, request: RundownRequest, *, template: bool =
             say = " ".join(sentences[:lead] + lines + sentences[lead:])
         say = _trim_words(say)
     logger.info("Rundown: career first: %d career action(s) open (%d overdue), %d card(s) of upcoming ones%s, "
-                "%d of the model's folded in, %d exam(s) ahead of them, %d due today (%d on a shared card, %d with no "
-                "slot), %d item(s) fell off", len(live), len(behind), len(ahead),
-                ", 1 overdue card" if len(behind) > 1 else "", twins, len(exams), len(due_today),
+                "%d of the model's folded in, %d exam(s) ahead of them, %d due today (%d from the page's deadlines, %d on a "
+                "shared card, %d with no slot), %d item(s) fell off", len(live), len(behind), len(ahead),
+                ", 1 overdue card" if len(behind) > 1 else "", twins, len(exams), len(due_today), len(added),
                 len(folded) if room >= 1 else 0, len(unplaced), len(dropped))
     return replace(rundown, items=tuple(final), say=say)
 
