@@ -668,13 +668,19 @@ def todo_key(value: Any) -> str:
     return value if isinstance(value, str) and protocol.is_todo_key(value) else ""
 
 
+LOOKS_DONE_ASK = "Mark done?"     # the row's own tick is the one tap (Notion is written only by that tick)
+
+
 def looks_done_words(day: str) -> str:
-    """ "looks done (mail Dec 3)" for a row a mail shows done (career_done); "" for a day that does not parse."""
+    """ "looks done (mail Dec 3) · Mark done?" for a row a mail shows done (career_done; at most 37 units, under
+    META_CAP); "looks done (mail Dec 3)" if the question would not fit; "" for a day that does not parse."""
     try:
         when = date.fromisoformat(day)
     except (TypeError, ValueError):
         return ""
-    return f"looks done (mail {when.strftime('%b')} {when.day})"
+    words = f"looks done (mail {when.strftime('%b')} {when.day})"
+    asked = f"{words}{DOT}{LOOKS_DONE_ASK}"
+    return asked if protocol.units(asked) <= protocol.META_CAP else words
 
 
 def _notion_meta(row: Any, now: datetime) -> str:

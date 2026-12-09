@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from briefing_reader import career, career_done, todo_notion
-from briefing_reader.board import frames
+from briefing_reader.board import frames, protocol
 
 TODAY = date(2026, 12, 8)
 NOW = datetime(2026, 12, 8, 20, 0, tzinfo=timezone.utc)
@@ -134,6 +134,51 @@ class PassTests(unittest.TestCase):
 
         self.assertEqual(career_done.run_pass([ASSESSMENT], {"work": Broken([])}, self.store, NOW), {})
 
+    def test_the_window_tick_never_writes_notion(self) -> None:
+        """The owner alone marks To-dos Done (TRIAGE "Correction to item 5"): the window's _career_done_tick finds the
+        row done and marks it, with every Notion write path watched - none is called and nothing waits to be sent."""
+        import threading
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from briefing_reader import notion_client, ui
+
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        store = todo_notion.TodoNotionStore(Path(tmp.name), "c" * 32)
+        store.replace_rows([ASSESSMENT], NOW)
+        reader = FakeReader([meta("Thank you for completing your assessment!", "Fabrikam <x@example.com>")])
+        remade: list[str] = []
+        fake = SimpleNamespace(
+            _tn=store, _career_done=self.store, _career_done_lock=threading.Lock(), _career_done_result=None,
+            _career_done_busy=False, _career_done_at=None, _shut_down=False, state=ui.STATE_READING,
+            _now=lambda: NOW, _career_done_readers=lambda: {"personal": reader},
+            rundown=SimpleNamespace(remake_if_changed=remade.append))
+        writes: list[str] = []
+
+        def watch(name: str):
+            def called(*args: Any, **kwargs: Any) -> None:
+                writes.append(name)
+                raise AssertionError(f"Notion written: {name}")
+            return called
+
+        with mock.patch.object(todo_notion, "sync", watch("sync")), \
+                mock.patch.object(notion_client.NotionClient, "update_page", watch("update_page")), \
+                mock.patch.object(notion_client.NotionClient, "create_page", watch("create_page")), \
+                mock.patch.object(notion_client.NotionClient, "archive_page", watch("archive_page")), \
+                mock.patch.object(notion_client.NotionClient, "_request_json", watch("_request_json")):
+            ui.AppController._career_done_tick(fake)                  # starts the pass on its thread
+            for thread in threading.enumerate():
+                if thread.name == "career-done":
+                    thread.join(10)
+            ui.AppController._career_done_tick(fake)                  # takes its answer
+        self.assertEqual(writes, [])
+        self.assertEqual(store.rows[0].looks_done, "2026-12-03")
+        self.assertEqual(store.rows[0].status, "Not started")
+        self.assertEqual(store.pending, {})
+        self.assertEqual(store.failed, set())
+        self.assertEqual(remade, ["a career to-do looks done"])
+
     def test_a_renamed_row_is_looked_at_again(self) -> None:
         reader = FakeReader([meta("Thank you for completing your assessment!", "Fabrikam <x@example.com>")])
         career_done.run_pass([ASSESSMENT], {"p": reader}, self.store, NOW)
@@ -152,7 +197,12 @@ class NotNaggedTests(unittest.TestCase):
 
     def test_the_todos_frame_says_looks_done(self) -> None:
         marked = replace(ASSESSMENT, looks_done="2026-12-03")
-        self.assertEqual(frames._notion_meta(marked, datetime(2026, 12, 8, 12, 0)), "looks done (mail Dec 3)")
+        self.assertEqual(frames._notion_meta(marked, datetime(2026, 12, 8, 12, 0)),
+                         "looks done (mail Dec 3) · Mark done?")
+        late_month = replace(marked, looks_done="2026-12-13", course_code="CS 101")
+        said = frames._notion_meta(late_month, datetime(2026, 12, 14, 12, 0))
+        self.assertEqual(said, "looks done (mail Dec 13) · Mark done?")   # the course code no longer fits: left out
+        self.assertLessEqual(protocol.units(said), protocol.META_CAP)
         self.assertNotIn("looks", frames._notion_meta(replace(marked, status="Done"), datetime(2026, 12, 8, 12, 0)))
 
 
