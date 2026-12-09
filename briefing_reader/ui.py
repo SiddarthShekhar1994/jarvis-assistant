@@ -126,7 +126,8 @@ from PySide6.QtWidgets import (
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_approve, voice_fx)
-from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, career_done, desk_view, digest,
+from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, career_daily, career_done,
+               desk_view, digest,
                overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan, trust)
 from . import dock as dock_mod
 from .standing import inbox as inbox_run
@@ -5400,6 +5401,7 @@ _GREETING_REPEAT_S = 120.0        # an open of a hidden or minimized window gree
 _LOCK_RECHECK_MS = 5000           # a held announcement checks the lock screen again this often
 DEFAULT_TICK_MS = 60_000          # the cards whose default ("I'll do this at 5 PM unless you say no") is due go this often (E5)
 DIGEST_TICK_MS = 30_000          # the "needs you" digest looks this often whether its time has come (E7)
+CAREER_DAILY_READ_WAIT = timedelta(minutes=10)   # the day's career line waits this long at most for the first To-do read
 _CONVERSATION_SAVE_MS = 500       # conversation.json is written this long after the conversation changed
 _CONVERSATION_PRUNE_MS = 3600 * 1000   # ... and hourly: an entry leaves it within the hour after a day
 
@@ -6997,6 +6999,14 @@ class AppController(QObject):
         # signed out (held like the digest), and when it is back a fallback briefing is made again with Claude.
         self._signin = signin_watch.SigninWatch(Path(config.data_dir) / signin_watch.SIGNIN_FILE, self._signin_check)
         self._digest_timer.timeout.connect(self._signin_tick)
+        # Bug hunt 2026-12-08 item 6: the rundown waits for Play and was never played on Dec 7-8. Once a day the career
+        # actions are SAID on the same tick (career_daily.py), held like the digest and while the owner would not hear
+        # it (no audio device, Remote Desktop without audio); the day it was told is kept in career_daily.json.
+        self._career_daily = career_daily.Ledger(Path(config.data_dir) / career_daily.DAILY_FILE)
+        self._career_daily_read_at = self._tn.read_at if self._tn is not None else None
+        self._career_daily_since: datetime | None = None
+        self._career_daily_hold = ""
+        self._digest_timer.timeout.connect(self._career_daily_tick)
         self._digest_timer.start()
         # Chief of staff part E5 (act_default.py): "I'll do this at 5 PM unless you say no". Once a minute the cards whose
         # default is due are carried out through the "on my own" path; ``_ad_off``: a card that was due but not done (a rule,
@@ -12306,6 +12316,73 @@ class AppController(QObject):
                 logger.info("Claude sign-in: the owner was told it is signed out (spoken: %s)", spoken)
         except Exception as exc:  # noqa: BLE001 - the watcher never stops the app
             logger.warning("Claude sign-in: the check failed (%s)", type(exc).__name__)
+
+    def _career_daily_audio(self) -> str:
+        """career_daily.audio_hold for the default audio output now ("" when unknown: as if it would be heard)."""
+        try:
+            from PySide6.QtMultimedia import QMediaDevices
+
+            device = QMediaDevices.defaultAudioOutput()
+            has_device = not device.isNull()
+            name = device.description() if has_device else ""
+        except Exception:  # noqa: BLE001 - unknown: as if it would be heard
+            return ""
+        return career_daily.audio_hold(has_device, name, career_daily.remote_session())
+
+    def _career_daily_holds(self, now: datetime) -> str:
+        """Why the day's career line waits now: _digest_holds (locked, a recording, focus mode, a call, the quiet hours),
+        the briefing plays, Jarvis is speaking, or the owner would not hear it (career_daily.audio_hold)."""
+        hold = self._digest_holds(now)
+        if hold:
+            return hold
+        player = getattr(self, "player", None)
+        if player is not None and player.state in (PLAYING, WAITING):
+            return "the briefing plays"
+        try:
+            if bool(self.voice.speaking):
+                return "Jarvis is speaking"
+        except Exception:  # noqa: BLE001 - unknown: not speaking
+            pass
+        return self._career_daily_audio()
+
+    def _career_daily_tick(self) -> None:
+        """Every DIGEST_TICK_MS: once a day the career actions are said (career_daily.line), without Play - after this
+        window's first To-do read and the first look for done rows (at most CAREER_DAILY_READ_WAIT; the saved copy may be
+        a day old), and only while nothing holds it (_career_daily_holds); then the day is kept in career_daily.json so
+        a restart does not say it again. A chat line too, so it is in the conversation. Never raises."""
+        store = getattr(self, "_tn", None)
+        ledger = getattr(self, "_career_daily", None)
+        if ledger is None or store is None or store.unshared or self.state != STATE_READING or self._shut_down:
+            return
+        try:
+            now = self._now()
+            today = now.date()
+            if ledger.told(today):
+                return
+            if self._career_daily_since is None:
+                self._career_daily_since = now
+            fresh = store.read_at is not None and store.read_at != self._career_daily_read_at
+            if ((not fresh or self._career_done_busy)
+                    and now - self._career_daily_since < CAREER_DAILY_READ_WAIT):
+                return
+            text = career_daily.line(store.rows, today, self._address())
+            if not text:
+                return
+            hold = self._career_daily_holds(now)
+            if hold:
+                if hold != self._career_daily_hold:
+                    logger.info("Career daily: held (%s)", hold)
+                    self._career_daily_hold = hold
+                return
+            self._career_daily_hold = ""
+            self._jarvis(text, tone=hud.TONE_IDLE, context=False)
+            spoken = self._say(KIND_NOTICE, text, key=f"career-daily:{today:%Y%m%d}")
+            ledger.mark(today)
+            soon, late = career_daily.counts(store.rows, today)
+            logger.info("Career daily: told %d due soon and %d overdue (%s)", soon, late,
+                        "spoken" if spoken else "text only")
+        except Exception as exc:  # noqa: BLE001 - the line never stops the app
+            logger.warning("Career daily: the check failed (%s)", type(exc).__name__)
 
     def _say_digest(self, slot: datetime, now: datetime) -> None:
         """The one line of the digest at ``slot``: how many waiting cards it tells (and the standing agents' other items),
