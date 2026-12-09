@@ -12831,8 +12831,10 @@ class AppController(QObject):
 
         page_cards = [action for action in self._actions if action.source == SOURCE_BRIEFING]
         try:
+            store = getattr(self, "_tn", None)
             context = briefing_context(self._briefing, self._pending_page_actions(), self._page_deadlines,
-                                       config=self.config, now=self._now())
+                                       config=self.config, now=self._now(),
+                                       todos=tuple(store.rows) if store is not None and not store.unshared else ())
         except Exception as exc:  # noqa: BLE001 - the Ask goes on with the calendar alone
             logger.warning("Ask: could not prepare the briefing for the request (%s)", type(exc).__name__)
             context = None

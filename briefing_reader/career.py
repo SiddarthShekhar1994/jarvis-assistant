@@ -95,6 +95,36 @@ def actions(rows: Iterable[Any], today: date) -> tuple[Any, ...]:
     return tuple(kept)
 
 
+ASK_AHEAD_DAYS = 7                # Ask's career lines: due up to a week ahead (a question may be about "this week")
+
+
+def ask_lines(rows: Iterable[Any], today: date, ahead: int = ASK_AHEAD_DAYS) -> tuple[str, ...]:
+    """The career actions as lines for Ask's <briefing> (the bug hunt of 2026-12-08: "what's due this week?" left out
+    every career deadline): the open Career rows due from OVERDUE_DAYS ago to ``ahead`` days ahead, the coming ones
+    soonest first ("due 2026-12-09 (Wednesday, tomorrow) | <title>"), then the overdue ones best first ("OVERDUE 5
+    days (was due 2026-12-03) | <title>")."""
+    low, high = today - timedelta(days=OVERDUE_DAYS), today + timedelta(days=max(0, ahead))
+    seen: set[str] = set()
+    found = []
+    for row in rows or ():
+        if not is_action(row) or not low <= row.due <= high:
+            continue
+        page_id = getattr(row, "page_id", "") or row.title
+        if page_id not in seen:
+            seen.add(page_id)
+            found.append(row)
+    lines = []
+    for row in sorted((row for row in found if not overdue(row, today)),
+                      key=lambda row: (row.due, weight(row.title), row.title.casefold())):
+        weekday = _WEEKDAYS[row.due.weekday()]
+        day = ("today" if row.due == today else f"{weekday}, tomorrow" if row.due == today + timedelta(days=1)
+               else weekday)
+        lines.append(f"due {row.due.isoformat()} ({day}) | {row.title}")
+    for row in late(found, today):
+        lines.append(f"OVERDUE {late_words(row, today)} (was due {row.due.isoformat()}) | {row.title}")
+    return tuple(lines)
+
+
 def weight(title: str) -> int:
     """0 an assessment, ATS task, interview or next step; 1 an application, form or profile; 2 a reply; 3 optional
     (the first rule that matches, optional first; else 1)."""

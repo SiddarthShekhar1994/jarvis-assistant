@@ -4479,11 +4479,12 @@ def deadline_lines(deadlines: Sequence[Any]) -> list[str]:
 
 
 def briefing_context(briefing: Any, pending: Sequence[ProposedAction], deadlines: Sequence[Any] = (), *,
-                     config: Config, now: datetime) -> BriefingContext:
+                     config: Config, now: datetime, todos: Sequence[Any] | None = None) -> BriefingContext:
     """BriefingContext from what the app holds: ``briefing`` the page (models.Briefing) without its
     Proposed actions and Deadlines sections (AppController._briefing), ``pending`` the briefing's
     cards still waiting for a decision, ``deadlines`` agenda.Deadline items. The Ignore sections are
-    left out."""
+    left out. ``todos``: the Notion To-do's rows (the app's store); None reads the store's saved copy
+    (the command line), so both get the same career lines (career.ask_lines)."""
     from ..text_prep import build_script
 
     sections: Sequence[Any] = ()
@@ -4491,7 +4492,25 @@ def briefing_context(briefing: Any, pending: Sequence[ProposedAction], deadlines
         script = build_script(briefing, now=now, include_note=False, ignore_names=config.sections.ignore,
                               announce=config.sections.announce, actions=())
         sections = script.sections
-    return briefing_from_script(sections, pending, deadline_lines(deadlines))
+    return briefing_from_script(sections, pending, deadline_lines(deadlines),
+                                career_lines(config, now, todos))
+
+
+def career_lines(config: Config, now: datetime, todos: Sequence[Any] | None = None) -> tuple[str, ...]:
+    """The career actions for Ask's <briefing> (career.ask_lines); () when the To-do's are off or unreadable."""
+    from .. import career, todo_notion
+
+    try:
+        if todos is None:
+            database = str(getattr(getattr(config, "todo", None), "notion_database", "") or "")
+            if not database:
+                return ()
+            todos = todo_notion.TodoNotionStore(Path(config.data_dir), database).rows
+        today = now.date() if isinstance(now, datetime) else date.today()
+        return career.ask_lines(todos or (), today)
+    except Exception as exc:  # noqa: BLE001 - the Ask goes on without them
+        logger.info("Ask: the career to-dos were not read (%s)", type(exc).__name__)
+        return ()
 
 
 def briefing_from_page(page: Any, *, config: Config, now: datetime, decided: Callable[[str], bool] = lambda _id: False
