@@ -26,6 +26,8 @@ Career actions come first. A career action is a step in getting or keeping a job
 5. Replies he owes.
 Then the rest by how much it benefits him. Something the owner answered "important" goes first in its group.
 
+Times: when the calendar and the page, its deadline list or a to-do give different times for the same meeting or call, the calendar is right (it is read live; a meeting is often rebooked after the page was written). Say the calendar's time and don't ask him to check it. A deadline line that ends "time from the calendar" already carries the calendar's time.
+
 # Never
 
 - Never say or list counts or run statistics: no "fetched 12", "sorted", "labeled", "newly labeled", "3 newsletters", "31 deadlines".

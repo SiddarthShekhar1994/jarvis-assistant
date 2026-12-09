@@ -103,7 +103,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import atomic, career
 from .actions import OPEN, REPLY, ProposedAction
-from .agenda import Deadline
+from .agenda import Deadline, calendar_wins
 from .briefing_prefs import (
     DROP_VERDICTS,
     TEXT_WORDS_CAP,
@@ -251,12 +251,14 @@ class Newsletter:
 
 @dataclass(frozen=True)
 class DeadlineRow:
-    """One of the next 7 days' deadlines: ``time`` is "5 PM" when the page gave one, else ""."""
+    """One of the next 7 days' deadlines: ``time`` is "5 PM" when the page gave one, else ""; ``moved_from`` the page's
+    own time when the calendar's was taken instead (agenda.calendar_wins; "" none)."""
 
     key: str = field(repr=False)
     date: date
     label: str = field(repr=False)
     time: str = ""
+    moved_from: str = ""
 
 
 @dataclass(frozen=True)
@@ -874,6 +876,8 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
     wall = _wall(now)
     today = wall.date()
     nonce = secrets.token_hex(8)
+    # A meeting's time is the calendar's (rebooked calls): the prompt, the board's rows and the fallback all see it.
+    deadlines = tuple(calendar_wins(deadlines, events, now if now is not None else datetime.now().astimezone()))
     header = briefing.header
     entries = _pref_entries(prefs)
     max_items = min(max(1, int(max_items)), MAX_ITEMS)
@@ -888,6 +892,7 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
     page_rows = [_render_line(line) for line in briefing.lines]
     deadline_rows = [f"{(due.isoformat(sep=' ', timespec='minutes') if isinstance(due, datetime) else due.isoformat())}"
                      f" | {_one_line(item.title)}{' | ' + _one_line(item.source) if item.source else ''}"
+                     f"{f' | time from the calendar (the page said {item.moved_from})' if item.moved_from else ''}"
                      for item, due in sorted(((d, d.due) for d in deadlines), key=lambda pair: _sort_key(pair[1]))]
     action_rows = []
     for action in usable_actions:
@@ -1087,7 +1092,8 @@ def deadline_rows(request: RundownRequest) -> tuple[DeadlineRow, ...]:
         if not label:
             continue
         rows.append(DeadlineRow(normalise_key(label) or label.casefold(), day, label,
-                                short_time(deadline.due) if isinstance(deadline.due, datetime) else ""))
+                                short_time(deadline.due) if isinstance(deadline.due, datetime) else "",
+                                getattr(deadline, "moved_from", "") or ""))
     return tuple(rows)
 
 

@@ -272,6 +272,7 @@ class Deadline:
     due: datetime | date
     source: str = ""
     origin: str = ORIGIN_PAGE
+    moved_from: str = ""     # calendar_wins: the page's own time ("4:30 PM"; "" none) when the calendar moved it
 
     @property
     def has_time(self) -> bool:
@@ -519,6 +520,63 @@ def merge_deadlines(page: Iterable[Deadline], calendar: Iterable[Deadline], now:
         kept.append(item)
     kept.sort(key=lambda item: (_due_point(item.due, now)[1], item.title.casefold()))
     return kept[:max(0, limit)]
+
+
+_MEETING_RE = re.compile(r"\b(?:call|calls|meeting|meet|interview|chat|sync|zoom|coffee|1:1|one-on-one|catch[- ]?up|"
+                         r"phone screen|video|conversation|appointment)\b", re.IGNORECASE)
+# Words that say what kind of thing it is, never which one: two titles sharing only these are not the same meeting.
+_KIND_WORDS = frozenset({
+    "call", "calls", "meeting", "meet", "interview", "chat", "sync", "zoom", "coffee", "session", "appointment",
+    "phone", "screen", "video", "conversation", "catch", "google", "teams", "min", "mins", "minute", "minutes",
+    "hour", "hours", "with", "and", "the", "for", "from", "about", "via", "intro", "quick", "weekly", "daily",
+    "follow", "book", "booked", "reply", "invite", "invitation", "updated", "tentative", "due", "deadline", "today",
+    "tomorrow", "ceo", "team", "new", "first", "second", "round", "final", "one", "two", "your", "you"})
+
+
+def _name_words(title: str) -> set[str]:
+    return {word for word in _title_key(strip_lead(title)).split()
+            if len(word) >= 3 and not word.isdigit() and word not in _KIND_WORDS and word not in _SMALL_WORDS}
+
+
+def calendar_wins(deadlines: Iterable[Deadline], events: Iterable[object], now: datetime) -> list[Deadline]:
+    """The page's deadlines with a meeting's time taken from the calendar (the bug hunt of 2026-12-08: a call the
+    owner rebooked kept the page's stale 4:30 PM while the calendar said 2:00 PM). A page deadline that names a
+    meeting (a call, meeting, interview ...) takes the start of the ONE timed calendar event on its day whose title
+    shares a name word with it (a person or an organisation: not "call", "30 min", "with" ...); ``moved_from`` keeps
+    the page's own time ("" when it had none). No match, or more than one, leaves the deadline as it is: nothing is
+    invented for unrelated rows. Calendar-made deadlines and items not about a meeting are never moved. ``events``:
+    anything with a title and an aware ``start`` (gcal.CalendarEvent, gcal.EventBrief); all-day ones are skipped."""
+    timed: list[tuple[datetime, set[str]]] = []
+    for event in events:
+        start = getattr(event, "start", None)
+        if isinstance(start, datetime):
+            timed.append((_wall(start, now), _name_words(str(getattr(event, "title", "") or ""))))
+    kept: list[Deadline] = []
+    moved = 0
+    for item in deadlines:
+        words = _name_words(item.title) if item.origin == ORIGIN_PAGE and _MEETING_RE.search(item.title) else set()
+        day = item.due.date() if isinstance(item.due, datetime) else item.due
+        found = {start for start, names in timed if words and start.date() == day and words & names}
+        if len(found) != 1:
+            kept.append(item)
+            continue
+        start = found.pop()
+        if isinstance(item.due, datetime) and item.due.replace(tzinfo=None) == start:
+            kept.append(item)
+            continue
+        moved += 1
+        kept.append(Deadline(item.title, start, item.source, item.origin,
+                             moved_from=_clock(item.due) if isinstance(item.due, datetime) else ""))
+    if moved:
+        logger.info("Deadlines: %d meeting time(s) taken from the calendar", moved)
+    return kept
+
+
+def _clock(moment: datetime) -> str:
+    """"5 PM" / "9:30 AM"."""
+    hour = moment.hour % 12 or 12
+    meridiem = "AM" if moment.hour < 12 else "PM"
+    return f"{hour} {meridiem}" if moment.minute == 0 else f"{hour}:{moment.minute:02d} {meridiem}"
 
 
 def _same_deadline(a: Deadline, b: Deadline, now: datetime) -> bool:

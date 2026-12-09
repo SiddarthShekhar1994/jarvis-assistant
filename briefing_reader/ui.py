@@ -197,6 +197,7 @@ from .agenda import (
     DEADLINE_KEY_PREFIX,
     Deadline,
     agenda_window,
+    calendar_wins,
     deadline_key,
     deadlines_from_events,
     due_label,
@@ -11502,7 +11503,8 @@ class AppController(QObject):
         agenda = self.config.agenda
         from_calendar = deadlines_from_events(self._agenda_events or (), now, agenda.deadline_days,
                                               agenda.deadline_keywords)
-        items = merge_deadlines(self._page_deadlines, from_calendar, now, agenda.deadline_days)
+        page = calendar_wins(self._page_deadlines or (), self._agenda_events or (), now)   # rebooked calls
+        items = merge_deadlines(page, from_calendar, now, agenda.deadline_days)
         self._merged_deadlines = list(items)   # a day plan's deadline rows (_mode_inputs)
         panel.set_deadlines(_deadline_rows(items, now), f"No deadlines in the {_next_days(agenda.deadline_days)}")
         panel.set_deadlines_meta(_plural(agenda.deadline_days, "day"))   # the horizon: "14 DAYS"

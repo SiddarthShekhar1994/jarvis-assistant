@@ -765,7 +765,9 @@ class RundownController(QObject):
                     title=f"{count} {'opportunity' if count == 1 else 'opportunities'} worth a look", foot=foot))))
         days = [row for row in rundown.deadlines if today <= row.date <= today + timedelta(days=DAYS_AHEAD)]
         if days:
-            listed = [(_day_lead(row.date, today), row.label, row.time) for row in days]
+            listed = [(_day_lead(row.date, today), row.label,
+                       f"{row.time} (moved from {row.moved_from})" if row.moved_from else row.time)
+                      for row in days]
             entries.append((SOURCE_DAYS, lambda frame_id, listed=listed: board_frames.from_briefing_list(
                 listed, frame_id=frame_id, title="Next 7 days", note="Full list in the Day view.")))
         if rundown.newsletters:
