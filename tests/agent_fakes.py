@@ -404,8 +404,8 @@ class FakeBrowser:
         page = self.current
         if page is None or self.gone:
             return web.NO_PAGE
-        if "scrollTo" in source:
-            self.scrolls.append(float(source.split("* ")[1].split(")")[0]))
+        if getattr(source, "name", "") == "scroll":       # a named script: its share is in its arguments
+            self.scrolls.append(float(source.args["share"]))
             return json.dumps({"top": 100, "height": 1000})
         address = page.final or (self.loads[-1] if self.loads else "")
         if "marks" in source:
@@ -695,6 +695,96 @@ class FakeDriveBrowser(FakeBrowser):
         return drive.ActResult(json.dumps(answer))
 
 
+class FakeChromeExtension:
+    """The Jarvis Chrome extension's side of ``agent.chrome.ChromeBridge.request`` / ``notify``, for DriveSession over a
+    real ChromeBrowser: every request is recorded (``requests``: op, wait, arguments), and the pages of Chrome's one Jarvis
+    tab are a FakeDriveBrowser's (``inner``: ``pages`` are what Chrome shows, not what Jarvis's own window does). It keeps the
+    extension's own rules: typing and choosing only once the tab is sealed (``not_sealed``), a press only through ``press``
+    (``use_press``), no press without a host. ``typed_when_sealed`` / ``presses``: what its pages were told, and whether the
+    tab was sealed when each value went in. Nothing here reaches a browser or a network."""
+
+    def __init__(self, pages: Mapping[str, FakePage] | None = None, *, seal_ok: bool = True) -> None:
+        self.inner = FakeDriveBrowser(pages, seal_ok=seal_ok)
+        self.requests: list[tuple[str, float, dict[str, Any]]] = []
+        self.notices: list[tuple[str, dict[str, Any]]] = []
+        self.connected = True
+        self.hosts: list[tuple[str, ...]] = []
+        self.refused: list[str] = []
+
+    def ops(self) -> list[str]:
+        return [op for op, _wait, _args in self.requests]
+
+    def acts(self, name: str) -> list[dict[str, Any]]:
+        return [args for op, _wait, args in self.requests if op == "act" and args.get("name") == name]
+
+    def notify(self, op: str, **args: Any) -> None:
+        self.notices.append((op, args))
+
+    def request(self, op: str, timeout_s: float, cancelled: Callable[[], bool], **args: Any) -> dict[str, Any]:
+        self.requests.append((op, timeout_s, args))
+        inner = self.inner
+        never = (lambda: False)
+        if op == "open":
+            loaded = inner.load(args["url"], timeout_s=timeout_s, cancelled=never)
+            if loaded.ok:
+                return {"ok": True, "kind": "loaded", "final_url": loaded.final_url, "status": 200,
+                        "still_loading": False}
+            kind = snapshots.reason_kind(loaded.reason)
+            return {"ok": False, "kind": "site_refused" if kind == "site_refused" else "load_failed", "status": 403}
+        if op == "run":
+            source = {"read": web.read_script, "scroll": lambda: web.scroll_script(args["args"].get("share", 0))
+                      }.get(args["name"])
+            if source is None:
+                return {"ok": False, "kind": "unknown_script"}
+            value = inner.script(source(), timeout_s=timeout_s, cancelled=never)
+            return {"ok": False, "kind": "no_page"} if value == web.NO_PAGE else {"ok": True, "kind": "ran", "value": value}
+        if op in ("new_tab", "switch_tab"):
+            return {"ok": True, "kind": "opened" if op == "new_tab" else "switched"}
+        if op == "close_tab":
+            inner.close_tab(args["tab"], unseal=True, timeout_s=timeout_s, cancelled=never)
+            return {"ok": True, "kind": "closed"}
+        if op == "seal":
+            if inner.seal(True, timeout_s=timeout_s, cancelled=never):
+                return {"ok": True, "kind": "sealed"}
+            return {"ok": False, "kind": "seal_failed"}
+        if op == "unseal":
+            inner.sealed = False
+            return {"ok": True, "kind": "unsealed"}
+        if op in ("act", "press"):
+            return self._act(op, args, timeout_s)
+        return {"ok": False, "kind": "unknown_op"}
+
+    def _source(self, name: str, args: dict[str, Any]) -> Any:
+        if name == "read":
+            return web.read_script()
+        return f"/*drive:{name.removeprefix('drive_')}*/\nvar ARGS = {json.dumps(args)};\n"
+
+    def _act(self, op: str, args: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+        name, inner = args["name"], self.inner
+        never = (lambda: False)
+        if op == "act" and name == "drive_press":
+            self.refused.append("use_press")
+            return {"ok": False, "kind": "use_press"}
+        if op == "press" and (name != "drive_press" or not args.get("hosts")):
+            self.refused.append("bad_args")
+            return {"ok": False, "kind": "bad_args"}
+        if name in ("drive_type", "drive_choose") and not inner.sealed:
+            self.refused.append("not_sealed")
+            return {"ok": False, "kind": "not_sealed"}
+        source = self._source(name, args["args"])
+        if op == "press":
+            self.hosts.append(tuple(args["hosts"]))
+            done = inner.press_approved(args["tab"], source, args["hosts"], settle_s=args["settle_ms"] / 1000,
+                                        timeout_s=timeout_s, cancelled=never)
+        else:
+            done = inner.act(args["tab"], source, settle_s=args["settle_ms"] / 1000, timeout_s=timeout_s, cancelled=never)
+        if not done.ok:
+            return {"ok": False, "kind": "gone"}
+        if done.answer == web.NO_PAGE:
+            return {"ok": False, "kind": "no_page"}
+        return {"ok": True, "kind": "ran", "value": done.answer, "navigated": done.navigated, "final_url": done.final_url}
+
+
 class FakeEngineRunner(FakeRunner):
     """FakeRunner with its queue holding FakeEngines too (its start() hands them what they were started with): Claude
     Code's quick commands answer like 2.1.293's."""
@@ -713,6 +803,6 @@ def agent_engine(root: Path, runner: Any, **agent: Any) -> AgentEngine:
     return AgentEngine(replace(AgentConfig(enabled=True), **agent), base_engine(root, runner))
 
 
-__all__ = ["AUTH_OK", "FAST", "FIXTURES", "FakeBrowser", "FakeControl", "FakeDriveBrowser", "FakeEngine",
+__all__ = ["AUTH_OK", "FAST", "FIXTURES", "FakeBrowser", "FakeChromeExtension", "FakeControl", "FakeDriveBrowser", "FakeEngine",
            "FakeEngineRunner", "FakePage", "Killed",
            "agent_engine", "base_engine", "init_event", "rate_limit_event", "result_event"]

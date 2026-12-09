@@ -7031,6 +7031,7 @@ class AppController(QObject):
         self._init_desktop(desktop_factory)             # [desktop]: the Dock's Desktop, Settings > Desktop, the HUD
         self.task_feed: Any = None                     # the task's panel and cards (agent_feed), with the agent
         self.site_signins: Any = self._create_site_signins()   # Settings > LIVE and privacy: sites used signed in
+        self.chrome_bridge: Any = self._create_chrome_bridge()  # [agent] chrome_extension: the link to the Chrome extension
         self.rundown: Any = self._create_rundown()      # [briefing] rundown: the short spoken briefing and its board group
         self.blocks: Any = blocks_ui.BlocksController(self)   # the rundown as blocks on the BRIEFING screen (blocks_ui)
         self.agent: Any = self._create_agent(agent_factory)   # [agent]: a task worked through, or None while it is off
@@ -7664,6 +7665,38 @@ class AppController(QObject):
             return None
         logger.info("Signed-in sites: %d listed", len(lender.hosts()))
         return control
+
+    def _create_chrome_bridge(self) -> Any:
+        """The link to the Jarvis Chrome extension (chrome_bridge): its working copy in the data folder, its server on
+        this PC alone, and the one line in Settings > LIVE and privacy that says whether it is connected. None while
+        [agent] chrome_extension is off, while the tests run (JARVIS_DESKTOP_TEST_GUARD=1: no port, no folder), when
+        no port is free, or if it could not be set up (Jarvis works without it)."""
+        if not self.config.agent.chrome_extension or os.environ.get("JARVIS_DESKTOP_TEST_GUARD") == "1":
+            return None
+        bridge = None
+        try:
+            from . import chrome_bridge
+
+            bridge = chrome_bridge.ChromeBridge(self.config.data_dir, parent=self)
+            chrome_bridge.write_working_copy(chrome_bridge.TEMPLATE_DIR, self.config.data_dir)
+            if not bridge.start():
+                bridge.deleteLater()
+                return None
+            panel = getattr(getattr(self, "site_signins", None), "panel", None)
+            if panel is not None:
+                panel.show_chrome(bridge.connected)
+                bridge.connectedChanged.connect(panel.show_chrome)
+        except Exception as exc:  # noqa: BLE001 - Jarvis works without it: Chrome is simply not connected
+            logger.warning("Chrome bridge: not set up (%s)", type(exc).__name__)
+            if bridge is not None:
+                bridge.shutdown()
+            return None
+        return bridge
+
+    def _chrome_option(self) -> dict[str, Any]:
+        """The agent's ``chrome`` (the link to the Chrome extension), when there is one."""
+        bridge = getattr(self, "chrome_bridge", None)
+        return {"chrome": bridge} if bridge is not None else {}
 
     def _signins_option(self) -> dict[str, Any]:
         """The agent's ``signins`` (the sign-in profile's lender), when Settings' part is there."""
@@ -14243,7 +14276,7 @@ class AppController(QObject):
                                                                tasks_consent=desktop.consent_for_tasks,
                                                                drive_consent=desktop.consent_for_drive, parent=self,
                                                                window_avoid=self._hud_reach, things=things,
-                                                               **self._signins_option())
+                                                               **self._signins_option(), **self._chrome_option())
         except Exception as exc:  # noqa: BLE001 - Jarvis works without tasks
             logger.warning("Could not set up tasks (%s)", type(exc).__name__)
             return None
@@ -19928,6 +19961,8 @@ class AppController(QObject):
             self.agent.shutdown()  # a running task is killed and stamped: no process is left
         if getattr(self, "site_signins", None) is not None:
             self.site_signins.shutdown()   # the sign-in window closes, then the sign-in profile goes
+        if getattr(self, "chrome_bridge", None) is not None:
+            self.chrome_bridge.shutdown()   # the extension is let go and its port freed
         if getattr(self, "blocks", None) is not None:
             self.blocks.shutdown()    # the blocks' page, its renderer and profile go
         if getattr(self, "rundown", None) is not None:

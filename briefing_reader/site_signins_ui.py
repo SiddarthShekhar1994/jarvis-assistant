@@ -27,6 +27,8 @@ Settings > LIVE and privacy's part for them. The list and the rules are site_sig
     The Settings part: "Sites Jarvis may use signed in", what it does, a row per site (its name, Sign in..., Remove), a
     field and Add for a new site (validated: a host such as example.com, no page), and Forget every sign-in (two
     clicks). Signals addAsked(text), signInAsked(host), removeAsked(host), forgetAsked(); ``show_sites(...)``.
+    Under it, one line for the Jarvis Chrome extension (chrome_bridge), hidden until ``show_chrome(connected)`` first
+    runs: "Chrome: connected", or "Chrome: not connected." with **How to add it**, which shows the owner's steps.
 
 ``SitesControl(lender, panel, window_factory=None)``
     Wires them: Add, Sign in..., Remove, Forget, and the panel's words after each.
@@ -77,6 +79,23 @@ FORGETTING_NOTE = "Forgetting every sign-in…"
 FORGOT_NOTE = "Every sign-in is forgotten: Jarvis's sign-in folder is deleted."
 FORGOT_LATER_NOTE = "Every site is signed out; the folder itself is deleted the next time Jarvis starts."
 WINDOW_NOTE = "Sign in in the window that opened, then click Done there."
+CHROME_ON = "Chrome: connected"
+CHROME_OFF = "Chrome: not connected."
+CHROME_HOW = "How to add it"
+CHROME_HIDE = "Hide the steps"
+CHROME_STEPS = (
+    "1. Open Chrome.\n"
+    "2. In the address bar, type chrome://extensions and press Enter.\n"
+    "3. At the top right, turn on Developer mode.\n"
+    "4. Click Load unpacked (top left).\n"
+    "5. In the folder picker, paste %LOCALAPPDATA%\\briefing-reader\\chrome-extension into the address box, press "
+    "Enter, then click Select Folder.\n"
+    "6. A card named Jarvis appears. Leave it switched on.\n"
+    "7. Click the puzzle-piece icon at the right of the address bar, then the pin next to Jarvis. Its icon turns green "
+    "when connected to Jarvis.\n"
+    "8. Come back here: this line says \"Chrome: connected\".\n"
+    "Chrome may show a \"Disable developer mode extensions\" bubble at start-up. Click the X (not Disable). Updates "
+    "need no step: Jarvis reloads the extension himself.")
 BUSY_WORDS = "A task is reading a site signed in right now. Try again when it ends."
 FORGETTING_WORDS = "Jarvis is forgetting every sign-in. Try again in a moment."
 ENGINE_WORDS = "Jarvis's own window can't open sites on this PC or in this run."
@@ -660,6 +679,27 @@ class SitesPanel(QWidget):
         forget_row.addWidget(self.forget_button)
         forget_row.addStretch(1)
         layout.addLayout(forget_row)
+        self._chrome_box = QWidget()          # hidden until show_chrome(): off means no such line at all
+        chrome = QVBoxLayout(self._chrome_box)
+        chrome.setContentsMargins(0, 4, 0, 0)
+        chrome.setSpacing(6)
+        chrome_row = QHBoxLayout()
+        chrome_row.setContentsMargins(0, 0, 0, 0)
+        chrome_row.setSpacing(10)
+        self.chrome_line = _label(CHROME_OFF, 13, hud.TEXT_BODY, wrap=False)
+        self.chrome_how = holo.HoloButton(CHROME_HOW, holo.GHOST, size=holo.SIZE_SM)
+        self.chrome_how.setAccessibleName("How to add the Jarvis extension to Chrome")
+        self.chrome_how.clicked.connect(self._chrome_how_clicked)
+        chrome_row.addWidget(self.chrome_line)
+        chrome_row.addWidget(self.chrome_how)
+        chrome_row.addStretch(1)
+        chrome.addLayout(chrome_row)
+        self.chrome_steps = _label(CHROME_STEPS, 12, hud.TEXT_DIM)
+        self.chrome_steps.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.chrome_steps.hide()
+        chrome.addWidget(self.chrome_steps)
+        self._chrome_box.hide()
+        layout.addWidget(self._chrome_box)
         self._rows: list[tuple[str, QLabel, Any, Any]] = []
 
     def _add_clicked(self, *_args: Any) -> None:
@@ -702,6 +742,21 @@ class SitesPanel(QWidget):
             self.field.clear()
         self.note.setText(note)
         self.note.setVisible(bool(note))
+
+    def show_chrome(self, connected: bool) -> None:
+        """The Chrome line: "Chrome: connected", or "Chrome: not connected." and How to add it (its steps stay open
+        while connected is false; they go when it is true)."""
+        self._chrome_box.setVisible(True)
+        self.chrome_line.setText(CHROME_ON if connected else CHROME_OFF)
+        self.chrome_how.setVisible(not connected)
+        if connected:
+            self.chrome_steps.hide()
+            self.chrome_how.setText(CHROME_HOW)
+
+    def _chrome_how_clicked(self, *_args: Any) -> None:
+        showing = not self.chrome_steps.isHidden()
+        self.chrome_steps.setVisible(not showing)
+        self.chrome_how.setText(CHROME_HOW if showing else CHROME_HIDE)
 
     def site_rows(self) -> list[tuple[str, str, str]]:
         """(site, its sign-in button's words, its remove button's words) per row (tests)."""

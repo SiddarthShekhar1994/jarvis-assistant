@@ -138,6 +138,37 @@ class TalkControllerTests(unittest.TestCase):
         self.assertEqual((self.calls.submitted, self.client.warms), ([SAID], 1))   # the same client, no new load
         self.assertIn(("Model loaded", "as Jarvis opens, kept while he is open"), controller.settings_rows())
 
+    def test_a_warm_up_on_the_cpu_logs_why_and_a_later_fallback_is_logged_once(self) -> None:
+        controller = self.make()
+        self.client = WarmClient(Heard(True, SAID, ms=300))
+        self.client.device, self.client.fallback_reason = "cpu", "the GPU start timed out after 240 s"
+        controller._client_factory = lambda _folder, _hints, _idle: self.client
+        with self.assertLogs("briefing_reader.talk_ui", logging.INFO) as logs:
+            controller.warm_up()
+        self.assertTrue(any("warm at open" in line and "cpu; why: the GPU start timed out after 240 s" in line
+                            for line in logs.output))
+        with self.assertLogs("briefing_reader.talk_ui", logging.INFO) as logs:
+            controller.toggle()
+            self.talk_through(controller)
+        self.assertTrue(any("understood in" in line for line in logs.output))
+        self.assertFalse(any("why:" in line for line in logs.output))          # the same reason: not again
+        later = self.make()
+        self.client = WarmClient(Heard(True, SAID, ms=300))
+        self.client.device = "cuda"
+        later._client_factory = lambda _folder, _hints, _idle: self.client
+        later.warm_up()
+        self.client.device, self.client.fallback_reason = "cpu", "the GPU failed on a clip"
+        with self.assertLogs("briefing_reader.talk_ui", logging.INFO) as logs:
+            later.toggle()
+            self.talk_through(later)
+        self.assertTrue(any("runs on the CPU; why: the GPU failed on a clip" in line for line in logs.output))
+        on_gpu = self.make()
+        self.client = WarmClient(Heard(True, SAID, ms=300))
+        on_gpu._client_factory = lambda _folder, _hints, _idle: self.client
+        with self.assertLogs("briefing_reader.talk_ui", logging.INFO) as logs:
+            on_gpu.warm_up()
+        self.assertTrue(any(line.endswith("model load 1234 ms, cuda)") for line in logs.output))
+
     def test_warm_up_off_keeps_the_old_minutes_and_loads_nothing(self) -> None:
         controller = self.make()
         controller._cfg = config.TalkConfig(enabled=True, warm_at_open=False, keep_warm_minutes=7)

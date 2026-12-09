@@ -7,9 +7,10 @@ there (gpu.load_model, warmed once), else - or on any failure there - on the CPU
 after ``--idle-s`` seconds without a talk, when its input closes, or on a clip of length zero.
 
 Protocol. stdin takes clips: a 4-byte little-endian length, then that many bytes of 16 kHz mono 16-bit audio (at
-most MAX_CLIP_BYTES). stdout answers with one JSON line each: first ``{"ready": true, "load_ms": N, "device": "cuda"|"cpu"}`` (or
-``{"ready": false, "error": CODE}``, and the process ends), then for each clip ``{"ok": true, "text": "...",
-"ms": N}`` or ``{"ok": false, "error": CODE}``. The words travel only on this pipe: the process logs nothing,
+most MAX_CLIP_BYTES). stdout answers with one JSON line each: first ``{"ready": true, "load_ms": N, "device":
+"cuda"|"cpu"}`` - on the CPU with ``"why"``, the fallback's reason (gpu.load_model's) - or ``{"ready": false,
+"error": CODE}`` (with "failed" also ``"why"``: the error's kind and short message, no paths) after which the process
+ends; then for each clip ``{"ok": true, "text": "...", "ms": N}`` or ``{"ok": false, "error": CODE}``. The words travel only on this pipe: the process logs nothing,
 writes no file and keeps no audio.
 
 :class:`SpeechClient` is the app's side (no Qt). ``understand(pcm)`` starts the process if it is not running,
@@ -50,6 +51,9 @@ IDLE_S = 600.0
 KEEP_WHILE_OPEN_S = 30 * 24 * 3600.0
 THREADS = 4
 READY_TIMEOUT_S = 90.0            # loading the model (the first talk after a while; a slow disk)
+# The warm-up at open (talk GPU fix 2026-12-07): nobody waits on it, and the scheduled run loads other models at the
+# same moment; on Dec 6 a GPU load ran past 90 s on a PC short of memory, was cut off and loaded on the CPU in 167 s.
+WARM_READY_TIMEOUT_S = 240.0
 ANSWER_TIMEOUT_S = 60.0           # understanding one clip (at most MAX_TALK_S of speech)
 PEEK_TIMEOUT_S = 10.0             # a live caption's partial: later, given up (its answer owed, read and dropped later)
 CLOSE_WAIT_S = 3.0
@@ -94,8 +98,10 @@ class FasterWhisperTalk:
         if device != gpu.DEVICE_CPU:
             gpu.prepare()                                # NVIDIA's libraries on this process's DLL search path
         self._load_args = (WhisperModel, Path(model_dir), threads)
+        why: list[str] = []
         self._model, self.device = gpu.load_model(WhisperModel, Path(model_dir), device=device, threads=threads,
-                                                  warm=gpu.warm_up, local_files_only=True)
+                                                  warm=gpu.warm_up, why=why, local_files_only=True)
+        self.why = why[0] if why else ""                 # on the CPU: why (a kind and short library message)
 
     def to_cpu(self) -> None:
         """The GPU failed on a clip: the CPU's model from now on (the GPU's is let go first)."""
@@ -104,6 +110,7 @@ class FasterWhisperTalk:
         gc.collect()
         self._model, self.device = gpu.load_model(factory, folder, device=gpu.DEVICE_CPU, threads=threads,
                                                   local_files_only=True)
+        self.why = "the GPU failed on a clip"
 
     def transcribe(self, pcm: bytes) -> str:
         samples = self._np.frombuffer(pcm[: len(pcm) - len(pcm) % 2], dtype=self._np.int16).astype(self._np.float32)
@@ -173,12 +180,15 @@ def serve(inp: IO[bytes], out: IO[str], load: Callable[[], Transcriber], *, idle
     except ModelMissing:
         _write(out, {"ready": False, "error": ERR_MODEL})
         return 2
-    except Exception:  # noqa: BLE001 - any failure to load is reported by its code, never its text
-        _write(out, {"ready": False, "error": ERR_FAILED})
+    except Exception as exc:  # noqa: BLE001 - reported by its code, and its kind and short message without paths
+        _write(out, {"ready": False, "error": ERR_FAILED, "why": gpu.reason_text(exc)})
         return 2
     device = getattr(transcriber, "device", gpu.CPU)
-    _write(out, {"ready": True, "load_ms": int((clock() - began) * 1000),
-                 "device": device if device in (gpu.CUDA, gpu.CPU) else gpu.CPU})
+    ready = {"ready": True, "load_ms": int((clock() - began) * 1000),
+             "device": device if device in (gpu.CUDA, gpu.CPU) else gpu.CPU}
+    if ready["device"] == gpu.CPU:
+        ready["why"] = str(getattr(transcriber, "why", "") or "")[: gpu.REASON_MAX]
+    _write(out, ready)
     clips: queue.Queue = queue.Queue()
     threading.Thread(target=_reader, args=(inp, clips), name="talk-speech-in", daemon=True).start()
     while True:
@@ -202,6 +212,11 @@ def serve(inp: IO[bytes], out: IO[str], load: Callable[[], Transcriber], *, idle
         device = getattr(transcriber, "device", gpu.CPU)
         _write(out, {"ok": True, "text": text, "ms": int((clock() - began) * 1000),
                      "device": device if device in (gpu.CUDA, gpu.CPU) else gpu.CPU})
+
+
+def _reason(value: Any) -> str:
+    """A reason from the speech process's line: text only, at most gpu.REASON_MAX characters."""
+    return value[: gpu.REASON_MAX] if isinstance(value, str) else ""
 
 
 def _on_the_cpu(transcriber: Any, clip: bytes) -> str | None:
@@ -252,10 +267,15 @@ class SpeechClient:
                  python: str | None = None, root: Path | None = None,
                  spawn: Callable[[list[str]], Any] | None = None, ready_timeout_s: float = READY_TIMEOUT_S,
                  answer_timeout_s: float = ANSWER_TIMEOUT_S, device: str = gpu.DEVICE_AUTO,
-                 peek_timeout_s: float = PEEK_TIMEOUT_S) -> None:
+                 peek_timeout_s: float = PEEK_TIMEOUT_S,
+                 warm_ready_timeout_s: float = WARM_READY_TIMEOUT_S) -> None:
         self.model_dir = Path(model_dir)
         self._device_setting = device if device in gpu.DEVICES else gpu.DEVICE_AUTO
         self.device = ""                       # where the process said it runs (gpu.CUDA or gpu.CPU; "" before)
+        self.fallback_reason = ""              # on the CPU: why (the process's reason, or how the GPU's start ended)
+        self._warm_ready_timeout_s = warm_ready_timeout_s
+        self._gpu_end = ""                     # how the GPU gave out this run (the CPU stays after it); "" before
+        self._start_why = ""                   # the last failed start's reason, or exit code
         self._threads, self._idle_s, self._hints = threads, idle_s, hints
         self._python = python or sys.executable
         self._root = root or Path(__file__).resolve().parent.parent
@@ -293,17 +313,26 @@ class SpeechClient:
             pass
         lines.put(None)                               # the process's output ended
 
-    def _start(self) -> tuple[str, int]:
+    def _start(self, ready_timeout_s: float | None = None) -> tuple[str, int]:
         """("" or an error code, load_ms). A process that ends, hangs or fails before it is ready while the GPU may be
-        used (it can take the process down rather than fail) is started again on the CPU, which stays for this run."""
-        error, load_ms = self._start_once()
+        used (it can take the process down rather than fail) is started again on the CPU, which stays for this run;
+        ``fallback_reason`` then says how the GPU's start ended. ``ready_timeout_s``: else READY_TIMEOUT_S."""
+        timeout_s = self._ready_timeout_s if ready_timeout_s is None else ready_timeout_s
+        error, load_ms = self._start_once(timeout_s)
         if error in (ERR_ENDED, ERR_TIMEOUT, ERR_FAILED) and self._device_setting == gpu.DEVICE_AUTO:
+            if error == ERR_TIMEOUT:
+                self._gpu_end = f"the GPU start timed out after {int(timeout_s)} s"
+            elif error == ERR_FAILED:
+                self._gpu_end = f"the GPU start failed: {self._start_why or 'no reason given'}"
+            else:
+                self._gpu_end = f"the GPU start ended (exit code {self._start_why or '?'})"
             self._device_setting = gpu.DEVICE_CPU
-            error, load_ms = self._start_once()
+            error, load_ms = self._start_once(timeout_s)
         return error, load_ms
 
-    def _start_once(self) -> tuple[str, int]:
+    def _start_once(self, timeout_s: float) -> tuple[str, int]:
         """("" or an error code, load_ms)."""
+        self._start_why = ""
         try:
             proc = self._spawn(self._command())
         except OSError:
@@ -312,16 +341,24 @@ class SpeechClient:
         threading.Thread(target=self._pump, args=(proc, lines), name="talk-speech-out", daemon=True).start()
         self._proc, self._lines, self._owed = proc, lines, 0
         try:
-            ready = lines.get(timeout=self._ready_timeout_s)
+            ready = lines.get(timeout=timeout_s)
         except queue.Empty:
             self._kill()
             return ERR_TIMEOUT, 0
         if not isinstance(ready, dict) or not ready.get("ready"):
-            self._kill()
             error = ready.get("error") if isinstance(ready, dict) else ""
+            if isinstance(ready, dict) and error == ERR_FAILED:
+                self._start_why = _reason(ready.get("why"))
+            elif not isinstance(ready, dict):
+                self._start_why = str(self._exit_code())         # its output ended: how the process ended
+            self._kill()
             return (error if error in (ERR_ADDON, ERR_MODEL, ERR_FAILED) else ERR_ENDED), 0
         device = ready.get("device")
         self.device = device if device in (gpu.CUDA, gpu.CPU) else gpu.CPU
+        if self.device == gpu.CUDA:
+            self.fallback_reason = ""
+        else:                                  # how the GPU gave out this run, else the process's own reason
+            self.fallback_reason = self._gpu_end or _reason(ready.get("why")) or "no reason given"
         return "", int(ready.get("load_ms") or 0)
 
     def _send(self, pcm: bytes, timeout_s: float | None = None, *, owe: bool = False) -> dict | None:
@@ -357,11 +394,12 @@ class SpeechClient:
     def warm(self) -> tuple[str, int]:
         """Starts the process and waits until its model is loaded, so the next talk starts at once (quick fixes
         2026-12-06: the first talk waited 72-82 s). ("" or an error code, load_ms; 0 when it was running already).
-        Blocking: a worker thread, never the GUI's. A talk that comes meanwhile waits for this load, not a second one."""
+        Blocking: a worker thread, never the GUI's. A talk that comes meanwhile waits for this load, not a second one.
+        Its start may take WARM_READY_TIMEOUT_S, not READY_TIMEOUT_S: a slow GPU load is waited for, not cut off."""
         with self._lock:
             if self.running():
                 return "", 0
-            error, load_ms = self._start()
+            error, load_ms = self._start(self._warm_ready_timeout_s)
             if not error:
                 self._last_used = time.monotonic()     # warm from now: the idle time counts from here
             return error, load_ms
@@ -387,8 +425,8 @@ class SpeechClient:
                     continue
                 if isinstance(answer, dict) and answer.get("error") == ERR_TIMEOUT:
                     self._gpu_gave_out(None)           # hung: a GPU's hang would come back with the next talk
-                if isinstance(answer, dict) and answer.get("device") in (gpu.CUDA, gpu.CPU):
-                    self.device = answer["device"]
+                if isinstance(answer, dict):
+                    self._note_device(answer)
                 if answer is None:
                     return Heard(False, error=ERR_ENDED, load_ms=load_ms)
                 self._last_used = time.monotonic()
@@ -415,8 +453,7 @@ class SpeechClient:
                 self._gpu_gave_out(self._exit_code())
                 self._kill()                           # it ended: the final starts it again
                 return None
-            if answer.get("device") in (gpu.CUDA, gpu.CPU):
-                self.device = answer["device"]
+            self._note_device(answer)
             if answer.get("error") == ERR_TIMEOUT:
                 return None                            # given up, never killed: its answer is read and dropped later
             self._last_used = time.monotonic()
@@ -432,11 +469,22 @@ class SpeechClient:
         except (subprocess.TimeoutExpired, OSError, AttributeError):
             return None
 
+    def _note_device(self, answer: dict) -> None:
+        """Where a clip's answer says the process runs now; a move from the GPU to the CPU (a clip failed there) is
+        given its reason."""
+        device = answer.get("device")
+        if device not in (gpu.CUDA, gpu.CPU):
+            return
+        if device == gpu.CPU and self.device == gpu.CUDA:
+            self.fallback_reason = "the GPU failed on a clip"
+        self.device = device
+
     def _gpu_gave_out(self, code: int | None) -> None:
         """On the GPU, a process that crashed (an exit code other than 0: 0 is going idle) or hung: the CPU from now
         on, for this run."""
         if self.device == gpu.CUDA and code != 0 and self._device_setting == gpu.DEVICE_AUTO:
             self._device_setting = gpu.DEVICE_CPU
+            self._gpu_end = "the GPU hung on a clip" if code is None else f"the GPU process ended (exit code {code})"
 
     def _kill(self) -> None:
         proc, self._proc = self._proc, None

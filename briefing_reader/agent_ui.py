@@ -4,6 +4,11 @@
                                (``signins``: Jarvis's sign-in profile's lender, site_signins_ui.SignInProfile: a
                                task's open_page on a site the owner listed reads it signed in, read only, and the run's
                                firewall goes strict before a word of it is read; None: never)
+                               (``chrome``: the app's chrome_bridge.ChromeBridge, or None. A task started while the
+                               extension is connected and [agent] chrome_extension is on gets an agent.chrome
+                               ChromeBrowser: a site that turns Jarvis's window away is read in the owner's own Chrome,
+                               the run's firewall strict before a word of it is read; the run's Chrome tabs close when
+                               it ends)
         offered()              may a first planner run hand a request to a task now? (any thread: on, the owner's
                                Turn on, no task running, Claude Code able to plan, no extra-usage pause).
                                AskPlanner.agent_allowed asks it. The day's tasks used up, or a Claude Code too old for
@@ -500,9 +505,12 @@ class AgentController(QObject):
                  now: Callable[[], datetime] = lambda: datetime.now().astimezone(), timing: Timing = Timing(),
                  tools: Sequence[Tool] | None = None, parent: QObject | None = None,
                  window_avoid: Callable[[], Any] | None = None,
-                 browser_factory: Callable[..., Any] | None = None, things: Any = None, signins: Any = None) -> None:
+                 browser_factory: Callable[..., Any] | None = None, things: Any = None, signins: Any = None,
+                 chrome: Any = None) -> None:
         super().__init__(parent)
         self._signins = signins           # the sign-in profile's lender (None: every page off the record, as before)
+        self._chrome = chrome             # the app's link to the Chrome extension (None: never)
+        self._chrome_run: Any = None      # this run's ChromeBrowser, while it has one
         self.config = config
         self.planner = planner
         self.live = live
@@ -604,8 +612,10 @@ class AgentController(QObject):
         self.firewall = agent_firewall.WebFirewall(
             session.book, link_of=session.link_address if isinstance(session, agent_drive.DriveSession) else None,
             sites=self.sites)
-        if self._signins is not None:      # a page read signed in as the owner is private: strict before it is read
-            session.use_signins(self._signins.hosts, self.firewall.go_strict)
+        if self._signins is not None or getattr(session, "chrome", None) is not None:
+            # a page read signed in as the owner (or in his Chrome) is private: strict before it is read
+            session.use_signins(self._signins.hosts if self._signins is not None else (lambda: ()),
+                                self.firewall.go_strict)
         owner = None
         if things is not None:
             things.ready()
@@ -675,9 +685,32 @@ class AgentController(QObject):
         and a window that may hold tabs and send a form after the owner's Send."""
         self._close_browser()
         self._browser = self._new_browser(drive=drive)
+        chrome = self._new_chrome()
         if drive:
-            return agent_drive.DriveSession(self._browser, self.config.agent.search_engine, policy.drive_caps(self.config))
-        return WebSession(self._browser, self.config.agent.search_engine)
+            return agent_drive.DriveSession(self._browser, self.config.agent.search_engine, policy.drive_caps(self.config),
+                                            chrome=chrome)
+        return WebSession(self._browser, self.config.agent.search_engine, chrome)
+
+    def _new_chrome(self) -> Any:
+        """This run's ChromeBrowser: only with the app's link to the extension, [agent] chrome_extension on and the
+        extension connected right now. None: exactly as before the extension."""
+        bridge = self._chrome
+        try:
+            if bridge is None or getattr(self.config.agent, "chrome_extension", False) is not True or (
+                    bridge.connected is not True):
+                return None
+        except Exception:  # noqa: BLE001 - unknown: no Chrome
+            return None
+        from .agent.chrome import ChromeBrowser
+
+        self._chrome_run = ChromeBrowser(bridge)
+        return self._chrome_run
+
+    def _end_chrome(self) -> None:
+        """This run's Chrome tabs close (the call never waits)."""
+        chrome, self._chrome_run = self._chrome_run, None
+        if chrome is not None:
+            chrome.close()
 
     def _new_browser(self, *, drive: bool = False) -> Any:
         make = self._browser_factory or BrowserClient
@@ -703,6 +736,7 @@ class AgentController(QObject):
         return Fetcher(self._engine, str(getattr(research, "model", "sonnet") or "sonnet"))
 
     def _close_browser(self) -> None:
+        self._end_chrome()
         browser, self._browser = self._browser, None
         if browser is not None:
             browser.close_now()
@@ -937,6 +971,7 @@ class AgentController(QObject):
         """Jarvis closes: nothing starts after this, the process is gone and the task stamped."""
         self._shut = True
         run = self._run
+        self._end_chrome()
         browser, self._browser = self._browser, None
         if browser is not None:
             browser.shutdown()            # a load is released at once; no page, no renderer, no window
@@ -1018,6 +1053,7 @@ class AgentController(QObject):
         self.last_end = end
         self._withdraw(cards=end.outcome == agent_runner.OUTCOME_STOPPED or end.code.startswith(GUARD))
         self._owner = None
+        self._end_chrome()                # the owner's Chrome holds nothing of the run once it ends
         if self._browser is not None:     # its page goes now; its window later, or with the result card: at once on a Stop
             linger = end.outcome != agent_runner.OUTCOME_STOPPED
             if self._drive_run and end.outcome == OUTCOME_DONE:   # the result's page "opens big" (item 7, decision 13)

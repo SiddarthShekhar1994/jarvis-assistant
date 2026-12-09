@@ -124,6 +124,7 @@ R_CANCELLED = "the request was cancelled"
 R_TEST_RUN = "no page is opened in a test run"
 R_TEXT_OFF = "not kept ([live] text = false)"
 R_SHUTDOWN = "Jarvis closed"
+R_CHROME_GONE = "the link to the owner's Chrome went away"   # agent.chrome: the extension is not there (any more)
 
 # The failures a Try again may get past: the page itself, this time (a slow or flaky site, a renderer that stopped).
 # Never a rule's refusal (not public https, a search page, the cap, [live] text off, a sandbox or flags problem), a
@@ -137,6 +138,7 @@ _REASON_KINDS = {
     R_BLANK: "blank",
     R_CRASHED: "crashed", R_NO_ENGINE: "no_engine", R_ENGINE_FAILED: "engine_failed", R_SANDBOX_OFF: "sandbox",
     R_UNSAFE_FLAGS: "unsafe_flags", R_CANCELLED: "cancelled", R_TEST_RUN: "test_run", R_SHUTDOWN: "shutdown",
+    R_CHROME_GONE: "chrome_gone",
 }
 
 # request_problem's answers (truthy = blocked; never a URL in them)
@@ -523,8 +525,8 @@ def over_cap_reason(cap: Any) -> str:
 
 def reason_kind(reason: Any) -> str:
     """The one word a log line may carry for a reason: timeout / load_failed / too_large / blank /
-    crashed / no_engine / engine_failed / sandbox / cancelled / test_run / shutdown / retried /
-    no_retry, else refused ("" for no reason)."""
+    crashed / no_engine / engine_failed / sandbox / cancelled / test_run / shutdown / chrome_gone /
+    retried / no_retry, else refused ("" for no reason)."""
     if not isinstance(reason, str):
         return "refused"
     return _REASON_KINDS.get(reason, "refused") if reason else ""

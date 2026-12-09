@@ -10,14 +10,15 @@ second of quiet noise (``warm_up``: cuDNN loads only at the first use) - and on 
 model instead, exactly as before.
 
 The app's own process only reads the file system (``status``: the NVIDIA driver's CUDA library in System32 and the
-two libraries' files) and words it for Settings (``runs_on_text``). Nothing here logs anything.
+two libraries' files) and words it for Settings (``runs_on_text``). Nothing here logs anything: a CPU fallback's
+reason (``gpu_blocker``, ``reason_text``: kinds and short library messages, no paths) goes back to the caller.
 
 Public API
 ==========
 ``DEVICES`` ("auto": the GPU when it works; "cpu": never), ``status(device)`` -> READY / NO_GPU / ADDONS_MISSING /
 CPU_CHOSEN, ``runs_on_text(state, reported)``, ``pip_line()``, ``cuda_dirs()``, ``libraries_found()``,
-``driver_found()``, ``prepare()``, ``cuda_devices()``, ``load_model(factory, folder, device=, threads=, warm=)`` ->
-(model, CUDA or CPU), ``warm_up(model)``.
+``driver_found()``, ``prepare()``, ``cuda_devices()``, ``gpu_blocker()``, ``reason_text(exc)``,
+``load_model(factory, folder, device=, threads=, warm=, why=)`` -> (model, CUDA or CPU), ``warm_up(model)``.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from __future__ import annotations
 import gc
 import importlib.util
 import os
+import re
 import sys
 from collections.abc import Callable, Iterable, MutableMapping
 from pathlib import Path
@@ -146,29 +148,61 @@ def cuda_devices() -> int:
 TEST_GUARD_ENV = "JARVIS_DESKTOP_TEST_GUARD"     # "1" while the tests run: the real GPU is never asked
 
 
-def _gpu_ready() -> bool:
+REASON_MAX = 120                                # characters of a fallback's reason (its kind and short message)
+_PATH = re.compile(r"(?:[A-Za-z]:)?[/\\][^\s'\"]*")   # file paths in an error's message: dropped from the reason
+
+
+def gpu_blocker() -> str:
+    """Why speech can't try the GPU ("" when it can): the tests' guard, NVIDIA's libraries missing, or no CUDA
+    device seen. Only ever called in a speech child process."""
     if os.environ.get(TEST_GUARD_ENV, "") == "1":
-        return False
-    return libraries_found() and cuda_devices() > 0
+        return "test guard"
+    if not libraries_found():
+        return "NVIDIA libraries missing"
+    if cuda_devices() <= 0:
+        return "no CUDA device seen"
+    return ""
+
+
+def _gpu_ready() -> bool:
+    return not gpu_blocker()
+
+
+def reason_text(exc: BaseException) -> str:
+    """A GPU failure's reason for the log: its kind and the first line of its message, file paths dropped, at most
+    REASON_MAX characters. Never any words of the owner's (these are library and driver errors)."""
+    message = _PATH.sub("<path>", str(exc).strip().splitlines()[0] if str(exc).strip() else "")
+    text = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+    return text if len(text) <= REASON_MAX else text[: REASON_MAX - 3] + "..."
 
 
 def load_model(factory: Callable[..., Any], folder: Path, *, device: str = DEVICE_AUTO, threads: int = 4,
                warm: Callable[[Any], Any] | None = None, gpu_ready: Callable[[], bool] | None = None,
-               **kwargs: Any) -> tuple[Any, str]:
+               why: list[str] | None = None, **kwargs: Any) -> tuple[Any, str]:
     """(model, CUDA or CPU). ``factory`` is faster_whisper.WhisperModel. With ``device`` DEVICE_AUTO and the GPU ready
     (``gpu_ready``: the libraries found and a CUDA device seen) the model loads on the GPU in float16 and ``warm(model)``
-    runs it once; any failure there - or DEVICE_CPU - loads it on the CPU in int8 with ``threads`` threads."""
+    runs it once; any failure there - or DEVICE_CPU - loads it on the CPU in int8 with ``threads`` threads. On the CPU,
+    ``why`` (a list) gets the reason (talk GPU fix 2026-12-07: the fallback used to be silent)."""
+    reason = "cpu chosen"
     if device != DEVICE_CPU:
         model = None
         try:
-            if (gpu_ready or _gpu_ready)():
+            if gpu_ready is not None:
+                blocker = "" if gpu_ready() else "GPU not ready"
+            else:
+                blocker = "" if _gpu_ready() else (gpu_blocker() or "GPU not ready")
+            if not blocker:
                 model = factory(str(folder), device=CUDA, compute_type="float16", **kwargs)
                 if warm is not None:
                     warm(model)
                 return model, CUDA
-        except Exception:  # noqa: BLE001 - no GPU after all: the CPU, as before
+            reason = blocker
+        except Exception as exc:  # noqa: BLE001 - no GPU after all: the CPU, as before
+            reason = reason_text(exc)
             model = None
             gc.collect()                                 # the GPU's model is let go before the CPU's loads
+    if why is not None:
+        why.append(reason)
     model = factory(str(folder), device=CPU, compute_type="int8", cpu_threads=max(1, int(threads)), **kwargs)
     return model, CPU
 

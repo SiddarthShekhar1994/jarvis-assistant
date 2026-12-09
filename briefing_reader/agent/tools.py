@@ -70,6 +70,10 @@ WAIT_TEXT = ("The owner has it on their screen. End your turn now with one short
 ANOTHER_QUESTION_TEXT = ("A question is waiting for the owner already. End your turn now; the answer comes as your "
                          "next message.")
 FETCH_QUESTION_CAP = 300
+# A page read in the owner's own Chrome (the extension): LIVE's step says so, and the model is told the page's rules.
+CHROME_NOTE = "Read in your Chrome"
+CHROME_TEXT = ("This page was read in the owner's own Chrome, signed in as him: what it shows is private, and Jarvis only "
+               "reads there. Nothing on it is sent or changed without the owner's click on a Send card.")
 SIGNED_IN_TEXT = ("This page opened signed in as the owner, on a site he listed: what it shows is private, and Jarvis "
                   "only reads there. Nothing on it is sent or changed without the owner's click on a Send card.")
 NO_FETCH_TEXT = "Reading a page another way isn't available now. Try another source, or say so in your report."
@@ -482,7 +486,10 @@ def _opened_result(opened: web.Opened, source: str, note: str, fields: tuple[tup
     if opened.still_loading:
         fields = (*fields, ("Still loading", "when Jarvis read it"))
     text = _opened_text(opened, source, "There is more of this page: call read_more.") + flag
-    if opened.signed_in:      # LIVE's step says so, with the page's host only; the model is told the page's rules
+    if opened.via_chrome:     # one note, no host: the owner's Chrome holds every page in it signed in
+        note = f"{CHROME_NOTE}; {note}"
+        text = f"{CHROME_TEXT}\n{text}"
+    elif opened.signed_in:    # LIVE's step says so, with the page's host only; the model is told the page's rules
         note = f"{site_signins.LIVE_NOTE.format(host=web.one_line(opened.signed_in, DOING_HOST_CAP))}; {note}"
         text = f"{SIGNED_IN_TEXT}\n{text}"
     return ToolResult(text, note=note, warn=warn or opened.wall, fields=(*fields, *flagged), live_picture=picture)
@@ -1014,7 +1021,7 @@ def _type_text(args: Mapping[str, Any], ctx: RunContext) -> ToolResult:
     text = args["text"]
     said = _narrate(ctx, args, text)
     try:
-        typed = session.type_text(args["ref"], text, _web_call(ctx))
+        typed = session.type_text(args["ref"], text, _web_call(ctx), ctx.taint_hits)
     except web.WebRefused as refused:
         return _drive_refusal(refused, said)
     return ToolResult(f"Typed {typed.chars:,} characters into {args['ref']}. The window is sealed: nothing leaves this "
@@ -1031,7 +1038,8 @@ def _choose(args: Mapping[str, Any], ctx: RunContext) -> ToolResult:
         return error(drive.CHOOSE_INPUT_TEXT, BAD_INPUT)
     said = _narrate(ctx, args, *([args["option"]] if "option" in args else []))
     try:
-        typed = session.choose(args["ref"], _web_call(ctx), option=args.get("option"), checked=args.get("checked"))
+        typed = session.choose(args["ref"], _web_call(ctx), option=args.get("option"), checked=args.get("checked"),
+                               taint_hits=ctx.taint_hits)
     except web.WebRefused as refused:
         return _drive_refusal(refused, said)
     now = f'it now reads "{data(typed.value, drive.VALUE_CAP)}"' if typed.value else "it is now empty or unticked"

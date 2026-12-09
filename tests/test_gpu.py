@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -144,6 +145,122 @@ class LoadTests(unittest.TestCase):
                 FakeModel.made = []
                 self.assertEqual(self.load(device, ready)[1], gpu.CPU)
                 self.assertEqual(FakeModel.made, [("cpu", "int8")])
+
+
+class ReasonTests(unittest.TestCase):
+    """Talk GPU fix 2026-12-07: a CPU fallback says why (its kind and short message, no paths), from gpu.load_model
+    through the speech process's ready line to the client."""
+
+    def load(self, device: str = gpu.DEVICE_AUTO, ready: bool = True, **fake: object):
+        why: list[str] = []
+        _model, where = gpu.load_model(lambda folder, **kwargs: FakeModel(folder, **kwargs, **fake), Path("m"),
+                                       device=device, threads=3, warm=gpu.warm_up, gpu_ready=lambda: ready, why=why)
+        return where, why
+
+    def test_load_model_gives_the_reason_on_the_cpu_only(self) -> None:
+        self.assertEqual(self.load(), (gpu.CUDA, []))
+        self.assertEqual(self.load(fail_on="cuda"),
+                         (gpu.CPU, ["RuntimeError: Library cublas64_12.dll is not found or cannot be loaded"]))
+        self.assertEqual(self.load(fail_warm=True), (gpu.CPU, ["RuntimeError: Could not load library cudnn_ops64_9.dll"]))
+        self.assertEqual(self.load(ready=False), (gpu.CPU, ["GPU not ready"]))
+        self.assertEqual(self.load(gpu.DEVICE_CPU), (gpu.CPU, ["cpu chosen"]))
+
+    def test_the_blocker_names_what_is_missing(self) -> None:
+        self.assertEqual(gpu.gpu_blocker(), "test guard")                    # the suite runs with the guard on
+        with mock.patch.dict(gpu.os.environ, {gpu.TEST_GUARD_ENV: "0"}):
+            with mock.patch.object(gpu, "libraries_found", return_value=False):
+                self.assertEqual(gpu.gpu_blocker(), "NVIDIA libraries missing")
+            with mock.patch.object(gpu, "libraries_found", return_value=True), \
+                    mock.patch.object(gpu, "cuda_devices", return_value=0):
+                self.assertEqual(gpu.gpu_blocker(), "no CUDA device seen")
+            with mock.patch.object(gpu, "libraries_found", return_value=True), \
+                    mock.patch.object(gpu, "cuda_devices", return_value=1):
+                self.assertEqual(gpu.gpu_blocker(), "")
+
+    def test_the_reason_drops_paths_and_stays_short(self) -> None:
+        self.assertEqual(gpu.reason_text(OSError(r"cannot load C:\Users\someone\x\cudnn64_9.dll" + "\nmore")),
+                         "OSError: cannot load <path>")
+        self.assertEqual(gpu.reason_text(RuntimeError("/home/someone/model.bin missing")), "RuntimeError: <path> missing")
+        self.assertEqual(gpu.reason_text(MemoryError()), "MemoryError")
+        self.assertEqual(len(gpu.reason_text(ValueError("x" * 500))), gpu.REASON_MAX)
+
+    def test_the_ready_line_carries_the_reason_on_the_cpu(self) -> None:
+        lines = {}
+        for device in ("cuda", "cpu"):
+            out = io.StringIO()
+            talk_speech.serve(io.BytesIO(b"\0\0\0\0"), out, lambda d=device: SimpleNamespace(device=d,
+                                                                                                why="no CUDA device seen"),
+                              idle_s=1)
+            lines[device] = json.loads(out.getvalue().splitlines()[0])
+        self.assertNotIn("why", lines["cuda"])
+        self.assertEqual(lines["cpu"]["why"], "no CUDA device seen")
+        out = io.StringIO()
+        talk_speech.serve(io.BytesIO(b""), out, mock.Mock(side_effect=RuntimeError(r"bad file D:\models\m\model.bin")),
+                          idle_s=1)
+        self.assertEqual(json.loads(out.getvalue()),
+                         {"ready": False, "error": talk_speech.ERR_FAILED, "why": "RuntimeError: bad file <path>"})
+
+    def test_the_client_keeps_why_it_runs_on_the_cpu(self) -> None:
+        client = talk_speech.SpeechClient(Path("m"), spawn=lambda _c: FakeProc(
+            [{"ready": True, "load_ms": 5, "device": "cpu", "why": "no CUDA device seen"}]))
+        client._start()
+        self.assertEqual((client.device, client.fallback_reason), (gpu.CPU, "no CUDA device seen"))
+        on_gpu = talk_speech.SpeechClient(Path("m"), spawn=lambda _c: FakeProc([{"ready": True, "device": "cuda"}]))
+        on_gpu._start()
+        self.assertEqual((on_gpu.device, on_gpu.fallback_reason), (gpu.CUDA, ""))
+        on_gpu._note_device({"ok": True, "device": "cpu"})                  # a clip failed on the GPU
+        self.assertEqual(on_gpu.fallback_reason, "the GPU failed on a clip")
+
+    def test_how_the_gpu_start_ended_is_the_reason(self) -> None:
+        cpu_ready = {"ready": True, "load_ms": 9, "device": "cpu", "why": "cpu chosen"}
+        failed = iter([FakeProc([{"ready": False, "error": "failed", "why": "RuntimeError: CUDA driver too old"}]),
+                       FakeProc([cpu_ready])])
+        client = talk_speech.SpeechClient(Path("m"), spawn=lambda _c: next(failed))
+        self.assertEqual(client._start(), ("", 9))
+        self.assertEqual(client.fallback_reason, "the GPU start failed: RuntimeError: CUDA driver too old")
+        ended = iter([FakeProc([]), FakeProc([cpu_ready]), FakeProc([cpu_ready])])
+        client = talk_speech.SpeechClient(Path("m"), spawn=lambda _c: next(ended))
+        client._start()
+        self.assertEqual(client.fallback_reason, "the GPU start ended (exit code 0)")
+        client._kill()
+        client._start_once(1.0)                          # it went idle and starts again: the reason stays
+        self.assertEqual(client.fallback_reason, "the GPU start ended (exit code 0)")
+        hung = iter([SlowProc(10.0), FakeProc([cpu_ready])])
+        client = talk_speech.SpeechClient(Path("m"), spawn=lambda _c: next(hung), ready_timeout_s=0.05)
+        self.assertEqual(client._start(), ("", 9))
+        self.assertEqual(client.fallback_reason, "the GPU start timed out after 0 s")
+
+    def test_the_warm_up_waits_longer_for_a_slow_gpu_load(self) -> None:
+        """Dec 6 23:42: a GPU load past READY_TIMEOUT_S was cut off and loaded on the CPU in 167 s. The warm-up waits
+        WARM_READY_TIMEOUT_S, so a slow load still ends on the GPU."""
+        self.assertGreater(talk_speech.WARM_READY_TIMEOUT_S, talk_speech.READY_TIMEOUT_S)
+        commands: list[list[str]] = []
+        client = talk_speech.SpeechClient(Path("m"), ready_timeout_s=0.05, warm_ready_timeout_s=5.0,
+                                          spawn=lambda command: commands.append(command) or SlowProc(0.3))
+        self.assertEqual(client.warm(), ("", 4))
+        self.assertEqual((client.device, client.fallback_reason, [c[-1] for c in commands]), (gpu.CUDA, "", ["auto"]))
+        client._kill()
+
+
+class SlowProc:
+    """A speech process that gets ready on the GPU after ``delay`` seconds (load_ms 4)."""
+
+    def __init__(self, delay: float) -> None:
+        self.delay, self.stdin, self._killed = delay, io.BytesIO(), threading.Event()
+
+    @property
+    def stdout(self):
+        if not self._killed.wait(self.delay):
+            yield json.dumps({"ready": True, "load_ms": 4, "device": "cuda"}).encode() + b"\n"
+
+    def poll(self) -> None:
+        return None
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+    def kill(self) -> None:
+        self._killed.set()
 
 
 class FakeProc:

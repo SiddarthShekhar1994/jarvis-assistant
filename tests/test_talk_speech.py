@@ -81,7 +81,10 @@ class ServeTests(unittest.TestCase):
                             (broken, talk_speech.ERR_FAILED)):
             with self.subTest(error=error):
                 code, lines = serve_lines(b"", load)
-                self.assertEqual((code, lines), (2, [{"ready": False, "error": error}]))
+                expected = {"ready": False, "error": error}
+                if error == talk_speech.ERR_FAILED:      # talk GPU fix: its kind and short message, the path dropped
+                    expected["why"] = "RuntimeError: a long message that holds a folder path <path>"
+                self.assertEqual((code, lines), (2, [expected]))
 
     def test_idle_ends_it(self) -> None:
         read_end, write_end = os.pipe()

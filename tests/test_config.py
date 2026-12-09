@@ -380,7 +380,9 @@ class ConfigFileTests(ProjectTestCase):
             "desktop": {f.name for f in dataclasses.fields(config.DesktopConfig)},
             # Build plan item 7: [agent] drive, max_pages, max_actions and max_sends hold their config.py defaults
             # until the shipped config.toml lists them (it is not changed by that build).
-            "agent": {f.name for f in dataclasses.fields(config.AgentConfig)} - set(AGENT_DRIVE_KEYS),
+            # Chrome extension part 1: [agent] chrome_extension holds its config.py default (true) the same way.
+            "agent": ({f.name for f in dataclasses.fields(config.AgentConfig)} - set(AGENT_DRIVE_KEYS)
+                      - {"chrome_extension"}),
             # Smaller items part 8: [talk] live_captions holds its config.py default ("auto") the same way.
             "talk": {f.name for f in dataclasses.fields(config.TalkConfig)} - {"live_captions"},
             "instant": {f.name for f in dataclasses.fields(config.InstantConfig)},
