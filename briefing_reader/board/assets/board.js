@@ -5791,8 +5791,11 @@
     return counts;
   }
 
-  function restSpot(occ, m, frames, first, line, last) {   // one row: its frames as wide as they can be where they
-    var wide = Math.floor(GRID_COLS / frames.length);     // fit whole (narrower, never under restLeast, where the
+  function restSpot(occ, m, frames, first, line, last, narrow) {   // one row: its frames as wide as they can be where
+    var wide = Math.floor(GRID_COLS / frames.length);     // they fit whole (narrower, never under restLeast, where the
+    if (narrow) {                              // tiles must find room beside them: no wider than any group's frame
+      wide = Math.min(wide, m.span);
+    }
     while (first === 'alone' && wide > 1 && colsPx(wide, m) > SPREAD_MAX) {   // orb's corner takes the row's end)
       wide -= 1;                               // one row alone: no frame wider than a spread one
     }
@@ -5813,13 +5816,13 @@
     return null;
   }
 
-  function restRows(occ, m, members, from) {  // the group's frames in even rows, from ``from`` on; null: no room
+  function restRows(occ, m, members, from, narrow) {   // the group's frames in even rows, from ``from`` on; null: no room
     var counts = restCounts(members.length, restAcross(m)), cells = new Map(), spots = [], at = 0;
     var line = from ? from.cy : 0, last = from;
     for (var row = 0; row < counts.length; row += 1) {
       var frames = members.slice(at, at + counts[row]);
       at += counts[row];
-      var spot = restSpot(occ, m, frames, row > 0 ? '' : (counts.length === 1 ? 'alone' : 'first'), line, last);
+      var spot = restSpot(occ, m, frames, row > 0 ? '' : (counts.length === 1 ? 'alone' : 'first'), line, last, narrow);
       if (!spot) {
         return null;
       }
@@ -5855,7 +5858,8 @@
 
   // ---- the pack -----------------------------------------------------------------------------------------------------
 
-  function tryPack(list, m, folded, withCard, lenient, plain) {   // (``plain``: the resting group placed as any other)
+  function tryPack(list, m, folded, withCard, lenient, plain, narrow) {   // (``plain``: the resting group placed as any
+                                               // other; ``narrow``: its rows no wider than a frame of any group)
     var occ = blockedCells(m), cells = new Map(), heads = new Map(), headed = new Set(), ok = true, over = 0;
     var rested = new Set(), rest = false;      // the resting groups laid out in rows (each once, at its first frame)
     var after = null;                          // part 5B: the last frame's place - the next goes at or after it, so a
@@ -5875,7 +5879,7 @@
         rested.add(rec.group);
         var laid = restRows(occ, m, list.filter(function (one) {
           return one.group === rec.group && !one.closed && !folded.has(one);
-        }), after);
+        }), after, narrow);
         if (!laid) {
           ok = false;
           return;
@@ -5921,6 +5925,11 @@
       cell.kind = 'tile';
       cells.set(rec.el, cell);
     });
+    if (!ok && !lenient && !narrow && rest && folded.size) {
+      // The resting group's rows left the tiles no room (a lone frame the owner opened spreads over most of the
+      // width): once more with its rows as wide as any group's frame, so the frame opens instead of folding back.
+      return tryPack(list, m, folded, withCard, lenient, plain, true);
+    }
     return ok || lenient ? {m: m, cells: cells, heads: heads, over: over, rest: rest} : null;
   }
 
