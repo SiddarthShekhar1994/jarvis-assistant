@@ -5925,9 +5925,12 @@
       cell.kind = 'tile';
       cells.set(rec.el, cell);
     });
-    if (!ok && !lenient && !narrow && rest && folded.size) {
+    if (!ok && !lenient && !narrow && rest && folded.size && list.some(function (rec) {
+      return rec.expanded && !rec.closed && !folded.has(rec) && restGroup(rec);
+    })) {
       // The resting group's rows left the tiles no room (a lone frame the owner opened spreads over most of the
-      // width): once more with its rows as wide as any group's frame, so the frame opens instead of folding back.
+      // width): once more with its rows as wide as any group's frame, so the frame he opened opens instead of folding
+      // back. Only then: a layout nobody opened anything in stays as it was.
       return tryPack(list, m, folded, withCard, lenient, plain, true);
     }
     return ok || lenient ? {m: m, cells: cells, heads: heads, over: over, rest: rest} : null;
