@@ -8656,8 +8656,11 @@ class AppController(QObject):
         now = self._now()
         kept = [card for card in cards if not (card.kind == OPEN and not self._store.is_decided(card.id)
                                                and self._al.retired(card.id, now))]
-        if len(kept) != len(cards):
-            logger.info("%d \"Open\" card(s) first shown over a day ago are no longer shown", len(cards) - len(kept))
+        retired = frozenset(card.id for card in cards) - frozenset(card.id for card in kept)
+        if retired and retired != getattr(self, "_retired_logged", frozenset()):
+            # Said once per change: the 5-minute refresh logged the same "12" ~200 times a day (bug hunt E-B5).
+            logger.info("%d \"Open\" card(s) first shown over a day ago are no longer shown", len(retired))
+        self._retired_logged = retired if retired else getattr(self, "_retired_logged", frozenset())
         return kept
 
     def _seen_stamp(self) -> None:
