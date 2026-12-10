@@ -89,6 +89,25 @@ class SheetTests(unittest.TestCase):
         self.assertEqual((out[0]["row"], out[0]["value"], out[0]["was"]), ("r-00000001", "Applied", "Open"))
         self.assertEqual((out[1]["from"], out[1]["run"]), ("a-1", "run-1"))
 
+    def test_a_row_with_a_key_column_empty_is_never_a_new_row(self) -> None:
+        """L-B4/E-B2 of the bug hunt of 2026-12-08: company-only rows (no role) were added each run, some twice."""
+        role = column("Role", "text")
+        sheet = SheetData("s-000000000003", "S", [self.company, role, self.status], [self.company.id, role.id],
+                          [Row("r-00000001", {self.company.id: "Acme", role.id: "Data intern", self.status.id: "Open"})])
+        sheet.pending = [pr.sheet_row({self.company.id: "Globex", role.id: "Design intern"})]
+        rows = [{self.company.id: "Initech", self.status.id: "Open"},                       # no role: left out
+                {self.company.id: "Initech", self.status.id: "Open"},                       # ... again: left out
+                {self.company.id: "acme", self.status.id: "Applied"},                       # a kept row's company
+                {self.company.id: "Globex"},                                                # a waiting row's
+                {self.company.id: "Initech", role.id: "Ops intern", self.status.id: "Open"},  # a full row: new
+                {self.company.id: "Initech", role.id: "ops intern"}]                        # ... once
+        left_out: list[str] = []
+        out = pr.merge_rows(sheet, rows, source="a-1", run="run-1", made="", left_out=left_out)
+        self.assertEqual([(item["kind"], item["cells"][role.id]) for item in out], [("row", "Ops intern")])
+        self.assertEqual(left_out, ["incomplete", "incomplete", "repeat", "repeat", "repeat"])
+        again = pr.merge_rows(sheet, rows[:2], source="a-1", run="run-2", made="")      # the next run: still none
+        self.assertEqual(again, [])
+
     def test_add_pending_lets_the_oldest_go(self) -> None:
         old = [pr.sheet_row({}) for _ in range(5)]
         new = [pr.sheet_row({}) for _ in range(3)]
