@@ -205,6 +205,7 @@ from .agenda import (
     event_rows,
     events_in_window,
     extract_deadlines,
+    is_meeting,
     merge_deadlines,
     ordered_events,
 )
@@ -17758,7 +17759,7 @@ class AppController(QObject):
         if self._agenda_status == _AGENDA_OK and self._agenda_events:
             today = []
             for event in self._agenda_events:
-                if event.start is None or event.all_day:
+                if not is_meeting(event):                # all-day, declined, show-as-free or a DUE block (L-B2)
                     continue
                 start = event.start.astimezone(now.tzinfo) if now.tzinfo is not None else event.start
                 if now < event.start and start.date() == now.date():
