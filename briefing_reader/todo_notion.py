@@ -362,6 +362,17 @@ def _row_from_json(value: object) -> NotionTodo | None:
                       looks_done=value["looks_done"][:10] if isinstance(value.get("looks_done"), str) else "")
 
 
+def saved_titles(directory: Path) -> list[tuple[str, str]]:
+    """The saved rows' (title, due day "YYYY-MM-DD" or "") of the last good read, done or not, of whichever database
+    (read only; a standing agent's check that a to-do it would propose is already on the list). [] when none."""
+    data = _read_json(Path(directory) / TODO_NOTION_FILE)
+    rows = data.get("rows") if data is not None else None
+    if not isinstance(rows, list):
+        return []
+    found = (_row_from_json(item) for item in rows[:MAX_ROWS])
+    return [(row.title, row.due.isoformat() if row.due else "") for row in found if row is not None]
+
+
 # --------------------------------------------------------------------------
 # The store: the last good read, the owner's ticks, the outbox
 # --------------------------------------------------------------------------
@@ -662,5 +673,5 @@ def sync(client: NotionClient, database_id: str, pending: Mapping[str, str], *, 
 
 
 __all__ = ["ARCHIVE", "FAILED", "KEY_PREFIX", "NOTE_SHARE", "NOTE_UNSAVED", "NotionTodo", "NotionView", "OK", "OUTBOX_FILE",
-           "PROPS", "Parsed", "REFUSED", "STATUS_DONE", "SyncResult", "TODO_NOTION_FILE", "TodoNotionStore", "key_of",
+           "PROPS", "Parsed", "REFUSED", "STATUS_DONE", "SyncResult", "TODO_NOTION_FILE", "TodoNotionStore", "key_of", "saved_titles",
            "page_id_of", "parse_results", "query_body", "status_properties", "sync", "view_of", "visible"]

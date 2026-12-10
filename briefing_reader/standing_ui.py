@@ -110,7 +110,7 @@ from .actions import CALENDAR, REPLY, SOURCE_STANDING, STANDING_MODES, STATUS_DE
 from .google_auth import PROBLEM_DENIED, PROBLEM_SIGNED_OUT, logged_alias
 from .standing import cards as standing_cards
 from .standing import inbox as inbox_mod
-from .standing import radar, schedule
+from .standing import dupes, radar, schedule
 from .standing import tidy as tidy_mod
 from .standing.model import (KIND_AGENT, KIND_RULE, STATUS_DRAFT, STATUS_LIVE, STATUS_PAUSED, STATUS_TRIED,
                              TRIGGER_EVERY, TRIGGER_MAIL, TRIGGER_TIME, WEEKDAYS, Agent,
@@ -943,8 +943,13 @@ class StandingController(QObject):
         shown = {action.id for action in self.host._source_lists.get(SOURCE_STANDING, ())}
         cards: list[ProposedAction] = []
         seen: set[str] = set()
-        dropped = 0
+        dropped = folded = 0
         self._loaded, self._card_runs = {}, {}
+        # L-B5 of the bug hunt of 2026-12-08: a waiting to-do that says again, in other words, what a newer card, a
+        # card the owner already decided or a To-do row says is left out (folded into that one).
+        covered = [str(record.get("key") or "") for run in self.runs for record in run.cards
+                   if record.get("kind") in (TODO, CALENDAR) and store.is_decided(str(record.get("id") or ""))]
+        todo_rows = self._todo_rows()
         for run in reversed(self.runs):
             job = jobs.get(run.job_id)
             if check_jobs and job is None:
@@ -961,13 +966,31 @@ class StandingController(QObject):
                 if not self._binding_ok(job, card.account):
                     dropped += 1
                     continue
+                key = str(record.get("key") or "")
+                if card.kind in (TODO, CALENDAR) and key and not store.is_decided(card.id):
+                    title, due = dupes.split_key(key)
+                    if (key in covered or dupes.twin_key(key, covered)
+                            or (card.kind == TODO and dupes.twin_row(title, due, todo_rows))):
+                        folded += 1
+                        continue
+                    covered.append(key)
                 seen.add(card.id)
                 cards.append(card)
                 self._loaded[card.id] = card
                 self._card_runs[card.id] = run.id
         if dropped:
             logger.info("Standing: %d kept card(s) left out (unreadable, changed or another account)", dropped)
+        if folded != getattr(self, "_folded", 0):
+            self._folded = folded
+            logger.info("Standing: %d waiting card(s) left out: the same to-do as a newer card, a decided one or a "
+                        "To-do row", folded)
         return cards
+
+    def _todo_rows(self) -> list[tuple[str, str]]:
+        """The To-do list's rows (title, due day) as the app has them now; [] with no Notion list."""
+        store = getattr(self.host, "_tn", None)
+        rows = getattr(store, "rows", None) or ()
+        return [(row.title, row.due.isoformat() if row.due else "") for row in rows]
 
     def _pending_ids(self) -> set[str]:
         """The standing cards a run file must stay for: still waiting, on their way (a hidden hold, queued,

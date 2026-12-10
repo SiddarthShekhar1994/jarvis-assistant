@@ -59,9 +59,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .. import signin_watch
+from .. import signin_watch, todo_notion
+from ..actions import CALENDAR, TODO
 from ..ask import stream
-from . import agents, radar, rules, schedule
+from . import agents, dupes, radar, rules, schedule
 from . import inbox as inbox_mod
 from .mailwatch import Batch, anything_new, new_mail, read_message
 from .model import (KIND_AGENT, KIND_RULE, TRIGGER_EVERY, TRIGGER_MAIL, TRIGGER_MANUAL, TRIGGER_TIME, Agent, Rule,
@@ -109,6 +110,7 @@ class Deps:
     # alias -> the Google account (sub) it is signed in to now ("" unknown or not the bound one); None: not checked
     binding: Callable[[str], str] | None = None
     busy: Callable[[], bool] = lambda: False                   # Windows says busy (presentation, ...) or a call
+    todos: Callable[[], Sequence[tuple[str, str]]] = lambda: ()   # the To-do rows' (title, due day): read only
     time_zone_name: str = ""
     deadline_s: float = DEADLINE_S
 
@@ -586,8 +588,12 @@ class _Check:
         from .cards import record
 
         cards = []
+        repeats = 0
         for card, line, key in made:
             if self.state.proposed(agent.id, key):
+                continue
+            if self.repeats(card, key):
+                repeats += 1
                 continue
             cards.append(record(card, line=line, job={"kind": KIND_AGENT, "id": agent.id}, key=key))
             self.state.note_proposed(agent.id, key, self.now.date())
@@ -607,6 +613,25 @@ class _Check:
                    counts={"mails": len(items), "events": len(events), "cards": len(cards)})
         logger.info("Standing: agent %s ran (%s): %d mail(s), %d event(s), %d card(s)", agent.id, due_kind,
                     len(items), len(events), len(cards))
+        if repeats:
+            logger.info("Standing: agent %s: %d card(s) left out (proposed before in other words, or already a To-do)",
+                        agent.id, repeats)
+
+    def repeats(self, card: Any, key: str) -> bool:
+        """A to-do or calendar card that is the same thing as one proposed before by any job (its title reworded, the
+        same due day: L-B5 of the bug hunt of 2026-12-08), declined or not, or a to-do already on the To-do list."""
+        if card.kind not in (TODO, CALENDAR):
+            return False
+        if dupes.twin_key(key, (other for job in self.state.data["proposed"].values() for other in job)):
+            return True
+        if card.kind != TODO:
+            return False
+        try:
+            rows = list(self.deps.todos())
+        except Exception:  # noqa: BLE001 - the list can't be read: the card is kept
+            rows = []
+        title, due = dupes.split_key(key)
+        return bool(dupes.twin_row(title, due, rows))
 
     def lands_sheet(self, agent: Agent) -> tuple[str, list[Any]] | None:
         """An agent landing in a sheet: (its name, its columns), read only from the docs folder (never a row; nothing
@@ -875,6 +900,7 @@ def real_deps(config: Any, instance: str) -> Deps:
 
     return Deps(readers=readers, engine=StandingEngine(config.ask, StandingFiles(config.data_dir)),
                 calendars=calendars, notes=notes, own=own, tidy=tidy_clients, written_to=history.knows,
+                todos=lambda: todo_notion.saved_titles(config.data_dir),
                 binding=binding,
                 busy=lambda: schedule.busy(bool(getattr(getattr(config, "voice", None), "quiet_in_calls", True))),
                 app_running=lambda: hotkey.mutex_exists("Local\\" + instance),
