@@ -45,7 +45,11 @@ RUNS = ("AM", "PM")
 ANSWERS = ("read", "dismissed", "done")
 HEARD_ANSWERS = ("read", "done")      # answers that mean the briefing was heard (so viewed)
 DEFAULT_SLOTS: Mapping[str, str] = {"AM": "10:12", "PM": "23:42"}
-CATCH_UP_MAX_AGE = timedelta(hours=3)   # a slot older than this is not caught up
+# A slot older than this is not caught up. 3 h lost the Dec 7 AM briefing: never shown, and the logon / unlock
+# catch-ups at 15:04, 15:06 and 16:42 each found "no scheduled briefing in the last 3 hours" (bug hunt E-B6). 8 h: an
+# afternoon logon still gets the morning's, a logon after 07:42 no longer gets last night's (the AM comes at 10:12).
+CATCH_UP_MAX_AGE = timedelta(hours=8)
+CALL_HOLD_MAX_AGE = timedelta(hours=3)  # a scheduled arrival waits for a call's end at most this long from its start
 ANSWER_MAX_AGE = timedelta(hours=18)    # an answer this long after a slot still settles it
 BRIEFING_SLOT_WINDOW = timedelta(hours=12)   # a briefing belongs to a slot this close to its update
 KEEP_DAYS = 14

@@ -7230,6 +7230,7 @@ class AppController(QObject):
         # When the current run began waiting: freshness is judged against that day
         # too, so a PM briefing that was fresh at 23:42 is still fresh at 00:12.
         self._run_started = self._now()
+        self._launched_at = self._run_started    # start(): a call holds an arrival from this or the run's start
         self._logged_fetch = ""                  # content key / error last written to the activity log
         self._logged_error = ""
 
@@ -7795,6 +7796,7 @@ class AppController(QObject):
     def start(self) -> None:
         logger.info("Controller starting (launch: %s, expected run: %s, read immediately: %s)",
                     self.launch, self.expected_run or "any", self.launch == LAUNCH_READ)
+        self._launched_at = self._now()
         self._run_started = self._scheduled_start(self.expected_run)
         self._audio_dir = self._prepare_audio_dir()
         self._store.prune()
@@ -14814,28 +14816,33 @@ class AppController(QObject):
         self._release_arrival_hold()
         if self.state != STATE_WAITING:
             return
-        from .runstate import CATCH_UP_MAX_AGE
+        from .runstate import CALL_HOLD_MAX_AGE
 
-        if self._now() - self._run_started > CATCH_UP_MAX_AGE:
+        if self._now() - self._call_hold_from() > CALL_HOLD_MAX_AGE:
             logger.info("Calls: the briefing waited past its catch-up window; nothing shown")
             self.quit()
             return
         self._arrive()
 
     def _hold_arrival_for_call(self) -> None:
-        """A scheduled arrival waits for the call's end - at most until the catch-up window (CATCH_UP_MAX_AGE from
+        """A scheduled arrival waits for the call's end - at most until the call hold's window (CALL_HOLD_MAX_AGE from
         the run's start) closes: a single-shot timer then ends the hidden run, showing nothing."""
         if self._call_arrival_held:
             return
-        from .runstate import CATCH_UP_MAX_AGE
+        from .runstate import CALL_HOLD_MAX_AGE
 
         self._call_arrival_held = True
-        left_ms = int((self._run_started + CATCH_UP_MAX_AGE - self._now()).total_seconds() * 1000)
+        left_ms = int((self._call_hold_from() + CALL_HOLD_MAX_AGE - self._now()).total_seconds() * 1000)
         self._call_deadline = self._make_timer(self._call_deadline_passed, single_shot=True,
                                                interval_ms=max(0, left_ms))
         self._call_deadline.start()
         logger.info("Calls: the %s briefing waits for the call to end (at most %d min)", self.expected_run or "new",
                     max(0, left_ms) // 60_000)
+
+    def _call_hold_from(self) -> datetime:
+        """The call hold's window starts at the run's start or this launch, whichever is later: a catch-up launch
+        hours after its slot (CATCH_UP_MAX_AGE is 8 h) still waits for a call's end."""
+        return max(self._run_started, getattr(self, "_launched_at", self._run_started))
 
     def _release_arrival_hold(self) -> None:
         self._call_arrival_held = False
