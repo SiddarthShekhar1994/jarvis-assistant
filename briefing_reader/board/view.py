@@ -11,7 +11,8 @@ its place when it can't be.
                           approvalsRequested(id), holdRequested(id, on) (a closed frame's row has the pointer or the
                           keyboard focus: its Bring back stays offered), retryRequested(id) (a failed frame's Try
                           again: only one the app sent with "retry", once per sending), todoRequested(id, key, done) (the
-                          box of a to-do frame's row: ticked or not), settingRequested(id, key, on) (a settings frame's press: a row's
+                          box of a to-do frame's row: ticked or not), goItemRequested(id, token) (a to-do row's Go: the app holds the link),
+                          settingRequested(id, key, on) (a settings frame's press: a row's
                           box "tick:<n>" or a button's word), codeRequested(id, key, ask) (a code frame's press),
                           meetingRequested(id, key, card, why) (a meeting frame's press; ``why``: the owner's optional
                           reason with a Not this, "" otherwise), sendTheseRequested(id) (the "Send these N" button of an
@@ -527,6 +528,7 @@ class BoardView(QWidget):
     retryRequested = Signal(str)           # a failed frame's Try again (only a frame the app sent with "retry", once)
     briefingRequested = Signal(str, int, str, str)   # a briefing frame's button: the frame, its row, the word
     #                                                  (BRIEFING_ACTS) and the row's token
+    goItemRequested = Signal(str, str)               # a to-do row's Go: the frame, the row's Go token (the app holds the link)
     todoRequested = Signal(str, str, bool)           # a to-do frame's box: the frame, the row's key, ticked (True) or not
     settingRequested = Signal(str, str, bool)        # a settings frame's press: the frame, its key ("tick:<n>" or a
     #                                                  button's word: protocol.SETTING_ACTS), ticked (True) or not
@@ -1158,6 +1160,8 @@ class BoardView(QWidget):
             self.briefingRequested.emit(request.frame_id, request.row, request.act, request.token)
         elif kind == "todo":
             self.todoRequested.emit(request.frame_id, request.key, request.on)
+        elif kind == "go_item":
+            self.goItemRequested.emit(request.frame_id, request.token)
         elif kind == "setting":
             self.settingRequested.emit(request.frame_id, request.key, request.on)
         elif kind == "code":

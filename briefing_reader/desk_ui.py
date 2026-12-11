@@ -91,7 +91,7 @@ import shiboken6
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QApplication, QWidget
 
-from . import holo, hud
+from . import go_links, holo, hud
 from . import live as live_events
 from . import pictures, snapshots, todo_done, todo_notion, todo_rescan
 from .board import ask_frames
@@ -242,6 +242,7 @@ class DeskController(QObject):
         self.canvas: Any = None             # canvas_ui.CanvasController while Home is the canvas (PLAN-canvas part 1)
         self.reading = host.window.reading
         self.feed = BoardFeed(close_s=self.CLOSE_S, clear_s=self.CLEAR_S)
+        self.go_links = go_links.GoLinks()  # a to-do row's Go token -> its link (the page never has a link)
         self.board: Any = None
         self._factory = factory or default_factory
         self._clock = clock
@@ -340,6 +341,9 @@ class DeskController(QObject):
         tick = getattr(view, "todoRequested", None)
         if tick is not None:
             tick.connect(self._on_todo_tick)
+        go_item = getattr(view, "goItemRequested", None)
+        if go_item is not None:
+            go_item.connect(self._on_go_item)
         setting = getattr(view, "settingRequested", None)
         if setting is not None:
             setting.connect(self._on_setting)
@@ -790,6 +794,24 @@ class DeskController(QObject):
             self._todo_refused(frame_id, key)
             return
         self.counts["todo:ticked" if done else "todo:unticked"] += 1
+
+    def _on_go_item(self, frame_id: str, token: str) -> None:
+        """The Go of a to-do row (board.protocol's "go_item" request, checked): only a row this frame has - the frame is a
+        to-do frame and one of its rows carries the token - is looked up in this controller's own table of links
+        (go_links.GoLinks); the link it holds opens in the owner's browser through the rundown's public-https-only path
+        (rundown_ui.open_link). A token that is unknown, expired or not on the frame does nothing (a DEBUG line, no word
+        of the row or the link). Counted by word only."""
+        message = self.feed.frame_message(frame_id) or {}
+        rows = (message.get("body") or {}).get("rows") if message.get("kind") == "todos" else None
+        shown = any(isinstance(item, dict) and item.get("go") == token for item in rows or ())
+        link = self.go_links.resolve(token) if shown else ""
+        opener = getattr(getattr(self.host, "rundown", None), "open_link", None)
+        if not link or not callable(opener):
+            self.counts["go_item:none"] += 1
+            logger.debug("Board: a Go press did nothing (%s)", "no link" if not link else "no browser path")
+            return
+        opened = go_links.open_with(link, opener)
+        self.counts["go_item:opened" if opened else "go_item:refused"] += 1
 
     def _on_setting(self, frame_id: str, key: str, on: bool) -> None:
         """A press on the settings card (board.protocol's "setting" request, checked): only a frame this board holds as a
@@ -1354,11 +1376,13 @@ class DeskController(QObject):
         if not todos and not deadlines and not notion and not note and not self.feed.holds("todos"):
             return []
         ticked = todo_done.done_keys(host)
+        links = getattr(self, "go_links", None)
+        go = go_links.todo_go(host, links) if links is not None else None
 
         def build(frame_id: str) -> Any:
             built = board_frames.from_todos(todos, deadlines, frame_id=frame_id, now=self._now(), statuses=statuses,
                                             done_keys=ticked, as_of=todo_rescan.as_of(host), hour24=self._hour24(),
-                                            notion=notion, note=note)
+                                            notion=notion, note=note, go=go)
             if (built.frame or {}).get("status") == "empty" and not self.feed.holds("todos"):
                 return board_frames.Built()      # empty, and its frame is not on the board (or left for this answer's
             return built                         # room): no new empty one

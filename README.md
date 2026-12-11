@@ -7842,6 +7842,7 @@ briefing_reader/desk_ui.py    the desk's controller: makes and feeds the board, 
 briefing_reader/canvas_ui.py  Home as the canvas: starts its page with the window, tells it the orb and the corners, takes its buttons' words
 briefing_reader/canvas_view.py  the canvas's native half: the ask line, the caption and the one tile over the page
 briefing_reader/canvas_now.py  the resting "Now" group: what waits for your OK, today, to-dos and agents, kept current
+briefing_reader/go_links.py  the Go of a to-do row: its link kept in Python behind a token (never in the page), its one-line summary, public https only
 briefing_reader/window_chrome.py  the canvas window's Windows behaviour: snap, Win+arrows, the taskbar, Snap Layouts, the system menu
 briefing_reader/coder_ui.py    "Jarvis codes for you": the picker, the job's CODE screen, the cards only a click answers, the voice words, the pull request's confirm card
 briefing_reader/coder/        the coder's parts: argv, policy, git (checkpoint and Undo), state, runner, frames, finder (the project search), speech, pr (Open a PR)

@@ -135,6 +135,11 @@ Cases:
                frames keep their places); the corner's "Now" shown only while the app says so, a press posting "now";
                a day with nothing booked ("empty") only as tall as its words;
                hostile bodies put into board.apply directly refused by the page
+    todo_go    the Go and the one-line summary of a to-do row (the "Next up" plan, part 1) in the real canvas page: a row
+               with a target shows its summary and a real Go button that a real click turns into one "go_item" request
+               (the frame and the token, nothing else); a row without one has no Go button; no attribute holds a link
+               or a token; the tick still asks "todo" alone; a ticked row's Go goes; hostile words stay text; bodies with a
+               bad summary or token are refused by the page and the protocol
     todo_tick  the to-do tick (PLAN-todo part 1) in the real canvas page: the boxes of open and done rows are real
                buttons (role checkbox, a 32 px hit area, none on a WAITS row); a real click ticks (the classes, the
                strike across the words, DONE, the app told once with the frame, the key and the state), the row slides
@@ -1092,6 +1097,8 @@ def main(case: str) -> dict[str, Any]:
         report.update(capture_case(make, wait_until, pump, main_world, settle_end))
     elif case == "todo_tick":
         report.update(todo_tick_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "todo_go":
+        report.update(todo_go_case(make, wait_until, pump, main_world, settle_end))
     elif case == "settings":
         report.update(settings_case(make, wait_until, pump, main_world, settle_end))
     elif case == "code":
@@ -2250,6 +2257,27 @@ _HELD_HOOK = r"""(function () {
   return 1;
 })()"""
 
+# "It grows" is sampled by the page itself, by the grow's own clock: the first frame at least 60 ms into its 260 ms. A
+# Python wait of 60 ms after the card shows ran past the whole grow on a loaded PC (the "Next up" suite, 2026-12-11).
+_GROW_HOOK = r"""(function () {
+  window.__grow = null;
+  var began = performance.now();
+  function look() {
+    var card = document.querySelector('#big .big-card');
+    var grow = card ? card.getAnimations().filter(function (a) {
+      return !(a instanceof CSSTransition) && !(a instanceof CSSAnimation) && a.playState === 'running'; })[0] : null;
+    if (grow && grow.currentTime >= 60) {
+      var r = card.getBoundingClientRect();
+      window.__grow = {transform: getComputedStyle(card).transform, at: Math.round(grow.currentTime),
+                       card: {left: r.left, top: r.top, width: r.width, height: r.height}};
+    } else if (performance.now() - began < 10000) {
+      requestAnimationFrame(look);
+    }
+  }
+  requestAnimationFrame(look);
+  return 1;
+})()"""
+
 # Part 5c fixes, round 2: a test-only layout mark in the view's bottom-right corner, magenta while the page is laid out
 # wide (open big) and cyan at its own size; a MutationObserver repaints it before the next frame, so every frame Qt can
 # show carries the layout it was made for. (CSSOM: the page's policy allows it; no style sheet, no markup.)
@@ -2461,14 +2489,19 @@ def big_case(wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> di
     report["frame_start"] = start
     proxy = board.web_view().focusProxy()
     point = QPoint(int(start["left"] + start["width"] / 2), int(start["top"] + 30))
+    main_world(board, _GROW_HOOK)
     opening.clear()
     _double_click(proxy, point)
     opened_at = time.monotonic()
     wait_until(lambda: desk.big.state() == "open", 5)
     report["veil_shown"] = reading.desk_page().veil.shown()
     wait_until(lambda: page()["card"] is not None, 5)
-    pump(0.06)
-    report["mid_open"] = page()
+
+    def grown() -> Any:
+        return json.loads(main_world(board, "JSON.stringify(window.__grow)") or "null")
+
+    wait_until(lambda: grown() is not None, 5)
+    report["mid_open"] = {**page(), **(grown() or {})}        # the page's own mid-grow sample (none: the page's now)
     pump(0.7)
     report["open"] = page()
     report["open_view"] = list(board.geometry().getRect())
@@ -6270,6 +6303,158 @@ def todo_tick_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settl
         dict(base, body={"rows": [dict(row, key=7)]}),
         dict(base, body={"rows": [dict(row, text="", meta="+1 MORE")]}),
         dict(base, body={"rows": [dict(row, link="https://example.org")]}),
+    ]
+    report["page_refuses"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in bad]
+    refused = []
+    for item in bad:
+        try:
+            protocol.check_message(item, set())
+            refused.append(False)
+        except protocol.Refused:
+            refused.append(True)
+    report["protocol_refuses"] = refused
+    report["bad_frames"] = main_world(board, "document.querySelectorAll('#title-bad').length")
+    counts = board.counts()
+    report["blocked"] = counts.get("blocked", {})
+    report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
+    settle_end(report, board)
+    return report
+
+
+TODO_GO_ROWS = """JSON.stringify(Array.from(document.querySelectorAll('#board .td-row')).map(function (r) {
+  var go = r.querySelector('button.td-go');
+  var sum = r.querySelector('.td-sum');
+  var gb = go ? go.getBoundingClientRect() : null;
+  var mb = r.querySelector('.td-meta').getBoundingClientRect();
+  return {title: r.querySelector('.td-text > span').textContent, sum: sum ? sum.textContent : null, cls: r.className,
+          go: go ? go.textContent : null, gap: !!r.querySelector('.td-go-gap'),
+          go_hidden: go ? getComputedStyle(go).visibility : null, meta_right: Math.round(mb.right),
+          sum_clip: sum ? [getComputedStyle(sum).whiteSpace, getComputedStyle(sum).textOverflow,
+                           getComputedStyle(sum).overflow, sum.scrollWidth > sum.clientWidth] : null,
+          sum_font: sum ? getComputedStyle(sum).fontSize + '/' + getComputedStyle(sum).lineHeight : null,
+          go_box: gb ? [Math.round(gb.width), Math.round(gb.height)] : null,
+          top: Math.round(r.getBoundingClientRect().top), height: Math.round(r.getBoundingClientRect().height)};
+}))"""
+
+
+def todo_go_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """The Next-up plan, part 1: a to-do row's summary and Go in the real canvas page (see the module doc's "todo_go")."""
+    from datetime import date, datetime
+
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from briefing_reader import agenda
+    from briefing_reader.actions import STATUS_CREATED, parse_action_line
+    from briefing_reader.agenda import Deadline
+    from briefing_reader.board import frames, protocol
+    from briefing_reader.go_links import GoLinks, TodoGo
+    from briefing_reader.rundown import RundownItem
+    from briefing_reader.todo_notion import NotionTodo
+
+    report: dict[str, Any] = {}
+    now = datetime(2026, 11, 17, 10, 0)
+    hostile = "Print the poster <img src=x onerror=window.pwned=41>"
+    mail = "https://mail.google.com/mail/u/0/#all/abc123"
+    event = "https://www.google.com/calendar/event?eid=abc123"
+    links = GoLinks()
+    briefing = [
+        RundownItem(key="k1", title="Fill the Harbor Lights survey", why="Survey link from the Harbor Lights mail.", link=mail),
+        RundownItem(key="k2", title=hostile, why="Say <b>this</b> as text: <script>window.pwned=42</script>",
+                    link="https://example.org/poster"),
+    ]
+    go = TodoGo(links, briefing)
+    cards = [
+        parse_action_line("Todo: title=Fill the Harbor Lights survey | due=2026-11-17 | block= | acct= | link="),
+        parse_action_line("Todo: title=Send the budget notes | due=2026-11-19 | block= | acct= | link="),
+        parse_action_line(f"Todo: title={hostile} | due=2026-11-18 | block= | acct= | link="),
+    ]
+    exam = Deadline("Final exam", datetime(2026, 11, 18, 9, 0), "Calendar", agenda.ORIGIN_CALENDAR, link=event)
+    lab = NotionTodo("0123456789abcdef0123456789abcdef", "Lab write-up for the seminar", "Not started", date(2026, 11, 20),
+                     "", kind="Homework")
+
+    def model(*finished: str) -> dict[str, Any]:
+        statuses = {card.id: ("done" if card.id in finished else STATUS_CREATED) for card in cards}
+        built = frames.from_todos(cards, [exam], frame_id="tg1", now=now, statuses=statuses, notion=[lab], go=go)
+        return dict(built.frame, group="g1", changed=False)
+
+    host, board = _canvas2_start(make, wait_until, pump, (1440, 900))
+    report["ready"] = board.is_ready()
+    board.set_motion("lively")
+    go_asked: list[list[Any]] = []
+    tick_asked: list[list[Any]] = []
+    board.goItemRequested.connect(lambda frame_id, token: go_asked.append([frame_id, token]))
+    board.todoRequested.connect(lambda frame_id, key, done: tick_asked.append([frame_id, key, done]))
+    first = model()
+    report["frame_rows"] = first["body"]["rows"]
+    report["tokens"] = {row["text"]: row.get("go", "") for row in first["body"]["rows"]}
+    _canvas2_put(board, [first])
+    pump(2.0)
+
+    def rows() -> list[dict[str, Any]]:
+        return json.loads(main_world(board, TODO_GO_ROWS))
+
+    def rect(selector: str, text: str) -> dict[str, float]:
+        script = ("JSON.stringify((function () { var r = Array.from(document.querySelectorAll('#board .td-row'))"
+                  ".find(function (x) { return x.textContent.indexOf(%s) >= 0; }).querySelector(%s)"
+                  ".getBoundingClientRect(); return {left: r.left, top: r.top, width: r.width, height: r.height}; })())")
+        return json.loads(main_world(board, script % (json.dumps(text), json.dumps(selector))))
+
+    def click(selector: str, text: str) -> None:
+        at = rect(selector, text)
+        QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         QPoint(int(at["left"] + at["width"] / 2), int(at["top"] + at["height"] / 2)))
+
+    report["before"] = rows()
+    stills = os.environ.get("JARVIS_PROBE_STILLS", "")
+    if stills:
+        Path(stills).mkdir(parents=True, exist_ok=True)
+        host.grab().save(str(Path(stills) / "todo_go_1.png"))
+    report["no_leak"] = json.loads(main_world(board, """JSON.stringify({pwned: typeof window.pwned,
+        attrs: Array.from(document.querySelectorAll('#board .frame *')).some(function (el) {
+          return Array.from(el.attributes).some(function (a) { return /pwned|onerror|https?:|g[0-9a-f]{20}/.test(a.value); }); }),
+        made: document.querySelectorAll('#board .frame img, #board .frame a, #board .frame script').length,
+        links_in_text: /https?:/.test(document.querySelector('#board .frame').textContent)})"""))
+
+    # 1. a real click on a row's Go asks once, with the frame and the token only
+    click("button.td-go", "Harbor Lights")
+    pump(0.4)
+    report["go_asked"] = [list(item) for item in go_asked]
+    report["tick_asked_after_go"] = [list(item) for item in tick_asked]
+    # a row with no Go: its place is a gap; a click there asks nothing
+    report["budget"] = next(row for row in rows() if "budget" in row["title"])
+    click(".td-meta", "Send the budget")
+    pump(0.3)
+    report["go_asked_after_gap"] = len(go_asked)
+
+    # 2. the tick still asks "todo" alone, and the ticked row's Go goes
+    click("button.td-box", "Harbor Lights")
+    pump(0.3)
+    report["tick_asked"] = [list(item) for item in tick_asked]
+    report["ticked"] = next(row for row in rows() if "Harbor" in row["title"])
+    before = len(go_asked)
+    pump(1.2)
+    report["go_asked_after_tick"] = len(go_asked) - before
+    board.apply(model(cards[0].id))
+    pump(2.0)
+    report["done_row"] = next(row for row in rows() if "Harbor" in row["title"])
+    board.apply(model())
+    pump(1.5)
+
+    # 3. bodies the page and the protocol refuse
+    base = {"type": "frame", "id": "bad", "kind": "todos", "title": "Bad", "meta": "", "status": "ok",
+            "status_text": "", "status_meta": "", "waits": "", "changed": False, "pinned": False, "closed": False}
+    row = {"text": "x", "meta": "", "state": "open", "key": "a1b2c3d4e5f60718"}
+    token = "g0123456789abcdef0123"
+    bad = [
+        dict(base, body={"rows": [dict(row, summary="x" * 101)]}),
+        dict(base, body={"rows": [dict(row, summary="")]}),
+        dict(base, body={"rows": [dict(row, summary=7)]}),
+        dict(base, body={"rows": [dict(row, go="https://example.org/")]}),
+        dict(base, body={"rows": [dict(row, go=token + "0")]}),
+        dict(base, body={"rows": [dict(row, go=token, state="done")]}),
+        dict(base, body={"rows": [dict(row, go=token, text="", meta="+1 MORE")]}),
+        dict(base, body={"rows": [dict(row, url="https://example.org/")]}),
     ]
     report["page_refuses"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in bad]
     refused = []
