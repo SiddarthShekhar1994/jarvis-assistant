@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from dataclasses import replace
 from datetime import date, datetime
 from types import SimpleNamespace
 
@@ -91,13 +92,13 @@ class MergeTests(unittest.TestCase):
             self.assertEqual(rows[0]["key"], mine.id)
 
     def test_a_deadline_is_merged_and_a_title_that_is_only_close_is_not(self) -> None:
-        deadline = Deadline("Final exam", datetime(2026, 11, 18, 9, 0), "Calendar", agenda.ORIGIN_CALENDAR, link=EVENT)
-        rows = rows_of(self.build(deadlines=[deadline], briefing=[up("Final exam", why="Room 4.", acts=("open",),
+        deadline = Deadline("Chemistry final exam", datetime(2026, 11, 18, 9, 0), "Calendar", agenda.ORIGIN_CALENDAR, link=EVENT)
+        rows = rows_of(self.build(deadlines=[deadline], briefing=[up("Chemistry final exam", why="Room 4.", acts=("open",),
                                                                      token=TOKEN, link=MAIL)]))
         self.assertEqual(len(rows), 1)
         self.assertEqual(self.links.resolve(rows[0]["go"]), EVENT)                      # its own Go, not the item's
         self.assertNotIn("acts", rows[0])                                               # Open is left to Go
-        rows = rows_of(self.build(deadlines=[deadline], briefing=[up("Final exam review session", why="x")]))
+        rows = rows_of(self.build(deadlines=[deadline], briefing=[up("Chemistry final exam review session", why="x")]))
         self.assertEqual(len(rows), 2)
 
     def test_a_briefing_item_with_no_row_is_a_row_of_its_own_with_its_go_and_buttons_and_no_tick(self) -> None:
@@ -109,6 +110,17 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(row["summary"], "Asked for times.")
         self.assertEqual(self.links.resolve(row["go"]), MAIL)
         self.assertEqual((row["acts"], row["act_token"]), (["send", "edit", "done", "not_important"], TOKEN))
+
+    def test_a_generic_title_is_never_merged_by_its_words_but_the_card_it_acts_on_is(self) -> None:
+        mine = card("Submit assignment")
+        item = up("Submit assignment", why="From another class.", acts=("review",), token=TOKEN)
+        rows = rows_of(self.build(todos=[mine], statuses=open_status(mine), briefing=[item]))
+        self.assertEqual(len(rows), 2)                                                   # two rows: no borrowed words
+        self.assertEqual(sum(1 for row in rows if row.get("summary") == "From another class."), 1)
+        self.assertEqual([row["key"] for row in rows].count(mine.id), 1)
+        self.assertNotIn("acts", next(row for row in rows if row["key"] == mine.id))
+        rows = rows_of(self.build(todos=[mine], statuses=open_status(mine), briefing=[replace(item, action_id=mine.id)]))
+        self.assertEqual(len(rows), 1)                                                   # its own id is not a words match
 
     def test_an_item_that_has_no_why_or_link_still_makes_a_row(self) -> None:
         row = rows_of(self.build(briefing=[up("Pay the Tailspin club dues")]))[0]
@@ -139,7 +151,7 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(only.frame["status"], "ok")
 
     def test_no_briefing_means_the_rows_are_exactly_what_they_were(self) -> None:
-        deadline = Deadline("Final exam", datetime(2026, 11, 18, 9, 0), "Calendar", agenda.ORIGIN_CALENDAR, link=EVENT)
+        deadline = Deadline("Chemistry final exam", datetime(2026, 11, 18, 9, 0), "Calendar", agenda.ORIGIN_CALENDAR, link=EVENT)
         kwargs = dict(todos=[card("Fill the Fabrikam survey")], deadlines=[deadline], notion=[notion_row()])
         plain = frames.from_todos(kwargs["todos"], kwargs["deadlines"], frame_id="n1", now=NOW, notion=kwargs["notion"])
         merged = self.build(**kwargs, briefing=[])
@@ -170,12 +182,12 @@ class OrderTests(unittest.TestCase):
 
     def test_the_briefings_order_comes_first_then_the_rest_by_due_with_the_undated_last(self) -> None:
         deadlines = [Deadline("Later essay", date(2026, 11, 25), "Canvas"), Deadline("Soon quiz", date(2026, 11, 18), "Canvas"),
-                     Deadline("Final exam", datetime(2026, 11, 18, 9, 0), "Calendar", agenda.ORIGIN_CALENDAR)]
-        briefing = [up("Final exam", acts=("done",), token=TOKEN), up("Pay the dues", token="12345678"),
+                     Deadline("Chemistry final exam", datetime(2026, 11, 18, 9, 0), "Calendar", agenda.ORIGIN_CALENDAR)]
+        briefing = [up("Chemistry final exam", acts=("done",), token=TOKEN), up("Pay the dues", token="12345678"),
                     up("Fill the survey", token="abcdef01")]
         cards = [card("Fill the survey", "2026-11-30")]
         order = self.titles(todos=cards, statuses=open_status(*cards), deadlines=deadlines, briefing=briefing)
-        self.assertEqual(order, ["Final exam", "Pay the dues", "Fill the survey", "Soon quiz", "Later essay"])
+        self.assertEqual(order, ["Chemistry final exam", "Pay the dues", "Fill the survey", "Soon quiz", "Later essay"])
 
     def test_the_notion_lists_today_first_order_still_decides_the_rest(self) -> None:
         rows = [notion_row("Later", due=date(2026, 11, 25), page_id=PAGE), notion_row("Today", due=date(2026, 11, 17), page_id=PAGE2),
@@ -184,8 +196,8 @@ class OrderTests(unittest.TestCase):
         self.assertEqual(self.titles(notion=rows), ["Today", "Later", "Undated"])      # (as before without a briefing)
 
     def test_done_rows_stay_last_even_when_they_are_the_briefings(self) -> None:
-        rows = [notion_row("Ticked one", done=True), notion_row("Open one", page_id=PAGE2)]
-        self.assertEqual(self.titles(notion=rows, briefing=[up("Ticked one"), up("Open one")]), ["Open one", "Ticked one"])
+        rows = [notion_row("Ticked reading list", done=True), notion_row("Open reading list", page_id=PAGE2)]
+        self.assertEqual(self.titles(notion=rows, briefing=[up("Ticked reading list"), up("Open reading list")]), ["Open reading list", "Ticked reading list"])
 
     def test_the_row_cap_and_more_row_are_as_before(self) -> None:
         briefing = [up(f"Task number {number}", token=f"{number:08x}") for number in range(10)]
@@ -251,6 +263,48 @@ class NowFrameTests(unittest.TestCase):
         self.assertEqual(len(posted), 2)
 
 
+class HostTests(unittest.TestCase):
+    def test_a_site_of_jarvis_s_own_shows_no_host_and_any_other_shows_its_name(self) -> None:
+        for link in (MAIL, EVENT, f"https://www.notion.so/{PAGE}", "https://notion.so/x", "https://docs.google.com/forms/d/1",
+                     "https://calendar.google.com/calendar/u/0/r", "https://school.instructure.com/courses/1"):
+            self.assertEqual(frames.go_host(link), "", link)
+        self.assertEqual(frames.go_host("https://forms.example.com/abc"), "forms.example.com")
+        self.assertEqual(frames.go_host("https://www.google.com/search?q=x"), "www.google.com")   # only /calendar/ is Jarvis's own
+        self.assertEqual(frames.go_host(""), "")
+        self.assertEqual(frames.go_host(None), "")
+
+    def test_an_international_host_carries_the_warning_the_briefing_rows_use(self) -> None:
+        shown = frames.go_host("https://xn--e1afmkfd.example.com/x")
+        self.assertTrue(shown.startswith("xn--e1afmkfd.example.com"))
+        self.assertTrue(shown.endswith(actions.IDN_WARNING))
+        self.assertEqual(shown, frames.host_note("https://xn--e1afmkfd.example.com/x"))     # the very words rundown_ui's Open shows
+        from briefing_reader import rundown_ui
+        self.assertEqual(rundown_ui.link_note("https://xn--e1afmkfd.example.com/x"), shown)
+        self.assertEqual(rundown_ui.link_note("https://forms.example.com/abc"), "forms.example.com")
+
+    def test_a_long_host_is_cut_from_its_start(self) -> None:
+        shown = frames.go_host("https://" + "a" * 30 + "." + "b" * 40 + ".example.com/x")
+        self.assertTrue(shown.startswith("\u2026") and shown.endswith("example.com"))
+        self.assertLessEqual(protocol.units(shown), frames.HOST_CAP)
+
+    def test_a_row_with_a_go_to_such_a_site_has_the_host_and_the_checker_takes_it_only_there(self) -> None:
+        links = GoLinks()
+        go = TodoGo(links)
+        item = up("Prepare the Contoso demo", link="https://forms.example.com/abc", acts=("review",), token=TOKEN)
+        mail = up("Reply to the Contoso recruiter", link=MAIL)
+        built = frames.from_todos([], [], frame_id="n1", now=NOW, go=go, briefing=[item, mail], title="NEXT UP")
+        demo, reply = rows_of(built)
+        self.assertEqual(demo["host"], "forms.example.com")
+        self.assertNotIn("host", reply)
+        protocol.check_message(built.frame, set())
+        frame = dict(built.frame)
+        for bad in (dict(demo, go=None), {key: value for key, value in demo.items() if key != "go"}, dict(demo, host="")):
+            if bad.get("go") is None:
+                bad.pop("go", None)
+            with self.assertRaises(protocol.Refused):
+                protocol.check_message(dict(frame, body={"rows": [bad]}), set())
+
+
 class FeedTests(unittest.TestCase):
     def test_a_rebuilt_frame_whose_buttons_changed_is_changed(self) -> None:
         row = {"text": "Pay", "meta": "", "state": "open", "key": "", "acts": ["done"], "act_token": TOKEN}
@@ -259,6 +313,17 @@ class FeedTests(unittest.TestCase):
         self.assertNotEqual(feed.substance(before), feed.substance(after))
         self.assertNotEqual(feed.substance(before), feed.substance({"kind": "todos", "title": "NEXT UP",
                                                                     "body": {"rows": [dict(row, acts=["review"])]}}))
+
+
+class SubstanceTests(unittest.TestCase):
+    def test_a_rebuilt_frame_where_only_the_summary_or_the_go_changed_is_changed(self) -> None:
+        row = {"text": "Pay", "meta": "", "state": "open", "key": "", "summary": "Due Friday.", "go": "g" + "0" * 20}
+        before = {"kind": "todos", "title": "NEXT UP", "body": {"rows": [row]}}
+        for change in ({"summary": "Due Monday."}, {"go": "g" + "1" * 20}, {"host": "example.org"}):
+            after = {"kind": "todos", "title": "NEXT UP", "body": {"rows": [dict(row, **change)]}}
+            self.assertNotEqual(feed.substance(before), feed.substance(after), change)
+        same = {"kind": "todos", "title": "NEXT UP", "body": {"rows": [dict(row, meta="TODAY")]}}
+        self.assertEqual(feed.substance(before), feed.substance(same))                   # the due words still never count
 
 
 class CheckerTests(unittest.TestCase):

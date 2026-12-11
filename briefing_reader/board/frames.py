@@ -69,6 +69,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as clock_time
 from typing import Any
+from urllib.parse import urlsplit
 
 from .. import actions, agenda, go_links, live, persona, pictures, todo_notion
 from ..followups import OWED, WAITING, age_words
@@ -721,6 +722,47 @@ def _notion_meta(row: Any, now: datetime) -> str:
     return joined if code and protocol.units(joined) <= protocol.META_CAP else words
 
 
+HOST_CAP = 60                           # the host shown by a Go (cut from its start: its end says whose site it is)
+# Hosts whose Go says nothing: the sites Jarvis itself links to (a card's Open list, Notion and Google's own pages).
+_QUIET_HOSTS = (*actions.BUILTIN_LINK_HOSTS, "notion.so", "*.notion.so", "mail.google.com", "calendar.google.com")
+
+
+def host_note(link: Any, cap: int = HOST_CAP) -> str:
+    """The host a link opens (cut from its start), with the IDN warning for an "xn--" host - the words the briefing rows show
+    next to their Open; "" for no link or no host."""
+    host = actions.link_host(link) if isinstance(link, str) and link else ""
+    if not host:
+        return ""
+    shown = cut_host(host, cap)
+    return f"{shown} - {actions.IDN_WARNING}" if actions.idn_host(link) else shown
+
+
+def go_host(link: Any) -> str:
+    """The host note of a Go's link - "" for a site of Jarvis's own (Gmail, Calendar, Notion, Docs, Drive, Meet, Slack, Canvas),
+    where the row's own words already say where it goes: any other host is shown, so a Go never opens a place unseen."""
+    if not isinstance(link, str) or not link:
+        return ""
+    host = actions.link_host(link).casefold()
+    try:
+        path = urlsplit(link).path
+    except ValueError:
+        path = ""
+    if actions._host_listed(host, _QUIET_HOSTS) or (host == "www.google.com" and path.startswith("/calendar/")):  # noqa: SLF001
+        return ""
+    return host_note(link)
+
+
+def _set_go(built: dict[str, Any], go: Any, token: str) -> None:
+    """The row's Go token and the host it opens (when that host is not one of Jarvis's own)."""
+    built["go"] = token
+    try:
+        host = go_host(go.links.resolve(token))
+    except Exception:  # noqa: BLE001 - a Go with no host words
+        host = ""
+    if host:
+        built["host"] = host
+
+
 def _with_go(built: dict[str, Any], go: Any, method: str, source: Any) -> dict[str, Any]:
     """``built`` (a to-do row) with the one-line ``summary`` and the Go ``token`` that ``go.<method>(source)`` (go_links.TodoGo:
     a Target) gives; a row that is done keeps its summary and has no Go. Nothing when ``go`` is None or it fails."""
@@ -736,7 +778,7 @@ def _with_go(built: dict[str, Any], go: Any, method: str, source: Any) -> dict[s
     if summary and built.get("text"):
         built["summary"] = summary
     if token and built.get("text") and built.get("state") != "done" and protocol.GO_TOKEN_RE.fullmatch(token):
-        built["go"] = token
+        _set_go(built, go, token)
     return built
 
 
@@ -767,7 +809,7 @@ def _merge_item(row: dict[str, Any], item: NextUpItem, go: Any) -> None:
         except Exception:  # noqa: BLE001 - no Go then
             token = ""
         if token and protocol.GO_TOKEN_RE.fullmatch(token):
-            row["go"] = token
+            _set_go(row, go, token)
     _item_acts(row, item)
 
 
@@ -887,8 +929,10 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
     claimed: set[int] = set()
     for index, item in enumerate(brief):
         name = go_links.title_key(item.title)
+        words_ok = go_links.matchable(item.title)         # (a title with no words of its own is never matched by its words)
         found = next((entry for entry in items if id(entry[1]) not in rank_of and (
-            (item.action_id and entry[2][1] == item.action_id) or go_links.title_key(entry[2][0]) == name)), None)
+            (item.action_id and entry[2][1] == item.action_id)
+            or (words_ok and go_links.title_key(entry[2][0]) == name))), None)
         if found is None:
             continue
         rank_of[id(found[1])] = index
@@ -1244,7 +1288,7 @@ def from_settings(view: Any, *, frame_id: str) -> Built:
 
 
 __all__ = ["BriefingRow", "Built", "DOT", "ELLIPSIS", "FOLLOWUPS_TITLE", "FREE_TITLE", "MORE", "PICTURE_WIDTH",
-           "REDIRECTED", "RESEARCH_TITLE", "NEXT_UP_TITLE", "NextUpItem", "TODOS_EMPTY", "TODOS_TITLE", "TOO_BIG", "WAITS_EMAIL", "WAITS_REPLY",
+           "REDIRECTED", "RESEARCH_TITLE", "NEXT_UP_TITLE", "NextUpItem", "go_host", "host_note", "TODOS_EMPTY", "TODOS_TITLE", "TOO_BIG", "WAITS_EMAIL", "WAITS_REPLY",
            "board_jpeg", "clean", "clean_text", "cut", "cut_host", "from_briefing", "from_briefing_list",
            "from_capture", "from_doc", "from_followups", "from_picture", "from_research", "from_settings", "from_sheet",
            "from_todos",

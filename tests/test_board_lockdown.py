@@ -2752,3 +2752,19 @@ class TodoGoTests(BoardProbeCase):
         self.assertEqual(report["rows_order"][:2], ["Prepare the Contoso demo", "Lab write-up for the seminar"])   # the briefing's order first
         self.assertEqual(report["briefing_asked"], [["tg1", 0, "review", "0a1b2c3d"]])      # the frame, the row's place, the word, its token
         self.assertEqual((report["tick_asked_after_act"], report["go_asked_after_act"]), ([], 0))      # not a tick, not a Go
+
+    def test_every_id_a_boxs_aria_labelledby_names_is_in_the_page_and_the_tick_is_named_by_its_words(self) -> None:
+        report = self.report("todo_go")
+        self.assertGreater(report["aria_checked"], 3)
+        self.assertEqual(report["aria_missing"], [])
+        self.assertEqual(report["tick_name"], "Mark done | Lab write-up for the seminar")   # the page's words, then the row's title
+
+    def test_a_go_to_a_site_that_is_not_jarvis_s_own_shows_its_host_beside_it(self) -> None:
+        report = self.report("todo_go")
+        rows = {row["title"]: row for row in report["before"]}
+        demo = rows["Prepare the Contoso demo"]                                 # https://example.org/demo
+        self.assertEqual((demo["host"], demo["host_inside"]), ("example.org", True))
+        self.assertEqual(demo["host_size"], "10px")
+        for quiet in ("Fill the Harbor Lights survey", "Final exam", "Lab write-up for the seminar"):   # Gmail, Calendar, Notion
+            self.assertIsNone(rows[quiet]["host"], quiet)
+        self.assertIsNone(rows["Send the budget notes"]["host"])                # no Go, no host

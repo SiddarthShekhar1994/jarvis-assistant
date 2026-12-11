@@ -6331,7 +6331,12 @@ TODO_GO_ROWS = """JSON.stringify(Array.from(document.querySelectorAll('#board .t
           acts_inside: Array.from(r.querySelectorAll('.td-acts button')).every(function (b) {
             var rb = r.getBoundingClientRect(), bb = b.getBoundingClientRect();
             return bb.left >= rb.left && bb.right <= rb.right && bb.bottom <= rb.bottom + 1; }),
-          box: r.querySelector('.td-box').tagName, sum: sum ? sum.textContent : null, cls: r.className,
+          box: r.querySelector('.td-box').tagName,
+          host: r.querySelector('.td-host') ? r.querySelector('.td-host').textContent : null,
+          host_inside: r.querySelector('.td-host') ? (function (h) {
+            var hb = h.getBoundingClientRect(), fb = r.closest('.frame').getBoundingClientRect();
+            return hb.left >= fb.left && hb.right <= fb.right && hb.bottom <= fb.bottom && hb.width > 0; })(r.querySelector('.td-host')) : null,
+          host_size: r.querySelector('.td-host') ? getComputedStyle(r.querySelector('.td-host')).fontSize : null, sum: sum ? sum.textContent : null, cls: r.className,
           go: go ? go.textContent : null, gap: !!r.querySelector('.td-go-gap'),
           go_hidden: go ? getComputedStyle(go).visibility : null, meta_right: Math.round(mb.right),
           sum_clip: sum ? [getComputedStyle(sum).whiteSpace, getComputedStyle(sum).textOverflow,
@@ -6425,6 +6430,13 @@ def todo_go_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
 
     report["before"] = rows()
     report["next_up_title"] = main_world(board, "document.getElementById('title-tg1').textContent")
+    report["aria_missing"] = json.loads(main_world(board, """JSON.stringify(Array.from(document.querySelectorAll(
+        '#board [aria-labelledby]')).map(function (el) { return el.getAttribute('aria-labelledby').split(/\\s+/).filter(function (id) {
+          return id && !document.getElementById(id); }); }).filter(function (missing) { return missing.length > 0; }))"""))
+    report["aria_checked"] = main_world(board, "document.querySelectorAll('#board [aria-labelledby]').length")
+    report["tick_name"] = main_world(board, "(function () { var b = document.querySelector('#board button.td-box');"
+                                            "return b.getAttribute('aria-labelledby').split(' ').map(function (id) {"
+                                            "return document.getElementById(id).textContent; }).join(' | '); })()")
     report["acts_rows"] = [row["title"] for row in report["before"]]
     stills = os.environ.get("JARVIS_PROBE_STILLS", "")
     if stills:

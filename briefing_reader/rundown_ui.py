@@ -256,14 +256,10 @@ def row_token(what: str, key: str) -> str:
 
 def link_note(link: str | None) -> str:
     """What a row shows of its Open's link: its host (cut from its start), with the IDN warning for an "xn--" host;
-    "" for none."""
+    "" for none (board.frames.host_note, which a to-do row's Go uses too)."""
     from .board import frames as board_frames
 
-    host = link_host(link or "") if link else ""
-    if not host:
-        return ""
-    shown = board_frames.cut_host(host, HOST_CAP)
-    return f"{shown} - {IDN_WARNING}" if idn_host(link or "") else shown
+    return board_frames.host_note(link or "", HOST_CAP)
 
 
 def _day_lead(day: date, today: date) -> str:

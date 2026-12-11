@@ -293,7 +293,13 @@ button.td-box:focus-visible, :root.keys button.td-box:focus { outline: 2px solid
 }
 .td-row.done .td-sum { color: var(--ink-4); }
 .td-row.has-go { grid-template-columns: 16px minmax(0, 1fr) fit-content(40%) 56px; }
-.td-go { justify-self: end; width: 56px; justify-content: center; }
+.td-go-cell { justify-self: end; position: relative; width: 56px; }
+.td-go { width: 56px; justify-content: center; }
+.td-host {                                                /* the host the Go opens, under it (the IDN warning wraps) */
+  position: absolute; right: 0; top: 100%; margin-top: 1px; width: max-content; max-width: 260px; text-align: right;
+  color: var(--ink-3); font-size: 9px; line-height: 11px; overflow-wrap: anywhere;
+}
+.td-row.done .td-host { visibility: hidden; }
 .td-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }       /* a briefing item's buttons, under its summary */
 .td-acts .bf-act { height: 22px; padding: 0 8px; font-size: 11px; }
 .td-row.done .td-go { visibility: hidden; }              /* (a row the owner just ticked: nothing left to go to) */

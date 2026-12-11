@@ -25,7 +25,7 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                     mail_thread  {"sender", "time", "text"}       (the text clamped to 3 lines by the page's style only)
                     mail_list    {"rows": [{"sender", "time", "subject", "meta", "unread"}]}
                     todos        {"rows": [{"text", "meta", "state" open / waits / done, "key"?, "unsaved"?, "summary"?,
-                                  "go"?, "acts"?, "act_token"?}], "note"?}
+                                  "go"?, "host"?, "acts"?, "act_token"?}], "note"?}
                                   ("key": the row's id for its tick - a Todo card's action id, a deadline's
                                   agenda.deadline_key or a Notion row's "nt-" and its page's 32 hex characters, 1 to
                                   TODO_KEY_CAP letters, digits, "-" or "_"; "" or absent: no box to press - a WAITS row
@@ -37,7 +37,9 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                                   Jarvis); "" or absent: none. No word of the data is ever a note.
                                   "summary": one line under the words (SUMMARY_CAP), only on a row with words; "go": the
                                   row's Go token (GO_TOKEN_RE), never on a done row - the app keeps the link, the page
-                                  only asks for it by the token: the "go_item" request; "acts": a row that is also a
+                                  only asks for it by the token: the "go_item" request; "host": the host that Go opens
+                                  (BRIEFING_HOST_CAP, with the IDN warning for an "xn--" host), shown next to it - only on a row
+                                  with a Go, and only when the host is not one of Jarvis's own sites; "acts": a row that is also a
                                   briefing item has its buttons - up to BRIEFING_ROW_ACTS_CAP distinct words of
                                   BRIEFING_ROW_ACTS, never on a done or "+N MORE" row - and "act_token" (the briefing
                                   row's token, BRIEFING_TOKEN_RE) that a press sends back as the "briefing" request
@@ -805,7 +807,7 @@ def _go_token(value: Any) -> str:
 
 
 def _todo_row(value: Any) -> dict[str, Any]:
-    fields = _fields(value, ("text", "meta", "state", "key", "unsaved", "summary", "go", "acts", "act_token"))
+    fields = _fields(value, ("text", "meta", "state", "key", "unsaved", "summary", "go", "host", "acts", "act_token"))
     state = _choice(fields.get("state", "open"), TODO_STATES)
     text = _text(fields.get("text", ""), TITLE_CAP)
     key = fields.get("key", "")
@@ -827,6 +829,11 @@ def _todo_row(value: Any) -> dict[str, Any]:
         if not text or state == "done":
             raise Refused(R_SHAPE)
         clean["go"] = _go_token(fields["go"])
+    if "host" in fields:                     # the host a Go opens: only on a row that has a Go
+        host = _text(fields["host"], BRIEFING_HOST_CAP)
+        if not host or "go" not in clean:
+            raise Refused(R_SHAPE)
+        clean["host"] = host
     if "acts" in fields or "act_token" in fields:      # buttons of a briefing item: a row with words, not done, with its token
         acts = _briefing_acts(fields.get("acts", []), BRIEFING_ROW_ACTS, BRIEFING_ROW_ACTS_CAP)
         token = _briefing_token(fields.get("act_token", ""), empty=False)

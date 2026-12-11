@@ -121,6 +121,25 @@ class SourceTests(unittest.TestCase):
         own = TodoGo(self.links, briefing).card(card(link=SURVEY))               # its own link comes first
         self.assertEqual(self.link_of(own), SURVEY)
 
+    def test_a_generic_title_never_takes_an_unrelated_items_link_or_why(self) -> None:
+        other = item("Reply to email", "An unrelated mail.", MAIL)
+        also = item("Submit assignment", "Another one.", MAIL, key="k2")
+        go = TodoGo(self.links, [other, also])
+        for title in ("Reply to email", "Submit assignment", "Complete the form", "Apply", "Meeting"):
+            self.assertFalse(go_links.matchable(title), title)
+        self.assertEqual(go.card(card("Reply to email", link="")).token, "")                    # no borrowed link
+        self.assertEqual(go.card(card("Reply to email", link="")).summary, "From the briefing")  # no borrowed why
+        self.assertEqual(go.deadline(Deadline("Submit assignment", date(2026, 11, 19), "Canvas")).token, "")
+        self.assertEqual(go.card_link(card("Submit assignment", link="")), "")
+
+    def test_a_title_with_three_words_and_one_of_its_own_still_matches(self) -> None:
+        go = TodoGo(self.links, [item("Reply to Contoso recruiter", "Asked for times.", MAIL)])
+        for title in ("Reply to Contoso recruiter", "reply to contoso recruiter!", "DUE: Reply to Contoso recruiter"):
+            self.assertTrue(go_links.matchable(title), title)
+        target = go.card(card("Reply to Contoso recruiter", link=""))
+        self.assertEqual((self.links.resolve(target.token), target.summary), (MAIL, "Asked for times."))
+        self.assertFalse(go_links.matchable("Contoso recruiter"))                               # two words only
+
     def test_a_title_that_is_only_close_is_not_a_match(self) -> None:
         briefing = [item("Fabrikam survey", "Not the same task.", MAIL), item("Fill the Fabrikam survey today", "No.", MAIL)]
         target = TodoGo(self.links, briefing).card(card())
@@ -297,7 +316,8 @@ class NotionRowTests(unittest.TestCase):
         link, summary = self.go(notion_row("Apply today", kind="Career"))
         self.assertEqual((link, summary), (f"https://www.notion.so/{PAGE}", "Career to-do in your Notion list"))
 
-    def test_the_mail_account_is_the_hosts_when_it_gives_one(self) -> None:
+    def test_a_career_search_opens_the_mail_account_the_table_is_given(self) -> None:
+        # (todo_go gives none, so the app's rows search the first Google account of the browser: the accepted default)
         target = TodoGo(self.links, (), self.kept, mail_user="2").notion(notion_row("Fabrikam assessment", kind="Career"))
         self.assertTrue(self.links.resolve(target.token).startswith("https://mail.google.com/mail/u/2/#search/"))
 

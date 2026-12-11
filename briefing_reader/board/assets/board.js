@@ -338,12 +338,14 @@
         || (data.note !== undefined && data.note !== '' && TODO_NOTES.indexOf(data.note) < 0)) {
       throw new TypeError('todos');
     }
-    var rows = rowsOf(data, ['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go', 'acts', 'act_token'], function (row) {
+    var rows = rowsOf(data, ['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token'], function (row) {
       return words(row.text, CAPS.title) && words(row.meta, CAPS.meta) && TODO_STATES.indexOf(row.state) >= 0
         && (row.summary === undefined          // one line under the words: only a row with words has one
             || (words(row.summary, SUMMARY_CAP) && row.summary !== '' && row.text !== ''))
         && (row.go === undefined               // a Go token (the app holds the link): a row with words, not done
             || (typeof row.go === 'string' && GO_TOKEN.test(row.go) && row.text !== '' && row.state !== 'done'))
+        && (row.host === undefined             // the host that Go opens: only on a row with a Go
+            || (words(row.host, BRIEFING.host) && row.host !== '' && typeof row.go === 'string'))
         && ((row.acts === undefined && row.act_token === undefined)    // a briefing item's buttons: a row with words, not done
             || (briefingActs(row.acts, BRIEFING_ROW_ACTS, BRIEFING.acts) && row.acts.length > 0 && row.text !== ''
                 && row.state !== 'done' && typeof row.act_token === 'string' && BRIEFING_TOKEN.test(row.act_token)))
@@ -351,7 +353,7 @@
             || (todoKey(row.key) && row.text !== '' && row.state !== 'waits'))
         && (row.unsaved === undefined      // true only on a done row with a box: its change is kept here, not in Notion yet
             || (row.unsaved === true && row.state === 'done' && typeof row.key === 'string' && row.key !== ''));
-    }, ['key', 'unsaved', 'summary', 'go', 'acts', 'act_token']);
+    }, ['key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token']);
     var standing = false;                      // a row shows the owner's tick, not the app's state
     var anyGo = rows.some(function (row) { return row.go !== undefined && row.text !== ''; });   // (the rows share a Go column)
     rows.forEach(function (row, index) {
@@ -400,7 +402,12 @@
         if (row.go && state !== 'done') {
           var go = goButton(frame.id, row.go);
           go.textContent = WORDS.go;
-          line.appendChild(go);
+          var cell = make('span', 'td-go-cell');      // the Go, and under it the host it opens when that is not Jarvis's own site
+          cell.appendChild(go);
+          if (row.host) {
+            cell.appendChild(make('span', 'td-host t-badge', row.host));
+          }
+          line.appendChild(cell);
         } else {
           line.appendChild(make('i', 'td-go-gap'));
         }
@@ -416,7 +423,7 @@
         box.type = 'button';
         box.setAttribute('role', 'checkbox');
         box.setAttribute('aria-checked', String(state === 'done'));
-        box.setAttribute('aria-labelledby', info.word.id + ' ' + text.id);
+        box.setAttribute('aria-labelledby', info.word.id + ' ' + title.id);
         box.addEventListener('click', function (event) {
           event.stopPropagation();
           tickRow(line);
