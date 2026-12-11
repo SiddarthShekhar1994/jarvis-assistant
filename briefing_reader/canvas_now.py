@@ -5,7 +5,9 @@ topic "Now", built only from what the app already holds (no read, no run, no mod
 
 * the day (``day``): today as the Day view knows it - the agenda Jarvis last read (``host._agenda_events``; None
   while the calendar is not signed in or not read: then no day frame, never one about an account that is not
-  signed in), drawn as a day plan with no proposed blocks (pictures.plan_picture, board.frames.from_picture);
+  signed in), drawn as a day plan with no proposed blocks (pictures.plan_picture, board.frames.from_picture), with the
+  Today strip over its rows (day_strip, the "Next up" plan part 4): the hours from now to 11 PM, the owner's events, and up
+  to two suggested blocks for the top NEXT UP rows that are due soon, which Keep books through NextUp.schedule (``suggestion``);
 * "NEXT UP" (``todos``, the "Next up" plan part 2): the one list of what to do - the to-do cards, deadlines, the Notion
   to-dos (below) and the briefing's top items, each task once (board.frames.from_todos: a briefing item that is a row
   is that row), only while there are some; the Briefing group does not draw again what it lists (``_publish_next_up``); the box of each open or done row ticks (the board's "todo" request: desk_ui, ui's
@@ -60,8 +62,9 @@ from typing import Any
 import shiboken6
 from PySide6.QtCore import QObject, QTimer
 
-from . import go_links, pictures, todo_done, todo_notion, todo_rescan
+from . import day_strip, go_links, pictures, todo_done, todo_notion, todo_rescan
 from .board import frames as board_frames
+from .board import protocol as board_protocol
 from .board import resting
 
 logger = logging.getLogger(__name__)
@@ -131,6 +134,8 @@ class NowController(QObject):
         self._has = False
         self._prep_key = ""                             # the stored brief the prep frame shows (its Close drops it)
         self._listed: frozenset[str] = frozenset()      # the titles the NEXT UP frame lists, as it was last built
+        self._plan_seen: Any = None                     # the next_up_time.Plan of the last NEXT UP build (its due days, its blocks)
+        self._suggested: dict[str, day_strip.Suggestion] = {}   # the blocks the day frame suggests as last built (ref -> block)
         standing = getattr(self.host, "standing", None)
         if standing is not None and hasattr(standing, "changed"):
             standing.changed.connect(self._agents_changed)
@@ -257,14 +262,84 @@ class NowController(QObject):
         hour24 = self._hour24()
         events = list(events)
 
-        def build(frame_id: str) -> Any:
+        def base(frame_id: str) -> Any:
             picture = pictures.plan_picture({DEFAULT_ACCOUNT: events}, (), day=now.date(), now=now, hour24=hour24)
-            built = board_frames.from_picture(picture, frame_id=frame_id, now=now, hour24=hour24, title=DAY_TITLE)
-            return quiet_day(built, frame_id)
+            return board_frames.from_picture(picture, frame_id=frame_id, now=now, hour24=hour24, title=DAY_TITLE)
 
-        if self._answer_shows_day(build("now-day")):
+        def build(frame_id: str) -> Any:
+            built = base(frame_id)
+            try:
+                return self._with_strip(built, frame_id, events, now, hour24)
+            except Exception as exc:  # noqa: BLE001 - the day as it was, with no strip
+                logger.debug("Now: the Today strip was not made (%s)", type(exc).__name__)
+                self._suggested = {}
+                return quiet_day(built, frame_id)
+
+        if self._answer_shows_day(base("now-day")):
             return None                                 # part 5B: an answer shows today already - never twice
         return build
+
+    def _with_strip(self, built: Any, frame_id: str, events: list[Any], now: Any, hour24: bool) -> Any:
+        """The day frame with the Today strip (day_strip): the strip takes the place of the day bar, the rows stay under it. A day
+        with nothing in the strip's hours and no row is the short "Nothing booked today" frame, as before."""
+        frame = built.frame if built is not None else None
+        if not frame or frame.get("status", "ok") != "ok" or frame.get("kind") != "calendar":
+            self._suggested = {}
+            return built
+        candidates = self._candidates()
+        plan = self._plan_seen
+        wall, zone = self._wall_zone(plan, now)
+        links = getattr(getattr(self, "desk", None), "go_links", None)
+        titles = dict(getattr(plan, "titles", None) or {})        # (a row's words by ref: also the rows that have a block)
+        made = day_strip.build(events, wall, zone=zone, hour24=hour24, plan=plan, candidates=candidates, titles=titles,
+                               token=(links.token_for if links is not None else (lambda _link: "")),
+                               plan_events=plan.events if plan is not None else None)
+        self._suggested = {item.ref: item for item in made.suggestions}
+        rows = (frame.get("body") or {}).get("rows") or []
+        none_today = all(row.get("state") == "free" for row in rows if isinstance(row, dict))
+        if made.empty and none_today:
+            self._suggested = {}
+            return quiet_day(built, frame_id)
+        body = dict(frame["body"])
+        body.update(first=0, last=0, now_min=-1, ticks=[], spans=[], strip=made.strip)     # (the strip is the day bar now)
+        meta = str(frame.get("meta", ""))
+        if none_today:
+            meta = meta.split(board_frames.DOT)[0]                  # (a day with no event: its date, never "0 events")
+        if made.count:
+            meta = board_frames.DOT.join(part for part in (meta, f"{made.count} suggested") if part)
+        shown = dict(frame, body=body, meta=board_frames.cut(meta, board_protocol.META_CAP))
+        return board_frames.Built((shown, *built.messages[1:]), built.refused, built.not_ready)
+
+    def _wall_zone(self, plan: Any, now: Any) -> tuple[Any, str]:
+        """Now as a naive wall time in the calendar's zone, and that zone ("" this PC's): the plan's, else the app's own."""
+        if plan is not None and getattr(plan, "now", None) is not None:
+            return plan.now, str(getattr(plan, "zone", "") or "")
+        wall = getattr(self.host, "_plan_now_wall", None)
+        try:
+            return (wall() if callable(wall) else board_frames._wall(now)), ""  # noqa: SLF001
+        except Exception:  # noqa: BLE001 - this PC's clock
+            return board_frames._wall(now), ""  # noqa: SLF001
+
+    def _candidates(self) -> list[day_strip.Candidate]:
+        """The open NEXT UP rows as they would be drawn now, most pressing first, that carry no calendar mark - what the Today strip
+        may suggest a block for (day_strip.suggest decides which are due soon). Pure reads, as ``next_up_rows``."""
+        built = self._todos(probe=True)
+        plan = self._plan_seen
+        links = getattr(getattr(self, "desk", None), "go_links", None)
+        found: list[day_strip.Candidate] = []
+        for row in _rows_of(built) if built is not None else []:
+            ref = row.get("ref")
+            if row.get("state") != "open" or not ref or not row.get("text") or row.get("sched"):
+                continue
+            day, late = plan.due.get(ref, (None, False)) if plan is not None else (None, False)
+            token = row.get("go")
+            found.append(day_strip.Candidate(ref, str(row["text"]), str(row.get("summary", "")),
+                                             links.resolve(token) if links is not None and token else "", day, late))
+        return found
+
+    def suggestion(self, ref: str) -> day_strip.Suggestion | None:
+        """The block the day frame last suggested for the row ``ref`` (what a Keep press books), or None."""
+        return self._suggested.get(ref)
 
     def _answer_shows_day(self, built: Any) -> bool:
         """An answer's frame on the canvas is the same kind and the same day as the group's day frame (its date words,
@@ -339,6 +414,7 @@ class NowController(QObject):
         built = board_frames.from_todos(todos, deadlines, frame_id="now-todos", now=now, statuses=statuses,
                                         done_keys=ticked, as_of=read_at, hour24=hour24, notion=notion, note=note, go=go,
                                         briefing=top, next_up=True, plan=plan)
+        self._plan_seen = plan
         if (built.frame or {}).get("status") != "ok":
             return None                                 # nothing to do: no frame at rest
         if probe:

@@ -1075,6 +1075,15 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
         return (finished, 4, back_first, date.min, *brief_first, datetime.max)
 
     items.sort(key=place)
+    if next_up and plan is not None and hasattr(plan, "due"):
+        for _order, row, ref_ in items:            # the day each open row is due, for the Today strip's suggested blocks
+            ref = row.get("ref")
+            if not ref:
+                continue
+            item = item_of.get(id(row))
+            when = ref_.point if ref_.point is not None else (
+                datetime.combine(item.due, clock_time.max) if item is not None and item.due is not None else None)
+            plan.due[ref] = (when.date() if when is not None else None, bool(item is not None and item.overdue))
     rows = [row for _order, row, _ref in items]
     if not rows and not note:
         return Built((_frame(frame_id, "todos", title, status="empty", status_text=TODOS_EMPTY),))

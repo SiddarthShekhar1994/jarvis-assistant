@@ -36,6 +36,13 @@
   var STATUSES = ['ok', 'failed', 'empty'];
   var CALENDAR_STATES = ['', 'past', 'now', 'next', 'free', 'new', 'struck', 'today'];
   var SPAN_KINDS = ['busy', 'next', 'free'];
+  // The Today strip of the Now group's day frame (the "Next up" plan, part 4): board.protocol.STRIP_*.
+  var STRIP = {labels: ['', 'TOMORROW'], eventStates: ['', 'past', 'now'], blockStates: ['suggest', 'kept', 'waits'],
+               events: 16, blocks: 6, allday: 3, ticks: 16, lanes: 3, keep: 2};
+  var STRIP_KEYS = ['day', 'first', 'last', 'label', 'now_min', 'ticks', 'events', 'allday', 'blocks'];
+  var STRIP_EVENT_KEYS = ['start', 'end', 'title', 'time', 'lane', 'state', 'go'];
+  var STRIP_BLOCK_KEYS = ['ref', 'at', 'start', 'end', 'title', 'time', 'lane', 'state'];
+  var KEEP_HOLD_MS = 4000;                     // a Keep the app did not take is pressable again after this
   var TODO_STATES = ['open', 'waits', 'done'];
   var TODO_KEY = /^[A-Za-z0-9_-]{1,40}$/;      // a to-do row's key (board.protocol.TODO_KEY_CAP)
   var NOTION_KEY = /^nt-[0-9a-f]{32}$/;         // a Notion row's key (board.protocol._NOTION_KEY): exactly this, or no key
@@ -145,6 +152,8 @@
     free: 'Free', noFree: 'No free time found in the next days.', calNote: 'Adds a block to your Google Calendar.',
     laterNote: 'The row hides until then. Nothing else changes.', set: 'Set', backBack: 'Back', undo: 'Undo',
     daysWord: 'Day', timesWord: 'Time',
+    allDay: 'All day', suggested: 'Suggested', keep: 'Keep', keepBoth: 'Keep both', onCalendar: 'On your calendar',
+    waitsOk: 'Waits for your OK', stripTomorrow: 'Tomorrow', stripNow: 'Now',
     board: 'Board', frame: ' frame', frames: ' frames', waitsCount: ' waits', all: 'All', pinned: 'Pinned',
     clear: 'Clear', show: 'Show', newAbove: 'New answer above', moreBelow: ' more below', boardCleared: 'Board cleared',
     pinsFull: '6 pins at most · unpin one first', strip: 'Frames on the board', waitsOnYou: ', waits on you',
@@ -209,12 +218,197 @@
     body.appendChild(table);
   };
 
+  // ---- the Today strip (the "Next up" plan, part 4) -------------------------------------------------------------------
+  // The hours from now to 11 PM, drawn from what the app sent: the owner's events solid (a click opens one in Google Calendar
+  // through its Go token), the blocks he asked for solid (dashed while they wait on his OK) and up to two suggested blocks dashed,
+  // each with a Keep, and Keep both when there are two. Overlapping events stack in lanes, one name per block, clipped by the block.
+  // The page never sends a time, a title or a link: Keep names the refs, Go names the token.
+  function stripOk(strip) {
+    if (!exactKeys(strip, STRIP_KEYS) || typeof strip.day !== 'string' || !PICK_DAY.test(strip.day)
+        || !whole(strip.first, 0, DAY_MINUTES) || !whole(strip.last, strip.first + 1, DAY_MINUTES)
+        || STRIP.labels.indexOf(strip.label) < 0 || !whole(strip.now_min, -1, DAY_MINUTES)
+        || (strip.now_min !== -1 && (strip.now_min < strip.first || strip.now_min > strip.last))
+        || !list(strip.ticks, STRIP.ticks) || !list(strip.events, STRIP.events) || !list(strip.allday, STRIP.allday)
+        || !list(strip.blocks, STRIP.blocks)) {
+      return false;
+    }
+    var first = strip.first, last = strip.last;
+    var refs = strip.blocks.map(function (block) { return block.ref; });
+    return strip.ticks.every(function (tick) {
+      return exactKeys(tick, ['at', 'text']) && whole(tick.at, first, last) && words(tick.text, CAPS.tick);
+    }) && strip.events.every(function (event) {
+      return onlyKeys(event, STRIP_EVENT_KEYS) && STRIP_EVENT_KEYS.every(function (key) { return key === 'go' || key in event; })
+        && whole(event.start, first, last) && whole(event.end, event.start, last) && words(event.title, CAPS.title)
+        && words(event.time, CAPS.meta) && whole(event.lane, 0, STRIP.lanes - 1) && STRIP.eventStates.indexOf(event.state) >= 0
+        && (event.go === undefined || (typeof event.go === 'string' && GO_TOKEN.test(event.go)));
+    }) && strip.allday.every(function (title) {
+      return words(title, CAPS.title);
+    }) && strip.blocks.every(function (block) {
+      return exactKeys(block, STRIP_BLOCK_KEYS) && todoKey(block.ref) && typeof block.at === 'string' && MOMENT.test(block.at)
+        && whole(block.start, first, last) && whole(block.end, block.start, last) && words(block.title, CAPS.title)
+        && words(block.time, CAPS.meta) && whole(block.lane, 0, STRIP.lanes - 1) && STRIP.blockStates.indexOf(block.state) >= 0
+        && (block.state !== 'suggest' || block.lane === 0);
+    }) && new Set(refs).size === refs.length && strip.blocks.filter(function (block) {
+      return block.state === 'suggest';
+    }).length <= STRIP.keep;
+  }
+
+  function stripNode(item, span, first, tag, cls, tail) {      // a block on the strip: its name (clipped) and, for a reader, its time
+    var node = tag === 'button' ? make('button', cls) : make('div', cls);
+    if (tag === 'button') {
+      node.type = 'button';
+    }
+    place(node, (item.start - first) / span, (item.end - item.start) / span);
+    node.style.setProperty('--lane', String(item.lane));
+    var tip = make('span', 'cal-tip', item.title + ' \u00b7 ' + item.time);   // the whole name and the time, on hover or focus
+    tip.setAttribute('aria-hidden', 'true');
+    node.append(make('span', 'cal-bt', item.title), make('span', 'cal-sr', ', ' + item.time + tail), tip);
+    return node;
+  }
+
+  function keepPress(frameId, refs, nodes) {   // Keep: the app is asked once; the buttons stay (and keep the keyboard) but do nothing meanwhile
+    if (nodes.some(function (node) { return node.getAttribute('aria-disabled') === 'true'; })) {
+      return;
+    }
+    nodes.forEach(function (node) { node.setAttribute('aria-disabled', 'true'); });
+    post('keep_block', {id: frameId, refs: refs});
+    setTimeout(function () {
+      nodes.forEach(function (node) { node.removeAttribute('aria-disabled'); });
+    }, KEEP_HOLD_MS);
+  }
+
+  function dayStrip(frameId, strip, clock) {
+    var span = strip.last - strip.first;
+    var root = make('div', 'cal-strip');
+    var lanes = 1;
+    strip.events.concat(strip.blocks).forEach(function (item) { lanes = Math.max(lanes, item.lane + 1); });
+    var head = make('div', 'cal-sh');
+    if (strip.label) {
+      head.appendChild(make('span', 'cal-sl t-badge', strip.label === 'TOMORROW' ? WORDS.stripTomorrow : strip.label));
+    }
+    strip.allday.forEach(function (title) {      // an all-day event: a thin label above the hours, never a block
+      var line = make('span', 'cal-ad');
+      line.append(make('i', 'cal-ad-w t-badge', WORDS.allDay), make('span', 'cal-ad-t', title));
+      head.appendChild(line);
+    });
+    if (head.firstChild) {
+      root.appendChild(head);
+    }
+    var hours = make('div', 'cal-st-hours');
+    hours.setAttribute('aria-hidden', 'true');
+    strip.ticks.forEach(function (tick) {
+      var at = (tick.at - strip.first) / span;
+      var label = make('span', at <= 0 ? 'start' : at >= 1 ? 'end' : '', tick.text);
+      place(label, at, 0);
+      hours.appendChild(label);
+    });
+    var plot = make('div', 'cal-plot');
+    plot.style.setProperty('--lanes', String(lanes));
+    plot.appendChild(make('i', 'cal-axis'));
+    strip.ticks.forEach(function (tick) {
+      var mark = make('i', 'cal-sk');
+      mark.setAttribute('aria-hidden', 'true');
+      place(mark, (tick.at - strip.first) / span, 0);
+      plot.appendChild(mark);
+    });
+    if (strip.now_min >= 0) {
+      var past = make('i', 'cal-past');            // the hours already gone, hatched
+      past.setAttribute('aria-hidden', 'true');
+      place(past, 0, (strip.now_min - strip.first) / span);
+      var line = make('i', 'cal-now-mark');
+      line.setAttribute('aria-hidden', 'true');
+      line.appendChild(make('b', '', clock ? WORDS.stripNow + ' ' + clock : WORDS.stripNow));   // "NOW 6:40": the clock is its label
+      place(line, (strip.now_min - strip.first) / span, 0);
+      plot.append(past, line);
+    }
+    strip.events.forEach(function (event) {
+      var node = stripNode(event, span, strip.first, event.go ? 'button' : 'div',
+                           'cal-ev' + (event.state ? ' ' + event.state : '') + (event.go ? ' opens' : ''), '');
+      if (event.go) {
+        node.addEventListener('click', function (press) {
+          press.stopPropagation();
+          post('go_item', {id: frameId, token: event.go});
+        });
+      }
+      plot.appendChild(node);
+    });
+    var wanted = [];
+    strip.blocks.forEach(function (block) {
+      var word = block.state === 'suggest' ? WORDS.suggested : block.state === 'waits' ? WORDS.waitsOk : WORDS.onCalendar;
+      plot.appendChild(stripNode(block, span, strip.first, 'div', 'cal-bk ' + block.state, ', ' + word));
+      if (block.state === 'suggest') {
+        wanted.push(block);
+      }
+    });
+    root.append(hours, plot);
+    if (strip.now_min >= 0 && typeof ResizeObserver === 'function') {
+      new ResizeObserver(function () { fitStrip(root); }).observe(root);     // (drawn once it has a width, and again at each resize)
+    }
+    if (wanted.length) {                         // the suggested blocks, each with its Keep; Keep both for the two
+      var line2 = make('div', 'cal-sug');
+      var buttons = [];
+      line2.appendChild(make('span', 'cal-sug-w t-badge', WORDS.suggested));
+      wanted.forEach(function (block) {
+        todoSeq += 1;
+        var item = make('span', 'cal-sg');
+        var name = make('span', 'cal-sg-t', block.title);
+        name.id = 'cal-sg-t-' + todoSeq;
+        var press = make('button', 'f-act cal-keep', WORDS.keep);
+        press.type = 'button';
+        press.id = 'cal-sg-b-' + todoSeq;
+        press.setAttribute('aria-labelledby', press.id + ' ' + name.id);       // "Keep" + the block's own words, by reference
+        press.addEventListener('click', function (event) {
+          event.stopPropagation();
+          keepPress(frameId, [block.ref], [press]);
+        });
+        buttons.push(press);
+        item.append(name, make('span', 'cal-sg-w', block.time), press);
+        line2.appendChild(item);
+      });
+      if (wanted.length > 1) {
+        var both = make('button', 'f-act cal-keep cal-keep-all', WORDS.keepBoth);
+        both.type = 'button';
+        both.addEventListener('click', function (event) {
+          event.stopPropagation();
+          keepPress(frameId, wanted.map(function (block) { return block.ref; }), buttons.concat([both]));
+        });
+        line2.appendChild(both);
+      }
+      root.appendChild(line2);
+    }
+    return root;
+  }
+
+  function fitStrip(root) {                    // the NOW label has its own place: an hour label it would touch steps aside
+    var label = root.querySelector('.cal-now-mark b');
+    var space = root.getBoundingClientRect();
+    Array.prototype.forEach.call(root.querySelectorAll('.cal-st-hours span'), function (hour) {
+      hour.removeAttribute('data-clash');
+    });
+    if (!label) {
+      return;
+    }
+    label.removeAttribute('data-left');
+    var box = label.getBoundingClientRect();
+    if (box.right > space.right) {             // too near the end of the day: the label goes to the line's left
+      label.setAttribute('data-left', '');
+      box = label.getBoundingClientRect();
+    }
+    Array.prototype.forEach.call(root.querySelectorAll('.cal-st-hours span'), function (hour) {
+      var other = hour.getBoundingClientRect();
+      if (other.right + 6 > box.left && other.left - 6 < box.right) {
+        hour.setAttribute('data-clash', '');
+      }
+    });
+  }
+
   KINDS.calendar = function (body, frame) {
     var data = frame.body;
-    if (!onlyKeys(data, ['first', 'last', 'now_min', 'ticks', 'spans', 'now', 'rows'])
+    if (!onlyKeys(data, ['first', 'last', 'now_min', 'ticks', 'spans', 'now', 'rows', 'strip'])
         || !whole(data.first, 0, DAY_MINUTES) || !whole(data.last, data.first, DAY_MINUTES)
         || !whole(data.now_min, -1, DAY_MINUTES) || !words(data.now, CAPS.pill)
-        || !list(data.ticks, CAPS.ticks) || !list(data.spans, CAPS.spans)) {
+        || !list(data.ticks, CAPS.ticks) || !list(data.spans, CAPS.spans)
+        || (data.strip !== undefined && !stripOk(data.strip))) {
       throw new TypeError('calendar');
     }
     var bar = data.last > data.first;
@@ -233,7 +427,10 @@
       return words(row.time, CAPS.meta) && words(row.title, CAPS.title) && words(row.meta, CAPS.meta)
         && CALENDAR_STATES.indexOf(row.state) >= 0;
     });
-    if (bar) {
+    if (data.strip) {
+      body.appendChild(dayStrip(frame.id, data.strip, data.now));  // the Today strip takes the day bar's place
+    }
+    if (bar && !data.strip) {
       var length = data.last - data.first;
       var strip = make('div', 'cal-bar');
       strip.setAttribute('aria-hidden', 'true');
@@ -259,7 +456,7 @@
     }
     var table = make('div', 'cal-rows');
     var horizon = -1;                          // the now-line goes between the past and what comes next
-    if (data.now) {
+    if (data.now && !data.strip) {             // (the Today strip has its own NOW mark: no second badge over the rows)
       horizon = rows.length;
       for (var index = 0; index < rows.length; index += 1) {
         if (rows[index].state !== 'past') {
@@ -2289,8 +2486,13 @@
 
   function sameDay(old, fresh) {
     var table = old.querySelector('.cal-rows'), next = fresh.querySelector('.cal-rows');
-    if (!table || !next || old.childElementCount !== fresh.childElementCount) {
+    var strip = !!old.querySelector('.cal-strip');
+    if (!table !== !next || (!table && !strip) || strip !== !!fresh.querySelector('.cal-strip')
+        || old.childElementCount !== fresh.childElementCount) {
       return false;
+    }
+    if (!table) {
+      return true;                             // the strip alone (a day with no row): patchDay moves its clock
     }
     var rows = dayRows(table), later = dayRows(next);
     if (rows.length !== later.length || !table.querySelector('.cal-now') !== !next.querySelector('.cal-now')) {
@@ -2307,15 +2509,41 @@
     });
   }
 
-  function alike(a, b) {                       // the same element tree (tags, classes, places, words), compared node by node
+  function alike(a, b, skip) {                 // the same element tree (tags, classes, places, words), compared node by node
+    var left = Array.prototype.filter.call(a.childNodes, function (node) { return !(skip && node.nodeType === 1 && skip(node)); });
+    var right = Array.prototype.filter.call(b.childNodes, function (node) { return !(skip && node.nodeType === 1 && skip(node)); });
     if (a.tagName !== b.tagName || a.className !== b.className || a.getAttribute('style') !== b.getAttribute('style')
-        || a.childNodes.length !== b.childNodes.length) {
+        || left.length !== right.length) {
       return false;
     }
-    return Array.prototype.every.call(a.childNodes, function (node, index) {
-      var other = b.childNodes[index];
-      return node.nodeType === 3 ? other.nodeType === 3 && node.data === other.data : other.nodeType === 1 && alike(node, other);
+    return left.every(function (node, index) {
+      var other = right[index];
+      return node.nodeType === 3 ? other.nodeType === 3 && node.data === other.data
+        : other.nodeType === 1 && alike(node, other, skip);
     });
+  }
+
+  function stripClock(node) {                  // the parts of the Today strip that move with the clock: the hatch and the now mark
+    return node.classList.contains('cal-past') || node.classList.contains('cal-now-mark');
+  }
+
+  function patchStrip(was, now) {              // the strip a minute later: only the clock's parts move; any other change replaces it
+    var buttons = Array.prototype.slice.call(was.querySelectorAll('button'));
+    var held = buttons.indexOf(document.activeElement);
+    if (!alike(was, now, stripClock)) {
+      was.replaceWith(now);
+      if (held >= 0) {                         // the keyboard stays on the same button
+        var again = now.querySelectorAll('button')[held];
+        if (again && again.className === buttons[held].className) {
+          again.focus({preventScroll: true});
+        }
+      }
+      return;
+    }
+    var plot = was.querySelector('.cal-plot'), fresh = now.querySelector('.cal-plot');
+    Array.prototype.slice.call(plot.children).filter(stripClock).forEach(function (node) { node.remove(); });
+    Array.prototype.slice.call(fresh.children).filter(stripClock).forEach(function (node) { plot.appendChild(node); });
+    fitStrip(was);
   }
 
   function patchDay(old, fresh) {
@@ -2323,12 +2551,19 @@
       return false;
     }
     var table = old.querySelector('.cal-rows'), next = fresh.querySelector('.cal-rows');
+    var wasStrip = old.querySelector('.cal-strip'), nowStrip = fresh.querySelector('.cal-strip');
+    if (wasStrip && nowStrip) {
+      patchStrip(wasStrip, nowStrip);
+    }
     ['.cal-bar', '.cal-hours'].forEach(function (selector) {      // the day bar and its hours (the next event, the now tick)
       var was = old.querySelector(selector), now = fresh.querySelector(selector);
       if (was && now && !alike(was, now)) {
         was.replaceWith(now);
       }
     });
+    if (!table) {
+      return true;
+    }
     var rows = dayRows(table), later = dayRows(next);
     rows.forEach(function (row, index) {
       var other = later[index];

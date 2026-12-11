@@ -21,7 +21,16 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                     calendar     {"first", "last" (the day bar's minutes after midnight; equal: no bar), "now_min" (its
                                   now tick, -1 none), "ticks": [{"at", "text"}], "spans": [{"start", "end", "kind" busy /
                                   next / free}], "now" (the horizon's pill, "" none), "rows": [{"time", "title", "meta",
-                                  "state" CALENDAR_STATES}]}
+                                  "state" CALENDAR_STATES}], "strip"?: the Today strip (below)}
+                                  The Today strip (the "Next up" plan, part 4), only on the Now group's day frame, drawn in
+                                  place of the day bar: {"day" ("YYYY-MM-DD"), "first", "last" (the hours it shows, minutes after
+                                  midnight), "label" ("" or "TOMORROW": after 10 PM it shows tomorrow), "now_min" (-1 none),
+                                  "ticks": [{"at", "text"}] (hour marks), "events": [{"start", "end", "title", "time", "lane"
+                                  (0 to STRIP_LANES - 1: overlapping ones stack), "state" STRIP_EVENT_STATES, "go"?: a Go token
+                                  that opens the event in Google Calendar}], "allday": [titles], "blocks": [{"ref", "at"
+                                  ("YYYY-MM-DDTHH:MM"), "start", "end", "title", "time", "lane", "state" STRIP_BLOCK_STATES}]}
+                                  - a "suggest" block is dashed, on lane 0, never over an event or another block, and its
+                                  "ref" is what a keep_block press may name; a "kept" or "waits" one is a block already asked for
                     mail_thread  {"sender", "time", "text"}       (the text clamped to 3 lines by the page's style only)
                     mail_list    {"rows": [{"sender", "time", "subject", "meta", "unread"}]}
                     todos        {"rows": [{"text", "meta", "state" open / waits / done, "key"?, "unsaved"?, "summary"?,
@@ -314,6 +323,10 @@ Out (page -> app): check_request(kind, payload, known, retryable=(), meetings=No
                           number of slots that row was sent less one) of a slot the app offered or a picker time as above.
                           The app makes the Google Calendar block through its own cards (its own rules and Undo hold); the page
                           never has the link and never sends a title
+        keep_block {"id", "refs"}  Keep on the Today strip's suggested blocks (Keep both: two refs): the frame (one the app sent
+                          with a strip) and the refs (1 to STRIP_KEEP_CAP, each once) of blocks that frame's strip suggests. The
+                          app asks for each block exactly as a Schedule press on an offered slot does; the page never sends a
+                          time, a title or a link
         next_undo {"token"}   the toast's Undo: a token (NEXT_UNDO_RE) the app put in a toast; an unknown or old one does nothing
       The settings card:
         setting {"id", "key", "on"?}  a press on a "settings" frame: the frame (one the app sent) and the key - a button's
@@ -378,6 +391,15 @@ TICKS_CAP = 13                   # ... its hour labels (every two hours of a who
 TICK_CAP = 8                     # ... each at most this long ("12")
 PILL_CAP = 16                    # the calendar's now pill ("9:41")
 DAY_MINUTES = 24 * 60
+STRIP_LABELS = ("", "TOMORROW")  # the Today strip's own label ("" is today: the frame's title says it)
+STRIP_EVENT_STATES = ("", "past", "now")
+STRIP_BLOCK_STATES = ("suggest", "kept", "waits")
+STRIP_EVENTS_CAP = 16            # the Today strip: events, ...
+STRIP_BLOCKS_CAP = 6             # ... blocks (the suggested and the owner's own), ...
+STRIP_ALLDAY_CAP = 3             # ... all-day titles ...
+STRIP_TICKS_CAP = 16             # ... hour marks ...
+STRIP_LANES = 3                  # ... and lanes (overlapping events stack one under another)
+STRIP_KEEP_CAP = 2               # blocks one Keep press names (Keep both)
 PLACE_LIMIT = 1_000_000          # px: a layout's top / height beyond this is not a place
 BIG_LIMIT = 100_000              # px: the board's box in the wide view (open big) is at most this
 # Part 6, Ask's typed frames (DESIGN-SPEC 3.3; 3.5: a table 6 x 12). board.ask_frames checks the model's own fields
@@ -577,7 +599,7 @@ MEETING_MINUTES_MAX = 1_440
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
                  "retry", "briefing", "todo", "setting", "code", "meeting", "send_these", "go_item",
-                 "later", "schedule", "next_undo")
+                 "later", "schedule", "next_undo", "keep_block")
 _ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals", "send_these"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
@@ -660,6 +682,7 @@ class Request:
     when: str = ""                                   # later: a choice of LATER_WORDS ("" none) ...
     at: str = ""                                     # ... or a picker time ("YYYY-MM-DDTHH:MM"; also schedule's) ("" none)
     slot: int = -1                                   # schedule: the index of an offered slot (-1 none)
+    refs: tuple[str, ...] = ()                       # keep_block: the refs of the suggested blocks kept
 
 
 def kind_word(kind: Any) -> str:
@@ -789,10 +812,70 @@ def _calendar_row(value: Any) -> dict[str, Any]:
             "state": _choice(fields.get("state", ""), CALENDAR_STATES)}
 
 
+def _strip_event(value: Any, first: int, last: int) -> dict[str, Any]:
+    fields = _fields(value, ("start", "end", "title", "time", "lane", "state", "go"),
+                     ("start", "end", "title", "time", "lane", "state"))
+    start = _number(fields["start"], first, last)
+    event = {"start": start, "end": _number(fields["end"], start, last), "title": _text(fields["title"], TITLE_CAP),
+             "time": _text(fields["time"], META_CAP), "lane": _number(fields["lane"], 0, STRIP_LANES - 1),
+             "state": _choice(fields["state"], STRIP_EVENT_STATES)}
+    if "go" in fields:
+        event["go"] = _go_token(fields["go"])
+    return event
+
+
+def _strip_block(value: Any, first: int, last: int) -> dict[str, Any]:
+    fields = _fields(value, ("ref", "at", "start", "end", "title", "time", "lane", "state"),
+                     ("ref", "at", "start", "end", "title", "time", "lane", "state"))
+    start = _number(fields["start"], first, last)
+    block = {"ref": _todo_key(fields["ref"]), "at": _moment(fields["at"]), "start": start,
+             "end": _number(fields["end"], start, last), "title": _text(fields["title"], TITLE_CAP),
+             "time": _text(fields["time"], META_CAP), "lane": _number(fields["lane"], 0, STRIP_LANES - 1),
+             "state": _choice(fields["state"], STRIP_BLOCK_STATES)}
+    if block["state"] == "suggest" and block["lane"] != 0:
+        raise Refused(R_SHAPE)                      # a suggestion is never over anything: it has the first lane
+    return block
+
+
+def _strip(value: Any) -> dict[str, Any]:
+    """The Today strip of the Now group's day frame (see the module doc): the hours it shows, the hour marks, the events
+    and the blocks, each inside those hours; at most STRIP_KEEP_CAP blocks are suggested and each ref is one block's."""
+    keys = ("day", "first", "last", "label", "now_min", "ticks", "events", "allday", "blocks")
+    fields = _fields(value, keys, keys)
+    day = _text(fields["day"], 10)
+    if _DAY.fullmatch(day) is None:
+        raise Refused(R_FIELD)
+    first = _number(fields["first"], 0, DAY_MINUTES)
+    last = _number(fields["last"], first + 1, DAY_MINUTES)
+    now_min = fields["now_min"]
+    if not (type(now_min) is int and (now_min == -1 or first <= now_min <= last)):
+        raise Refused(R_SHAPE)
+    blocks = [_strip_block(item, first, last) for item in _list(fields["blocks"], STRIP_BLOCKS_CAP)]
+    refs = [block["ref"] for block in blocks]
+    if len(set(refs)) != len(refs) or sum(1 for block in blocks if block["state"] == "suggest") > STRIP_KEEP_CAP:
+        raise Refused(R_SHAPE)
+    return {"day": day, "first": first, "last": last, "label": _choice(fields["label"], STRIP_LABELS), "now_min": now_min,
+            "ticks": [_tick(item, first, last) for item in _list(fields["ticks"], STRIP_TICKS_CAP)],
+            "events": [_strip_event(item, first, last) for item in _list(fields["events"], STRIP_EVENTS_CAP)],
+            "allday": [_text(item, TITLE_CAP) for item in _list(fields["allday"], STRIP_ALLDAY_CAP)], "blocks": blocks}
+
+
+def strip_refs(message: Any) -> tuple[str, ...]:
+    """The refs of the blocks a checked calendar frame's Today strip suggests (what a keep_block press may name); () for any
+    other frame."""
+    if not isinstance(message, dict) or message.get("kind") != "calendar":
+        return ()
+    body = message.get("body")
+    strip = body.get("strip") if isinstance(body, dict) else None
+    blocks = strip.get("blocks") if isinstance(strip, dict) else None
+    return tuple(block["ref"] for block in blocks or () if isinstance(block, dict) and block.get("state") == "suggest"
+                 and isinstance(block.get("ref"), str))
+
+
 def _calendar_body(body: Any) -> dict[str, Any]:
     """A day (its bar from the first to the last hour, the now tick, the now-line horizon, rows with time running down)
-    or a week (rows only: one per day)."""
-    fields = _fields(body, ("first", "last", "now_min", "ticks", "spans", "now", "rows"))
+    or a week (rows only: one per day); the Now group's day frame may also carry the Today strip."""
+    fields = _fields(body, ("first", "last", "now_min", "ticks", "spans", "now", "rows", "strip"))
     first = _number(fields.get("first", 0), 0, DAY_MINUTES)
     last = _number(fields.get("last", 0), first, DAY_MINUTES)
     ticks = [_tick(item, first, last) for item in _list(fields.get("ticks", []), TICKS_CAP)]
@@ -802,8 +885,11 @@ def _calendar_body(body: Any) -> dict[str, Any]:
         raise Refused(R_SHAPE)
     if last == first and (ticks or spans):         # no bar: nothing on it
         raise Refused(R_SHAPE)
-    return {"first": first, "last": last, "now_min": now_min, "ticks": ticks, "spans": spans,
-            "now": _text(fields.get("now", ""), PILL_CAP), "rows": _rows(fields.get("rows", []), _calendar_row)}
+    clean = {"first": first, "last": last, "now_min": now_min, "ticks": ticks, "spans": spans,
+             "now": _text(fields.get("now", ""), PILL_CAP), "rows": _rows(fields.get("rows", []), _calendar_row)}
+    if "strip" in fields:
+        clean["strip"] = _strip(fields["strip"])
+    return clean
 
 
 def _mail_thread_body(body: Any) -> dict[str, Any]:
@@ -1926,12 +2012,15 @@ def _next_up_press(fields: dict[str, Any], known: Collection[str],
 
 def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Collection[str] = (),
                   meetings: Mapping[str, tuple[Collection[str], Collection[str]]] | None = None,
-                  next_up: Mapping[str, Mapping[str, int]] | None = None) -> Request:
+                  next_up: Mapping[str, Mapping[str, int]] | None = None,
+                  strips: Mapping[str, Collection[str]] | None = None) -> Request:
     """The page's ``post(kind, payload)`` as a Request (see the module doc), or Refused. ``retryable``: the frames
     whose Try again the app takes now (a retry about any other frame is refused). ``meetings``: for each "meeting" frame
     the app sent, the ids of its cards and of its listed meetings (meeting_ids): a press about another is refused.
     ``next_up``: for each NEXT UP frame the app sent, the refs of its rows and how many slots each was sent
-    (next_up_rows): a Later or Schedule press about another frame, row or slot is refused."""
+    (next_up_rows): a Later or Schedule press about another frame, row or slot is refused. ``strips``: for each calendar
+    frame the app sent with a Today strip, the refs of the blocks it suggests (strip_refs): a keep_block press about another
+    frame or ref is refused."""
     if type(kind) is not str or kind not in REQUEST_KINDS:
         raise Refused(R_KIND)
     if type(payload) is not str:
@@ -2017,6 +2106,14 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
         if "slot" in fields:
             return Request("schedule", frame_id, ref=ref, slot=_number(fields["slot"], 0, slots - 1) if slots else _no_slot())
         return Request("schedule", frame_id, ref=ref, at=_moment(fields["at"]))
+    if kind == "keep_block":
+        fields = _fields(value, ("id", "refs"), ("id", "refs"))
+        frame_id = _known_id(fields["id"], known)
+        refs = [_todo_key(item) for item in _list(fields["refs"], STRIP_KEEP_CAP)]
+        offered = (strips or {}).get(frame_id, ())
+        if not refs or len(set(refs)) != len(refs) or any(ref not in offered for ref in refs):
+            raise Refused(R_ID)                      # a block this frame's strip did not suggest (or none at all)
+        return Request("keep_block", frame_id, refs=tuple(refs))
     if kind == "next_undo":
         fields = _fields(value, ("token",), ("token",))
         token = fields["token"]

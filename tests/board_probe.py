@@ -149,6 +149,14 @@ Cases:
                focus back; a row put off is gone from the frame (its count in the meta), a row back from later is marked, a
                row with its block shows the check and its time and no Schedule; the toast with its Undo posting
                "next_undo" and its token; hostile bodies refused by the page and the protocol; stills
+    day_strip  the Today strip of the Now group's day frame (the "Next up" plan, part 4) in the real canvas page: the hours from
+               now to 11 PM with the owner's events solid (overlapping ones in lanes, one clipped name per block, none over
+               another) and up to two suggested blocks dashed with a Keep each and Keep both; a real click on Keep posts
+               "keep_block" with the frame and the ref (both refs for Keep both) and nothing else, once while the app has not
+               answered; the keyboard reaches and presses them; a click on an event block posts "go_item" with its token and an
+               event with no page asks nothing; the strip a minute later moves its clock and keeps the buttons; the blocks turn
+               solid after Keep both, dashed while one waits on the owner's OK; tomorrow after 10 PM; motion off; hostile bodies
+               refused by the page and the protocol; stills
     todo_tick  the to-do tick (PLAN-todo part 1) in the real canvas page: the boxes of open and done rows are real
                buttons (role checkbox, a 32 px hit area, none on a WAITS row); a real click ticks (the classes, the
                strike across the words, DONE, the app told once with the frame, the key and the state), the row slides
@@ -1110,6 +1118,8 @@ def main(case: str) -> dict[str, Any]:
         report.update(todo_go_case(make, wait_until, pump, main_world, settle_end))
     elif case == "next_later":
         report.update(next_later_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "day_strip":
+        report.update(day_strip_case(make, wait_until, pump, main_world, settle_end))
     elif case == "settings":
         report.update(settings_case(make, wait_until, pump, main_world, settle_end))
     elif case == "code":
@@ -6956,6 +6966,382 @@ SETTING_FRAME = """JSON.stringify((function () {
           cut: main && main.lastElementChild ? Math.round(main.lastElementChild.getBoundingClientRect().bottom - main.getBoundingClientRect().bottom) : 0,
           amber: getComputedStyle(f).getPropertyValue('--wait') || ''};
 })())"""
+
+
+BIG_DAY = """JSON.stringify((function () {
+  var card = document.querySelector('#big .big-card');
+  if (!card) { return null; }
+  var rows = card.querySelector('.cal-rows'), strip = card.querySelector('.cal-strip');
+  var box = function (x) { var r = x.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+  var rowTexts = Array.from(card.querySelectorAll('.cal-row')).map(function (x) { return x.children[0].textContent + ' ' + x.children[1].textContent; });
+  var parts = Array.from(card.querySelectorAll('.cal-sl, .cal-ad, .cal-st-hours span, .cal-now-mark b, .cal-sug-w, .cal-sg-t, .cal-sg-w, .cal-keep, '
+    + '.cal-rows .cal-time, .cal-rows .cal-title, .cal-rows .cal-meta, .cal-pill')).filter(function (x) {
+      return getComputedStyle(x).visibility !== 'hidden' && x.offsetParent !== null; }).map(function (x) { return [x.className + ':' + x.textContent.slice(0, 14)].concat(box(x)); });
+  var found = [];
+  for (var i = 0; i < parts.length; i += 1) {
+    for (var j = i + 1; j < parts.length; j += 1) {
+      var a = parts[i], b = parts[j];
+      if (a[1] < b[3] - 0.5 && b[1] < a[3] - 0.5 && a[2] < b[4] - 0.5 && b[2] < a[4] - 0.5) { found.push([a[0], b[0]]); }
+    }
+  }
+  return {strip: !!strip, rows_display: rows ? getComputedStyle(rows).display : null, rows: rowTexts, pills: card.querySelectorAll('.cal-pill').length,
+          now: card.querySelector('.cal-now-mark b') ? card.querySelector('.cal-now-mark b').textContent : null, touching: found,
+          strip_box: strip ? box(strip) : null, rows_box: rows ? box(rows) : null};
+})())"""
+
+
+STRIP_STATE = """JSON.stringify((function () {
+  var root = document.querySelector('#board .cal-strip');
+  if (!root) { return null; }
+  var items = Array.from(root.querySelectorAll('.cal-ev, .cal-bk')).map(function (n) {
+    var r = n.getBoundingClientRect(), cs = getComputedStyle(n), t = n.querySelector('.cal-bt'), ts = getComputedStyle(t);
+    var tr = t.getBoundingClientRect();
+    return {cls: n.className, tag: n.tagName, title: t.textContent, style: cs.borderTopStyle, anim: cs.animationDuration,
+            box: [r.left, r.top, r.right, r.bottom], names: n.querySelectorAll('.cal-bt').length,
+            clip: [ts.overflowX, ts.textOverflow, ts.whiteSpace], inside: tr.left >= r.left - 0.5 && tr.right <= r.right + 0.5,
+            sr: n.querySelector('.cal-sr').textContent, focusable: n.tagName === 'BUTTON'};
+  });
+  var keeps = Array.from(root.querySelectorAll('.cal-keep')).map(function (b) {
+    return {text: b.textContent, name: (b.getAttribute('aria-labelledby') || '').split(' ').filter(Boolean).map(function (id) {
+      var e = document.getElementById(id); return e ? e.textContent : '?'; }).join(' | '), disabled: b.getAttribute('aria-disabled'),
+      box: (function () { var x = b.getBoundingClientRect(); return [x.left, x.top, x.width, x.height]; })()};
+  });
+  var plot = root.querySelector('.cal-plot').getBoundingClientRect(), rb = root.getBoundingClientRect();
+  return {items: items, keeps: keeps, hours: Array.from(root.querySelectorAll('.cal-st-hours span')).map(function (x) { return x.textContent; }),
+          label: root.querySelector('.cal-sl') ? root.querySelector('.cal-sl').textContent : null,
+          allday: Array.from(root.querySelectorAll('.cal-ad')).map(function (x) { return x.textContent; }),
+          past: root.querySelector('.cal-past') ? root.querySelector('.cal-past').getBoundingClientRect().width : null,
+          past_bg: root.querySelector('.cal-past') ? getComputedStyle(root.querySelector('.cal-past')).backgroundImage.slice(0, 22) : null,
+          now_mark: root.querySelector('.cal-now-mark b') ? root.querySelector('.cal-now-mark b').textContent : null,
+          bar: document.querySelectorAll('#board .cal-bar, #board .cal-hours').length,
+          rows: Array.from(document.querySelectorAll('#board .cal-row')).map(function (x) { return x.children[1].textContent; }),
+          plot: [plot.left, plot.top, plot.right, plot.bottom], root: [rb.left, rb.top, rb.right, rb.bottom],
+          caption: Array.from(root.querySelectorAll('.cal-sug .cal-sg')).map(function (x) { return x.textContent; }),
+          rows_display: document.querySelector('#board .cal-rows') ? getComputedStyle(document.querySelector('#board .cal-rows')).display : null,
+          pills: document.querySelectorAll('#board .cal-pill').length,
+          clash: Array.from(root.querySelectorAll('.cal-st-hours span[data-clash]')).map(function (x) { return x.textContent; }),
+          sug_rows: Array.from(root.querySelectorAll('.cal-sug .cal-sg')).map(function (x) {
+            var t = x.querySelector('.cal-sg-t').getBoundingClientRect(), w = x.querySelector('.cal-sg-w').getBoundingClientRect();
+            var k = x.querySelector('.cal-keep').getBoundingClientRect();
+            return {top: [t.top, w.top, k.top], title: [t.left, t.right], time: [w.left, w.right], keep: [k.left, k.right, k.top, k.bottom]};
+          }),
+          sug_head: root.querySelector('.cal-sug-w') ? (function () { var h = root.querySelector('.cal-sug-w').getBoundingClientRect();
+            return [h.left, h.top, h.right, h.bottom]; })() : null,
+          both: root.querySelector('.cal-keep-all') ? (function () { var b = root.querySelector('.cal-keep-all').getBoundingClientRect();
+            return [b.left, b.top, b.right, b.bottom]; })() : null,
+          touching: (function () {
+            var parts = [];
+            Array.from(root.querySelectorAll('.cal-sl, .cal-ad, .cal-st-hours span, .cal-now-mark b, .cal-sug-w, .cal-sg-t, .cal-sg-w, .cal-keep'))
+              .forEach(function (x) {
+                if (getComputedStyle(x).visibility === 'hidden' || x.offsetParent === null) { return; }
+                var r = x.getBoundingClientRect();
+                parts.push([x.className + ':' + x.textContent.slice(0, 14), r.left, r.top, r.right, r.bottom]);
+              });
+            Array.from(document.querySelectorAll('#board .cal-rows .cal-title, #board .cal-rows .cal-time, #board .cal-pill')).forEach(function (x) {
+              if (x.offsetParent === null) { return; }
+              var r = x.getBoundingClientRect();
+              parts.push([x.className + ':' + x.textContent.slice(0, 14), r.left, r.top, r.right, r.bottom]);
+            });
+            var found = [];
+            for (var i = 0; i < parts.length; i += 1) {
+              for (var j = i + 1; j < parts.length; j += 1) {
+                var a = parts[i], b = parts[j];
+                if (a[1] < b[3] - 0.5 && b[1] < a[3] - 0.5 && a[2] < b[4] - 0.5 && b[2] < a[4] - 0.5) { found.push([a[0], b[0]]); }
+              }
+            }
+            return found;
+          })(),
+          active: document.activeElement ? (document.activeElement.className + '|' + (function (e) {
+            var c = e.cloneNode(true); c.querySelectorAll('.cal-tip').forEach(function (x) { x.remove(); }); return c.textContent; })(document.activeElement)) : ''};
+})())"""
+
+
+def day_strip_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """The Next-up plan, part 4: the Today strip of the Now group's day frame in the real canvas page (see the module doc's "day_strip")."""
+    import tempfile
+    from datetime import date, datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from briefing_reader import canvas_now, next_up_time
+    from briefing_reader.agenda import Deadline
+    from briefing_reader.board import protocol
+    from briefing_reader.gcal import CalendarEvent
+    from briefing_reader.go_links import GoLinks
+
+    report: dict[str, Any] = {}
+    zone = timezone(timedelta(hours=-8))
+    wall = datetime(2026, 12, 10, 18, 40)
+    now = wall.replace(tzinfo=zone)
+    links = GoLinks()
+    tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    store = next_up_time.LaterStore(tmp.name)
+    cards: dict[str, str] = {}
+
+    def moment(hour: int, minute: int = 0) -> datetime:
+        return datetime(2026, 12, 10, hour, minute, tzinfo=zone)
+
+    events = [CalendarEvent("Contoso design review", start=moment(19, 30), end=moment(20, 30),
+                            link="https://www.google.com/calendar/event?eid=abc123"),
+              CalendarEvent("Northwind sync with the Adatum team and Harbor Lights", start=moment(20, 0), end=moment(21, 0)),
+              CalendarEvent("<img src=x onerror=window.pwned=1>", start=moment(22, 0), end=moment(22, 30),
+                            link="https://www.google.com/calendar/event?eid=def456"),
+              CalendarEvent("Founders' day", all_day_start=date(2026, 12, 10), all_day_end=date(2026, 12, 10))]
+    deadlines = [Deadline("Fabrikam hackathon form and demo", date(2026, 12, 10), origin="page"),
+                 Deadline("Write the Tailspin lab report", date(2026, 12, 11), origin="page")]
+    plan_box: dict[str, Any] = {}
+
+    def make_now(day_events: Any = events) -> Any:
+        plan = next_up_time.Plan(store, wall, events=day_events, card_state=lambda card: cards.get(card, ""))
+        plan_box["plan"] = plan
+        host = SimpleNamespace(_actions=[], _merged_deadlines=deadlines, _store=SimpleNamespace(get=lambda _id: {}), rundown=None,
+                               _briefing=None, _next_up_keys=None, _agenda_events=day_events,
+                               next_up=SimpleNamespace(plan=lambda _h24: plan), _plan_now_wall=lambda: wall)
+        desk = SimpleNamespace(go_links=links, _now=lambda: now, _hour24=lambda: False)
+
+        class Here(SimpleNamespace):
+            _day = canvas_now.NowController._day
+            _with_strip = canvas_now.NowController._with_strip
+            _wall_zone = canvas_now.NowController._wall_zone
+            _candidates = canvas_now.NowController._candidates
+            _todos = canvas_now.NowController._todos
+            suggestion = canvas_now.NowController.suggestion
+
+            def _now(self):
+                return now
+
+            def _hour24(self):
+                return False
+
+            def _answer_shows_day(self, _built):
+                return False
+
+        return Here(host=host, desk=desk, _listed=frozenset(), _plan_seen=None, _suggested={})
+
+    def frames_now(here: Any) -> list[dict[str, Any]]:
+        day = here._day()("ds1").frame
+        todos = here._todos()("ds2").frame
+        return [dict(day, changed=False), dict(todos, changed=False)]
+
+    host, board = _canvas2_start(make, wait_until, pump, (1440, 900))
+    report["ready"] = board.is_ready()
+    board.set_motion("lively")
+    keep_asked: list[list[Any]] = []
+    go_asked: list[list[Any]] = []
+    other_asked: list[str] = []
+    board.keepBlockRequested.connect(lambda frame_id, refs: keep_asked.append([frame_id, list(refs)]))
+    board.goItemRequested.connect(lambda frame_id, token: go_asked.append([frame_id, token]))
+    board.scheduleRequested.connect(lambda *args: other_asked.append("schedule"))
+    board.laterRequested.connect(lambda *args: other_asked.append("later"))
+    board.todoRequested.connect(lambda *args: other_asked.append("todo"))
+    here = make_now()
+    first = frames_now(here)
+    report["meta"] = first[0]["meta"]
+    report["strip_keys"] = sorted(first[0]["body"]["strip"])
+    report["suggested"] = [block["ref"] for block in first[0]["body"]["strip"]["blocks"] if block["state"] == "suggest"]
+    report["tokens"] = {item["title"]: item.get("go", "") for item in first[0]["body"]["strip"]["events"]}
+
+    def put(items: list[dict[str, Any]]) -> None:
+        board.apply({"type": "group", "id": "g1", "time": "6:40 PM", "topic": "Now", "frames": [], "older": False})
+        for item in items:
+            board.apply(dict(item, group="g1"))
+        board.apply({"type": "group", "id": "g1", "time": "6:40 PM", "topic": "Now", "frames": [item["id"] for item in items],
+                     "older": False})
+        board.apply({"type": "bar", "frames": len(items), "waits": 0, "pinned": 0, "compact": False})
+        board.apply({"type": "desk", "state": "enter"})
+
+    put(first)
+    pump(2.0)
+
+    def state() -> Any:
+        return json.loads(main_world(board, STRIP_STATE))
+
+    def box_of(selector: str, text: str) -> list[float]:
+        script = ("JSON.stringify((function () { var n = Array.from(document.querySelectorAll(%s)).find(function (x) {"
+                  "return x.textContent.indexOf(%s) >= 0; }); var r = n.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; })())")
+        return json.loads(main_world(board, script % (json.dumps(selector), json.dumps(text))))
+
+    def centre(box: list[float]) -> QPoint:
+        return QPoint(int(box[0] + box[2] / 2), int(box[1] + box[3] / 2))
+
+    def click(box: list[float]) -> None:
+        QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre(box))
+        pump(0.5)
+
+    # 1. what is drawn: events solid, suggestions dashed, one name per block, none over another, the hours from now to 11 PM
+    report["before"] = state()
+    stills = os.environ.get("JARVIS_PROBE_STILLS", "")
+    if stills:
+        Path(stills).mkdir(parents=True, exist_ok=True)
+        host.grab().save(str(Path(stills) / "day_strip_1.png"))
+
+    # 1b. the frame opened big: the rows (every event again, the free gaps) come back under the strip; no second NOW badge
+    board.apply({"type": "big", "state": "open", "id": "ds1", "x": 0, "y": 0, "w": 1440, "h": 900})
+    wait_until(lambda: main_world(board, "board.counts().big") == "open", 5)
+    pump(1.0)
+    report["big"] = json.loads(main_world(board, BIG_DAY))
+    if stills:
+        host.grab().save(str(Path(stills) / "day_strip_big.png"))
+    board.apply({"type": "big", "state": "close", "id": ""})
+    wait_until(lambda: main_world(board, "board.counts().big") != "open", 5)
+    pump(1.0)
+    report["rest_after_big"] = state()["rows_display"]
+
+    # 2. a real click on the first Keep asks once with the frame and the ref only; a second press meanwhile asks nothing
+    keep_box = state()["keeps"][0]["box"]
+    click(keep_box)
+    report["keep_one_asked"] = [list(item) for item in keep_asked]
+    report["after_keep_press"] = state()["keeps"]
+    click(keep_box)
+    report["keep_one_asked_twice"] = len(keep_asked)
+    pump(4.2)                                                              # the app never answered: pressable again
+    report["after_hold"] = [keep["disabled"] for keep in state()["keeps"]]
+
+    # 3. Keep both: the two refs, in one request
+    del keep_asked[:]
+    both = next(keep for keep in state()["keeps"] if keep["text"] == "Keep both")
+    click(both["box"])
+    report["keep_both_asked"] = [list(item) for item in keep_asked]
+
+    # 4. the keyboard: Tab reaches the Keep buttons and the event buttons, Enter presses
+    pump(4.2)
+    del keep_asked[:]
+    main_world(board, "document.querySelector('#board .cal-keep').focus(); 1")
+    pump(0.3)
+    report["focus_keep"] = state()["active"]
+    QTest.keyClick(board.web_view().focusProxy(), Qt.Key.Key_Return)
+    pump(0.4)
+    report["keep_enter_asked"] = [list(item) for item in keep_asked]
+    main_world(board, "document.querySelector('#board .cal-ev.opens').focus(); 1")
+    pump(0.2)
+    report["focus_event"] = state()["active"]
+    QTest.keyClick(board.web_view().focusProxy(), Qt.Key.Key_Return)
+    pump(0.4)
+    report["event_enter_asked"] = [list(item) for item in go_asked]
+    del go_asked[:]
+
+    # 5. a click on an event block opens it (go_item with its token); an event with no page asks nothing
+    click(box_of("#board .cal-ev", "Contoso design review"))
+    report["event_click_asked"] = [list(item) for item in go_asked]
+    click(box_of("#board .cal-ev", "Northwind sync"))
+    report["event_without_page_asked"] = len(go_asked)
+    # 5b. a real hover shows the block's whole name and time (a tip: never an attribute); away again, it is gone
+    QTest.mouseMove(board.web_view().focusProxy(), centre(box_of("#board .cal-ev", "Northwind sync")))
+    pump(0.4)
+    tip_js = ("JSON.stringify(Array.from(document.querySelectorAll('#board .cal-tip')).filter(function (t) { return "
+              "getComputedStyle(t).display !== 'none'; }).map(function (t) { var r = t.getBoundingClientRect(); "
+              "return [t.textContent, r.top >= t.parentNode.getBoundingClientRect().bottom - 1]; }))")
+    report["hover_tip"] = json.loads(main_world(board, tip_js))
+    QTest.mouseMove(board.web_view().focusProxy(), QPoint(900, 700))
+    pump(0.4)
+    report["hover_tip_away"] = json.loads(main_world(board, tip_js))
+
+    # 6. the strip a minute later: the clock's parts move, the buttons stay (and keep the keyboard)
+    board.set_motion("lively")
+    main_world(board, "document.querySelector('#board .cal-keep').focus(); 1")
+    before_nodes = main_world(board, "document.querySelectorAll('#board .cal-keep').length")
+    minute_frames = frames_now(make_now())
+    body = dict(minute_frames[0]["body"])
+    body["strip"] = dict(body["strip"], now_min=body["strip"]["now_min"] + 1)
+    main_world(board, "window.__keep = document.querySelector('#board .cal-keep'); window.__mark = document.querySelector('#board .cal-now-mark'); 1")
+    board.apply(dict(minute_frames[0], body=body, group="g1"))
+    pump(1.0)
+    report["patched"] = json.loads(main_world(board, "JSON.stringify({same: window.__keep === document.querySelector('#board .cal-keep'), "
+                                                      "mark_moved: window.__mark !== document.querySelector('#board .cal-now-mark') && "
+                                                      "document.querySelector('#board .cal-now-mark') !== null, "
+                                                      "active: document.activeElement.className, "
+                                                      "keeps: document.querySelectorAll('#board .cal-keep').length, before: %s})" % before_nodes))
+
+    # 7. Keep both turned solid: the blocks the owner asked for, no more suggestions, no Keep
+    sug = first[0]["body"]["strip"]["blocks"]                              # (the two suggested starts, as the app keeps them)
+    for block, card in zip(sug, ("a1b2c3d4e5f60001", "a1b2c3d4e5f60002")):
+        start = datetime.fromisoformat(block["at"])
+        store.block(block["ref"], card, start, start + timedelta(minutes=block["end"] - block["start"]),
+                    next_up_time.when_words(start.replace(tzinfo=None), wall))
+        cards[card] = "added"
+    here2 = make_now()
+    after = frames_now(here2)
+    put([dict(item, changed=True) for item in after])
+    pump(1.0)
+    report["after"] = state()
+    report["after_meta"] = after[0]["meta"]
+    report["after_rows"] = [row["sched"] for row in after[1]["body"]["rows"] if row.get("sched")]
+    if stills:
+        QTest.mouseMove(board.web_view().focusProxy(), QPoint(900, 700))           # (the pointer away: no frame lit, no tip)
+        pump(0.8)
+        host.grab().save(str(Path(stills) / "day_strip_2.png"))
+    report["kept_anim_lively"] = next(item["anim"] for item in report["after"]["items"] if "kept" in item["cls"])
+    board.set_motion("off")
+    pump(0.3)
+    put([dict(item, changed=True) for item in frames_now(make_now())])
+    pump(0.6)
+    report["kept_anim_off"] = next(item["anim"] for item in state()["items"] if "kept" in item["cls"])
+    board.set_motion("lively")
+
+    # 8. a block that waits on the owner's OK is dashed and has no Keep
+    cards["a1b2c3d4e5f60002"] = "waits"
+    put(frames_now(make_now()))
+    pump(0.8)
+    report["waits"] = [[item["cls"], item["style"]] for item in state()["items"] if "bk" in item["cls"]]
+
+    # 9. tomorrow after 10 PM: the label, no now mark, no hatch
+    late = datetime(2026, 12, 10, 22, 30)
+    late_events = [CalendarEvent("Early call", start=datetime(2026, 12, 11, 8, 0, tzinfo=zone), end=datetime(2026, 12, 11, 8, 30, tzinfo=zone))]
+    store._blocks.clear()
+    cards.clear()
+    plan = next_up_time.Plan(store, late, events=late_events, card_state=lambda card: cards.get(card, ""))
+    host_late = SimpleNamespace(_actions=[], _merged_deadlines=deadlines, _store=SimpleNamespace(get=lambda _id: {}), rundown=None,
+                                _briefing=None, _next_up_keys=None, _agenda_events=late_events, next_up=SimpleNamespace(plan=lambda _h24: plan),
+                                _plan_now_wall=lambda: late)
+    here3 = make_now(late_events)
+    here3.host = host_late
+    here3._now = lambda: late.replace(tzinfo=zone)
+    tomorrow = frames_now(here3)
+    put(tomorrow)
+    pump(0.8)
+    report["tomorrow"] = state()
+
+    # 10. hostile bodies refused by the page and the protocol
+    day_body = tomorrow[0]["body"]
+    strip = day_body["strip"]
+    block = strip["blocks"][0]
+    base = {"type": "frame", "id": "bad", "kind": "calendar", "title": "Bad", "meta": "", "status": "ok", "status_text": "",
+            "status_meta": "", "waits": "", "changed": False, "pinned": False, "closed": False}
+
+    def with_strip(**changes: Any) -> dict[str, Any]:
+        return dict(base, body=dict(day_body, strip=dict(strip, **changes)))
+
+    bad = [with_strip(extra=1), with_strip(day="tomorrow"), with_strip(label="LATER"), with_strip(now_min=5),
+           with_strip(first=-3), with_strip(last=strip["first"]), with_strip(ticks="x"),
+           with_strip(events=[dict(strip["events"][0], lane=3)]), with_strip(events=[dict(strip["events"][0], go="https://x.example/")]),
+           with_strip(events=[dict(strip["events"][0], url="https://x.example/")]),
+           with_strip(blocks=[dict(block, lane=1)]), with_strip(blocks=[dict(block, state="maybe")]),
+           with_strip(blocks=[dict(block, ref="bad ref")]), with_strip(blocks=[dict(block, at="2026-12-11T09:15")]),
+           with_strip(blocks=[block, block]), with_strip(allday=["a", "b", "c", "d"]),
+           with_strip(blocks=[dict(block, title="x" * 61)])]
+    report["page_refuses"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in bad]
+    refused = []
+    for item in bad:
+        try:
+            protocol.check_message(item, set(), set())
+            refused.append(False)
+        except protocol.Refused:
+            refused.append(True)
+    report["protocol_refuses"] = refused
+    report["bad_frames"] = main_world(board, "document.querySelectorAll('#title-bad').length")
+    report["other_asked"] = list(other_asked)
+    report["no_leak"] = json.loads(main_world(board, """JSON.stringify({pwned: typeof window.pwned,
+        attrs: Array.from(document.querySelectorAll('#board .frame *')).some(function (el) {
+          return Array.from(el.attributes).some(function (a) { return /pwned|onerror|https?:|g[0-9a-f]{20}|nt-[0-9a-f]{32}/.test(a.value); }); }),
+        imgs: document.querySelectorAll('#board .cal-strip img').length})"""))
+    counts = board.counts()
+    report["blocked"] = counts.get("blocked", {})
+    report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
+    report["accepted"] = {key: value for key, value in counts.items() if key.startswith("accepted:keep_block")}
+    settle_end(report, board)
+    return report
 
 
 def settings_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
