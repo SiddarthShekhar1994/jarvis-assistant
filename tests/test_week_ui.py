@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import unittest
+import unittest.mock
 from collections import Counter
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
@@ -125,6 +126,24 @@ class WeekCase(later.ScheduleFlowCase):
     def open(self) -> dict:
         self.assertTrue(self.week.go_calendar())
         return self.board.screen()
+
+
+class SideTileTests(WeekCase):
+    """Fix round after the real screen: the offer's tile (Plan my day) is a native widget at the canvas's top left, over the page, so it
+    sat on the week's title and Friday's header. The screen tells the window when it is up and when it is gone, and the tile hides."""
+
+    def test_the_screen_hides_the_side_tile_while_it_is_up_and_lets_it_back_when_it_goes(self) -> None:
+        self.week_app()
+        told: list[bool] = []
+        reading = self.c.window.reading
+        with unittest.mock.patch.object(reading, "set_week_on", told.append):
+            self.open()
+            self.assertEqual(set(told), {True})                                       # (every push says it: the tile stays hidden)
+            self.week.close()
+            self.assertEqual(told[-1], False)
+            said = len(told)
+            self.week.close()                                                         # (gone already: nothing more to say)
+            self.assertEqual(len(told), said)
 
 
 class ScreenTests(WeekCase):

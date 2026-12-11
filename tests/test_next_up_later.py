@@ -14,14 +14,16 @@ import ast
 import dataclasses
 import json
 import tempfile
+import types
 import unittest
+import unittest.mock
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
 from PySide6.QtWidgets import QApplication
 
-from briefing_reader import actions, atomic, gcal, go_links, hud, next_up_time, owner_rules
+from briefing_reader import actions, atomic, desk_ui, gcal, go_links, hud, next_up_time, owner_rules
 from briefing_reader.board import frames, protocol
 from briefing_reader.board.frames import NextUpItem
 from briefing_reader.gcal import EventBrief
@@ -456,6 +458,56 @@ class FrameTests(unittest.TestCase):
         self.assertNotIn("ref", shown[-1])                                          # the "+N MORE" row
         protocol.check_message(built.frame, set())
 
+    def test_a_long_list_carries_its_rest_for_open_big_and_the_board_frame_keeps_its_cap(self) -> None:
+        many = [notion_row(f"Task {n}", f"{n:032x}", date(2026, 12, 11)) for n in range(1, 41)]
+        built = self.build(self.plan(), rows=many)
+        body = built.frame["body"]
+        self.assertEqual(len(body["rows"]), protocol.ROWS_CAP)                             # the board-size frame: as before
+        self.assertEqual(body["rows"][-1]["meta"], "+33 MORE")
+        self.assertEqual(len(body["rest"]), 33)                                            # ... and the rest, in the same order
+        self.assertNotIn("", [row["text"] for row in body["rest"]])
+        shown = [row["text"] for row in body["rows"][:-1]] + [row["text"] for row in body["rest"]]
+        self.assertEqual(sorted(shown), sorted(f"Task {n}" for n in range(1, 41)))        # every row, once
+        self.assertEqual(built.frame["meta"], "40")                                        # the header counts what the list holds
+        self.assertTrue(all(row.get("ref") and row.get("slots") for row in body["rest"]))  # Later and Schedule work on them too
+        protocol.check_message(built.frame, set())
+        self.assertEqual(len(protocol.next_up_rows(built.frame)), 40)
+
+    def test_a_list_that_fits_has_no_rest_and_other_frames_never_have_one(self) -> None:
+        few = [notion_row(f"Task {n}", f"{n:032x}", date(2026, 12, 11)) for n in range(1, 8)]
+        self.assertNotIn("rest", self.build(self.plan(), rows=few).frame["body"])
+        many = [notion_row(f"Task {n}", f"{n:032x}", date(2026, 12, 11)) for n in range(1, 21)]
+        plain = frames.from_todos([], [], frame_id="n1", now=NOW, notion=many)           # (not NEXT UP)
+        self.assertNotIn("rest", plain.frame["body"])
+
+    def test_a_rest_that_is_too_long_ends_in_a_more_row_for_what_it_leaves_out(self) -> None:
+        many = [notion_row(f"Task {n}", f"{n:032x}", date(2026, 12, 11)) for n in range(1, 41)]
+        with unittest.mock.patch.object(frames, "TODO_REST_BYTES", 3000):
+            built = self.build(self.plan(), rows=many)
+        rest = built.frame["body"]["rest"]
+        kept = [row for row in rest if row["text"]]
+        self.assertTrue(0 < len(kept) < 33)
+        self.assertEqual((rest[-1]["text"], rest[-1]["meta"]), ("", f"+{33 - len(kept)} MORE"))
+        protocol.check_message(built.frame, set())
+
+    def test_the_protocol_takes_a_rest_only_in_its_own_shape(self) -> None:
+        many = [notion_row(f"Task {n}", f"{n:032x}", date(2026, 12, 11)) for n in range(1, 21)]
+        frame = self.build(self.plan(), rows=many).frame
+        for broken in ([], [{"text": "", "meta": "+1 MORE", "state": "open", "key": ""}, dict(frame["body"]["rest"][0])],
+                       [dict(frame["body"]["rest"][0], link="https://example.org/")],
+                       [dict(frame["body"]["rest"][0])] * (protocol.TODO_REST_CAP + 1)):
+            with self.assertRaises(protocol.Refused):
+                protocol.check_message(dict(frame, body=dict(frame["body"], rest=broken)), set())
+
+    def test_a_press_on_a_row_of_the_rest_is_taken_as_one_of_the_frames_rows(self) -> None:
+        many = [notion_row(f"Task {n}", f"{n:032x}", date(2026, 12, 11)) for n in range(1, 21)]
+        frame = self.build(self.plan(), rows=many).frame
+        last = frame["body"]["rest"][-1]
+        desk = types.SimpleNamespace(feed=types.SimpleNamespace(frame_message=lambda _id: frame))
+        found = desk_ui.DeskController._next_up_row(desk, "n1", last["ref"])      # noqa: SLF001
+        self.assertEqual(found["text"], last["text"])
+        self.assertIsNone(desk_ui.DeskController._next_up_row(desk, "n1", "nt-" + "f" * 32))   # noqa: SLF001
+
     def test_the_old_frame_is_unchanged_without_a_plan_or_outside_next_up(self) -> None:
         plain = self.build(None).frame
         self.assertNotIn("later", plain["body"])
@@ -808,6 +860,40 @@ class ScheduleTests(ScheduleFlowCase):
         self.assertTrue(first.ok)
         self.assertFalse(again.ok)                                                              # already handled
         self.assertEqual(len(self.ask()), 1)
+
+
+class StaysOnTheBoardTests(ScheduleFlowCase):
+    """Fix round after the real screen: a block the owner asked for on the board (NEXT UP's Schedule, a Keep) is carried out with
+    the window where it is - the toast says it - and not on LIVE's steps (the Home canvas turned into the run view). Typed or said
+    Schedule words and every other action keep their way."""
+
+    def action_opens(self, spy: mock.MagicMock) -> list:
+        return [call for call in spy.call_args_list if call.args and call.args[0] == "action"]
+
+    def test_a_board_schedule_never_asks_for_the_live_view_even_though_the_card_is_carried_out(self) -> None:
+        self.go()
+        with mock.patch.object(self.c, "_live_auto_open", wraps=self.c._live_auto_open) as spy:
+            outcome = self.next_up.schedule(self.REF, "Fill the Harbor Lights survey", FORM, self.tomorrow(10), 30, offered=False)
+            self.assertTrue(outcome.ok)
+            card = self.ask()[0]
+            self.done(card)
+        self.assertEqual(len(self.created), 1)                                       # the block was made ...
+        self.assertEqual(self.action_opens(spy), [])                                 # ... and LIVE was not asked to open
+
+    def test_typed_words_keep_todays_way_so_the_check_above_can_fail(self) -> None:
+        self.go()
+        rows = [{"ref": self.REF, "text": "Fill the Harbor Lights survey", "summary": "", "link": FORM}]
+        with mock.patch.object(self.c, "_live_auto_open", wraps=self.c._live_auto_open) as spy:
+            reply = self.next_up.say("I'll do the Harbor Lights survey tomorrow at 10", lambda: rows)
+            self.assertIsNotNone(reply)
+            self.done(self.ask()[0])
+        self.assertEqual(len(self.action_opens(spy)), 1)
+
+    def test_the_set_of_board_cards_is_kept_small(self) -> None:
+        self.go()
+        self.c._board_cards.update(f"c{n}" for n in range(64))
+        self.next_up.schedule(self.REF, "Task", "", self.tomorrow(10), 60, offered=False)
+        self.assertLess(len(self.c._board_cards), 64)
 
 
 class LaterTests(ScheduleFlowCase):
