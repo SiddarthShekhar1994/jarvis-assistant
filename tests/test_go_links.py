@@ -14,7 +14,10 @@ import json
 import unittest
 from collections import Counter
 from datetime import date, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest import mock
 
 from briefing_reader import actions, agenda, desk_ui, go_links
 from briefing_reader.agenda import Deadline
@@ -34,7 +37,7 @@ def card(title: str = "Fill the Fabrikam survey", link: str = "", due: str = "20
     return actions.parse_action_line(f"Todo: title={title} | due={due} | block= | acct= | link={link}")
 
 
-def notion_row(title: str = "Tailspin online assessment", kind: str = "Career", due: date | None = date(2026, 11, 20),
+def notion_row(title: str = "Tailspin online assessment", kind: str = "Homework", due: date | None = date(2026, 11, 20),
                page_id: str = PAGE) -> NotionTodo:
     return NotionTodo(page_id, title, "Not started", due, "", kind=kind)
 
@@ -166,7 +169,7 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(self.link_of(target), f"https://www.notion.so/{PAGE}")
         self.assertEqual(target.summary, "Assessment link is in the Tailspin mail.")      # the why, not the link
         plain = TodoGo(self.links).notion(notion_row())
-        self.assertEqual(plain.summary, "Career to-do in your Notion list")
+        self.assertEqual(plain.summary, "Homework to-do in your Notion list")
         self.assertEqual(TodoGo(self.links).notion(notion_row(kind="")).summary, "To-do in your Notion list")
 
     def test_a_notion_row_with_a_bad_page_id_has_no_go(self) -> None:
@@ -193,6 +196,136 @@ class SourceTests(unittest.TestCase):
         host.rundown = SimpleNamespace(current=broken)
         self.assertEqual(go_links.todo_go(host, self.links).card(card()).summary, "From the briefing")
         self.assertEqual(go_links.todo_go(SimpleNamespace(), self.links).card(card()).summary, "From the briefing")
+
+
+class StoreTests(unittest.TestCase):
+    PAGE_B = "fedcba9876543210fedcba9876543210"
+
+    def setUp(self) -> None:
+        self.dir = TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = Path(self.dir.name) / go_links.LINKS_FILE
+
+    def test_a_link_survives_a_reload_and_the_file_is_ascii_with_lf_and_no_part_files_are_left(self) -> None:
+        store = go_links.NotionLinkStore(self.dir.name)
+        self.assertEqual(store.get(PAGE), "")
+        self.assertTrue(store.remember(PAGE, MAIL))
+        self.assertEqual(go_links.NotionLinkStore(self.dir.name).get(PAGE), MAIL)
+        raw = self.path.read_bytes()
+        raw.decode("ascii")
+        self.assertNotIn(b"\r", raw)
+        self.assertEqual(json.loads(raw)["version"], go_links.LINKS_VERSION)
+        self.assertEqual([p.name for p in Path(self.dir.name).iterdir()], [go_links.LINKS_FILE])
+
+    def test_a_missing_or_broken_file_is_an_empty_store(self) -> None:
+        self.assertEqual(len(go_links.NotionLinkStore(self.dir.name)), 0)
+        for text in ("", "not json", "[]", "null", '{"version": 2, "links": {}}', '{"version": 1}', '{"version": 1, "links": 5}',
+                     '\ufeff{"broken": '):
+            self.path.write_text(text, encoding="utf-8")
+            self.assertEqual(len(go_links.NotionLinkStore(self.dir.name)), 0, text)
+        self.path.write_bytes(b"\xff\xfe\x00bad")
+        self.assertEqual(len(go_links.NotionLinkStore(self.dir.name)), 0)
+        self.assertTrue(go_links.NotionLinkStore(self.dir.name).remember(PAGE, MAIL))      # and it can be written over
+
+    def test_an_entry_that_is_not_usable_is_skipped_and_the_rest_kept(self) -> None:
+        self.path.write_text(json.dumps({"version": 1, "links": {
+            PAGE: {"link": MAIL}, "short": {"link": MAIL}, self.PAGE_B: {"link": "http://example.org/x"},
+            "f" * 32: "not a table", "e" * 32: {"link": 5}}}), encoding="utf-8")
+        store = go_links.NotionLinkStore(self.dir.name)
+        self.assertEqual(len(store), 1)
+        self.assertEqual((store.get(PAGE), store.get(self.PAGE_B)), (MAIL, ""))
+
+    def test_only_a_public_https_link_for_a_real_page_id_is_kept(self) -> None:
+        store = go_links.NotionLinkStore(self.dir.name)
+        for page_id, link in ((PAGE, "http://example.org/x"), (PAGE, "javascript:alert(1)"), (PAGE, ""), (PAGE, None),
+                              ("short", MAIL), (PAGE.upper(), MAIL), (None, MAIL), (7, MAIL)):
+            self.assertFalse(store.remember(page_id, link), (page_id, link))
+        self.assertEqual(len(store), 0)
+        self.assertFalse(self.path.exists())                                                 # nothing refused is written
+
+    def test_the_oldest_go_past_the_cap_and_a_newer_link_replaces_an_older_one(self) -> None:
+        with mock.patch.object(go_links, "MAX_KEPT", 2):
+            store = go_links.NotionLinkStore(self.dir.name)
+            for number in range(3):
+                store.remember(f"{number:032x}", f"https://example.org/{number}")
+            self.assertEqual(len(store), 2)
+            self.assertEqual(store.get(f"{0:032x}"), "")
+            store.remember(f"{1:032x}", "https://example.org/new")
+            self.assertEqual(store.get(f"{1:032x}"), "https://example.org/new")
+
+    def test_a_save_that_fails_keeps_the_link_for_this_run_and_raises_nothing(self) -> None:
+        store = go_links.NotionLinkStore(self.dir.name)
+        with mock.patch("briefing_reader.go_links.atomic.replace", side_effect=OSError("disk full")):
+            self.assertTrue(store.remember(PAGE, MAIL))
+        self.assertEqual(store.get(PAGE), MAIL)
+        self.assertEqual([p.name for p in Path(self.dir.name).iterdir()], [])                # the part file is cleaned up
+
+
+class NotionRowTests(unittest.TestCase):
+    """What a Notion row's Go opens: the kept link, a Career row's mail search, else the Notion page."""
+
+    def setUp(self) -> None:
+        self.links = GoLinks()
+        self.dir = TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.kept = go_links.NotionLinkStore(self.dir.name)
+
+    def go(self, row: NotionTodo, briefing=()) -> tuple[str, str]:
+        target = TodoGo(self.links, briefing, self.kept).notion(row)
+        return self.links.resolve(target.token), target.summary
+
+    def test_a_kept_link_wins_even_for_a_career_row(self) -> None:
+        self.kept.remember(PAGE, SURVEY)
+        link, summary = self.go(notion_row("Northwind assessment", kind="Career"))
+        self.assertEqual(link, SURVEY)
+        self.assertEqual(summary, "Career to-do in your Notion list")
+
+    def test_a_career_row_with_no_kept_link_opens_a_search_of_the_mail_for_its_words(self) -> None:
+        row = notion_row("Northwind, complete the Applicant Nationality Questionnaire in Workday", kind="Career")
+        link, summary = self.go(row)
+        self.assertEqual(link, "https://mail.google.com/mail/u/0/#search/Northwind%20Applicant%20Nationality"
+                               "%20Questionnaire%20Workday")
+        self.assertEqual(summary, "Opens your mail about Northwind Applicant Nationality")
+
+    def test_the_type_is_read_without_case_and_other_kinds_keep_the_notion_page(self) -> None:
+        self.assertTrue(self.go(notion_row("Fabrikam assessment", kind="CAREER"))[0].startswith("https://mail.google.com/"))
+        for kind in ("Homework", "", "Careers"):
+            link, _summary = self.go(notion_row("Fabrikam assessment", kind=kind))
+            self.assertEqual(link, f"https://www.notion.so/{PAGE}", kind)
+
+    def test_a_career_title_with_no_distinctive_words_keeps_the_notion_page(self) -> None:
+        link, summary = self.go(notion_row("Apply today", kind="Career"))
+        self.assertEqual((link, summary), (f"https://www.notion.so/{PAGE}", "Career to-do in your Notion list"))
+
+    def test_the_mail_account_is_the_hosts_when_it_gives_one(self) -> None:
+        target = TodoGo(self.links, (), self.kept, mail_user="2").notion(notion_row("Fabrikam assessment", kind="Career"))
+        self.assertTrue(self.links.resolve(target.token).startswith("https://mail.google.com/mail/u/2/#search/"))
+
+    def test_search_words_drop_kind_words_keep_the_org_and_nouns_and_stop_at_six(self) -> None:
+        cases = {
+            "Complete the Fabrikam online assessment": ["Fabrikam", "online", "assessment"],
+            "DUE: Submit Contoso application form": ["Contoso"],
+            "Northwind - Workday profile, due Friday": ["Northwind", "Workday", "profile"],
+            "Fabrikam Fabrikam interview prep": ["Fabrikam", "interview", "prep"],
+            "one two three four five six seven eight": ["one", "two", "three", "four", "five", "six"],
+            "Reply to O'Brien & Sons re: offer letter": ["O'Brien", "Sons", "re", "offer", "letter"],
+            "Apply": [], "": [], None: [], "the of and": [],
+        }
+        for title, expected in cases.items():
+            self.assertEqual(go_links.search_words(title), expected, title)
+
+    def test_a_search_link_has_only_encoded_words_and_a_bad_account_falls_back_to_the_first(self) -> None:
+        link = go_links.mail_search_link(["A&B", "x#y", "p/q"], user="1")
+        self.assertEqual(link, "https://mail.google.com/mail/u/1/#search/A%26B%20x%23y%20p%2Fq")
+        self.assertTrue(go_links.mail_search_link(["x"], user="../..").startswith("https://mail.google.com/mail/u/0/"))
+        self.assertEqual(go_links.mail_search_link([]), "")
+
+    def test_nothing_here_touches_notion(self) -> None:
+        import inspect
+
+        source = inspect.getsource(go_links)
+        for word in ("create_page", "archive_page", "NotionClient", "requests", "urlopen", "PATCH"):
+            self.assertNotIn(word, source)
 
 
 class FrameTests(unittest.TestCase):

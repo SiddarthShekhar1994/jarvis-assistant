@@ -128,7 +128,7 @@ from . import (alive, approvals_view, batch, brief_view, briefing_view, context_
                standing_view, states_view, transcript_view, voice_approve, voice_fx)
 from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, career_daily, career_done,
                desk_view, digest,
-               overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan, trust)
+               go_links, overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan, trust)
 from . import dock as dock_mod
 from .standing import inbox as inbox_run
 from . import holo, home, hud, window_chrome
@@ -6959,6 +6959,8 @@ class AppController(QObject):
         # while no database is set (nothing of it exists then).
         self._ta: todo_auto.Ledger | None = (
             todo_auto.Ledger(Path(config.data_dir), self._tn_db) if self._tn_db else None)
+        # Next up part 1b: the link of the card a row was made from, kept here (never in Notion) so the row's Go opens it.
+        self._tl: go_links.NotionLinkStore | None = go_links.NotionLinkStore(config.data_dir) if self._tn_db else None
         self._ta_busy = False                      # a worker is adding rows
         self._ta_flight: set[str] = set()          # card ids whose row is being added
         self._ta_failed: dict[str, float] = {}     # card id -> time.monotonic() it may be tried again (its card shows)
@@ -11851,6 +11853,7 @@ class AppController(QObject):
         if ledger is None:
             return
         entry = ledger.record(action_id, result.page_id, result.title, self._now())
+        self._ta_keep_link(card, result.page_id)
         if self._tn is not None:                 # the To-dos frame shows the row now, and its box ticks
             self._tn.add_row(todo_notion.NotionTodo(result.page_id, result.title, todo_notion.STATUS_NOT_STARTED,
                                                     result.due, server=todo_notion.STATUS_NOT_STARTED))
@@ -11862,6 +11865,18 @@ class AppController(QObject):
             self._ta_show_added(card, entry, fresh=True)
         self._set_actions(self._merged_actions())
         self._refresh_actions_ui()
+
+    def _ta_keep_link(self, card: ProposedAction | None, page_id: str) -> None:
+        """The row Jarvis just made keeps the link of the card it came from (the card's own, else the briefing item's of the
+        same title), so its Go opens that place. Kept on this PC only; nothing of it is sent to Notion."""
+        if card is None or self._tl is None:
+            return
+        try:
+            link = go_links.todo_go(self, go_links.GoLinks()).card_link(card)
+            if link and self._tl.remember(page_id, link):
+                logger.info("A to-do's link was kept for its Go")
+        except Exception as exc:  # noqa: BLE001 - a row without a kept link: its Go falls back
+            logger.debug("A to-do's link was not kept (%s)", type(exc).__name__)
 
     def _ta_undo(self, action_id: str, offer: _UndoOffer) -> None:
         """The Undo of a to-do Jarvis added: archive its page (Notion's trash), on a thread of its own."""
