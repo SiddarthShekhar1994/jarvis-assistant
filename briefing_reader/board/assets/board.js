@@ -18,6 +18,8 @@
   'use strict';
 
   var MESSAGE_CAP = 32768;                     // bytes of one message's JSON (board.protocol.MESSAGE_CAP) ...
+  var TODOS_MESSAGE_CAP = 262144;              // a to-do frame's JSON may be this long: its "rest" (board.protocol.TODOS_MESSAGE_CAP)
+  var TODO_REST_CAP = 300;                     // the rows of that "rest" (board.protocol.TODO_REST_CAP)
   var PICTURE_CAP = 419840;                    // ... a picture message's one data: URL apart (PICTURE_CAP)
   var PICTURE_PREFIX = 'data:image/jpeg;base64,';
   var BASE64 = /^[A-Za-z0-9+\/]*={0,2}$/;
@@ -845,15 +847,22 @@
     tdToast = {el: el, timer: setTimeout(hide, TOAST_MS)};
   }
 
-  KINDS.todos = function (body, frame) {
+  KINDS.todos = function (body, frame, big) {     // ``big``: open big - the "rest" of the list is drawn in place of "+N MORE"
     var data = frame.body;
+    var rest = data.rest;                       // (checked below with the rows' own checks; the body's other keys are checked here)
+    if (rest !== undefined) {
+      data = Object.assign({}, data);
+      delete data.rest;
+    }
     if (!onlyKeys(data, ['rows', 'note', 'later', 'pick'])
         || (data.note !== undefined && data.note !== '' && TODO_NOTES.indexOf(data.note) < 0)
         || (data.later !== undefined && !laterOk(data.later)) || (data.pick !== undefined && !pickOk(data.pick))) {
       throw new TypeError('todos');
     }
-    var rows = rowsOf(data, ['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token',
-                             'ref', 'slots', 'back', 'sched', 'sched_wait'], function (row) {
+    var rowKeys = ['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token',
+                             'ref', 'slots', 'back', 'sched', 'sched_wait'];
+    var rowOptional = ['key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token', 'ref', 'slots', 'back', 'sched', 'sched_wait'];
+    var rowOk = function (row) {
       return words(row.text, CAPS.title) && words(row.meta, CAPS.meta) && TODO_STATES.indexOf(row.state) >= 0
         && (row.summary === undefined          // one line under the words: only a row with words has one
             || (words(row.summary, SUMMARY_CAP) && row.summary !== '' && row.text !== ''))
@@ -869,7 +878,20 @@
         && (row.unsaved === undefined      // true only on a done row with a box: its change is kept here, not in Notion yet
             || (row.unsaved === true && row.state === 'done' && typeof row.key === 'string' && row.key !== ''))
         && rowLaterOk(row);
-    }, ['key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token', 'ref', 'slots', 'back', 'sched', 'sched_wait']);
+    };
+    var rows = rowsOf(data, rowKeys, rowOk, rowOptional);
+    if (rest !== undefined) {                   // the rows past the board's own (only open big draws them): the same rows, a "+N MORE" last at most
+      if (!list(rest, TODO_REST_CAP) || rest.length === 0 || !rest.every(function (row, at) {
+        return onlyKeys(row, rowKeys) && rowKeys.every(function (key) { return key in row || rowOptional.indexOf(key) >= 0; })
+          && rowOk(row) && (row.text !== '' || at === rest.length - 1);
+      })) {
+        throw new TypeError('rest');
+      }
+      if (big) {
+        var last = rows.length ? rows[rows.length - 1] : null;
+        rows = (last && last.text === '' ? rows.slice(0, -1) : rows).concat(rest);
+      }
+    }
     var standing = false;                      // a row shows the owner's tick, not the app's state
     var anyGo = rows.some(function (row) { return row.go !== undefined && row.text !== ''; });   // (the rows share a Go column)
     rows.forEach(function (row, index) {
@@ -908,7 +930,7 @@
       } else if (key || state === 'done') {
         box.appendChild(tickMark());
       }
-      if (row.acts && (state === 'open' || state === 'waits')) {
+      if (row.acts && index < CAPS.rows && (state === 'open' || state === 'waits')) {    // (a press names its row's place: the first CAPS.rows only)
         if (!key && state === 'open' && row.acts.indexOf('done') >= 0) {
           line.classList.add('nobox');              // its Done button is its one way to mark it done: no empty box beside it
         }
@@ -2638,10 +2660,10 @@
     return rec;
   }
 
-  function makeBody(message) {
+  function makeBody(message, big) {            // ``big``: open big's body (a to-do frame then draws its whole list)
     var body = make('div', 'f-body');
     if (message.status === 'ok') {
-      KINDS[message.kind](body, message);
+      KINDS[message.kind](body, message, big);
       return body;
     }
     KINDS[message.kind](make('div'), message);  // the kind's data is checked all the same
@@ -4700,7 +4722,7 @@
     var data = rec.data;
     var body;
     try {
-      body = makeBody(data);
+      body = makeBody(data, true);
     } catch (error) {
       return;
     }
@@ -10598,7 +10620,7 @@
       }
       var picture = (message.type === 'picture' || message.type === 'backdrop') && typeof message.src === 'string'
         ? message.src.length : 0;
-      if (text.length - picture > MESSAGE_CAP) {
+      if (text.length - picture > (message.type === 'frame' && message.kind === 'todos' ? TODOS_MESSAGE_CAP : MESSAGE_CAP)) {
         return drop('size');
       }
       return handle(message) !== false;

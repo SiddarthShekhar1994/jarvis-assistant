@@ -1138,6 +1138,10 @@ def main(case: str) -> dict[str, Any]:
         from tests.board_hackathons_probe import hackathons_case
 
         report.update(hackathons_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "next_fixes":
+        from tests.board_nextfix_probe import next_fixes_case
+
+        report.update(next_fixes_case(make, wait_until, pump, main_world, settle_end))
     elif case == "answer":
         from tests.board_answer_probe import answer_case
 

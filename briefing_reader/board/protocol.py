@@ -63,6 +63,11 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                                   ({"days": up to PICK_DAYS of {"day": "YYYY-MM-DD", "text", "from": "HH:MM" - the first
                                   start that day}, "h24"}) beside "rows" and "note" on the NEXT UP frame: what the Later and
                                   Schedule popovers offer - nothing else is ever a time the page may send
+                                  "rest" (the NEXT UP frame, only when its list is longer than the rows shown: up to TODO_REST_CAP rows
+                                  of the same shape, the last one possibly a "+N MORE" row for what even it leaves out): the rows
+                                  past those the board's own frame shows, which open big puts in place of its "+N MORE" row so its
+                                  body scrolls through the whole list (the board-size frame never draws them; the frame's JSON may
+                                  then be TODOS_MESSAGE_CAP bytes)
                     capture     {"rows": [{"text", "meta", "state" CAPTURE_STATES, "detail"}], "note"}   (build plan
                                   item 3: what a capture found - each item WAITS, ON YOUR CALENDAR, DECIDED, PAST or
                                   CAN'T ADD; "meta" its day and time, "detail" a second line (WORDS_CAP: a series' repeat
@@ -537,6 +542,8 @@ HACK_CAP = 4                     # cards on it (hackathons.CAP)
 HACK_SUMMARY_CAP = 140           # a card's one-line summary
 HACK_ACTS = ("skip",)            # the "hackathon" request's keys
 SLOTS_CAP = 3                    # the free times a row's Schedule offers
+TODO_REST_CAP = 300              # the rows of a to-do frame's "rest": what open big shows past the board's own rows (and one "+N MORE")
+TODOS_MESSAGE_CAP = 256 * 1024   # bytes of JSON in a to-do frame (the "rest" makes it long; every other message keeps MESSAGE_CAP)
 PICK_DAYS = 7                    # the picker's days (the next 7)
 PICK_FIRST_MIN, PICK_LAST_MIN, PICK_STEP_MIN = 7 * 60, 23 * 60, 30     # the picker's times: 7:00 to 23:00, every half hour
 PICK_DAY_CAP = 16                # a picker day's words
@@ -1090,8 +1097,13 @@ def _pick(value: Any) -> dict[str, Any]:
 def _todos_body(body: Any) -> dict[str, Any]:
     """To-dos: a box each; one that waits on the owner's OK an amber diamond and WAITS; a done one a check and DONE;
     an open or done one with a key is a box the owner can press (the "todo" request)."""
-    fields = _fields(body, ("rows", "note", "later", "pick"))
+    fields = _fields(body, ("rows", "note", "later", "pick", "rest"))
     clean: dict[str, Any] = {"rows": _rows(fields.get("rows", []), _todo_row)}
+    if "rest" in fields:                     # the rows past the board's own: only open big draws them
+        rest = [_todo_row(item) for item in _list(fields["rest"], TODO_REST_CAP)]
+        if not rest or any(not item["text"] for item in rest[:-1]):      # (a "+N MORE" row may only end it)
+            raise Refused(R_SHAPE)
+        clean["rest"] = rest
     note = _choice(fields.get("note", ""), TODO_NOTES)
     if note:
         clean["note"] = note
@@ -2158,7 +2170,8 @@ def check_message(message: Any, known: Collection[str] = (), groups: Collection[
         text = json.dumps(clean, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
     except (TypeError, ValueError, RecursionError):
         raise Refused(R_SHAPE) from None
-    if len(text) - image > MESSAGE_CAP:
+    limit = TODOS_MESSAGE_CAP if kind == "frame" and clean.get("kind") == "todos" else MESSAGE_CAP
+    if len(text) - image > limit:
         raise Refused(R_SIZE)
     return Checked(kind, text, frame_id, group_id)
 
@@ -2254,7 +2267,7 @@ def next_up_rows(message: Any) -> dict[str, int]:
     if not isinstance(message, dict) or message.get("kind") != "todos" or message.get("title") != NEXT_UP_TITLE:
         return {}
     body = message.get("body")
-    rows = body.get("rows") if isinstance(body, dict) else None
+    rows = [*(body.get("rows") or ()), *(body.get("rest") or ())] if isinstance(body, dict) else None
     return {row["ref"]: len(row.get("slots") or ()) for row in rows or ()
             if isinstance(row, dict) and isinstance(row.get("ref"), str)}
 

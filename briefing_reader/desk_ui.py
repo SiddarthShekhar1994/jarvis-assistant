@@ -260,6 +260,14 @@ def _toast_outcomes(toast: Any, outcomes: list[Any]) -> None:
     toast(" · ".join(parts) if parts else outcomes[0].text)
 
 
+def _todo_rows(message: dict[str, Any]) -> list[Any] | None:
+    """The rows of a to-do frame the app sent: those the board shows and the "rest" open big adds; None for any other frame."""
+    if message.get("kind") != "todos":
+        return None
+    body = message.get("body") or {}
+    return [*(body.get("rows") or ()), *(body.get("rest") or ())]
+
+
 class DeskController(QObject):
     """See the module doc."""
 
@@ -825,7 +833,7 @@ class DeskController(QObject):
         to-do frame and the key one of its open or done rows (never a WAITS row) - goes to the app (host.on_todo_tick),
         which looks the key up in its own to-do cards and deadlines. Counted by word only."""
         message = self.feed.frame_message(frame_id) or {}
-        rows = (message.get("body") or {}).get("rows") if message.get("kind") == "todos" else None
+        rows = _todo_rows(message)
         row = next((item for item in rows or () if isinstance(item, dict) and item.get("key") == key), None)
         if not key or row is None or row.get("state") not in ("open", "done"):
             self._todo_refused(frame_id, key)
@@ -845,7 +853,7 @@ class DeskController(QObject):
         of the row or the link). Counted by word only."""
         message = self.feed.frame_message(frame_id) or {}
         body = message.get("body") or {}
-        rows = body.get("rows") if message.get("kind") == "todos" else None
+        rows = _todo_rows(message)
         if message.get("kind") == "calendar":          # the Today strip's events: each has its own Google Calendar page
             rows = (body.get("strip") or {}).get("events") if isinstance(body.get("strip"), dict) else None
         if message.get("kind") in answer_match.KINDS:  # an answer's table or timeline: the marks of its NEXT UP items
@@ -874,7 +882,7 @@ class DeskController(QObject):
             return self._marked_row(message, ref)
         if message.get("kind") != "todos" or message.get("title") != board_protocol.NEXT_UP_TITLE:
             return None
-        rows = (message.get("body") or {}).get("rows")
+        rows = _todo_rows(message)
         return next((item for item in rows or () if isinstance(item, dict) and item.get("ref") == ref
                      and item.get("state") == "open" and item.get("text")), None)
 

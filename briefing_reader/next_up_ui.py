@@ -180,7 +180,12 @@ class NextUp:
         """Ask for a Google Calendar block of ``minutes`` at ``start`` for the row. ``offered``: a slot the frame offered (it must
         still be free and to come); else a picker time (it must be inside the picker's window; the owner chose it, so a busy
         time is allowed). The block is a Calendar card of source Ask put into the app's cards: the app's own rules decide whether it
-        goes at once (with the 10-minute Undo) or waits for a click."""
+        goes at once (with the 10-minute Undo) or waits for a click. This is the board's own call (NEXT UP's Schedule, a Keep on the
+        Today strip or the week view, all through desk_ui and week_ui): the window stays where it is while the card is carried out
+        (the toast says it), instead of switching to LIVE's steps as for other actions. Typed or said words (``say``) do not."""
+        return self._schedule(ref, title, link, start, minutes, offered=offered, board=True)
+
+    def _schedule(self, ref: str, title: str, link: str, start: datetime, minutes: int, *, offered: bool, board: bool) -> Outcome:
         app = self.app
         now = self._wall()
         minutes = max(next_up_time.STEP_MIN, min(int(minutes), 180))
@@ -199,6 +204,12 @@ class NextUp:
         if not card.decidable or app._store.is_decided(card.id):  # noqa: SLF001
             return Outcome(False, HANDLED)
         label = next_up_time.when_words(start, now, self._hour24())
+        if board:
+            stay = getattr(app, "_board_cards", None)
+            if isinstance(stay, set):
+                if len(stay) >= 64:
+                    stay.clear()
+                stay.add(card.id)
         app._take_ask_cards([card])  # noqa: SLF001 - the app's own way in for a card of Ask: its rules take it from here
         if not self.store.block(ref, card.id, start, end, label):
             logger.info("Next up: the block's mark was not kept")
@@ -247,7 +258,7 @@ class NextUp:
         if schedule:
             assert when.at is not None
             minutes = next_up_time.block_minutes(title, row.get("summary", ""))
-            outcome = self.schedule(ref, title, str(row.get("link") or ""), when.at, minutes, offered=False)
+            outcome = self._schedule(ref, title, str(row.get("link") or ""), when.at, minutes, offered=False, board=False)
             if not outcome.ok:
                 return Reply(f"{outcome.text}, so nothing was added to your calendar for {title}.")
             card = (self.store.block_of(ref, now) or {}).get("card", "")

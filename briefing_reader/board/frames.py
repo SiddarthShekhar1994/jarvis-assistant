@@ -62,6 +62,7 @@ pictures.time_range, agenda.due_label and its "in 19 min", followups.age_words.
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -715,7 +716,8 @@ def looks_done_words(day: str) -> str:
 
 def _notion_meta(row: Any, now: datetime) -> str:
     """A Notion to-do's meta: its due words (the undated ones In progress say so), then its course code when both fit
-    META_CAP."""
+    META_CAP. A code with no letter in it (a bare number such as a section's id) is never shown: the Notion row carries no
+    course name, so there is nothing else to say."""
     due = getattr(row, "due", None)
     undated = "In progress" if getattr(row, "origin", "") == "In progress" else ""
     words = _due_words(due, now) if due is not None else undated
@@ -723,6 +725,8 @@ def _notion_meta(row: Any, now: datetime) -> str:
     if looks_done and not getattr(row, "done", False):
         words = looks_done_words(looks_done) or words     # a mail shows it done: his tick marks it (career_done)
     code = clean(getattr(row, "course_code", "") or "", protocol.META_CAP)
+    if not any(char.isalpha() for char in code):
+        code = ""                                         # a bare number ("12345": a section id) says nothing to the owner
     joined = f"{words}{DOT}{code}" if words and code else words or code
     return joined if code and protocol.units(joined) <= protocol.META_CAP else words
 
@@ -1096,6 +1100,10 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
         stamp = f"as of {format_time(_wall(as_of), hour24=bool(hour24))}"
         meta = f"{meta}{DOT}{stamp}" if meta else stamp
     body: dict[str, Any] = {"rows": _capped(rows, _todo_more)}
+    if next_up and len(rows) > protocol.ROWS_CAP:
+        rest = _todo_rest(rows[protocol.ROWS_CAP - 1:])
+        if rest:
+            body["rest"] = rest                 # (open big shows the whole list: the board-size frame keeps its cap)
     if note:
         body["note"] = note
     if next_up and plan is not None and any(row.get("ref") for row in rows):
@@ -1107,6 +1115,25 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
                 for name in ("ref", "slots", "back", "sched", "sched_wait"):
                     row.pop(name, None)
     return Built((_frame(frame_id, "todos", title, meta=meta, body=body),))
+
+
+TODO_REST_BYTES = 200 * 1024            # the "rest" of a to-do frame (its rows past the board's own, for open big) stays under this much JSON
+
+
+def _todo_rest(hidden: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The rows past those the board-size frame shows (``hidden``: every row from the one the "+N MORE" row stands in for), at most
+    protocol.TODO_REST_CAP of them and TODO_REST_BYTES of JSON: the rows open big adds below the rest. When even that leaves rows
+    out, the last entry is a "+N MORE" row for them; [] when there is nothing to add."""
+    kept: list[dict[str, Any]] = []
+    size = 0
+    for row in hidden:
+        size += len(json.dumps(row, ensure_ascii=True, separators=(",", ":"))) + 1
+        if len(kept) >= protocol.TODO_REST_CAP - 1 or size > TODO_REST_BYTES:
+            break
+        kept.append(row)
+    if len(kept) < len(hidden):
+        kept.append(_todo_more(len(hidden) - len(kept)))
+    return kept
 
 
 HACKATHONS_TITLE = protocol.HACKATHONS_TITLE

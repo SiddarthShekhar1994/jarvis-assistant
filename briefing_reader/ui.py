@@ -1614,6 +1614,7 @@ class ReadingView(QWidget):
         self._board_held = False                  # part 5c: a Clear's Bring back is offered: the desk stays for it
         self._frame_lit = False                   # part 5c: a frame is lit (every ring's core glow halves)
         self._board_big = False                   # part 5c: a frame is open big (the view spans both columns)
+        self._week_on = False                     # the CALENDAR screen (a layer over the whole canvas) is up
         self._chrome_dim = 1.0                    # part 5c: the Dock and the header's strength (open big: 0.2)
         self._chrome_effects: list[Any] = []
         self._chrome_anim: Any = None
@@ -2942,8 +2943,17 @@ class ReadingView(QWidget):
         """A frame is open big (part 5c): the board's view covers the conversation, so F6 skips it. On the canvas the
         offer's or the error's tile hides meanwhile: it never covers the big frame (canvas part 5B)."""
         self._board_big = bool(big)
+        self._sync_side_cover()
+
+    def set_week_on(self, on: bool) -> None:
+        """The CALENDAR screen is up or gone (week_ui): it fills the frames' area, so the offer's or the error's tile - a native
+        widget, which a page cannot draw under - hides meanwhile, as it does for a frame open big."""
+        self._week_on = bool(on)
+        self._sync_side_cover()
+
+    def _sync_side_cover(self) -> None:
         if self._canvas_page is not None:
-            self._canvas_page.set_side_covered(self._board_big and self._canvas)
+            self._canvas_page.set_side_covered(self._canvas and (self._board_big or self._week_on))
 
     def board_big(self) -> bool:
         return self._board_big
@@ -7028,6 +7038,7 @@ class AppController(QObject):
         self._ca_pending = False                  # a scan of the cards for ones to carry out is queued
         self._ca_inflight: dict[str, str] = {}     # card id -> the autonomy kind Jarvis is carrying it out under
         self._ca_auto = ""                         # the card _ca_go is approving itself right now (its LIVE step says so)
+        self._board_cards: set[str] = set()        # calendar cards a board press asked for (NEXT UP's Schedule, a Keep): no switch to LIVE
         self._calendars: dict[str, Any]
         self._senders: dict[str, Any]
         self._google_accounts: dict[str, Any] = {}   # build_accounts' (no factories): shared by Ask's readers
@@ -10038,7 +10049,8 @@ class AppController(QObject):
         self._hints.pop(action.id, None)
         self._result_notes.pop(action.id, None)
         task = self._live_action_task(action)
-        self._live_auto_open(_live.TASK_ACTION, task.id)
+        if action.id not in self._board_cards:      # (a block the owner asked for on the board stays on the board: the toast says it)
+            self._live_auto_open(_live.TASK_ACTION, task.id)
         self._jobs[action.id] = _STAGE_WORKING
         self._running[action.id] = (action, True)
         logger.info("Approved action %s (%s, %s): carrying it out now", action.id, action.kind,

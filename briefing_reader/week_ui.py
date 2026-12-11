@@ -120,10 +120,18 @@ class WeekController(QObject):
             logger.info("Week: no board (%s)", type(exc).__name__)
             return None
 
+    def _cover(self, on: bool) -> None:
+        """The screen is up (``on``) or away: the offer's tile at the canvas's left, a native widget over the page, hides while it is up."""
+        try:
+            self.host.window.reading.set_week_on(on)
+        except Exception as exc:  # noqa: BLE001 - a tile in the way is no reason to lose the screen
+            logger.debug("Week: the side tile was not told (%s)", type(exc).__name__)
+
     def _remove(self) -> None:
         if not self._sent:
             return
         self._sent, self._sig = False, ""
+        self._cover(False)
         board = self._board()
         if board is None:
             return
@@ -190,6 +198,7 @@ class WeekController(QObject):
             taken = False
         if taken:
             self._sig, self._sent = signature, True
+            self._cover(True)
             self._suggested = {item.ref: item for item in made.suggestions}
             self._tokens = made.tokens()
             self._count("sent")

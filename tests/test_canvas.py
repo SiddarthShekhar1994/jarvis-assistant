@@ -20,10 +20,10 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt
+from PySide6.QtGui import QColor, QRegion
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from unittest import mock
 
@@ -1663,6 +1663,95 @@ class RealScreenFixesTests(CanvasApp):
         reading.set_wake("Hey Jarvis is off", wake_ui.LOOK_OFF, wake_ui.SHORT_OFF)
         self.canvas().sync()
         self.assertEqual(self.last("canvas")["wake"], "")                 # off: no badge
+
+
+class ColumnPointerTests(CanvasApp):
+    """Next-up fix round (the real screen): the bottom column - 640 x 196 px of ask line, caption and chips - is a widget
+    over the board's page, and a widget takes the pointer wherever its box is. It took the click meant for a toast's Undo,
+    a Schedule menu's lower slots and a collapsed frame at the page's bottom. Only what is really in the column may."""
+
+    def page(self):
+        self.make(size=(1542, 963))
+        self.started()
+        return self.reading.canvas_page()
+
+    def test_the_pointer_in_the_columns_empty_box_reaches_the_board_under_it(self) -> None:
+        page = self.page()
+        board = self.boards[0]
+        box, wide = page.column.geometry(), page.width()
+        toast = QPoint(wide // 2, page.height() - 176 - 16)            # the toast's centre (board.css .td-toast)
+        corner = QPoint(box.left() + 4, box.top() + 4)
+        beside_ask = QPoint(box.left() + 10, box.bottom() - 20)        # left of the ask line, inside the column's box
+        frame_bottom = QPoint(wide // 2, page.height() - 190)          # a frame ending at the board's bottom edge
+        for name, point in (("toast", toast), ("corner", corner), ("beside the ask line", beside_ask),
+                            ("frame bottom", frame_bottom)):
+            self.assertTrue(box.contains(point), name)
+            hit = page.childAt(point)
+            self.assertTrue(hit is board or board.isAncestorOf(hit), (name, hit))
+
+    def test_the_ask_line_still_takes_the_pointer_in_its_own_box(self) -> None:
+        page = self.page()
+        bar = self.reading.command_bar
+        centre = bar.mapTo(page, bar.rect().center())
+        hit = page.childAt(centre)
+        self.assertTrue(hit is bar or bar.isAncestorOf(hit), hit)
+
+    def test_a_real_pointer_click_on_the_toast_spot_gets_to_the_page(self) -> None:
+        page = self.page()
+        board = self.boards[0]
+        pressed: list[QWidget] = []
+
+        class Count(QObject):
+            def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt override
+                if event.type() == QEvent.Type.MouseButtonPress:
+                    pressed.append(watched)
+                return False
+
+        counter = Count(board)
+        for widget in (board, *board.findChildren(QWidget)):
+            widget.installEventFilter(counter)
+        point = QPoint(page.width() // 2, page.height() - 176 - 16)
+        QTest.mouseClick(self.window.windowHandle(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         page.mapTo(self.window, point))
+        settle(2)
+        self.assertTrue(pressed, "the click never got to the board's page")
+        self.assertNotIn(page.column, pressed)
+
+    def test_the_mask_follows_the_chips_and_the_ask_line(self) -> None:
+        page = self.page()
+        column = page.column
+        wanted = QRegion()
+        for rect in column.stand_rects():
+            wanted = wanted.united(QRegion(rect))
+        self.assertFalse(wanted.isEmpty())
+        self.assertEqual(column.mask(), wanted)
+        bar = self.reading.command_bar
+        bar.hide()
+        settle(3)
+        self.assertNotEqual(column.mask(), wanted)                      # the ask line left: its box is the board's again
+        self.assertFalse(column.mask().contains(bar.geometry().center() + bar.parentWidget().geometry().topLeft()))
+
+
+class WeekCoversTheSideTileTests(CanvasApp):
+    def test_the_offer_tile_hides_while_the_calendar_screen_is_up_and_a_frame_open_big_keeps_it_hidden_too(self) -> None:
+        self.make(size=(1542, 963))
+        self.started()
+        page = self.reading.canvas_page()
+        tile = QWidget()
+        tile.setFixedSize(300, 80)
+        self.addCleanup(tile.deleteLater)
+        page.set_side_tile(tile)
+        tile.show()
+        page.place_side_tile()
+        self.assertTrue(page.side_holder.isVisible())
+        self.reading.set_week_on(True)
+        self.assertTrue(page.side_covered())
+        self.assertFalse(page.side_holder.isVisible())                  # the week's title and Friday's header are the page's
+        self.reading.set_board_big(True)
+        self.reading.set_week_on(False)
+        self.assertFalse(page.side_holder.isVisible())                  # (a frame open big still covers it)
+        self.reading.set_board_big(False)
+        self.assertTrue(page.side_holder.isVisible())
 
 
 CARDS = (B_CALENDAR, B_TODO)               # the harness's briefing: a calendar card and a to-do card wait
