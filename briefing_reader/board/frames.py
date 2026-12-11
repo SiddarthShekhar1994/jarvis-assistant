@@ -71,7 +71,7 @@ from datetime import time as clock_time
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
-from .. import actions, agenda, career, go_links, live, persona, pictures, todo_notion
+from .. import actions, agenda, career, go_links, hackathons, live, persona, pictures, todo_notion
 from ..followups import OWED, WAITING, age_words
 from ..rundown import exam_title
 from ..text_prep import clock_parts, format_time
@@ -1109,6 +1109,48 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
     return Built((_frame(frame_id, "todos", title, meta=meta, body=body),))
 
 
+HACKATHONS_TITLE = protocol.HACKATHONS_TITLE
+
+
+def from_hackathons(cards: Iterable[Any], *, total: int, later: int, frame_id: str, today: date, plan: Any,
+                    token: Callable[[str], str]) -> Built:
+    """The Hackathons frame (the "Next up" plan, part 6): a card for each of ``cards`` (hackathons.Card, at most HACK_CAP, the soonest
+    apply-by first) - its name, its organizer, the apply-by day ("by": words after the page's own "Apply by", "" none), its one-line
+    summary (left out when empty), the Go tokens of Apply (the Apply link, else the Link) and Details (the Link, left out when it is the
+    same as Apply) from ``token`` (go_links.GoLinks.token_for: the links stay in Python), and the host Apply opens unless it is one of
+    Jarvis's own sites - with the words of the Later popover (``plan``: next_up_time.Plan). ``total``: open cards not put off to
+    later (the meta, "3 new"), ``later``: those put off. Built() when there is no card."""
+    frame_id = _check_id(frame_id)
+    rows: list[dict[str, Any]] = []
+    for card in cards:
+        name = clean(getattr(card, "name", ""), protocol.TITLE_CAP)
+        ref = getattr(card, "ref", "")
+        if not name or not protocol.is_todo_key(ref) or len(rows) >= protocol.HACK_CAP:
+            continue
+        row: dict[str, Any] = {"ref": ref, "name": name, "org": clean(getattr(card, "organizer", ""), protocol.META_CAP),
+                               "by": clean(hackathons.by_words(getattr(card, "deadline", None), today), protocol.META_CAP)}
+        summary = clean(getattr(card, "summary", ""), protocol.HACK_SUMMARY_CAP)
+        if summary:
+            row["summary"] = summary
+        apply_link, details_link = getattr(card, "apply_link", ""), getattr(card, "details_link", "")
+        for key, link in (("apply", apply_link), ("details", details_link)):
+            made = token(link) if link else ""
+            if made and protocol.GO_TOKEN_RE.fullmatch(made):
+                row[key] = made
+        host = go_host(apply_link) if "apply" in row else ""
+        if host:
+            row["host"] = host
+        rows.append(row)
+    if not rows:
+        return Built()
+    meta = f"{max(total, len(rows))} new"
+    if later:
+        meta = f"{meta}{DOT}{later} later"
+    body: dict[str, Any] = {"rows": rows}
+    body.update(_plan_body(plan))
+    return Built((_frame(frame_id, "hackathons", HACKATHONS_TITLE, meta=meta, body=body),))
+
+
 def _capture_more(count: int) -> dict[str, Any]:
     return {"text": "", "meta": _more_words(count), "state": "past", "detail": ""}
 
@@ -1428,6 +1470,6 @@ def from_settings(view: Any, *, frame_id: str) -> Built:
 __all__ = ["BriefingRow", "Built", "DOT", "ELLIPSIS", "FOLLOWUPS_TITLE", "FREE_TITLE", "MORE", "PICTURE_WIDTH",
            "REDIRECTED", "RESEARCH_TITLE", "NEXT_UP_TITLE", "NextUpItem", "go_host", "host_note", "TODOS_EMPTY", "TODOS_TITLE", "TOO_BIG", "WAITS_EMAIL", "WAITS_REPLY",
            "board_jpeg", "clean", "clean_text", "cut", "cut_host", "from_briefing", "from_briefing_list",
-           "from_capture", "from_doc", "from_followups", "from_picture", "from_research", "from_settings", "from_sheet",
-           "from_todos",
+           "from_capture", "from_doc", "from_followups", "from_hackathons", "from_picture", "from_research", "from_settings",
+           "from_sheet", "from_todos", "HACKATHONS_TITLE",
            "jpeg_size"]

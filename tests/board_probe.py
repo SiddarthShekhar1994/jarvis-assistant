@@ -1134,6 +1134,10 @@ def main(case: str) -> dict[str, Any]:
         from tests.board_week_probe import week_case
 
         report.update(week_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "hackathons":
+        from tests.board_hackathons_probe import hackathons_case
+
+        report.update(hackathons_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_layout":
         report.update(canvas_layout_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_ways":

@@ -128,7 +128,7 @@ from . import (alive, approvals_view, batch, brief_view, briefing_view, context_
                standing_view, states_view, transcript_view, voice_approve, voice_fx)
 from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, career_daily, career_done,
                desk_view, digest,
-               go_links, next_up_ui, overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan,
+               go_links, hackathons, next_up_ui, overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan,
                trust)
 from . import dock as dock_mod
 from .standing import inbox as inbox_run
@@ -7081,6 +7081,7 @@ class AppController(QObject):
         self.standing: Any = self._create_standing()    # [standing]: the Agents screen and its cards, or None
         self.capture: Any = self._create_capture()      # build plan item 3: drops, pastes and the CAPTURE cards
         self.docs: Any = self._create_docs()            # build plan item 5: [docs] documents and datasheets, or None
+        self.hackathons: Any = hackathons.Hackathons(self)   # the Hackathons frame's data and its Not for me (hackathons.py)
         self.settings_ui: Any = self._create_settings()   # Windows settings by recipe: the card in Now (settings_ui)
         self.coder_ui: Any = self._create_coder()       # "Jarvis codes for you": the CODE screen's wiring (coder_ui)
         self.meeting_live: Any = self._create_meeting_live()   # [meetings] live: the MEETING screen's call (meeting_live_ui)

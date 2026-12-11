@@ -148,6 +148,7 @@
     approvalsKey: 'Ctrl 3', pin: 'Pin', unpin: 'Unpin', openBig: 'Open big', close: 'Close', frameWord: ' frame',
     waits: 'Waits', done: 'Done', tick: 'Mark done', untick: 'Mark not done', pictureOnly: 'Picture only', unread: 'Unread',
     notSaved: 'Not saved', go: 'Go \u2197', later: 'Later', schedule: 'Schedule', backFromLater: 'Back from later',
+    applyBy: 'Apply by ', apply: 'Apply \u2197', details: 'Details \u2197', notForMe: 'Not for me',
     laterWhen: 'Come back when?', scheduleWhen: 'Do this when?', pickTime: 'Pick a time\u2026', pickTitle: 'Pick a time',
     free: 'Free', noFree: 'No free time found in the next days.', calNote: 'Adds a block to your Google Calendar.',
     laterNote: 'The row hides until then. Nothing else changes.', set: 'Set', backBack: 'Back', undo: 'Undo',
@@ -172,11 +173,11 @@
   var GLYPHS = {text: 'read-all', calendar: 'calendar', mail_thread: 'mail', mail_list: 'inbox', todos: 'todos',
                 picture: 'image', table: 'table', chart: 'chart', timeline: 'timeline', maths: 'maths',
                 number: 'chart', approvals: 'diamond', agents: 'board', capture: 'calendar', briefing: 'todos',
-                settings: 'settings'};
+                settings: 'settings', hackathons: 'calendar'};
   var KIND_WORDS = {text: 'Answer', calendar: 'Calendar', mail_thread: 'Mail', mail_list: 'Mail list',
                     todos: 'To-dos', picture: 'Picture', table: 'Table', chart: 'Chart', timeline: 'Timeline',
                     maths: 'Maths', number: 'Number', approvals: 'Waits for your OK', agents: 'Agents',
-                    capture: 'Capture', briefing: 'Briefing', settings: 'Windows settings'};
+                    capture: 'Capture', briefing: 'Briefing', settings: 'Windows settings', hackathons: 'Hackathons'};
   // A capture's row states in words (build plan item 3): the non-colour cue of each.
   var CAPTURE_WORDS = {waits: 'Waits', on_calendar: 'On your calendar', decided: 'Decided', past: 'Past',
                        cant_add: "Can't add"};
@@ -964,6 +965,84 @@
     if (data.note) {
       body.appendChild(make('p', 'td-note', TODO_NOTE_WORDS[data.note]));
     }
+  };
+
+  // ---- Hackathons (the "Next up" plan, part 6; the mock's view A) ---------------------------------------------------------
+  // A card for each open hackathon the app sent (1 to 4, the soonest apply-by first): its name, its organizer and "Apply by <day>", a
+  // one-line summary when there is one, and four buttons - Apply and Details (each posts "go_item" with its token: the app holds the
+  // links), Later (the NEXT UP rows' popover, the same "later" request about this card's ref) and Not for me (posts "hackathon" with the
+  // ref and the key "skip"; the app sets the row's Status in the owner's sheet and says so in a toast with Undo). The page never has a
+  // link, a place in the sheet or a word of the sheet but the words it is sent.
+  var HACK = {cap: 4, summary: 140};
+  var HACK_KEYS = ['ref', 'name', 'org', 'by', 'summary', 'apply', 'details', 'host'];
+
+  function hackOk(row) {                       // a card's fields: exactly its keys, each checked as board.protocol._hack_row does
+    return onlyKeys(row, HACK_KEYS) && ['ref', 'name', 'org', 'by'].every(function (key) { return key in row; })
+      && todoKey(row.ref) && words(row.name, CAPS.title) && row.name !== '' && words(row.org, CAPS.meta) && words(row.by, CAPS.meta)
+      && (row.summary === undefined || (words(row.summary, HACK.summary) && row.summary !== ''))
+      && (row.apply === undefined || (typeof row.apply === 'string' && GO_TOKEN.test(row.apply)))
+      && (row.details === undefined || (typeof row.details === 'string' && GO_TOKEN.test(row.details) && row.details !== row.apply))
+      && (row.host === undefined || (words(row.host, BRIEFING.host) && row.host !== '' && row.apply !== undefined));
+  }
+
+  KINDS.hackathons = function (body, frame) {
+    var data = frame.body;
+    if (!onlyKeys(data, ['rows', 'later', 'pick']) || !('rows' in data) || !('later' in data) || !('pick' in data)
+        || !list(data.rows, HACK.cap) || data.rows.length === 0 || !data.rows.every(hackOk)
+        || new Set(data.rows.map(function (row) { return row.ref; })).size !== data.rows.length
+        || !laterOk(data.later) || !pickOk(data.pick)) {
+      throw new TypeError('hackathons');
+    }
+    data.rows.forEach(function (row) {
+      todoSeq += 1;
+      var card = make('div', 'hk-card');
+      var name = make('div', 'hk-name', row.name);
+      name.id = 'hk-n-' + todoSeq;
+      var meta = make('div', 'hk-meta t-badge');
+      if (row.org) {
+        meta.appendChild(make('span', 'hk-org', row.org));
+      }
+      if (row.by) {
+        var by = make('span', 'hk-by');
+        by.append(WORDS.applyBy, make('b', '', row.by));
+        meta.appendChild(by);
+      }
+      if (row.host) {
+        meta.appendChild(make('span', 'hk-host', row.host));         // where Apply goes (never one of Jarvis's own sites)
+      }
+      card.appendChild(name);
+      if (meta.firstChild) {
+        card.appendChild(meta);
+      }
+      if (row.summary) {
+        card.appendChild(make('p', 'hk-sum', row.summary));
+      }
+      var acts = make('div', 'hk-acts');
+      function act(cls, label, press) {
+        var node = button('f-act hk-btn ' + cls, '', function (event) {
+          if (event && event.isTrusted === false) {          // only the owner's own click or key: a script's click is dropped
+            return;
+          }
+          press(event);
+        });
+        node.textContent = label;
+        node.id = 'hk-b-' + cls.split(' ')[0] + '-' + todoSeq;
+        node.setAttribute('aria-labelledby', node.id + ' ' + name.id);       // "Apply" + the card's own words, by reference
+        acts.appendChild(node);
+        return node;
+      }
+      if (row.apply) {
+        act('hk-apply', WORDS.apply, function () { post('go_item', {id: frame.id, token: row.apply}); });
+      }
+      if (row.details) {
+        act('hk-details', WORDS.details, function () { post('go_item', {id: frame.id, token: row.details}); });
+      }
+      var later = act('hk-later', WORDS.later, function () { openTdPop('later', later, frame.id, row, data, card); });
+      later.setAttribute('aria-haspopup', 'dialog');
+      act('hk-skip', WORDS.notForMe, function () { post('hackathon', {id: frame.id, ref: row.ref, key: 'skip'}); });
+      card.appendChild(acts);
+      body.appendChild(card);
+    });
   };
 
   // ---- the to-do tick (PLAN-todo part 1; the mock's timings) ---------------------------------------------------------
@@ -6344,7 +6423,7 @@
     });
   }
 
-  var SHORT_KINDS = {approvals: true, agents: true, todos: true, capture: true, briefing: true, settings: true};   // as tall as their rows
+  var SHORT_KINDS = {approvals: true, agents: true, todos: true, capture: true, briefing: true, settings: true, hackathons: true};   // as tall as their rows
 
   function frameLines(rec, m, headed, wide) { // the lines a frame takes: a row at least, more for what it holds
     var most = Math.min(m.rows, m.rows >= 4 ? 3 : 2) * m.sub;      // (its group's head over it counted; ``wide``:

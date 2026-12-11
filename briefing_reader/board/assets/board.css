@@ -426,6 +426,30 @@ button.td-box:focus-visible, :root.keys button.td-box:focus { outline: 2px solid
 .td-note { margin: 8px 0 0; padding-top: 8px; border-top: 1px solid var(--line-faint); color: var(--amber-tx);
            font: 400 12px/17px var(--font-body); }
 
+/* hackathons (the "Next up" plan, part 6; the mock's view A): a card per open hackathon - the name, a mono line (organizer, APPLY BY and
+   its day in amber, the host Apply opens), a one-line summary (two lines at most, clipped), and four .f-act buttons that wrap under each
+   other when the frame is narrow. Apply and Details post "go_item", Later opens NEXT UP's popover (.td-pop), Not for me posts "hackathon". */
+.hk-card { display: grid; row-gap: 3px; min-width: 0; padding: 9px 0; border-top: 1px solid var(--line-faint); }
+.f-body > .hk-card:first-child { border-top: 0; padding-top: 0; }
+.hk-card.tools-open { background: transparent; }
+.hk-name { min-width: 0; color: var(--ink-1); font: 600 14px/19px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.hk-meta { display: flex; flex-wrap: wrap; column-gap: 12px; row-gap: 1px; min-width: 0; color: var(--ink-3); }
+.hk-org, .hk-host { min-width: 0; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.hk-by b { margin-left: .5em; color: var(--amber-tx); font-weight: 700; }
+.hk-host { color: var(--ink-4); }
+.hk-sum {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin: 1px 0 0;
+  color: var(--ink-2); font: 400 12.5px/17px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext;
+}
+.hk-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+.hk-btn { height: 26px; padding: 0 10px; font-size: 12px; }
+.hk-apply { border-color: var(--line-strong); color: #fff; }
+.hk-btn:focus-visible, :root.keys .hk-btn:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
+:root.canvas .hk-name { font: 400 14px/19px var(--font-body); color: #fff; }
+:root.canvas .hk-sum { color: var(--ink-3); }
+:root.canvas .hk-btn { height: auto; padding: 5px 9px; }
+:root.canvas .hk-apply { border-color: var(--c-hi); background: rgba(var(--g), .12); color: #fff; }
+
 /* capture (build plan item 3): a row per item found - WAITS an amber diamond (it waits on Approvals), ON YOUR CALENDAR
    a mint check, DECIDED and PAST quiet, CAN'T ADD its reason on the second line; the note last */
 .cp-row {
