@@ -85,6 +85,74 @@ class NextFixesPageTests(unittest.TestCase):
         self.assertEqual(len(report["schedule_asked"]), 1, report["schedule_asked"])
         self.assertEqual(report["schedule_asked"][0][0], "nl1")
 
+    # ---- the rows past the board's own eight (the frame's "rest"), in the big view, pressed with a real pointer ---------------------
+
+    def _menu(self, tag: str) -> dict:
+        report = self.report()
+        self.assertIsNotNone(report[f"{tag}_row"], f"{tag}: the row is not in the big view")
+        self.assertEqual(report[f"{tag}_row"]["tools"], 2, report[f"{tag}_row"])           # (Later and Schedule are there)
+        self.assertTrue(report[f"{tag}_tool_hit"]["tool"], report[f"{tag}_tool_hit"])      # (the pointer's element is the button)
+        menu = report[f"{tag}_pop"]
+        self.assertIsNotNone(menu, f"{tag}: the menu did not open")
+        self.assertTrue(menu["inside"], menu)                                              # (the whole menu is in the view)
+        self.assertTrue(menu["items"], menu)
+        self.assertTrue(report[f"{tag}_choice_hit"]["choice"], report[f"{tag}_choice_hit"])   # (a choice's centre is that choice)
+        return menu
+
+    def test_later_on_a_row_past_the_first_eight_opens_its_menu_on_screen_in_the_big_view(self) -> None:
+        report = self.report()
+        self.assertEqual(report["big_rows"]["rows"], 40)
+        self.assertEqual(report["rest_title"], "Practice set 3")                            # (row 21 of the list: past the board's 7)
+        menu = self._menu("rest_later")
+        self.assertEqual([item["text"] for item in menu["items"]][:3], ["Tonight 7 PM", "Tomorrow 9 AM", "This weekend Sat 10 AM"])
+
+    def test_a_later_choice_on_a_row_past_the_first_eight_posts_the_request_with_that_rows_ref(self) -> None:
+        report = self.report()
+        self._menu("rest_later")
+        self.assertEqual(report["rest_later_later_asked"], [["nl1", "nt-00000000000000000000000000000003", "tonight", ""]])
+        self.assertEqual(report["rest_later_schedule_asked"], [])
+        self.assertEqual(report["rest_later_pop_after"], 0)
+
+    def test_schedule_on_a_row_past_the_first_eight_opens_its_menu_and_a_free_time_posts_with_that_rows_ref(self) -> None:
+        report = self.report()
+        menu = self._menu("rest_schedule")
+        self.assertIn("Free", menu["items"][0]["text"])
+        self.assertEqual(report["rest_schedule_schedule_asked"], [["nl1", "nt-00000000000000000000000000000003", 0, ""]])
+        self.assertEqual(report["rest_schedule_later_asked"], [])
+
+    def _deep(self, tag: str, kind: str) -> None:
+        report = self.report()
+        name = f"{tag}_{kind}"
+        self.assertGreater(report[f"{name}_row"]["scroll"], 300, report[f"{name}_row"])   # (scrolled deep)
+        self.assertTrue(report[f"{name}_row"]["visible"], report[f"{name}_row"])          # (the row is whole, at the top of the view)
+        self._menu(name)                                                                   # (opens, on screen, a choice is the top element)
+        self.assertLessEqual(report[f"{name}_near"], 40, report[f"{name}_near"])           # (next to its button, not a scroll's worth away)
+        ref = "nt-%032x" % int(report[f"{name}_row"]["title"].split()[-1])                 # ("Practice set 7" is the row of key 7)
+        if kind == "later":
+            self.assertEqual(report[f"{name}_later_asked"], [["nl1", ref, "tonight", ""]])
+        else:
+            self.assertEqual(report[f"{name}_schedule_asked"], [["nl1", ref, 0, ""]])
+
+    def test_later_and_schedule_work_with_the_big_list_scrolled_a_third_of_the_way_down(self) -> None:
+        self._deep("deep_mid", "later")
+        self._deep("deep_mid", "schedule")
+
+    def test_later_and_schedule_work_with_the_big_list_scrolled_to_its_very_end(self) -> None:
+        self._deep("deep_end", "later")
+        self._deep("deep_end", "schedule")
+
+    def test_the_frame_sent_again_keeps_the_big_list_scrolled_where_the_owner_had_it(self) -> None:
+        report = self.report()
+        before, after = report["redraw_scroll_before"], report["redraw_row"]["scroll"]
+        self.assertGreater(before, 200, before)                                          # (it was scrolled well down)
+        self.assertLess(abs(after - before), 2, (before, after))
+        self.assertTrue(report["redraw_row"]["visible"], report["redraw_row"])             # (the row is still in view where it was)
+
+    def test_later_on_a_row_past_the_first_eight_still_works_after_the_frame_was_sent_again(self) -> None:
+        report = self.report()
+        self._menu("redraw_later")
+        self.assertEqual(report["redraw_later_later_asked"], [["nl1", "nt-00000000000000000000000000000003", "tonight", ""]])
+
 
 if __name__ == "__main__":
     unittest.main()
