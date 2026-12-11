@@ -77,6 +77,10 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                                   -1 none), "was" (its old value, null none), "change" (the delta line)}
                     timeline     {"nodes" (1-8: {"when", "words", "state" NODE_STATES}), "today" (-1 none, 0 to the
                                   number of nodes: the TODAY marker stands before that node)}
+                                 A table or a timeline may also have "marks" (part 7 of the "Next up" plan: the items that are an
+                                 open NEXT UP row, each place once: {"at" (the row's or node's place), "ref" (the NEXT UP row's, with
+                                 "slots", "sched", "sched_wait" as on its row) and/or "go" (its token, with "host")}), and with a ref
+                                 in any mark "later" and "pick" as on the NEXT UP frame; a press on one is the NEXT UP row's own
                     maths        {"steps" (1-8: {"name", "expr"}), "answer" ({"name", "expr"})}: an expression is
                                   ["num", words], ["name", 1-12 letters] or [op, expression, ...] (MATHS_OPS), at most
                                   MATHS_DEPTH levels and MATHS_NODES nodes in the frame - built by the page with
@@ -1198,11 +1202,74 @@ def _pattern(value: Any, cap: int, pattern: re.Pattern[str]) -> str:
     return text
 
 
+_MARK_KEYS = ("marks", "later", "pick")
+
+
+def _mark(value: Any, count: int) -> dict[str, Any]:
+    """One mark of a table's row or a timeline's node that is an open NEXT UP row (the "Next up" plan, part 7): ``at`` its place, and
+    the row's own buttons as a NEXT UP row has them - a Go token (and the host it opens), and a ref with the free times, the block's
+    mark: what Later and Schedule are about. Never a link, a name or a time of the page's own."""
+    fields = _fields(value, ("at", "ref", "go", "host", "slots", "sched", "sched_wait"), ("at",))
+    clean: dict[str, Any] = {"at": _number(fields["at"], 0, count - 1)}
+    if "ref" not in fields and "go" not in fields:
+        raise Refused(R_SHAPE)                       # a mark with no button is none
+    if "ref" in fields:
+        clean["ref"] = _todo_key(fields["ref"])
+    elif any(key in fields for key in ("slots", "sched", "sched_wait")):
+        raise Refused(R_SHAPE)                       # free times and a block's mark are about a ref
+    if "go" in fields:
+        clean["go"] = _go_token(fields["go"])
+    if "host" in fields:
+        host = _text(fields["host"], BRIEFING_HOST_CAP)
+        if not host or "go" not in clean:
+            raise Refused(R_SHAPE)
+        clean["host"] = host
+    if "slots" in fields:
+        slots = _list(fields["slots"], SLOTS_CAP)
+        if not slots:
+            raise Refused(R_SHAPE)
+        clean["slots"] = [_slot(item) for item in slots]
+    if "sched" in fields:
+        sched = _text(fields["sched"], META_CAP)
+        if not sched:
+            raise Refused(R_SHAPE)
+        clean["sched"] = sched
+    if "sched_wait" in fields:
+        if not _flag(fields["sched_wait"]) or "sched" not in clean:
+            raise Refused(R_SHAPE)
+        clean["sched_wait"] = True
+    return clean
+
+
+def _marks(fields: dict[str, Any], count: int) -> dict[str, Any]:
+    """The optional "marks" of a table or a timeline: each place at most once, each ref at most once, and with a ref in any of them the
+    Later popover's "later" and "pick" (the NEXT UP frame's words); with none of them neither."""
+    if "marks" not in fields:
+        if "later" in fields or "pick" in fields:
+            raise Refused(R_SHAPE)
+        return {}
+    marks = [_mark(item, count) for item in _list(fields["marks"], count)]
+    refs = [mark["ref"] for mark in marks if "ref" in mark]
+    if not marks or len({mark["at"] for mark in marks}) != len(marks) or len(set(refs)) != len(refs):
+        raise Refused(R_SHAPE)
+    clean: dict[str, Any] = {"marks": marks}
+    if refs:
+        if "later" not in fields or "pick" not in fields:
+            raise Refused(R_FIELD)
+        later = [_later_choice(item) for item in _list(fields["later"], LATER_CAP)]
+        if len({item["word"] for item in later}) != len(later):
+            raise Refused(R_SHAPE)
+        clean["later"], clean["pick"] = later, _pick(fields["pick"])
+    elif "later" in fields or "pick" in fields:
+        raise Refused(R_SHAPE)
+    return clean
+
+
 def _table_body(body: Any) -> dict[str, Any]:
     """A table: Mono caps headers, rows of cells (every row as many as there are headers: words, a number's words
     included), the changed row (-1 none) and its words, a unit (the meta) and a source footer. Never paired."""
     keys = ("columns", "rows", "unit", "changed", "change", "source")
-    fields = _fields(body, keys, keys)
+    fields = _fields(body, keys + _MARK_KEYS, keys)
     columns = [_text(item, COLUMN_CAP) for item in _some(fields["columns"], TABLE_COLUMNS_CAP)]
     rows = []
     for row in _some(fields["rows"], TABLE_ROWS_CAP):
@@ -1212,7 +1279,7 @@ def _table_body(body: Any) -> dict[str, Any]:
         rows.append(cells)
     return {"columns": columns, "rows": rows, "unit": _text(fields["unit"], UNIT_CAP),
             "changed": _number(fields["changed"], -1, len(rows) - 1), "change": _text(fields["change"], CHANGE_CAP),
-            "source": _text(fields["source"], SOURCE_CAP)}
+            "source": _text(fields["source"], SOURCE_CAP), **_marks(fields, len(rows))}
 
 
 def _chart_bar(value: Any) -> dict[str, Any]:
@@ -1246,9 +1313,9 @@ def _node(value: Any) -> dict[str, Any]:
 def _timeline_body(body: Any) -> dict[str, Any]:
     """Nodes (when, words, and done / next / due / "" - the state's word is its non-colour cue) and where the TODAY
     marker stands: before that node, 0 to the number of nodes (-1 none)."""
-    fields = _fields(body, ("nodes", "today"), ("nodes", "today"))
+    fields = _fields(body, ("nodes", "today") + _MARK_KEYS, ("nodes", "today"))
     nodes = [_node(item) for item in _some(fields["nodes"], NODES_CAP)]
-    return {"nodes": nodes, "today": _number(fields["today"], -1, len(nodes))}
+    return {"nodes": nodes, "today": _number(fields["today"], -1, len(nodes)), **_marks(fields, len(nodes))}
 
 
 def _expr(value: Any, depth: int, budget: list[int]) -> list[Any]:
@@ -2177,7 +2244,13 @@ def _meeting_request(value: Any, known: Collection[str],
 
 def next_up_rows(message: Any) -> dict[str, int]:
     """The refs of a checked NEXT UP frame's open rows (what a Later or Schedule press may be about) and how many slots each
-    was sent; {} for any other frame."""
+    was sent; the same for the marks of an Ask answer's table or timeline (a row that is a NEXT UP row: part 7); {} for any other
+    frame."""
+    if isinstance(message, dict) and message.get("kind") in ("table", "timeline"):
+        body = message.get("body")
+        marks = body.get("marks") if isinstance(body, dict) else None
+        return {mark["ref"]: len(mark.get("slots") or ()) for mark in marks or ()
+                if isinstance(mark, dict) and isinstance(mark.get("ref"), str)}
     if not isinstance(message, dict) or message.get("kind") != "todos" or message.get("title") != NEXT_UP_TITLE:
         return {}
     body = message.get("body")

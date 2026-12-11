@@ -387,6 +387,25 @@ class NowController(QObject):
                 return True
         return False
 
+    def next_up_marks(self) -> tuple[list[dict[str, Any]], Any, Any, Any]:
+        """What an Ask answer's table or timeline needs to give an item that is a NEXT UP row that row's buttons (board.answer_match):
+        (the open rows as the frame has them now - {"text", "day", "ref", "go", "host", "slots", "sched", "sched_wait"} -, the Later
+        popover's choices, its picker, and today), the app's own words, never the answer's. ([], None, None, today) while there is no
+        list. Pure reads: nothing is sent, the frame is not touched."""
+        built = self._todos(probe=True)
+        plan = self._plan_seen
+        body = (getattr(built, "frame", None) or {}).get("body") or {}
+        today = plan.now.date() if plan is not None and getattr(plan, "now", None) is not None else self._now().date()
+        found: list[dict[str, Any]] = []
+        for row in _rows_of(built) if built is not None else []:
+            ref = row.get("ref")
+            if row.get("state") != "open" or not row.get("text") or not (ref or row.get("go")):
+                continue
+            day = plan.due.get(ref, (None, False))[0] if plan is not None and ref else None
+            mark = {key: row[key] for key in ("ref", "go", "host", "slots", "sched", "sched_wait") if row.get(key)}
+            found.append(dict(mark, text=row["text"], day=day))
+        return found, body.get("later"), body.get("pick"), today
+
     def next_up_rows(self) -> list[dict[str, Any]]:
         """The open rows of the NEXT UP list as it would be drawn now, for typed or said Later and Schedule (next_up_ui.NextUp.say):
         {"ref", "text", "summary", "link"} - the link is the row's Go as the desk's table has it ("" none). Pure reads: nothing

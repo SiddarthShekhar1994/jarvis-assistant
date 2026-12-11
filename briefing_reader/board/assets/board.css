@@ -547,6 +547,13 @@ button.td-box:focus-visible, :root.keys button.td-box:focus { outline: 2px solid
   font: 400 12.5px/16px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext;
 }
 .tl-state { grid-column: 3; grid-row: 1 / 3; color: var(--ink-4); }
+.tl-names { grid-column: 2 / 4; grid-row: 2; min-width: 0; display: grid; row-gap: 2px; }       /* names that share a time */
+.tl-nm { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0; }
+.tl-nm .tl-words { grid-column: auto; grid-row: auto; flex: 1 1 auto; }
+.tl-nm .tl-state { grid-column: auto; grid-row: auto; flex: none; }
+.tl-nm.done .tl-words { color: var(--ink-3); }
+.tl-nm.done .tl-state { color: var(--ok); }
+.tl-nm.next .tl-state { color: var(--holo-hi); }
 .tl-n.done .tl-o { border-color: var(--ok); background: var(--ok); color: var(--ok-ink); }
 .tl-n.done .tl-mark { width: 11px; height: 11px; stroke-width: 2.6; }
 .tl-n.next .tl-o { border-color: var(--holo); box-shadow: 0 0 0 3px color-mix(in srgb, var(--holo) 15%, transparent); }
@@ -567,6 +574,20 @@ button.td-box:focus-visible, :root.keys button.td-box:focus { outline: 2px solid
   :is(.tline.few, .big-card .tline, .frame.wide .tline) .tl-n.last:not(.first) { align-items: flex-end; text-align: right; }
   :is(.tline.few, .big-card .tline, .frame.wide .tline) .tl-when { margin-top: 7px; }
   :is(.tline.few, .big-card .tline, .frame.wide .tline) .tl-words, :is(.tline.few, .big-card .tline, .frame.wide .tline) .tl-state { margin-top: 2px; }
+  /* a slot is one place: a long name wraps to two lines and then ends in an ellipsis (never wider than its slot: no word is clipped
+     sideways), and names at one time stand one under the other */
+  :is(.tline.few, .big-card .tline, .frame.wide .tline) .tl-words {
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-width: 100%; min-width: 0; overflow: hidden;
+    text-align: left;                               /* (a right-aligned clamp loses its ellipsis off the box's edge) */
+  }
+  :is(.tline.few, .big-card .tline, .frame.wide .tline) .tl-names {
+    display: flex; flex-direction: column; align-items: inherit; max-width: 100%; min-width: 0; margin-top: 2px;
+  }
+  :is(.tline.few, .big-card .tline, .frame.wide .tline) .tl-nm {
+    display: flex; flex-direction: column; align-items: inherit; gap: 0; max-width: 100%; min-width: 0; margin-top: 10px;
+  }
+  :is(.tline.few, .big-card .tline, .frame.wide .tline) .tl-nm:first-child { margin-top: 0; }
+  :is(.tline.few, .big-card .tline, .frame.wide .tline) .tl-nm .tl-words { margin-top: 0; }
   :is(.tline.few, .big-card .tline, .frame.wide .tline) .tl-today {
     position: absolute; left: var(--today); top: -14px; height: 32px; width: 0; gap: 0; z-index: 2;
     border-left: 1.5px solid var(--holo-hi);
@@ -575,6 +596,31 @@ button.td-box:focus-visible, :root.keys button.td-box:focus { outline: 2px solid
   :is(.tline.few, .big-card .tline, .frame.wide .tline) .tl-today span { position: absolute; left: 5px; top: -1px; white-space: nowrap; }
   :is(.tline.few, .big-card .tline, .frame.wide .tline) .tl-today.right span { left: auto; right: 6px; }
 }
+
+/* An answer's table row or timeline node that is a NEXT UP row (the "Next up" plan, part 7): Go always, and Later and Schedule over the
+   row's words on hover and keyboard focus (the NEXT UP rows' own buttons and popovers; the Go cell is all the room they take), in a
+   column of their own at the right. A timeline with such a node is a list of rows (.tlr), one slot each, never the row of columns. */
+.tb th.tb-ax { padding: 0; }
+.tb td.tb-acts {
+  position: relative; width: 1%; padding: 4px 0 4px 12px; text-align: right; white-space: nowrap; vertical-align: middle;
+  font-family: var(--font-body); font-weight: 400;
+}
+.tb tr.hosted td { vertical-align: top; }                    /* a Go with its host under it: the row is as tall as both */
+.tb td.tb-acts.hosted { padding-bottom: 17px; }
+.mk-acts .td-host { margin-top: 3px; }
+.tb tr.hosted .mk-acts .td-tools { top: 16px; }              /* (level with the Go, which is at the row's top) */
+.tb tr.hot td.tb-acts { padding-right: 6px; }
+.mk-acts { display: inline-flex; align-items: center; justify-content: flex-end; }
+.mk-acts .td-tools { right: 66px; }
+.mk-acts.no-go .td-tools { right: 0; }
+.mk-acts .td-go-cell { display: block; }
+:is(.tb tr.mk, .tl-n.mk):hover .td-tools, :is(.tb tr.mk, .tl-n.mk):focus-within .td-tools, .mk-acts .td-tools.tools-open {
+  opacity: 1; pointer-events: auto;
+}
+.tlr { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); row-gap: 8px; margin: 2px 0 0; }
+.tlr .tl-n { grid-template-columns: 18px minmax(0, 1fr) auto auto; }
+.tlr .tl-n.hosted { padding-bottom: 12px; }
+.tlr .tl-n .tl-side { position: relative; grid-column: 4; grid-row: 1 / 3; justify-self: end; align-self: center; min-width: 56px; min-height: 24px; }
 
 /* maths: numbered steps (a name, then its line), the answer boxed in HOLO_HI; every element made by the page from
    the checked tree (a fraction stacked, a power raised, a root under its bar). A fraction or a root keeps to its line:
