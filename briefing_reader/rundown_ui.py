@@ -57,15 +57,15 @@ from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from . import blocks, holo, hud
+from . import blocks, go_links, holo, hud
 from .ask.usage import KIND_RUNDOWN
 from .actions import EMAIL, IDN_WARNING, OPEN, REPLY, ProposedAction, idn_host, link_host, web_link_allowed
 from .briefing_prefs import (VERDICT_DONE, VERDICT_IMPORTANT, VERDICT_NOT_IMPORTANT, BriefingPrefs, PrefEntry,
                              prefs_path)
 from .models import ITEM_INTRO, ITEM_NOTE, ITEM_TEXT, Briefing, Script, ScriptItem, Section
 from .persona import count_words, sentences, with_address
-from .rundown import (BLIND_CALENDAR, BLIND_FOLLOWUPS, NO_FOLLOWUPS_PART, ORIGIN_CLAUDE, Rundown, RundownCache, RundownItem, RundownRequest, apply_prefs,
-                      build_request, cache_path, cached_rundown, calendar_entries, fallback_rundown, make_rundown,
+from .rundown import (KIND_CAREER, KIND_JOB, BLIND_CALENDAR, BLIND_FOLLOWUPS, NO_FOLLOWUPS_PART, ORIGIN_CLAUDE, Rundown, RundownCache, RundownItem, RundownRequest, apply_prefs,
+                      build_request, cache_path, cached_rundown, calendar_entries, exam_soon, fallback_rundown, mentioned_day, make_rundown,
                       stamp_of, template_say)
 from .standing.inbox import enabled as inbox_enabled, latest_inbox_counts
 from .standing.store import StandingFiles
@@ -256,14 +256,10 @@ def row_token(what: str, key: str) -> str:
 
 def link_note(link: str | None) -> str:
     """What a row shows of its Open's link: its host (cut from its start), with the IDN warning for an "xn--" host;
-    "" for none."""
+    "" for none (board.frames.host_note, which a to-do row's Go uses too)."""
     from .board import frames as board_frames
 
-    host = link_host(link or "") if link else ""
-    if not host:
-        return ""
-    shown = board_frames.cut_host(host, HOST_CAP)
-    return f"{shown} - {IDN_WARNING}" if idn_host(link or "") else shown
+    return board_frames.host_note(link or "", HOST_CAP)
 
 
 def _day_lead(day: date, today: date) -> str:
@@ -435,6 +431,7 @@ class RundownController(QObject):
         self._rows: dict[str, list[tuple[str, str, str]]] = {}   # board frame id -> per row (what, key, token)
         self._frames: dict[str, str] = {}               # board frame id -> its source
         self._block_rows: dict[str, list[tuple[str, str, str]]] = {}   # a briefing block's frame id -> its rows (as _rows)
+        self._next_rows: dict[str, list[tuple[str, str, str]]] = {}    # the Now group's NEXT UP frame id -> its rows (as _rows)
         self.counts: dict[str, int] = {}
         self.panel: BriefingAnswersPanel | None = None
         self._holding = ""                              # the page whose rundown waits for the first calendar read ...
@@ -844,9 +841,15 @@ class RundownController(QObject):
         app = self.app
         today = app._now().replace(tzinfo=None).date()
         entries: list[tuple[str, Callable[[str], Any]]] = []
-        if rundown.items:
+        # What the Now group's NEXT UP frame lists is not drawn here again (the "Next up" plan, part 2): its titles are given
+        # by the canvas while that frame is up (``app._next_up_keys``; None: the frame is not up, so nothing is left out).
+        in_next_up = getattr(app, "_next_up_keys", None)
+        in_next_up = in_next_up if isinstance(in_next_up, (set, frozenset)) else frozenset()
+        top = [item for item in rundown.items
+               if item.is_day or item.is_group or go_links.title_key(item.title) not in in_next_up]
+        if top:
             rows, keys = [], []
-            for item in rundown.items:
+            for item in top:
                 action = app._action(item.action_ref) if item.action_ref else None
                 decided = action is not None and app._store.is_decided(action.id)
                 acts = item_acts(item, action, decided=decided)
@@ -896,7 +899,8 @@ class RundownController(QObject):
                 keys, lambda frame_id, rows=rows, count=count, foot=foot: board_frames.from_briefing(
                     "opportunities", rows, frame_id=frame_id,
                     title=f"{count} {'opportunity' if count == 1 else 'opportunities'} worth a look", foot=foot))))
-        days = [row for row in rundown.deadlines if today <= row.date <= today + timedelta(days=DAYS_AHEAD)]
+        days = [row for row in rundown.deadlines if today <= row.date <= today + timedelta(days=DAYS_AHEAD)
+                and go_links.title_key(row.label) not in in_next_up]
         if days:
             listed = [(_day_lead(row.date, today), row.label,
                        f"{row.time} (moved from {row.moved_from})" if row.moved_from else row.time)
@@ -911,6 +915,40 @@ class RundownController(QObject):
             entries.append((SOURCE_NEWSLETTERS, lambda frame_id, letters=letters: board_frames.from_briefing(
                 "opportunities", letters, frame_id=frame_id, title="Newsletters in one line")))
         return entries
+
+    def next_up_items(self, rundown: Rundown) -> list[Any]:
+        """The rundown's items as the Now group's NEXT UP list takes them (board.frames.NextUpItem), most important first:
+        each task item - never a packed day or a shared card, which the Briefing group keeps - with its own buttons and the
+        row token a press is checked by (the board's own: ``row_token``) and the link its Go opens."""
+        from .board import frames as board_frames
+
+        app = self.app
+        now = app._now()
+        today = now.replace(tzinfo=None).date()
+        found: list[Any] = []
+        for item in rundown.items:
+            if item.is_day or item.is_group:
+                continue
+            overdue = item.when.startswith("Overdue")
+            due = mentioned_day(item.when, today) if item.when and not overdue else None
+            action = app._action(item.action_ref) if item.action_ref else None
+            decided = action is not None and app._store.is_decided(action.id)
+            opens = action.link if action is not None and not decided and action.kind == OPEN else item.link
+            found.append(board_frames.NextUpItem(
+                title=item.title, key=item.key, why=item.why, when=item.when, link=opens or "",
+                acts=item_acts(item, action, decided=decided), token=row_token("item", item.key),
+                action_id=action.id if action is not None else "", due=due, overdue=overdue,
+                exam=exam_soon(item, now), career=item.kind in (KIND_CAREER, KIND_JOB)))
+        return found
+
+    def note_next_up(self, frame_id: str, items: list[Any], built: Any) -> None:
+        """The NEXT UP frame ``frame_id`` was built from ``items``: each of its rows that carries a briefing token is that
+        item's, so a press on it (the page's "briefing" request) finds its item the way the Briefing group's rows do."""
+        by_token = {item.token: item for item in items}
+        rows = ((getattr(built, "frame", None) or {}).get("body") or {}).get("rows") or []
+        self._next_rows[frame_id] = [("item", by_token[row["act_token"]].key, row["act_token"])
+                                     if isinstance(row, dict) and row.get("act_token") in by_token else ("", "", "")
+                                     for row in rows]
 
     def block_parts(self, rundown: Rundown) -> list[blocks.BlockPart]:
         """The rundown as the BRIEFING screen's blocks (blocks.build_parts), with each block's rows kept for ``on_request``
@@ -949,6 +987,8 @@ class RundownController(QObject):
         rows = self._rows.get(frame_id)
         if rows is None:
             rows = self._block_rows.get(frame_id)      # a button of the BRIEFING screen's blocks: the same rows, acts, tokens
+        if rows is None:
+            rows = self._next_rows.get(frame_id)       # a button of the Now group's NEXT UP rows (the same words and tokens)
         if rows is None:
             logger.info("Rundown: a board button of a frame that is gone (%s)", act)
             return

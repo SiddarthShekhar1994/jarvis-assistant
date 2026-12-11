@@ -338,17 +338,22 @@
         || (data.note !== undefined && data.note !== '' && TODO_NOTES.indexOf(data.note) < 0)) {
       throw new TypeError('todos');
     }
-    var rows = rowsOf(data, ['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go'], function (row) {
+    var rows = rowsOf(data, ['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token'], function (row) {
       return words(row.text, CAPS.title) && words(row.meta, CAPS.meta) && TODO_STATES.indexOf(row.state) >= 0
         && (row.summary === undefined          // one line under the words: only a row with words has one
             || (words(row.summary, SUMMARY_CAP) && row.summary !== '' && row.text !== ''))
         && (row.go === undefined               // a Go token (the app holds the link): a row with words, not done
             || (typeof row.go === 'string' && GO_TOKEN.test(row.go) && row.text !== '' && row.state !== 'done'))
+        && (row.host === undefined             // the host that Go opens: only on a row with a Go
+            || (words(row.host, BRIEFING.host) && row.host !== '' && typeof row.go === 'string'))
+        && ((row.acts === undefined && row.act_token === undefined)    // a briefing item's buttons: a row with words, not done
+            || (briefingActs(row.acts, BRIEFING_ROW_ACTS, BRIEFING.acts) && row.acts.length > 0 && row.text !== ''
+                && row.state !== 'done' && typeof row.act_token === 'string' && BRIEFING_TOKEN.test(row.act_token)))
         && (row.key === undefined || row.key === ''       // a key: a row with words that is not WAITS (a box to press)
             || (todoKey(row.key) && row.text !== '' && row.state !== 'waits'))
         && (row.unsaved === undefined      // true only on a done row with a box: its change is kept here, not in Notion yet
             || (row.unsaved === true && row.state === 'done' && typeof row.key === 'string' && row.key !== ''));
-    }, ['key', 'unsaved', 'summary', 'go']);
+    }, ['key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token']);
     var standing = false;                      // a row shows the owner's tick, not the app's state
     var anyGo = rows.some(function (row) { return row.go !== undefined && row.text !== ''; });   // (the rows share a Go column)
     rows.forEach(function (row, index) {
@@ -383,6 +388,16 @@
       } else if (key || state === 'done') {
         box.appendChild(tickMark());
       }
+      if (row.acts && (state === 'open' || state === 'waits')) {
+        if (!key && state === 'open' && row.acts.indexOf('done') >= 0) {
+          line.classList.add('nobox');              // its Done button is its one way to mark it done: no empty box beside it
+        }
+        var acts = make('div', 'td-acts');          // a briefing item's own buttons (the briefing frame's words and request)
+        row.acts.forEach(function (act) {
+          acts.appendChild(briefingButton(frame.id, index, row.act_token, act));
+        });
+        text.appendChild(acts);
+      }
       line.append(box, text, side);
       if (anyGo) {
         // The Go: a row with a token has the button, the others a gap of its width (see goButton).
@@ -390,7 +405,12 @@
         if (row.go && state !== 'done') {
           var go = goButton(frame.id, row.go);
           go.textContent = WORDS.go;
-          line.appendChild(go);
+          var cell = make('span', 'td-go-cell');      // the Go, and under it the host it opens when that is not Jarvis's own site
+          cell.appendChild(go);
+          if (row.host) {
+            cell.appendChild(make('span', 'td-host t-badge', row.host));
+          }
+          line.appendChild(cell);
         } else {
           line.appendChild(make('i', 'td-go-gap'));
         }
@@ -406,7 +426,7 @@
         box.type = 'button';
         box.setAttribute('role', 'checkbox');
         box.setAttribute('aria-checked', String(state === 'done'));
-        box.setAttribute('aria-labelledby', info.word.id + ' ' + text.id);
+        box.setAttribute('aria-labelledby', info.word.id + ' ' + title.id);
         box.addEventListener('click', function (event) {
           event.stopPropagation();
           tickRow(line);

@@ -172,7 +172,7 @@ def substance(frame: dict[str, Any]) -> str:
     title and their own words and counts - a week's "3 events", the "+2 MORE" row; not its now line, its "IN 19 MIN" or
     its free gaps), a mail's sender, text and own time (not the day shown before it once it is not today's), a mail
     list's senders, subjects and what waits (not their ages), to-dos' words and states and the "+2 MORE" row's count
-    (not their due words); part 6's typed frames, as the owner sees them: the title as its key folds it (case and
+    (not their due words), their summary and Go, a briefing item's buttons; part 6's typed frames, as the owner sees them: the title as its key folds it (case and
     spaces aside), a table's columns and cells and which row changed (not its change's words or its source), a chart's
     bars' labels and shown words ("3.4k": 3400 and 3400.0 are the same) and which changed from what (the old value in
     those words; not its delta line), a timeline's nodes' words and states (never where TODAY stands) - a table's,
@@ -192,7 +192,9 @@ def substance(frame: dict[str, Any]) -> str:
             stable = [[row.get("sender", ""), row.get("subject", ""), row.get("meta", "")] for row in rows]
         elif kind == "todos":
             stable = [[row.get("text", ""), row.get("state", ""),
-                       row.get("meta", "") if _MORE.fullmatch(str(row.get("meta", "") or "")) else ""]
+                       row.get("meta", "") if _MORE.fullmatch(str(row.get("meta", "") or "")) else "",
+                       row.get("summary", ""), row.get("go", ""), row.get("host", ""),     # (its summary and where its Go goes)
+                       row.get("acts", []), row.get("act_token", "")]       # (a briefing item's buttons: a stale token is a stale press)
                       for row in rows]
         elif kind == "table":                      # part 6: its columns and cells, which row changed, its unit
             columns = body.get("columns") if isinstance(body.get("columns"), list) else []
