@@ -62,7 +62,7 @@ from typing import Any
 import shiboken6
 from PySide6.QtCore import QObject, QTimer
 
-from . import day_strip, go_links, pictures, todo_done, todo_notion, todo_rescan
+from . import day_strip, go_links, pictures, todo_done, todo_notion, todo_rescan, week_view
 from .board import frames as board_frames
 from .board import protocol as board_protocol
 from .board import resting
@@ -335,6 +335,25 @@ class NowController(QObject):
             token = row.get("go")
             found.append(day_strip.Candidate(ref, str(row["text"]), str(row.get("summary", "")),
                                              links.resolve(token) if links is not None and token else "", day, late))
+        return found
+
+    def week_rows(self) -> list[week_view.Due]:
+        """The open NEXT UP rows as they would be drawn now, most pressing first - what the CALENDAR screen puts on its days as due chips
+        and may suggest a block for (week_view decides which are due in the week): each with its Go token and link, the day its due
+        words name, whether it is overdue and whether a block was already asked for it (its mark). Pure reads, as ``next_up_rows``."""
+        built = self._todos(probe=True)
+        plan = self._plan_seen
+        links = getattr(getattr(self, "desk", None), "go_links", None)
+        found: list[week_view.Due] = []
+        for row in _rows_of(built) if built is not None else []:
+            ref = row.get("ref")
+            if row.get("state") != "open" or not ref or not row.get("text"):
+                continue
+            day, late = plan.due.get(ref, (None, False)) if plan is not None else (None, False)
+            token = str(row.get("go") or "")
+            found.append(week_view.Due(ref, str(row["text"]), str(row.get("summary", "")),
+                                       links.resolve(token) if links is not None and token else "", token, day, late,
+                                       bool(row.get("sched"))))
         return found
 
     def suggestion(self, ref: str) -> day_strip.Suggestion | None:

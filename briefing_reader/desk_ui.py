@@ -91,7 +91,7 @@ import shiboken6
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QApplication, QWidget
 
-from . import go_links, holo, hud, next_up_time
+from . import go_links, holo, hud, next_up_time, week_view
 from . import live as live_events
 from . import pictures, snapshots, todo_done, todo_notion, todo_rescan
 from .board import ask_frames
@@ -225,6 +225,24 @@ class _Answer:
         return f"_Answer(key={self.key}, pending={len(self.pending)}, done={self.done})"
 
 
+def _toast_outcomes(toast: Any, outcomes: list[Any]) -> None:
+    """One toast for the blocks one Keep press asked for: the one block's own words (with its Undo), or how many were added, wait for
+    the owner's OK or were not added. (``toast``: the desk's toast.)"""
+    if len(outcomes) == 1:
+        toast(outcomes[0].text, outcomes[0].undo)
+        return
+    added = [item for item in outcomes if item.ok and not item.waits]
+    waits = [item for item in outcomes if item.ok and item.waits]
+    parts = []
+    if added:
+        parts.append(f"Adding {len(added)} blocks to Google Calendar")
+    if waits:
+        parts.append(f"{len(waits)} waiting for your OK in Approvals")
+    if len(added) + len(waits) < len(outcomes):
+        parts.append(f"{len(outcomes) - len(added) - len(waits)} not added")
+    toast(" · ".join(parts) if parts else outcomes[0].text)
+
+
 class DeskController(QObject):
     """See the module doc."""
 
@@ -345,7 +363,8 @@ class DeskController(QObject):
         if go_item is not None:
             go_item.connect(self._on_go_item)
         for name, handler in (("laterRequested", self._on_later), ("scheduleRequested", self._on_schedule),
-                              ("keepBlockRequested", self._on_keep_block), ("nextUndoRequested", self._on_next_undo)):
+                              ("keepBlockRequested", self._on_keep_block), ("nextUndoRequested", self._on_next_undo),
+                              ("weekRequested", self._on_week)):
             signal = getattr(view, name, None)
             if signal is not None:
                 signal.connect(handler)
@@ -812,6 +831,9 @@ class DeskController(QObject):
         if message.get("kind") == "calendar":          # the Today strip's events: each has its own Google Calendar page
             rows = (body.get("strip") or {}).get("events") if isinstance(body.get("strip"), dict) else None
         shown = any(isinstance(item, dict) and item.get("go") == token for item in rows or ())
+        week = getattr(self.host, "week_ui", None)
+        if not shown and frame_id == week_view.FRAME_ID and week is not None:     # the CALENDAR screen: an event's or a chip's Go
+            shown = bool(week.shows(token))
         link = self.go_links.resolve(token) if shown else ""
         opener = getattr(getattr(self.host, "rundown", None), "open_link", None)
         if not link or not callable(opener):
@@ -891,19 +913,29 @@ class DeskController(QObject):
             return
         for outcome in outcomes:
             self.counts["keep_block:taken" if outcome.ok else "keep_block:refused"] += 1
-        if len(outcomes) == 1:
-            self.toast(outcomes[0].text, outcomes[0].undo)
-        else:
-            added = [item for item in outcomes if item.ok and not item.waits]
-            waits = [item for item in outcomes if item.ok and item.waits]
-            parts = []
-            if added:
-                parts.append(f"Adding {len(added)} blocks to Google Calendar")
-            if waits:
-                parts.append(f"{len(waits)} waiting for your OK in Approvals")
-            if len(added) + len(waits) < len(outcomes):
-                parts.append(f"{len(outcomes) - len(added) - len(waits)} not added")
-            self.toast(" · ".join(parts) if parts else outcomes[0].text)
+        _toast_outcomes(self.toast, outcomes)
+        self._refresh_now()
+
+    def _on_week(self, frame_id: str, key: str, refs: list[str]) -> None:
+        """A press on the CALENDAR screen (board.protocol's "week" request, checked: a "week" frame the app sent, and for a Keep refs of
+        blocks that frame suggests): its way back, or each block asked for exactly as a Keep on the Today strip does (the app's week_ui
+        holds what it suggested and asks the next_up controller: a free time, checked again; its own cards, rules and 10-minute Undo; the
+        row gets its mark). One toast says what came of them. Counted by word only."""
+        week = getattr(self.host, "week_ui", None)
+        if week is None or frame_id != week_view.FRAME_ID:
+            self.counts["week:refused"] += 1
+            return
+        if key == "close":
+            week.close()
+            self.counts["week:close"] += 1
+            return
+        outcomes = week.keep(refs)
+        if not outcomes:
+            self.counts["week:refused"] += 1
+            return
+        for outcome in outcomes:
+            self.counts["week:taken" if outcome.ok else "week:refused"] += 1
+        _toast_outcomes(self.toast, outcomes)
         self._refresh_now()
 
     def _on_next_undo(self, token: str) -> None:
@@ -914,6 +946,12 @@ class DeskController(QObject):
         self.counts["next_undo:taken" if taken else "next_undo:refused"] += 1
         if taken:
             self._refresh_now()
+
+    def week_rows(self) -> list[Any]:
+        """The open NEXT UP rows now (week_view.Due: due chips and suggestions of the CALENDAR screen); [] while the Now group is not
+        there."""
+        now = getattr(getattr(self, "canvas", None), "now", None)
+        return list(now.week_rows()) if now is not None else []
 
     def next_up_rows(self) -> list[dict[str, Any]]:
         """The open NEXT UP rows now ({"ref", "text", "summary", "link"}) for typed or said Later and Schedule (app.next_up.say); []

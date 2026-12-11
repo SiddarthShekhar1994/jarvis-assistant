@@ -3819,6 +3819,9 @@
     if (message && message.kind === 'meeting') {
       return meetingFrame(message);            // the MEETING screen: the same, a layer of its own
     }
+    if (message && message.kind === 'week') {
+      return weekFrame(message);               // the CALENDAR screen: the same, a layer of its own
+    }
     if (!validFrame(message)) {
       return drop('shape');
     }
@@ -3914,6 +3917,10 @@
     }
     if (meetScreen && meetScreen.id === message.id) {
       removeMeeting();
+      return true;
+    }
+    if (weekScreen && weekScreen.id === message.id) {
+      removeWeek();
       return true;
     }
     var rec = frames.get(message.id);
@@ -4706,7 +4713,7 @@
   var ORB_STATES = ['idle', 'listening', 'thinking', 'speaking', 'needs', 'waiting'];
   var ORB_FORMS = ['rings', 'badge', 'corner'];
   var CANVAS_TONES = ['holo', 'amber', 'steel'];
-  var CANVAS_BUTTONS = ['history', 'board', 'briefing', 'approvals', 'followups', 'meetings', 'agents', 'documents',
+  var CANVAS_BUTTONS = ['history', 'board', 'briefing', 'calendar', 'approvals', 'followups', 'meetings', 'agents', 'documents',
                         'code', 'meeting', 'live', 'memory', 'settings', 'desktop', 'minimize', 'maximize', 'close', 'mute',
                         'day', 'now', 'mic_settings'];
   var CANVAS_CAPS = {clock: 40, word: 40, hold: 24, rec: 40, wake: 32, approvals: 999, level: 100, mic: 60,
@@ -4727,7 +4734,7 @@
   var CHROME_MS = 60, CHROME_CHECK_MS = 1000, CHROME_HOLES = 40, CHROME_PAD = 2;
   var CANVAS_WORDS = {
     name: 'JARVIS', wordmark: 'J.A.R.V.I.S.', history: 'History', clear: 'Clear view', board: 'Show board',
-    briefing: 'Briefing', approvals: 'Approvals', followups: 'Follow-ups', meetings: 'Meetings', agents: 'Agents',
+    briefing: 'Briefing', calendar: 'Calendar', approvals: 'Approvals', followups: 'Follow-ups', meetings: 'Meetings', agents: 'Agents',
     documents: 'Documents', code: 'Code', meeting: 'Meeting', live: 'Live', memory: 'Memory', settings: 'Settings', desktop: 'Desktop', mute: 'Mute', unmute: 'Unmute',
     undo: 'Undo', stop: 'Stop', level: 'Lvl ', db: ' dB', micIdle: 'Mic idle',
     orb: 'Jarvis', minimize: 'Minimise the window', maximize: 'Maximise or restore the window',
@@ -4742,16 +4749,16 @@
   // Part 3: the top right row is ONE line at every width (it never wraps into the frames, and the frames' area never
   // moves when a button comes or goes). While it would not fit, these fold under More, the least used first; Approvals
   // and the window's own buttons never fold. TOP_ROW is the row's order (More's list keeps it).
-  var TOP_FOLD = ['memory', 'live', 'meetings', 'followups', 'agents', 'meeting', 'code', 'documents', 'history', 'settings', 'briefing',
-                  'desktop',
+  var TOP_FOLD = ['memory', 'live', 'meetings', 'followups', 'agents', 'meeting', 'code', 'documents', 'history', 'settings',
+                  'calendar', 'briefing', 'desktop',
                   'pinned', 'tidy', 'now', 'board', 'clear'];
-  var TOP_ROW = ['history', 'now', 'tidy', 'clear', 'pinned', 'board', 'briefing', 'approvals', 'followups', 'meetings',
+  var TOP_ROW = ['history', 'now', 'tidy', 'clear', 'pinned', 'board', 'briefing', 'calendar', 'approvals', 'followups', 'meetings',
                  'agents', 'documents', 'code', 'meeting', 'live', 'memory', 'settings', 'desktop'];
   var BOARD_TOP = 64;                          // the frames' area starts here, whatever the row holds
   var TL_ROOM = 402, TL_ROOM_NARROW = 312;     // the top left corner's room (from the window's left edge) ...
   var STATE_ROOM = 112, ROW_GAP = 24;          // ... with this for its state word, and this between the corners
   // The screens' buttons, left to right (the mock's order; the others take their place only while they can work).
-  var SCREEN_BUTTONS = ['briefing', 'approvals', 'followups', 'meetings', 'agents', 'documents', 'code', 'meeting', 'live',
+  var SCREEN_BUTTONS = ['briefing', 'calendar', 'approvals', 'followups', 'meetings', 'agents', 'documents', 'code', 'meeting', 'live',
                         'memory', 'settings'];
   var canvas = null;                           // the canvas's elements and state, made at the first orb / canvas message
   var deskOn = false;                          // the board is on the canvas (desk: enter) or away (leave, folded)
@@ -8653,6 +8660,7 @@
     if ((codeScreen && codeScreen.id !== message.id) || meetScreen) {
       return drop('shape');                    // one screen at a time: its id stays (and the MEETING screen's goes first)
     }
+    dropWeek();                                // (the CALENDAR screen gives way to this one)
     var c = makeCanvas();
     var fresh = !codeScreen;
     if (fresh) {
@@ -10253,6 +10261,7 @@
     if ((meetScreen && meetScreen.id !== message.id) || codeScreen) {
       return drop('shape');                    // one screen at a time: its id stays (and the CODE screen's goes first)
     }
+    dropWeek();                                // (the CALENDAR screen gives way to this one)
     var c = makeCanvas();
     var fresh = !meetScreen;
     if (fresh) {
@@ -10407,6 +10416,463 @@
     }
   }
 
+  // ---- the CALENDAR screen (the "Next up" plan, part 5; the owner-approved week mock) -----------------------------------------
+  // One frame kind, "week", is a whole screen like "code" and "meeting": a layer of its own over the canvas, the board's frames out
+  // of sight meanwhile (week-on). The week from today: seven day columns on 7 AM to 11 PM rows, the owner's events solid (a click
+  // opens one in Google Calendar through its Go token), all-day titles in a band, what is due as small amber chips at the top of
+  // their day (each with its Go), the blocks he already asked for (dashed while they wait on his OK) and Jarvis's suggested blocks
+  // dashed with a Keep each - and Keep all suggested at the top. Overlapping events share lanes (the app says how many, so no two
+  // collide), one name per block, clipped by the block. The page says every label itself and sets every word with textContent; the
+  // page never sends a time, a title or a link: Keep names refs ("week"), Go names a token ("go_item"). Only a real click or key:
+  // a script's click is dropped. The screen's way back is its Close and the CALENDAR button again ("week" close). Motion is the
+  // house's: every duration x --k, nothing endless; motion off: everything at rest, nothing hidden.
+  var WEEK = {days: 7, ticks: 17, events: 14, blocks: 6, chips: 3, allday: 3, lanes: 3, more: 99, keep: 5, name: 8, note: 160,
+              hour: 60};
+  var WEEK_KEYS = ['first', 'last', 'now_min', 'ticks', 'note', 'days'];
+  var WEEK_DAY_KEYS = ['date', 'name', 'num', 'today', 'allday', 'more', 'chips', 'chips_more', 'events', 'blocks'];
+  var WEEK_EVENT_KEYS = ['start', 'end', 'title', 'time', 'lane', 'lanes', 'state', 'go'];
+  var WEEK_BLOCK_KEYS = ['ref', 'at', 'start', 'end', 'title', 'time', 'lane', 'lanes', 'state'];
+  var WEEK_WORDS = {
+    screen: 'Calendar: the week from today', grid: 'The week, hour by hour', event: 'Event', suggests: 'Jarvis suggests', due: 'Due',
+    allDay: 'All day', keep: 'Keep', keepAll: 'Keep all suggested', close: 'Close', now: 'Now', more: ' more',
+    suggested: 'suggested', onCalendar: 'on your calendar', waitsOk: 'waits for your OK', opens: 'opens in Google Calendar',
+    dueGo: 'due, opens where it is done', dueOnly: 'due', hours: 'Hours', moreEvents: ' more events not shown',
+    moreDue: ' more due'
+  };
+  var weekScreen = null;                       // {id, el, p: its parts, data, sig, ...}; null: no CALENDAR screen
+
+  function weekEventOk(event, first, last) {
+    return onlyKeys(event, WEEK_EVENT_KEYS) && WEEK_EVENT_KEYS.every(function (key) { return key === 'go' || key in event; })
+      && whole(event.start, first, last) && whole(event.end, event.start + 1, last) && words(event.title, CAPS.title)
+      && words(event.time, CAPS.meta) && whole(event.lanes, 1, WEEK.lanes) && whole(event.lane, 0, event.lanes - 1)
+      && STRIP.eventStates.indexOf(event.state) >= 0
+      && (event.go === undefined || (typeof event.go === 'string' && GO_TOKEN.test(event.go)));
+  }
+
+  function weekBlockOk(block, first, last, date) {
+    return exactKeys(block, WEEK_BLOCK_KEYS) && todoKey(block.ref) && typeof block.at === 'string' && MOMENT.test(block.at)
+      && block.at.slice(0, 10) === date && whole(block.start, first, last) && whole(block.end, block.start + 1, last)
+      && words(block.title, CAPS.title) && words(block.time, CAPS.meta) && whole(block.lanes, 1, WEEK.lanes)
+      && whole(block.lane, 0, block.lanes - 1) && STRIP.blockStates.indexOf(block.state) >= 0
+      && (block.state !== 'suggest' || (block.lane === 0 && block.lanes === 1))
+      && Number(block.at.slice(11, 13)) * 60 + Number(block.at.slice(14)) === block.start;
+  }
+
+  function checkWeek(d) {                      // exactly what board.protocol._week_body lets through, and the page draws
+    if (!exactKeys(d, WEEK_KEYS) || !whole(d.first, 0, DAY_MINUTES) || !whole(d.last, d.first + 1, DAY_MINUTES)
+        || !whole(d.now_min, -1, DAY_MINUTES) || (d.now_min !== -1 && (d.now_min < d.first || d.now_min > d.last))
+        || !list(d.ticks, WEEK.ticks) || !words(d.note, CAPS.status_text) || !list(d.days, WEEK.days)
+        || d.days.length !== WEEK.days) {
+      return false;
+    }
+    var first = d.first, last = d.last, refs = [], suggested = 0;
+    if (!d.ticks.every(function (tick) {
+      return exactKeys(tick, ['at', 'text']) && whole(tick.at, first, last) && words(tick.text, CAPS.tick);
+    })) {
+      return false;
+    }
+    var fine = d.days.every(function (day, index) {
+      if (!exactKeys(day, WEEK_DAY_KEYS) || typeof day.date !== 'string' || !PICK_DAY.test(day.date)
+          || !words(day.name, WEEK.name) || !whole(day.num, 1, 31) || typeof day.today !== 'boolean'
+          || (day.today && index > 0) || !list(day.allday, WEEK.allday) || !whole(day.more, 0, WEEK.more)
+          || !list(day.chips, WEEK.chips) || !whole(day.chips_more, 0, WEEK.more) || !list(day.events, WEEK.events)
+          || !list(day.blocks, WEEK.blocks)) {
+        return false;
+      }
+      day.blocks.forEach(function (block) {
+        refs.push(block.ref);
+        suggested += block.state === 'suggest' ? 1 : 0;
+      });
+      return day.allday.every(function (title) { return words(title, CAPS.title); })
+        && day.chips.every(function (chip) {
+          return onlyKeys(chip, ['title', 'go']) && 'title' in chip && words(chip.title, CAPS.title)
+            && (chip.go === undefined || (typeof chip.go === 'string' && GO_TOKEN.test(chip.go)));
+        })
+        && day.events.every(function (event) { return weekEventOk(event, first, last); })
+        && day.blocks.every(function (block) { return weekBlockOk(block, first, last, day.date); });
+    });
+    return fine && new Set(refs).size === refs.length && suggested <= WEEK.keep && (d.now_min === -1 || d.days[0].today);
+  }
+
+  KINDS.week = function (body, frame) {        // (the screen is drawn by weekFrame, a layer of its own: a "week" frame is never a
+    if (!checkWeek(frame.body)) {              // card on the board - this only keeps the board's kinds list whole)
+      throw new TypeError('week');
+    }
+  };
+
+  function weekGeom(d) {                       // a minute's place in the rows, in fractions of them
+    var span = d.last - d.first;
+    return function (minute) { return Math.max(0, Math.min(1, (minute - d.first) / span)); };
+  }
+
+  function weekPress(event) {                  // only a real click or key: a script's click is dropped
+    return !!event && event.isTrusted !== false;
+  }
+
+  function weekKeep(ws, refs, nodes) {         // Keep: the app is asked once; the buttons stay (and keep the keyboard) but do nothing meanwhile
+    if (!refs.length || nodes.some(function (node) { return node.getAttribute('aria-disabled') === 'true'; })) {
+      return;
+    }
+    nodes.forEach(function (node) { node.setAttribute('aria-disabled', 'true'); });
+    post('week', {id: ws.id, key: 'keep', refs: refs});
+    setTimeout(function () {
+      nodes.forEach(function (node) { node.removeAttribute('aria-disabled'); });
+    }, KEEP_HOLD_MS);
+  }
+
+  function weekBlock(ws, item, d, at, kind, day) {   // an event or a block on its day's column: its name (clipped) and, tall enough, its time
+    var press = kind === 'suggest' || (kind === 'event' && item.go);
+    var node = make(press ? 'button' : 'div', 'wk-b ' + (kind === 'event' ? 'ev' + (item.state ? ' ' + item.state : '') : kind)
+                    + (kind === 'event' && item.go ? ' opens' : ''));
+    if (press) {
+      node.type = 'button';
+    }
+    node.style.setProperty('--top', (at(item.start) * 100).toFixed(3) + '%');
+    node.style.setProperty('--hgt', ((at(item.end) - at(item.start)) * 100).toFixed(3) + '%');
+    node.style.setProperty('--lane', String(item.lane));
+    node.style.setProperty('--lanes', String(item.lanes));
+    if (item.end - item.start >= WEEK.hour) {
+      node.classList.add('tall');
+    }
+    var word = kind === 'suggest' ? WEEK_WORDS.suggested : kind === 'waits' ? WEEK_WORDS.waitsOk
+      : kind === 'kept' ? WEEK_WORDS.onCalendar : kind === 'event' && item.go ? WEEK_WORDS.opens : '';
+    var tip = make('span', 'wk-tip', item.title + ' · ' + item.time);   // the whole name and the time, on hover or focus
+    tip.setAttribute('aria-hidden', 'true');
+    node.append(make('span', 'wk-bt', item.title), make('span', 'wk-bm', item.time),
+                make('span', 'cal-sr', ', ' + day.name + ' ' + day.num + ', ' + item.time + (word ? ', ' + word : '')), tip);
+    if (kind === 'suggest') {
+      node.appendChild(make('i', 'wk-keep-tag', WEEK_WORDS.keep));
+      node.dataset.fk = 'sg:' + item.ref;
+      node.setAttribute('aria-label', WEEK_WORDS.keep + ': ' + item.title + ', ' + day.name + ' ' + day.num + ', ' + item.time);
+      node.addEventListener('click', function (event) {
+        event.stopPropagation();
+        if (weekPress(event)) {
+          weekKeep(ws, [item.ref], [node, ws.p.keepAll]);
+        }
+      });
+    } else if (kind === 'event' && item.go) {
+      node.dataset.fk = 'ev:' + day.date + ':' + item.start + ':' + item.lane;
+      node.addEventListener('click', function (event) {
+        event.stopPropagation();
+        if (weekPress(event)) {
+          post('go_item', {id: ws.id, token: item.go});
+        }
+      });
+    }
+    return node;
+  }
+
+  function weekChip(ws, chip, day, index) {    // what is due: a small amber chip, its title clipped, with its Go
+    var press = !!chip.go;
+    var node = make(press ? 'button' : 'span', 'wk-chip' + (press ? ' opens' : ''));
+    if (press) {
+      node.type = 'button';
+      node.dataset.fk = 'chip:' + day.date + ':' + index;
+    }
+    var tip = make('span', 'wk-tip', chip.title);
+    tip.setAttribute('aria-hidden', 'true');
+    node.append(make('span', 'wk-ct', chip.title), make('span', 'cal-sr', ', ' + day.name + ' ' + day.num + ', '
+                + (press ? WEEK_WORDS.dueGo : WEEK_WORDS.dueOnly)), tip);
+    if (press) {
+      var arrow = make('i', 'wk-go', '↗');
+      arrow.setAttribute('aria-hidden', 'true');
+      node.appendChild(arrow);
+      node.addEventListener('click', function (event) {
+        event.stopPropagation();
+        if (weekPress(event)) {
+          post('go_item', {id: ws.id, token: chip.go});
+        }
+      });
+    }
+    return node;
+  }
+
+  function makeWeek(id) {
+    var el = make('div', 'cd wk');
+    el.id = 'week';
+    el.setAttribute('role', 'region');
+    el.setAttribute('aria-label', WEEK_WORDS.screen);
+    var p = {};
+    p.panel = make('section', 'cd-fr open wk-panel');
+    var scan = make('div', 'cd-scan');
+    scan.setAttribute('aria-hidden', 'true');
+    p.head = make('div', 'wk-head');
+    p.heading = make('h2', 'wk-title');
+    p.legend = make('p', 'c-mono wk-legend');
+    [['ev', WEEK_WORDS.event], ['sg', WEEK_WORDS.suggests], ['du', WEEK_WORDS.due]].forEach(function (item) {
+      var key = make('span', 'wk-lg');
+      var swatch = make('i', 'wk-sw ' + item[0]);
+      swatch.setAttribute('aria-hidden', 'true');
+      key.append(swatch, document.createTextNode(item[1]));
+      p.legend.appendChild(key);
+    });
+    p.note = make('p', 'wk-note');
+    p.note.setAttribute('aria-live', 'polite');
+    p.keepAll = make('button', 'cd-btn wk-keepall');
+    p.keepAll.type = 'button';
+    p.keepAll.dataset.fk = 'keepall';
+    p.close = make('button', 'cd-btn close wk-close', WEEK_WORDS.close);
+    p.close.type = 'button';
+    p.close.dataset.fk = 'close';
+    var actions = make('div', 'wk-actions');
+    actions.append(p.keepAll, p.close);
+    p.head.append(p.heading, p.legend, p.note, actions);
+    p.scroll = make('div', 'wk-scroll');
+    p.scroll.tabIndex = 0;
+    p.scroll.setAttribute('role', 'group');
+    p.scroll.setAttribute('aria-label', WEEK_WORDS.grid);
+    p.panel.append(scan, p.head, p.scroll);
+    el.appendChild(p.panel);
+    var ws = {id: id, el: el, p: p, data: null, sig: '', open: false};
+    p.keepAll.addEventListener('click', function (event) {
+      event.stopPropagation();
+      var refs = ws.data ? weekSuggested(ws.data) : [];
+      if (weekPress(event) && refs.length) {
+        weekKeep(ws, refs, [p.keepAll].concat(Array.prototype.slice.call(p.scroll.querySelectorAll('.wk-b.suggest'))));
+      }
+    });
+    p.close.addEventListener('click', function (event) {
+      event.stopPropagation();
+      if (weekPress(event)) {
+        post('week', {id: ws.id, key: 'close'});
+      }
+    });
+    return ws;
+  }
+
+  function weekSuggested(d) {                  // the refs of the blocks the screen suggests, in the week's order
+    var refs = [];
+    d.days.forEach(function (day) {
+      day.blocks.forEach(function (block) {
+        if (block.state === 'suggest') {
+          refs.push(block.ref);
+        }
+      });
+    });
+    return refs;
+  }
+
+  function fillWeek(ws, message) {
+    var d = message.body, p = ws.p, at = weekGeom(d);
+    var scrollTop = p.scroll.scrollTop, focusKey = document.activeElement && document.activeElement.dataset
+      ? document.activeElement.dataset.fk : '';
+    ws.data = d;
+    p.heading.textContent = message.title;
+    p.note.textContent = d.note;
+    p.note.hidden = !d.note;
+    var refs = weekSuggested(d);
+    p.keepAll.textContent = WEEK_WORDS.keepAll + (refs.length > 1 ? ' · ' + refs.length : '');
+    p.keepAll.setAttribute('aria-label', WEEK_WORDS.keepAll + (refs.length ? ', ' + refs.length : ''));
+    p.keepAll.hidden = !refs.length;
+    p.scroll.textContent = '';
+    var top = make('div', 'wk-top');
+    var corner = make('div', 'wk-corner');
+    top.appendChild(corner);
+    d.days.forEach(function (day) {
+      var head = make('div', 'wk-dh' + (day.today ? ' today' : ''));
+      head.append(make('span', 'c-mono wk-dn', day.name), make('span', 'wk-dd', String(day.num)));
+      if (day.more) {
+        var more = make('span', 'c-mono wk-more', '+' + day.more);
+        more.appendChild(make('span', 'cal-sr', WEEK_WORDS.moreEvents));
+        head.appendChild(more);
+      }
+      top.appendChild(head);
+    });
+    top.appendChild(make('div', 'c-mono wk-bl', WEEK_WORDS.due));
+    d.days.forEach(function (day) {
+      var band = make('div', 'wk-band');
+      day.allday.forEach(function (title) {
+        var line = make('span', 'wk-ad');
+        line.append(make('i', 'c-mono wk-adw', WEEK_WORDS.allDay), make('span', 'wk-adt', title));
+        band.appendChild(line);
+      });
+      day.chips.forEach(function (chip, index) { band.appendChild(weekChip(ws, chip, day, index)); });
+      if (day.chips_more) {
+        band.appendChild(make('span', 'c-mono wk-chips-more', '+' + day.chips_more + WEEK_WORDS.moreDue));
+      }
+      top.appendChild(band);
+    });
+    var body = make('div', 'wk-body');
+    var axis = make('div', 'wk-axis');
+    axis.setAttribute('aria-hidden', 'true');
+    d.ticks.forEach(function (tick) {
+      var label = make('span', 'c-mono', tick.text);
+      label.style.setProperty('--top', (at(tick.at) * 100).toFixed(3) + '%');
+      axis.appendChild(label);
+    });
+    body.appendChild(axis);
+    d.days.forEach(function (day) {
+      var col = make('div', 'wk-col' + (day.today ? ' today' : ''));
+      day.events.forEach(function (event) { col.appendChild(weekBlock(ws, event, d, at, 'event', day)); });
+      day.blocks.forEach(function (block) { col.appendChild(weekBlock(ws, block, d, at, block.state, day)); });
+      if (day.today && d.now_min >= 0) {
+        var line = make('i', 'wk-now');
+        line.setAttribute('aria-hidden', 'true');
+        line.style.setProperty('--top', (at(d.now_min) * 100).toFixed(3) + '%');
+        col.appendChild(line);
+      }
+      body.appendChild(col);
+    });
+    p.scroll.append(top, body);
+    if (!ws.open) {                            // the first time: the hours that matter - from an hour or two before now
+      ws.open = true;
+      var fraction = d.now_min >= 0 ? Math.max(0, at(d.now_min) - 0.12) : 0;
+      scrollTop = Math.round(body.getBoundingClientRect().height * fraction);
+    }
+    p.scroll.scrollTop = scrollTop;
+    if (focusKey) {                            // the keyboard stays where it was (the screen is drawn again after a Keep or a read)
+      var back = Array.prototype.filter.call(ws.el.querySelectorAll('[data-fk]'), function (node) {
+        return node.dataset.fk === focusKey;
+      })[0] || p.close;
+      back.focus({preventScroll: true});
+    }
+  }
+
+  function orbWeek(snap) {                     // the orb in its corner while the screen shows
+    if (!weekScreen || !canvas || !ORB) {
+      return;
+    }
+    var places = orbPlaces();
+    setCodeOrb(places.corner.s, {x: places.corner.x, y: places.corner.y}, snap);
+  }
+
+  function weekButton(on) {                    // the CALENDAR button of the top row lights while the screen is up
+    var c = canvas;
+    if (!c || !c.buttons || !c.buttons.calendar) {
+      return;
+    }
+    c.buttons.calendar.classList.toggle('on', on);
+    c.buttons.calendar.setAttribute('aria-pressed', on ? 'true' : 'false');
+    fitTopRow();
+  }
+
+  function weekFrame(message) {                // a "week" frame: this screen (made at the first one), in place after
+    if (!onlyKeys(message, FRAME_FIELDS) || typeof message.id !== 'string' || !ID.test(message.id)
+        || !words(message.title, CAPS.title) || !words(message.meta, CAPS.meta)
+        || !words(message.status_text, CAPS.status_text) || !words(message.status_meta, CAPS.status_meta)
+        || !words(message.waits, CAPS.waits) || STATUSES.indexOf(message.status) < 0
+        || typeof message.changed !== 'boolean' || typeof message.pinned !== 'boolean'
+        || typeof message.closed !== 'boolean' || message.group !== undefined || message.fact !== undefined
+        || (message.retry !== undefined && message.retry !== false) || !checkWeek(message.body)) {
+      return drop('shape');
+    }
+    if ((weekScreen && weekScreen.id !== message.id) || codeScreen || meetScreen) {
+      post('week', {id: message.id, key: 'close'});      // one screen at a time: the CODE and MEETING screens come first
+      return drop('shape');
+    }
+    var c = makeCanvas();
+    var sig = JSON.stringify(message);
+    if (weekScreen && weekScreen.sig === sig) {
+      return true;                             // nothing changed: the screen is not drawn again
+    }
+    var fresh = !weekScreen;
+    if (fresh) {
+      weekScreen = makeWeek(message.id);
+      c.el.appendChild(weekScreen.el);
+      document.documentElement.classList.add('week-on');
+    }
+    weekScreen.sig = sig;
+    fillWeek(weekScreen, message);
+    if (fresh) {
+      weekScreen.el.classList.add('entering');
+      var ws = weekScreen;
+      setTimeout(function () { if (weekScreen === ws) { ws.el.classList.remove('entering'); } }, 600 * K + 60);
+      weekButton(true);
+    }
+    orbWeek(fresh);
+    return true;
+  }
+
+  function dropWeek() {                        // another screen takes the page: the CALENDAR screen goes and the app is told
+    if (weekScreen) {
+      var gone = weekScreen.id;
+      removeWeek();
+      post('week', {id: gone, key: 'close'});
+    }
+  }
+
+  function removeWeek() {                      // the app took the screen away: the board and the orb as they were
+    var ws = weekScreen;
+    if (!ws) {
+      return;
+    }
+    weekScreen = null;
+    ws.el.remove();
+    document.documentElement.classList.remove('week-on');
+    weekButton(false);
+    setCodeOrb(1);
+    schedulePack('full');
+  }
+
+  function weekLook() {                        // the screen as it is now, in numbers and words (the probes' own word on it)
+    var ws = weekScreen;
+    if (!ws || !ws.data) {
+      return null;
+    }
+    var p = ws.p, d = ws.data;
+    var box = function (node) {
+      var r = node.getBoundingClientRect();
+      return [Math.round(r.left * 10) / 10, Math.round(r.top * 10) / 10, Math.round(r.width * 10) / 10,
+              Math.round(r.height * 10) / 10];
+    };
+    var shown = function (node) { return !node.hidden && node.getClientRects().length > 0; };
+    var cols = Array.prototype.slice.call(p.scroll.querySelectorAll('.wk-col'));
+    var heads = Array.prototype.slice.call(p.scroll.querySelectorAll('.wk-dh'));
+    var bands = Array.prototype.slice.call(p.scroll.querySelectorAll('.wk-band'));
+    var view = p.scroll.getBoundingClientRect();
+    var texts = [];                            // every name the screen draws, as the box of the part of it that shows
+    Array.prototype.forEach.call(ws.el.querySelectorAll('.wk-bt, .wk-ct, .wk-adt, .wk-title, .wk-dn, .wk-dd, .wk-more, .wk-keep-tag'), function (node) {
+      if (!shown(node)) {
+        return;
+      }
+      var r = node.getBoundingClientRect(), owner = node.closest('.wk-b, .wk-chip, .wk-ad') || node;
+      var o = owner.getBoundingClientRect();
+      var l = Math.max(r.left, o.left), t = Math.max(r.top, o.top, view.top), rr = Math.min(r.right, o.right),
+        b = Math.min(r.bottom, o.bottom, view.bottom);
+      var sticky = !!node.closest('.wk-top, .wk-head');
+      if (!sticky && (t >= view.bottom || b <= view.top)) {
+        return;
+      }
+      texts.push({cls: node.className, text: node.textContent, box: [Math.round(l * 10) / 10, Math.round(t * 10) / 10,
+                  Math.round((rr - l) * 10) / 10, Math.round((b - t) * 10) / 10], clipped: node.scrollWidth > node.clientWidth});
+    });
+    return {
+      id: ws.id, root: ws.el.className, title: p.heading.textContent, note: p.note.hidden ? '' : p.note.textContent,
+      keep_all: {hidden: p.keepAll.hidden, text: p.keepAll.textContent, label: p.keepAll.getAttribute('aria-label'),
+                 disabled: p.keepAll.getAttribute('aria-disabled') === 'true', box: box(p.keepAll)},
+      close: {text: p.close.textContent, box: box(p.close)}, panel: box(p.panel), scroll: box(p.scroll),
+      scrolled: p.scroll.scrollTop, scroll_height: p.scroll.scrollHeight, client_height: p.scroll.clientHeight,
+      ticks: Array.prototype.map.call(ws.el.querySelectorAll('.wk-axis span'), function (n) { return n.textContent; }),
+      days: d.days.map(function (day, index) {
+        var col = cols[index], head = heads[index], band = bands[index];
+        return {
+          date: day.date, today: head.classList.contains('today'), name: head.querySelector('.wk-dn').textContent,
+          num: head.querySelector('.wk-dd').textContent, more: head.querySelector('.wk-more') ? head.querySelector('.wk-more').textContent : '',
+          head: box(head), col: box(col), band: box(band),
+          allday: Array.prototype.map.call(band.querySelectorAll('.wk-adt'), function (n) { return n.textContent; }),
+          chips: Array.prototype.map.call(band.querySelectorAll('.wk-chip'), function (n) {
+            return {text: n.querySelector('.wk-ct').textContent, go: n.tagName === 'BUTTON', box: box(n), fk: n.dataset.fk || ''};
+          }),
+          chips_more: band.querySelector('.wk-chips-more') ? band.querySelector('.wk-chips-more').textContent : '',
+          blocks: Array.prototype.map.call(col.querySelectorAll('.wk-b'), function (n) {
+            return {cls: n.className, tag: n.tagName, text: n.querySelector('.wk-bt').textContent,
+                    time: n.querySelector('.wk-bm').textContent, box: box(n), fk: n.dataset.fk || '',
+                    time_shown: getComputedStyle(n.querySelector('.wk-bm')).display !== 'none',
+                    keep_tag: !!n.querySelector('.wk-keep-tag')};
+          }),
+          now: col.querySelector('.wk-now') ? box(col.querySelector('.wk-now')) : null
+        };
+      }),
+      texts: texts,
+      focusables: Array.prototype.filter.call(ws.el.querySelectorAll('button, [tabindex]'), function (n) {
+        return !n.hidden && n.getClientRects().length > 0 && n.tabIndex >= 0;
+      }).map(function (n) { return n.dataset.fk || (n === p.scroll ? 'scroll' : n.textContent); }),
+      orb: [Math.round(orbPlaces().rest.x), Math.round(orbPlaces().rest.y)],
+      buttons: canvas && canvas.buttons.calendar ? {on: canvas.buttons.calendar.classList.contains('on'),
+                                                    pressed: canvas.buttons.calendar.getAttribute('aria-pressed')} : null
+    };
+  }
+
   function connect() {
     var transport = window.qt && window.qt.webChannelTransport;
     if (typeof QWebChannel !== 'function' || !transport) {
@@ -10444,6 +10910,7 @@
       placeCanvas();                           // the canvas: the orb's place and size, the board's top
       placeCode();                             // the CODE screen: its ring and beams follow the orb
       orbMeeting(true);                        // the MEETING screen: the orb to its place at once, then its ring and beams
+      orbWeek(true);                           // the CALENDAR screen: the orb in its corner
       placeMeeting();
       revealMeeting();
       var settling = document.hidden || performance.now() - lay.shownAt < SHOWN_QUIET_MS;
@@ -10483,6 +10950,9 @@
       },
       meeting: function () {                   // the MEETING screen as it is now, in numbers and words (null: not showing)
         return meetingLook();
+      },
+      week: function () {                      // the CALENDAR screen as it is now, in numbers and words (null: not showing)
+        return weekLook();
       }
     }),
     writable: false, configurable: false, enumerable: false
