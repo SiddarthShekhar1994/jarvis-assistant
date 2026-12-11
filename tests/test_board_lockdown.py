@@ -2746,18 +2746,25 @@ class TodoGoTests(BoardProbeCase):
         demo = rows["Prepare the Contoso demo"]                                # no row of its own elsewhere: a row of its own
         self.assertEqual((demo["acts"], demo["box"], demo["go"], demo["sum"]),
                          (["Review", "Done", "Not important"], "I", "Go \u2197", "Demo on Friday."))       # no tick: a plain box
+        self.assertEqual(demo["box_vis"], "hidden")                            # ... that is not drawn: its Done button is its way
+        for row in report["before"]:                                            # one way to mark a row done, never two
+            self.assertFalse(row["box"] == "BUTTON" and "Done" in row["acts"], row["title"])
+            self.assertFalse(row["box_vis"] == "visible" and row["box"] == "I" and "Done" in row["acts"], row["title"])
         lab = rows["Lab write-up for the seminar"]                             # the Notion row: its tick, the item's why and button
         self.assertEqual((lab["acts"], lab["box"], lab["sum"]), (["Review"], "BUTTON", "Professor asked for it early."))
         self.assertTrue(all(row["acts_inside"] for row in report["before"]))   # the buttons stay inside their row
-        self.assertEqual(report["rows_order"][:2], ["Prepare the Contoso demo", "Lab write-up for the seminar"])   # the briefing's order first
-        self.assertEqual(report["briefing_asked"], [["tg1", 0, "review", "0a1b2c3d"]])      # the frame, the row's place, the word, its token
+        self.assertEqual(report["rows_order"],                                  # exam within a day, today, then by day (the briefing's first)
+                         ["Final exam", "Fill the Harbor Lights survey", "Print the poster <img src=x onerror=window.pwned=41>",
+                          "Send the budget notes", "Prepare the Contoso demo", "Lab write-up for the seminar"])
+        place = report["rows_order"].index("Prepare the Contoso demo")
+        self.assertEqual(report["briefing_asked"], [["tg1", place, "review", "0a1b2c3d"]])   # the frame, the row's place, the word, its token
         self.assertEqual((report["tick_asked_after_act"], report["go_asked_after_act"]), ([], 0))      # not a tick, not a Go
 
     def test_every_id_a_boxs_aria_labelledby_names_is_in_the_page_and_the_tick_is_named_by_its_words(self) -> None:
         report = self.report("todo_go")
         self.assertGreater(report["aria_checked"], 3)
         self.assertEqual(report["aria_missing"], [])
-        self.assertEqual(report["tick_name"], "Mark done | Lab write-up for the seminar")   # the page's words, then the row's title
+        self.assertEqual(report["tick_name"], "Mark done | Final exam")   # the page's words, then the row's title
 
     def test_a_go_to_a_site_that_is_not_jarvis_s_own_shows_its_host_beside_it(self) -> None:
         report = self.report("todo_go")

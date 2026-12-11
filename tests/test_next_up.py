@@ -38,9 +38,9 @@ def card(title: str, due: str = "2026-11-19") -> actions.ProposedAction:
 
 
 def up(title: str, *, why: str = "", when: str = "", link: str = "", acts: tuple[str, ...] = (), token: str = "",
-       key: str = "", action_id: str = "") -> NextUpItem:
+       key: str = "", action_id: str = "", due: date | None = None, **flags) -> NextUpItem:
     return NextUpItem(title=title, key=key or title.casefold(), why=why, when=when, link=link, acts=acts, token=token,
-                      action_id=action_id)
+                      action_id=action_id, due=due, **flags)
 
 
 def open_status(*cards: actions.ProposedAction) -> dict[str, str]:
@@ -59,7 +59,7 @@ class MergeTests(unittest.TestCase):
 
     def build(self, **kwargs) -> frames.Built:
         return frames.from_todos(kwargs.pop("todos", []), kwargs.pop("deadlines", []), frame_id="n1", now=NOW, go=self.go,
-                                 title=frames.NEXT_UP_TITLE, **kwargs)
+                                 next_up=True, **kwargs)
 
     def test_the_frame_is_called_next_up(self) -> None:
         built = self.build(notion=[notion_row()])
@@ -122,6 +122,38 @@ class MergeTests(unittest.TestCase):
         rows = rows_of(self.build(todos=[mine], statuses=open_status(mine), briefing=[replace(item, action_id=mine.id)]))
         self.assertEqual(len(rows), 1)                                                   # its own id is not a words match
 
+    def test_a_short_title_merges_only_when_both_are_due_the_same_day(self) -> None:
+        tomorrow = date(2026, 11, 18)
+        row = notion_row("Final exam", due=tomorrow)
+        same = up("Final exam", why="Room 4.", due=tomorrow, acts=("review",), token=TOKEN)
+        rows = rows_of(self.build(notion=[row], briefing=[same]))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["key"], rows[0]["summary"]), ("nt-" + PAGE, "Room 4."))
+        for other in (up("Final exam", why="x", due=date(2026, 11, 19)), up("Final exam", why="x"),
+                      up("Final exam", why="x", due=tomorrow, action_id="")):
+            rows = rows_of(self.build(notion=[notion_row("Final exam", due=date(2026, 11, 20))], briefing=[other]))
+            self.assertEqual(len(rows), 2, other)
+        undated = rows_of(self.build(notion=[notion_row("Final exam", due=None)], briefing=[same]))
+        self.assertEqual(len(undated), 2)                                    # a row with no day is never the same day
+
+    def test_one_row_has_one_way_to_mark_it_done(self) -> None:
+        acts = ("send", "edit", "done", "not_important")
+        mine = card("Fill the Fabrikam survey")
+        deadline = Deadline("Chemistry paper outline", date(2026, 11, 19), "Canvas")
+        briefing = [up("Fill the Fabrikam survey", acts=acts, token="00000001"),
+                    up("Chemistry paper outline", acts=acts, token="00000002"),
+                    up("Tailspin online assessment", acts=acts, token="00000003"),
+                    up("Pay the Tailspin club dues", acts=acts, token="00000004")]
+        for statuses, name in ((open_status(mine), "a card with a tick"), ({}, "a card that waits")):
+            rows = {row["text"]: row for row in rows_of(self.build(todos=[mine], statuses=statuses, deadlines=[deadline],
+                                                                   notion=[notion_row()], briefing=briefing))}
+            for text, row in rows.items():
+                self.assertEqual(bool(row["key"]) and "done" in row.get("acts", []), False, (name, text))   # a tick: no Done
+            self.assertIn("done", rows["Pay the Tailspin club dues"]["acts"])                        # no tick: Done stays
+            if not statuses:
+                self.assertEqual(rows["Fill the Fabrikam survey"]["state"], "waits")
+                self.assertIn("done", rows["Fill the Fabrikam survey"]["acts"])                     # (it has no tick either)
+
     def test_an_item_that_has_no_why_or_link_still_makes_a_row(self) -> None:
         row = rows_of(self.build(briefing=[up("Pay the Tailspin club dues")]))[0]
         self.assertEqual(row["summary"], "From the briefing")
@@ -172,36 +204,84 @@ class MergeTests(unittest.TestCase):
 
 
 class OrderTests(unittest.TestCase):
+    """NOW is Tue 17 Nov 10:00: an exam within 24 h, then overdue / due today (the briefing's items first), then career in the
+    next 2 days, then the rest by day, then the undated, done last."""
+
     def setUp(self) -> None:
         self.go = TodoGo(GoLinks())
 
     def titles(self, **kwargs) -> list[str]:
         built = frames.from_todos(kwargs.pop("todos", []), kwargs.pop("deadlines", []), frame_id="n1", now=NOW, go=self.go,
-                                  title=frames.NEXT_UP_TITLE, **kwargs)
+                                  next_up=True, **kwargs)
         return [row["text"] for row in rows_of(built)]
 
-    def test_the_briefings_order_comes_first_then_the_rest_by_due_with_the_undated_last(self) -> None:
-        deadlines = [Deadline("Later essay", date(2026, 11, 25), "Canvas"), Deadline("Soon quiz", date(2026, 11, 18), "Canvas"),
-                     Deadline("Chemistry final exam", datetime(2026, 11, 18, 9, 0), "Calendar", agenda.ORIGIN_CALENDAR)]
-        briefing = [up("Chemistry final exam", acts=("done",), token=TOKEN), up("Pay the dues", token="12345678"),
-                    up("Fill the survey", token="abcdef01")]
-        cards = [card("Fill the survey", "2026-11-30")]
-        order = self.titles(todos=cards, statuses=open_status(*cards), deadlines=deadlines, briefing=briefing)
-        self.assertEqual(order, ["Chemistry final exam", "Pay the dues", "Fill the survey", "Soon quiz", "Later essay"])
+    def test_the_full_order(self) -> None:
+        exam = Deadline("Chemistry final exam", datetime(2026, 11, 18, 9, 0), "Calendar", agenda.ORIGIN_CALENDAR)
+        today = Deadline("Essay draft", datetime(2026, 11, 17, 15, 0), "Canvas")
+        earlier = Deadline("Lab sheet", datetime(2026, 11, 17, 11, 0), "Canvas")
+        later = Deadline("Later essay", date(2026, 11, 25), "Canvas")
+        career = notion_row("Contoso application checklist", due=date(2026, 11, 19), kind="Career")
+        briefing = [up("Contoso demo prep", due=date(2026, 11, 20), career=True),
+                    up("Pay the dues", due=date(2026, 11, 17)),
+                    up("Read the newsletter")]
+        self.assertEqual(self.titles(deadlines=[later, today, earlier, exam], notion=[career], briefing=briefing),
+                         ["Chemistry final exam",                                   # an exam within a day
+                          "Pay the dues",                                           # due today: the briefing's first ...
+                          "Lab sheet", "Essay draft",                               # ... then the rest by time
+                          "Contoso application checklist",                          # career in the next 2 days
+                          "Contoso demo prep", "Later essay",                       # the rest by day
+                          "Read the newsletter"])                                   # undated
+
+    def test_a_row_due_today_is_above_a_briefing_item_due_friday(self) -> None:
+        mine = card("Fill the Harbor Lights survey", "2026-11-17")
+        order = self.titles(todos=[mine], statuses=open_status(mine),
+                            briefing=[up("Prepare the Contoso demo", due=date(2026, 11, 20), when="Fri")])
+        self.assertEqual(order, ["Fill the Harbor Lights survey", "Prepare the Contoso demo"])
+
+    def test_overdue_comes_with_due_today_and_the_briefings_order_decides_among_its_items(self) -> None:
+        old = Deadline("Old report", date(2026, 11, 12), "Canvas")
+        briefing = [up("Second in rank", due=date(2026, 11, 17)), up("Overdue thing here", overdue=True, when="Overdue 2d"),
+                    up("Third after that", due=date(2026, 11, 17))]
+        self.assertEqual(self.titles(deadlines=[old], briefing=briefing),
+                         ["Second in rank", "Overdue thing here", "Third after that", "Old report"])
+
+    def test_on_the_same_day_the_briefings_items_keep_their_order_and_come_first(self) -> None:
+        early = Deadline("Early thing", datetime(2026, 11, 20, 8, 0), "Canvas")
+        briefing = [up("Brief two", due=date(2026, 11, 20)), up("Brief one", due=date(2026, 11, 20)),
+                    up("Brief earlier day", due=date(2026, 11, 19))]
+        self.assertEqual(self.titles(deadlines=[early], briefing=briefing),
+                         ["Brief earlier day", "Brief two", "Brief one", "Early thing"])
+
+    def test_an_exam_the_rundown_names_is_first_and_a_study_session_is_not_an_exam(self) -> None:
+        study = Deadline("Final exam review session", datetime(2026, 11, 18, 8, 0), "Calendar")
+        far = Deadline("Chemistry final exam", datetime(2026, 11, 20, 8, 0), "Calendar")
+        today = Deadline("Essay draft", date(2026, 11, 17), "Canvas")
+        self.assertEqual(self.titles(deadlines=[today, study, far]), ["Essay draft", "Final exam review session",
+                                                                      "Chemistry final exam"])
+        self.assertEqual(self.titles(deadlines=[today], briefing=[up("Math midterm paper", due=date(2026, 11, 18), exam=True)]),
+                         ["Math midterm paper", "Essay draft"])
 
     def test_the_notion_lists_today_first_order_still_decides_the_rest(self) -> None:
         rows = [notion_row("Later", due=date(2026, 11, 25), page_id=PAGE), notion_row("Today", due=date(2026, 11, 17), page_id=PAGE2),
+                notion_row("Overdue", due=date(2026, 11, 14), page_id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
                 notion_row("Undated", due=None, page_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
-        self.assertEqual(self.titles(notion=rows, briefing=[up("Brief only")]), ["Brief only", "Today", "Later", "Undated"])
-        self.assertEqual(self.titles(notion=rows), ["Today", "Later", "Undated"])      # (as before without a briefing)
+        self.assertEqual(self.titles(notion=rows), ["Today", "Overdue", "Later", "Undated"])
+        self.assertEqual(self.titles(notion=rows, briefing=[up("Brief only")]), ["Today", "Overdue", "Later", "Brief only", "Undated"])
 
     def test_done_rows_stay_last_even_when_they_are_the_briefings(self) -> None:
         rows = [notion_row("Ticked reading list", done=True), notion_row("Open reading list", page_id=PAGE2)]
-        self.assertEqual(self.titles(notion=rows, briefing=[up("Ticked reading list"), up("Open reading list")]), ["Open reading list", "Ticked reading list"])
+        self.assertEqual(self.titles(notion=rows, briefing=[up("Ticked reading list"), up("Open reading list")]),
+                         ["Open reading list", "Ticked reading list"])
+
+    def test_the_other_frames_keep_their_old_order(self) -> None:
+        deadlines = [Deadline("Later essay", date(2026, 11, 25), "Canvas"), Deadline("Soon quiz", date(2026, 11, 18), "Canvas")]
+        built = frames.from_todos([], deadlines, frame_id="n1", now=NOW)
+        self.assertEqual([row["text"] for row in rows_of(built)], ["Soon quiz", "Later essay"])
+        self.assertEqual(built.frame["title"], frames.TODOS_TITLE)
 
     def test_the_row_cap_and_more_row_are_as_before(self) -> None:
         briefing = [up(f"Task number {number}", token=f"{number:08x}") for number in range(10)]
-        rows = rows_of(frames.from_todos([], [], frame_id="n1", now=NOW, briefing=briefing, title=frames.NEXT_UP_TITLE))
+        rows = rows_of(frames.from_todos([], [], frame_id="n1", now=NOW, briefing=briefing, next_up=True))
         self.assertEqual(len(rows), protocol.ROWS_CAP)
         self.assertEqual((rows[-1]["text"], rows[-1]["meta"]), ("", "+3 MORE"))
 
@@ -292,7 +372,7 @@ class HostTests(unittest.TestCase):
         go = TodoGo(links)
         item = up("Prepare the Contoso demo", link="https://forms.example.com/abc", acts=("review",), token=TOKEN)
         mail = up("Reply to the Contoso recruiter", link=MAIL)
-        built = frames.from_todos([], [], frame_id="n1", now=NOW, go=go, briefing=[item, mail], title="NEXT UP")
+        built = frames.from_todos([], [], frame_id="n1", now=NOW, go=go, briefing=[item, mail], next_up=True)
         demo, reply = rows_of(built)
         self.assertEqual(demo["host"], "forms.example.com")
         self.assertNotIn("host", reply)

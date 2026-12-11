@@ -6331,7 +6331,7 @@ TODO_GO_ROWS = """JSON.stringify(Array.from(document.querySelectorAll('#board .t
           acts_inside: Array.from(r.querySelectorAll('.td-acts button')).every(function (b) {
             var rb = r.getBoundingClientRect(), bb = b.getBoundingClientRect();
             return bb.left >= rb.left && bb.right <= rb.right && bb.bottom <= rb.bottom + 1; }),
-          box: r.querySelector('.td-box').tagName,
+          box: r.querySelector('.td-box').tagName, box_vis: getComputedStyle(r.querySelector('.td-box')).visibility,
           host: r.querySelector('.td-host') ? r.querySelector('.td-host').textContent : null,
           host_inside: r.querySelector('.td-host') ? (function (h) {
             var hb = h.getBoundingClientRect(), fb = r.closest('.frame').getBoundingClientRect();
@@ -6388,7 +6388,7 @@ def todo_go_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
     # and one that is no row at all (a row of its own: no tick, its Go and buttons)
     brief = [
         NextUpItem(title="Prepare the Contoso demo", key="c1", why="Demo on Friday.", when="Fri", link="https://example.org/demo",
-                   acts=("review", "done", "not_important"), token="0a1b2c3d"),
+                   acts=("review", "done", "not_important"), token="0a1b2c3d", due=date(2026, 11, 20)),
         NextUpItem(title="Lab write-up for the seminar", key="c2", why="Professor asked for it early.", acts=("review", "done"),
                    token="1a2b3c4d"),
     ]
@@ -6396,7 +6396,7 @@ def todo_go_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
     def model(*finished: str) -> dict[str, Any]:
         statuses = {card.id: ("done" if card.id in finished else STATUS_CREATED) for card in cards}
         built = frames.from_todos(cards, [exam], frame_id="tg1", now=now, statuses=statuses, notion=[lab], go=go,
-                                  briefing=brief, title=frames.NEXT_UP_TITLE)
+                                  briefing=brief, next_up=True)
         return dict(built.frame, group="g1", changed=False)
 
     host, board = _canvas2_start(make, wait_until, pump, (1440, 900))

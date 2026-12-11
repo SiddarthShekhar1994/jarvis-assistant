@@ -64,8 +64,8 @@ from .briefing_prefs import (VERDICT_DONE, VERDICT_IMPORTANT, VERDICT_NOT_IMPORT
                              prefs_path)
 from .models import ITEM_INTRO, ITEM_NOTE, ITEM_TEXT, Briefing, Script, ScriptItem, Section
 from .persona import count_words, sentences, with_address
-from .rundown import (BLIND_CALENDAR, BLIND_FOLLOWUPS, NO_FOLLOWUPS_PART, ORIGIN_CLAUDE, Rundown, RundownCache, RundownItem, RundownRequest, apply_prefs,
-                      build_request, cache_path, cached_rundown, calendar_entries, fallback_rundown, make_rundown,
+from .rundown import (KIND_CAREER, KIND_JOB, BLIND_CALENDAR, BLIND_FOLLOWUPS, NO_FOLLOWUPS_PART, ORIGIN_CLAUDE, Rundown, RundownCache, RundownItem, RundownRequest, apply_prefs,
+                      build_request, cache_path, cached_rundown, calendar_entries, exam_soon, fallback_rundown, mentioned_day, make_rundown,
                       stamp_of, template_say)
 from .standing.inbox import enabled as inbox_enabled, latest_inbox_counts
 from .standing.store import StandingFiles
@@ -923,17 +923,22 @@ class RundownController(QObject):
         from .board import frames as board_frames
 
         app = self.app
+        now = app._now()
+        today = now.replace(tzinfo=None).date()
         found: list[Any] = []
         for item in rundown.items:
             if item.is_day or item.is_group:
                 continue
+            overdue = item.when.startswith("Overdue")
+            due = mentioned_day(item.when, today) if item.when and not overdue else None
             action = app._action(item.action_ref) if item.action_ref else None
             decided = action is not None and app._store.is_decided(action.id)
             opens = action.link if action is not None and not decided and action.kind == OPEN else item.link
             found.append(board_frames.NextUpItem(
                 title=item.title, key=item.key, why=item.why, when=item.when, link=opens or "",
                 acts=item_acts(item, action, decided=decided), token=row_token("item", item.key),
-                action_id=action.id if action is not None else ""))
+                action_id=action.id if action is not None else "", due=due, overdue=overdue,
+                exam=exam_soon(item, now), career=item.kind in (KIND_CAREER, KIND_JOB)))
         return found
 
     def note_next_up(self, frame_id: str, items: list[Any], built: Any) -> None:

@@ -388,7 +388,10 @@
       } else if (key || state === 'done') {
         box.appendChild(tickMark());
       }
-      if (row.acts && state === 'open') {
+      if (row.acts && (state === 'open' || state === 'waits')) {
+        if (!key && state === 'open' && row.acts.indexOf('done') >= 0) {
+          line.classList.add('nobox');              // its Done button is its one way to mark it done: no empty box beside it
+        }
         var acts = make('div', 'td-acts');          // a briefing item's own buttons (the briefing frame's words and request)
         row.acts.forEach(function (act) {
           acts.appendChild(briefingButton(frame.id, index, row.act_token, act));

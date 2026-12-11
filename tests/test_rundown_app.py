@@ -261,8 +261,12 @@ class RundownApp(unittest.TestCase):
         self.assertEqual(items[0].link, "https://www.example.com/northwind")
         self.assertEqual(items[0].acts, ("open", "done", "not_important"))
         self.assertEqual(items[0].token, rundown_ui.row_token("item", "northwind account setup"))
+        today = c._now().replace(tzinfo=None).date()
+        self.assertEqual((items[0].due.weekday(), items[0].career, items[0].overdue), (1, True, False))   # "Tue", a career item
+        self.assertEqual((items[1].due, items[1].career, items[1].exam), (today, False, False))          # "Today"
+        self.assertEqual(items[2].due.weekday(), 4)                                                    # "Fri"
         built = board_frames.from_todos([], [], frame_id="now-todos", now=datetime(2026, 10, 5, 9, 0), briefing=items,
-                                        title=board_frames.NEXT_UP_TITLE)
+                                        next_up=True)
         c.rundown.note_next_up("now-todos", items, built)
         rows = built.frame["body"]["rows"]
         row = next(index for index, row in enumerate(rows) if row["text"] == "Review Riley's essay draft")

@@ -316,14 +316,14 @@ class NowController(QObject):
         top = rundown.next_up_items(made) if made is not None and hasattr(rundown, "next_up_items") else []
         built = board_frames.from_todos(todos, deadlines, frame_id="now-todos", now=now, statuses=statuses,
                                         done_keys=ticked, as_of=read_at, hour24=hour24, notion=notion, note=note, go=go,
-                                        briefing=top, title=board_frames.NEXT_UP_TITLE)
+                                        briefing=top, next_up=True)
         if (built.frame or {}).get("status") != "ok":
             return None                                 # nothing to do: no frame at rest
 
         def build(frame_id: str) -> Any:
             made_now = board_frames.from_todos(todos, deadlines, frame_id=frame_id, now=now, statuses=statuses,
                                                done_keys=ticked, as_of=read_at, hour24=hour24, notion=notion, note=note,
-                                               go=go, briefing=top, title=board_frames.NEXT_UP_TITLE)
+                                               go=go, briefing=top, next_up=True)
             self._listed = frozenset(go_links.title_key(row.get("text", "")) for row in _rows_of(made_now)) - {""}
             if top and hasattr(rundown, "note_next_up"):
                 rundown.note_next_up(frame_id, top, made_now)      # (a press on a row's own buttons finds its item)
