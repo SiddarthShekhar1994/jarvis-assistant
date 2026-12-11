@@ -86,7 +86,7 @@ WAITS_REPLY = "Reply waits on Approvals"
 WAITS_EMAIL = "Email waits on Approvals"
 RESEARCH_TITLE = "Web research"
 TODOS_TITLE = "To-dos"
-NEXT_UP_TITLE = "NEXT UP"               # the Now group's to-dos frame (the "Next up" plan, part 2)
+NEXT_UP_TITLE = protocol.NEXT_UP_TITLE  # the Now group's to-dos frame (the "Next up" plan, part 2)
 TODOS_EMPTY = "No to-dos or deadlines."
 FOLLOWUPS_TITLE = "Follow-ups"
 FREE_TITLE = "Free"
@@ -841,10 +841,58 @@ def _item_acts(row: dict[str, Any], item: NextUpItem) -> None:
         row["acts"], row["act_token"] = acts, item.token
 
 
+def _with_plan(items: list[tuple[tuple[Any, ...], dict[str, Any], _Ref]], plan: Any
+               ) -> tuple[list[tuple[tuple[Any, ...], dict[str, Any], _Ref]], int, set[int]]:
+    """``items`` (the "Next up" rows before they are ordered) as ``plan`` says (see from_todos): the rows put off to later left
+    out, every other open row given its ``ref``, slots, back mark and calendar mark. (the items, how many were left out, the
+    ids of the rows that came back). The words of a left-out row go to ``plan.hidden_titles`` (the Briefing group must not draw
+    what the list holds back)."""
+    from .. import next_up_time
+
+    kept: list[tuple[tuple[Any, ...], dict[str, Any], _Ref]] = []
+    left_out = 0
+    back: set[int] = set()
+    for entry in items:
+        row, ref_ = entry[1], entry[2]
+        if row.get("state") != "open" or not row.get("text"):
+            kept.append(entry)
+            continue
+        ref = next_up_time.ref_of(row.get("key", ""), ref_.title)
+        if plan.hidden(ref):
+            left_out += 1
+            plan.hidden_titles.add(go_links.title_key(ref_.title))
+            continue
+        row["ref"] = ref
+        plan.titles[ref] = agenda.strip_lead(str(ref_.title or ""))      # (the block's title: the row's words, not cut)
+        mark = plan.mark(ref)
+        if mark is not None:
+            row["sched"], waiting = mark
+            if waiting:
+                row["sched_wait"] = True
+        else:
+            slots = plan.slots(row.get("text", ""), row.get("summary", ""))
+            if slots:
+                row["slots"] = [{"at": slot.at.isoformat(timespec="minutes"), "text": clean(slot.text, protocol.META_CAP)}
+                                for slot in slots[:protocol.SLOTS_CAP]]
+        if plan.back(ref):
+            row["back"] = True
+            back.add(id(row))
+        kept.append(entry)
+    return kept, left_out, back
+
+
+def _plan_body(plan: Any) -> dict[str, Any]:
+    """The frame's own words for the popovers: the Later choices and the picker's days (next_up_time.Plan)."""
+    return {"later": [{"word": choice.word, "text": clean(choice.text, protocol.META_CAP)} for choice in plan.choices()],
+            "pick": {"days": [{"day": day.day.isoformat(), "text": clean(day.text, protocol.PICK_DAY_CAP),
+                               "from": day.first} for day in plan.pick_days()], "h24": bool(plan.hour24)}}
+
+
 def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str, now: datetime,
                statuses: Mapping[str, str] | None = None, done_keys: Collection[str] = (),
                as_of: datetime | None = None, hour24: bool = False, notion: Iterable[Any] = (),
-               note: str = "", go: Any = None, briefing: Iterable[NextUpItem] = (), next_up: bool = False) -> Built:
+               note: str = "", go: Any = None, briefing: Iterable[NextUpItem] = (), next_up: bool = False,
+               plan: Any = None) -> Built:
     """To-dos (see the module doc): a waiting one an amber diamond and WAITS, a done one a check and DONE, an open one
     its due words; dated ones by their due, undated after them, done ones last. Every open or done row has a ``key`` -
     a card's action id, a deadline's agenda.deadline_key - for its tick, and keeps its due words as its meta in either
@@ -867,7 +915,13 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
     then a deadline); a second row of the same words stays as it was. The order (``next_up``; other frames keep the old one):
     an exam due within a day; what is overdue or due today - the briefing's items first, in its order, then the rest (the
     Notion list's today-first order when it is the source, else by due time); career due in the next 2 days; everything else
-    dated, by day, the briefing's items first within a day; the undated; done rows last."""
+    dated, by day, the briefing's items first within a day; the undated; done rows last.
+
+    ``plan`` (next_up_time.Plan, or None; used only with ``next_up``) is what Later and Schedule need: an open row gets its
+    ``ref`` (next_up_time.ref_of: its key, else a hash of its words), the free ``slots`` Schedule offers, the "BACK FROM LATER"
+    mark and the words of the block already on the calendar (``sched``); a row the owner put off to later is left out (and
+    counted in the frame's meta); one that came back goes to the top of its bucket of the order. The body also carries the
+    ``later`` choices and the ``pick`` days. ``plan`` says only what to show: nothing here writes anything."""
     frame_id = _check_id(frame_id)
     title = NEXT_UP_TITLE if next_up else TODOS_TITLE
     decided = statuses if isinstance(statuses, Mapping) else {}
@@ -978,6 +1032,12 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
             rank_of[id(row)], item_of[id(row)] = index, item
             point = datetime.combine(item.due, clock_time.max) if item.due is not None else None
             items.append(((False, point is None, point or datetime.max), row, _Ref(str(item.title or ""), "", point, False)))
+    later_count, back = 0, set()
+    if next_up and plan is not None:
+        try:
+            items, later_count, back = _with_plan(items, plan)
+        except Exception as exc:  # noqa: BLE001 - a frame with no Later and Schedule is still the list
+            logger.debug("Board: Later and Schedule were not added (%s)", type(exc).__name__)
     today = _wall(now).date() if isinstance(now, datetime) else None
     wall = _wall(now) if isinstance(now, datetime) else None
 
@@ -1002,15 +1062,17 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
         late = (day is not None and today is not None and day <= today) or (item is not None and item.overdue)
         soon_career = ((ref.career or (item is not None and item.career)) and day is not None and today is not None
                        and today < day <= today + timedelta(days=2))
+        back_first = 0 if id(row) in back else 1          # a row back from Later is first in its bucket
         if high:
-            return (finished, 0, date.min, 0, (0, 0), when or datetime.max)
+            return (finished, 0, back_first, date.min, 0, (0, 0), when or datetime.max)
         if late:
-            return (finished, 1, date.min, brief_first[0], brief_first[1:] if item is not None else rest, when or datetime.max)
+            return (finished, 1, back_first, date.min, brief_first[0], brief_first[1:] if item is not None else rest,
+                    when or datetime.max)
         if soon_career:
-            return (finished, 2, day, *brief_first, when or datetime.max)
+            return (finished, 2, back_first, day, *brief_first, when or datetime.max)
         if day is not None:
-            return (finished, 3, day, *brief_first, when or datetime.max)
-        return (finished, 4, date.min, *brief_first, datetime.max)
+            return (finished, 3, back_first, day, *brief_first, when or datetime.max)
+        return (finished, 4, back_first, date.min, *brief_first, datetime.max)
 
     items.sort(key=place)
     rows = [row for _order, row, _ref in items]
@@ -1018,12 +1080,23 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
         return Built((_frame(frame_id, "todos", title, status="empty", status_text=TODOS_EMPTY),))
     waits = sum(1 for row in rows if row["state"] == "waits")
     meta = f"{len(rows)}{DOT}{waits} waits" if waits else str(len(rows)) if rows else ""
+    if later_count:
+        later = f"{later_count} later"
+        meta = f"{meta}{DOT}{later}" if meta else later
     if isinstance(as_of, datetime):
         stamp = f"as of {format_time(_wall(as_of), hour24=bool(hour24))}"
         meta = f"{meta}{DOT}{stamp}" if meta else stamp
     body: dict[str, Any] = {"rows": _capped(rows, _todo_more)}
     if note:
         body["note"] = note
+    if next_up and plan is not None and any(row.get("ref") for row in rows):
+        try:
+            body.update(_plan_body(plan))
+        except Exception as exc:  # noqa: BLE001 - no popovers' words: the buttons then have nothing to offer
+            logger.debug("Board: Later's choices were not made (%s)", type(exc).__name__)
+            for row in rows:
+                for name in ("ref", "slots", "back", "sched", "sched_wait"):
+                    row.pop(name, None)
     return Built((_frame(frame_id, "todos", title, meta=meta, body=body),))
 
 
