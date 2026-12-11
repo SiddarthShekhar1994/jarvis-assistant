@@ -86,7 +86,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CASES = ("lockdown", "control", "media", "keys", "fallback", "shell", "kinds", "desk", "desk_x15", "ways", "lit", "big",
          "big_x15", "expiry", "reduced", "typed", "canvas", "canvas_layout", "canvas_ways", "canvas_fixes",
          "canvas_resting", "canvas_now", "canvas_now_open", "canvas_hear", "canvas_5b", "capture", "todo_tick",
-         "todo_go")
+         "todo_go", "next_later")
 # Round 5: what each probe's engine is told of reduced motion (tests/board_probe.py NO_REDUCED_MOTION, REDUCED_MOTION).
 NO_REDUCED_MOTION = "--force-prefers-no-reduced-motion"
 REDUCED_MOTION = "--force-prefers-reduced-motion"
@@ -2775,3 +2775,103 @@ class TodoGoTests(BoardProbeCase):
         for quiet in ("Fill the Harbor Lights survey", "Final exam", "Lab write-up for the seminar"):   # Gmail, Calendar, Notion
             self.assertIsNone(rows[quiet]["host"], quiet)
         self.assertIsNone(rows["Send the budget notes"]["host"])                # no Go, no host
+
+
+class NextLaterTests(BoardProbeCase):
+    """The Next-up plan, part 3a: Later and Schedule on the NEXT UP rows, in the real canvas page with real clicks."""
+
+    ASKED = ["nl1", "nt-0123456789abcdef0123456789abcdef"]
+
+    def test_the_two_buttons_are_in_every_open_row_hidden_at_rest_and_clear_of_the_go(self) -> None:
+        report = self.report("next_later")
+        self.assertTrue(report["ready"])
+        self.assertEqual(report["frame_body_keys"], ["later", "pick", "rows"])
+        self.assertEqual(report["slots_of_rows"], [3, 3, 3, 3])
+        for row in report["rest"]:
+            self.assertEqual(row["tools"], ["Later", "Schedule"], row["title"])
+            self.assertEqual((row["opacity"], row["events"]), (0, "none"), row["title"])        # not seen, not pressable
+            self.assertTrue(row["inside"] and row["clear_of_go"], row["title"])                # in the row, left of the Go
+            self.assertEqual(row["names"], [f"Later | {row['title']}", f"Schedule | {row['title']}"])   # named by the row's words
+            self.assertGreaterEqual(min(box[1] for box in row["btn_box"]), 24)
+
+    def test_a_real_hover_and_the_keyboard_inside_the_row_show_them_and_nothing_else_does(self) -> None:
+        report = self.report("next_later")
+        self.assertEqual({title: row["opacity"] for title, row in report["hovered"].items()},
+                         {"Fill the Harbor Lights survey": 0, "Prepare the Contoso demo": 0, "Adatum online assessment": 1,
+                          "Lab write-up for the seminar": 0})
+        self.assertEqual(report["hovered"]["Adatum online assessment"]["events"], "auto")
+        self.assertEqual({title: row["opacity"] for title, row in report["focused"].items()},
+                         {"Fill the Harbor Lights survey": 0, "Prepare the Contoso demo": 0, "Adatum online assessment": 0,
+                          "Lab write-up for the seminar": 1})
+        self.assertEqual(report["active_after_focus"], "Later")
+
+    def test_the_later_popover_offers_the_apps_choices_and_a_click_posts_the_frame_the_ref_and_the_word_only(self) -> None:
+        report = self.report("next_later")
+        pop = report["later_pop"]
+        self.assertEqual((pop["head"], pop["role"], pop["position"]), ("Come back when?", "dialog", "fixed"))
+        self.assertEqual([item[0] for item in pop["items"]],
+                         ["Tonight 7 PM", "Tomorrow 9 AM", "This weekend Sat 10 AM", "Pick a time\u2026"])
+        self.assertTrue(pop["inside_view"] and pop["focus_in"])
+        self.assertEqual(report["later_asked"], [self.ASKED + ["tomorrow", ""]])
+        self.assertIsNone(report["pop_after_later"])                                      # the choice closes it
+
+    def test_the_schedule_popover_shows_up_to_three_free_times_and_a_click_posts_the_index_not_a_time(self) -> None:
+        report = self.report("next_later")
+        pop = report["sched_pop"]
+        self.assertEqual(pop["head"], "Do this when?")
+        self.assertEqual(pop["items"], [["Today 12-12:30 PM", "Free"], ["Tomorrow 8-8:30 AM", "Free"],
+                                        ["Thu 8-8:30 AM", "Free"], ["Pick a time\u2026", ""]])   # a survey gets half an hour
+        self.assertEqual(report["sched_asked"][0], ["nl1", "nt-fedcba9876543210fedcba9876543210", 1, ""])
+
+    def test_pick_a_time_offers_the_days_and_half_hours_and_set_posts_the_picked_time(self) -> None:
+        report = self.report("next_later")
+        pop = report["pick_pop"]
+        self.assertEqual([day[0] for day in pop["days"]], ["Today", "Tomorrow", "Thu", "Fri", "Sat", "Sun", "Mon"])
+        self.assertEqual(pop["times"][0], ["10:30 AM", "false"])                          # today: from the next half hour
+        self.assertEqual(pop["times"][-1][0], "11:00 PM")
+        self.assertTrue(pop["set"])                                                       # nothing picked yet: Set waits
+        self.assertFalse(report["pick_after"]["set"])
+        self.assertEqual(report["sched_asked_after_pick"][1],
+                         ["nl1", "nt-00112233445566778899aabbccddeeff", -1, "2026-11-18T09:30"])
+        self.assertIsNone(report["pop_after_pick"])
+
+    def test_the_keyboard_opens_walks_and_closes_a_popover_and_esc_gives_the_button_the_focus_back(self) -> None:
+        report = self.report("next_later")
+        self.assertEqual(report["key_open"]["head"], "Come back when?")
+        self.assertEqual((report["key_down"], report["key_down3"], report["key_wrap"]),
+                         ("Tomorrow 9 AM", "Pick a time\u2026", "Tonight 7 PM"))
+        self.assertIsNone(report["key_esc"])
+        self.assertEqual(report["key_esc_focus"], "Later")
+        self.assertEqual(report["key_esc_ask"], [])                                       # Esc asks nothing
+        self.assertEqual(report["later_asked_after_keys"][1], ["nl1", "nt-00112233445566778899aabbccddeeff", "tonight", ""])
+        self.assertTrue(report["outside_open"] and report["outside_closed"])              # a press outside puts it away
+
+    def test_a_row_put_off_is_gone_and_counted_a_row_back_is_marked_and_a_block_shows_its_mark(self) -> None:
+        report = self.report("next_later")
+        self.assertNotIn("Adatum online assessment", report["after_hide"])
+        self.assertEqual(report["meta_after_hide"], "3 \u00b7 1 later")
+        back = report["after_back"]["Fill the Harbor Lights survey"]
+        self.assertEqual(back["back"], "Back from later")
+        self.assertEqual(report["order_after_back"][0], "Fill the Harbor Lights survey")  # at the top of its bucket
+        marks = report["after_block"]
+        lab = marks["Lab write-up for the seminar"]
+        self.assertEqual((lab["side"], lab["side_cls"], lab["tools"]), ("\u2713 Sat 10 AM", "td-meta t-badge sched", ["Later"]))
+        waits = marks["Prepare the Contoso demo"]
+        self.assertEqual((waits["side"], waits["side_cls"]), ("Sat 12 PM \u00b7 waits", "td-meta t-badge sched wait"))
+        self.assertEqual(waits["tools"], ["Later"])                                       # no second block from here
+
+    def test_the_toast_shows_the_apps_line_and_its_undo_posts_the_token_alone(self) -> None:
+        report = self.report("next_later")
+        self.assertEqual(report["toast"], {"text": "Later: Tomorrow 9 AM", "undo": "Undo", "role": "status", "inside": True})
+        self.assertEqual(report["undo_asked"], ["u0123456789ab"])
+        self.assertEqual(report["toast_after_undo"], 0)
+        self.assertEqual(report["toast_no_undo"], 0)                                      # no token, no button
+
+    def test_the_page_holds_no_link_or_key_in_an_attribute_and_hostile_bodies_are_refused_by_page_and_protocol(self) -> None:
+        report = self.report("next_later")
+        self.assertEqual(report["no_leak"], {"attrs": False, "made": 0})
+        self.assertEqual(report["other_asked"], [])                                       # no Go and no tick came from any of it
+        self.assertEqual(set(report["page_refuses"]), {False})
+        self.assertEqual(report["bad_frames"], 0)
+        self.assertEqual(set(report["protocol_refuses"]), {True})
+        self.assertEqual(report["blocked"], {})

@@ -43,7 +43,17 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                                   briefing item has its buttons - up to BRIEFING_ROW_ACTS_CAP distinct words of
                                   BRIEFING_ROW_ACTS, never on a done or "+N MORE" row - and "act_token" (the briefing
                                   row's token, BRIEFING_TOKEN_RE) that a press sends back as the "briefing" request
-                                  with this frame and the row's place)
+                                  with this frame and the row's place; "ref" (TODO_KEY_CAP) - the NEXT UP frame's open rows
+                                  have it, the stable name a Later or Schedule press is about (the row's key, or "ti-" and a hash
+                                  of its words) - with "slots": up to SLOTS_CAP free times the app offers for Schedule ({"at":
+                                  "YYYY-MM-DDTHH:MM", "text"}), "back": true (it came back from Later: BACK FROM LATER) and
+                                  "sched" (the words of its time on Google Calendar, "✓ Sat 10 AM", shown in place of its due
+                                  words) with "sched_wait": true while that block still waits on the owner's OK; "ref" is
+                                  needed by each of those and they are only on an open row with words)
+                                  The body has "later" (up to LATER_CAP choices {"word": one of LATER_WORDS, "text"}) and "pick"
+                                  ({"days": up to PICK_DAYS of {"day": "YYYY-MM-DD", "text", "from": "HH:MM" - the first
+                                  start that day}, "h24"}) beside "rows" and "note" on the NEXT UP frame: what the Later and
+                                  Schedule popovers offer - nothing else is ever a time the page may send
                     capture     {"rows": [{"text", "meta", "state" CAPTURE_STATES, "detail"}], "note"}   (build plan
                                   item 3: what a capture found - each item WAITS, ON YOUR CALENDAR, DECIDED, PAST or
                                   CAN'T ADD; "meta" its day and time, "detail" a second line (WORDS_CAP: a series' repeat
@@ -88,6 +98,9 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
         todo_refused {"id", "key"}: the to-do tick - the app did not take the box's press (a frame it sent, the row's
                  key as that frame has it): the page lets go of the owner's tick for that row and shows the frame as the
                  app last sent it, so the row is as it was
+        toast    {"text", "undo"}: the app's one line about what a Later or Schedule press did ("Later: Tonight 7 PM"), at
+                 most TITLE_CAP characters, with the token of its Undo (NEXT_UNDO_RE; "" none: no button). The page shows it
+                 for a few seconds; an Undo press sends it back as "next_undo" and nothing else
       Part 5b, the board's ways (DESIGN-SPEC 3.1, 3.3, 3.5, 3.6):
         group    + "parked" (only when given): the answer came while the owner was reading the board - the page keeps
                  it out of sight with the pill "New answer above · Show" and its dashed entries on top of the index
@@ -292,6 +305,16 @@ Out (page -> app): check_request(kind, payload, known, retryable=(), meetings=No
                           frame's rows and in its own table of links and opens the link it holds - only a public https one -
                           in the owner's browser; a token it does not know (or no longer has) does nothing. The page never
                           has the link; nothing of the row's words comes back
+      Later and Schedule on the NEXT UP frame:
+        later    {"id", "ref", "when" | "at"}  a Later press: the frame (one the app sent as NEXT UP), the row's ref as that
+                          frame has it and either one of LATER_WORDS (a choice the frame offered) or a time of the picker
+                          ("YYYY-MM-DDTHH:MM", on the hour or half hour, 7:00 to 23:00). The app checks the day (the next 7)
+                          and that the time is still to come; nothing of the row's words comes back
+        schedule {"id", "ref", "slot" | "at"}  a Schedule press: the frame, the row's ref and either the index (0 to the
+                          number of slots that row was sent less one) of a slot the app offered or a picker time as above.
+                          The app makes the Google Calendar block through its own cards (its own rules and Undo hold); the page
+                          never has the link and never sends a title
+        next_undo {"token"}   the toast's Undo: a token (NEXT_UNDO_RE) the app put in a toast; an unknown or old one does nothing
       The settings card:
         setting {"id", "key", "on"?}  a press on a "settings" frame: the frame (one the app sent) and the key - a button's
                           own word (SETTING_ACTS) or "tick:<n>" (a row's box, n 1 to SETTING_N_MAX; "on": whether the
@@ -386,7 +409,7 @@ MATHS_OPS = {"+": (2, 8), "-": (1, 2), "*": (2, 8), "/": (2, 2), "=": (2, 4), "f
 
 MESSAGE_TYPES = ("frame", "lit", "remove", "clear", "motion", "picture", "group", "remove_group", "bar", "desk",
                  "reveal", "cleared", "focus_part", "backdrop", "big", "orb", "canvas", "task", "chrome", "retrace",
-                 "todo_refused")
+                 "todo_refused", "toast")
 # The canvas, part 1: the orb's states (the native ring's looks: orb.IDLE ...), its three forms, its levels' range, the
 # corners' words' caps and tones, the page's own buttons the app may show, and the words a button may send back.
 ORB_STATES = ("idle", "listening", "thinking", "speaking", "needs", "waiting")
@@ -432,6 +455,17 @@ SPAN_KINDS = ("busy", "next", "free")
 TODO_STATES = ("open", "waits", "done")
 TODO_KEY_CAP = 40                # a to-do row's key: an action id (16 hex), agenda.deadline_key ("dl-" and 12 hex) or a
                                  # Notion row's ("nt-" and 32 hex = 35)
+NEXT_UP_TITLE = "NEXT UP"        # the Now group's to-dos frame (board.frames.NEXT_UP_TITLE): the only frame with Later / Schedule
+LATER_WORDS = ("tonight", "tomorrow", "weekend")      # a Later choice (next_up_time.LATER_WORDS says the same)
+LATER_CAP = len(LATER_WORDS)
+SLOTS_CAP = 3                    # the free times a row's Schedule offers
+PICK_DAYS = 7                    # the picker's days (the next 7)
+PICK_FIRST_MIN, PICK_LAST_MIN, PICK_STEP_MIN = 7 * 60, 23 * 60, 30     # the picker's times: 7:00 to 23:00, every half hour
+PICK_DAY_CAP = 16                # a picker day's words
+NEXT_UNDO_RE = re.compile(r"u[0-9a-f]{12}")       # a toast's Undo token (the app holds what it undoes)
+_MOMENT = re.compile(r"(20[0-9]{2})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):([03]0)")   # a picker time
+_DAY = re.compile(r"(20[0-9]{2})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])")
+_CLOCK = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 TODO_NOTES = ("", "unsaved", "share")    # the line under a to-do list, by code ("" none): the page holds the words
 CAPTURE_STATES = ("waits", "on_calendar", "decided", "past", "cant_add")
 MOTION_LEVELS = ("lively", "calm", "off")
@@ -542,7 +576,8 @@ MEETING_VERSION_MAX = 99_999
 MEETING_MINUTES_MAX = 1_440
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
-                 "retry", "briefing", "todo", "setting", "code", "meeting", "send_these", "go_item")
+                 "retry", "briefing", "todo", "setting", "code", "meeting", "send_these", "go_item",
+                 "later", "schedule", "next_undo")
 _ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals", "send_these"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
@@ -621,6 +656,10 @@ class Request:
                                                      # meeting: key is a button's word, a card's key (MEETING_CARD_KEYS)
                                                      # or "open:<meeting id>"
     why: str = field(default="", repr=False)         # meeting: the owner's reason with a not_this ("" none; never in a repr)
+    ref: str = ""                                    # later / schedule: the NEXT UP row's ref as the frame had it
+    when: str = ""                                   # later: a choice of LATER_WORDS ("" none) ...
+    at: str = ""                                     # ... or a picker time ("YYYY-MM-DDTHH:MM"; also schedule's) ("" none)
+    slot: int = -1                                   # schedule: the index of an offered slot (-1 none)
 
 
 def kind_word(kind: Any) -> str:
@@ -807,7 +846,8 @@ def _go_token(value: Any) -> str:
 
 
 def _todo_row(value: Any) -> dict[str, Any]:
-    fields = _fields(value, ("text", "meta", "state", "key", "unsaved", "summary", "go", "host", "acts", "act_token"))
+    fields = _fields(value, ("text", "meta", "state", "key", "unsaved", "summary", "go", "host", "acts", "act_token",
+                             "ref", "slots", "back", "sched", "sched_wait"))
     state = _choice(fields.get("state", "open"), TODO_STATES)
     text = _text(fields.get("text", ""), TITLE_CAP)
     key = fields.get("key", "")
@@ -840,17 +880,86 @@ def _todo_row(value: Any) -> dict[str, Any]:
         if not acts or not text or state == "done":
             raise Refused(R_SHAPE)
         clean["acts"], clean["act_token"] = acts, token
+    later = [name for name in ("slots", "back", "sched", "sched_wait") if name in fields]
+    if "ref" in fields or later:             # the NEXT UP frame's open rows: the name Later and Schedule are about
+        ref = _todo_key(fields.get("ref", ""))
+        if state != "open" or not text:
+            raise Refused(R_SHAPE)
+        clean["ref"] = ref
+        if "slots" in fields:
+            slots = _list(fields["slots"], SLOTS_CAP)
+            if not slots:
+                raise Refused(R_SHAPE)
+            clean["slots"] = [_slot(item) for item in slots]
+        if "back" in fields:
+            if not _flag(fields["back"]):
+                raise Refused(R_SHAPE)
+            clean["back"] = True
+        if "sched" in fields:
+            sched = _text(fields["sched"], META_CAP)
+            if not sched:
+                raise Refused(R_SHAPE)
+            clean["sched"] = sched
+        if "sched_wait" in fields:
+            if not _flag(fields["sched_wait"]) or "sched" not in clean:
+                raise Refused(R_SHAPE)
+            clean["sched_wait"] = True
     return clean
+
+
+def _slot(value: Any) -> dict[str, Any]:
+    """A free time the app offers a row's Schedule: when it starts (a picker time's shape) and its words."""
+    fields = _fields(value, ("at", "text"), ("at", "text"))
+    text = _text(fields["text"], META_CAP)
+    if not text or type(fields["at"]) is not str or _MOMENT.fullmatch(fields["at"]) is None:
+        raise Refused(R_SHAPE)
+    return {"at": fields["at"], "text": text}
+
+
+def _later_choice(value: Any) -> dict[str, Any]:
+    fields = _fields(value, ("word", "text"), ("word", "text"))
+    text = _text(fields["text"], META_CAP)
+    if not text:
+        raise Refused(R_SHAPE)
+    return {"word": _choice(fields["word"], LATER_WORDS), "text": text}
+
+
+def _pick_day(value: Any) -> dict[str, Any]:
+    fields = _fields(value, ("day", "text", "from"), ("day", "text", "from"))
+    text = _text(fields["text"], PICK_DAY_CAP)
+    first = fields["from"]
+    if (not text or type(fields["day"]) is not str or _DAY.fullmatch(fields["day"]) is None
+            or type(first) is not str or _CLOCK.fullmatch(first) is None):
+        raise Refused(R_SHAPE)
+    minutes = int(first[:2]) * 60 + int(first[3:])
+    if minutes % PICK_STEP_MIN or not PICK_FIRST_MIN <= minutes <= PICK_LAST_MIN:
+        raise Refused(R_SHAPE)
+    return {"day": fields["day"], "text": text, "from": first}
+
+
+def _pick(value: Any) -> dict[str, Any]:
+    fields = _fields(value, ("days", "h24"), ("days", "h24"))
+    days = _list(fields["days"], PICK_DAYS)
+    if not days:
+        raise Refused(R_SHAPE)
+    return {"days": [_pick_day(item) for item in days], "h24": _flag(fields["h24"])}
 
 
 def _todos_body(body: Any) -> dict[str, Any]:
     """To-dos: a box each; one that waits on the owner's OK an amber diamond and WAITS; a done one a check and DONE;
     an open or done one with a key is a box the owner can press (the "todo" request)."""
-    fields = _fields(body, ("rows", "note"))
+    fields = _fields(body, ("rows", "note", "later", "pick"))
     clean: dict[str, Any] = {"rows": _rows(fields.get("rows", []), _todo_row)}
     note = _choice(fields.get("note", ""), TODO_NOTES)
     if note:
         clean["note"] = note
+    if "later" in fields:                    # what a Later press may choose (the app offers these words only)
+        later = [_later_choice(item) for item in _list(fields["later"], LATER_CAP)]
+        if len({item["word"] for item in later}) != len(later):
+            raise Refused(R_SHAPE)
+        clean["later"] = later
+    if "pick" in fields:
+        clean["pick"] = _pick(fields["pick"])
     return clean
 
 
@@ -1676,6 +1785,13 @@ def check_message(message: Any, known: Collection[str] = (), groups: Collection[
     elif kind == "retrace":
         _fields(message, ("type",))
         clean = {"type": "retrace"}
+    elif kind == "toast":
+        fields = _fields(message, ("type", "text", "undo"), ("type", "text", "undo"))
+        text = _text(fields["text"], TITLE_CAP)
+        undo = fields["undo"]
+        if not text or type(undo) is not str or (undo != "" and NEXT_UNDO_RE.fullmatch(undo) is None):
+            raise Refused(R_SHAPE)
+        clean = {"type": "toast", "text": text, "undo": undo}
     elif kind == "todo_refused":
         fields = _fields(message, ("type", "id", "key"), ("type", "id", "key"))
         frame_id = _known_id(fields["id"], known)
@@ -1771,11 +1887,51 @@ def _meeting_request(value: Any, known: Collection[str],
     return Request("meeting", frame_id, key=key, card=card, why=why)
 
 
+def next_up_rows(message: Any) -> dict[str, int]:
+    """The refs of a checked NEXT UP frame's open rows (what a Later or Schedule press may be about) and how many slots each
+    was sent; {} for any other frame."""
+    if not isinstance(message, dict) or message.get("kind") != "todos" or message.get("title") != NEXT_UP_TITLE:
+        return {}
+    body = message.get("body")
+    rows = body.get("rows") if isinstance(body, dict) else None
+    return {row["ref"]: len(row.get("slots") or ()) for row in rows or ()
+            if isinstance(row, dict) and isinstance(row.get("ref"), str)}
+
+
+def _no_slot() -> int:
+    raise Refused(R_ID)                              # a row that was sent no slot has none to pick
+
+
+def _moment(value: Any) -> str:
+    """A picker time: "YYYY-MM-DDTHH:MM" on the hour or half hour, 7:00 to 23:00 (the day is the app's to check)."""
+    if type(value) is not str or _MOMENT.fullmatch(value) is None:
+        raise Refused(R_FIELD)
+    minutes = int(value[11:13]) * 60 + int(value[14:])
+    if not PICK_FIRST_MIN <= minutes <= PICK_LAST_MIN:
+        raise Refused(R_FIELD)
+    return value
+
+
+def _next_up_press(fields: dict[str, Any], known: Collection[str],
+                   next_up: Mapping[str, Mapping[str, int]] | None) -> tuple[str, str, int]:
+    """(frame id, ref, the row's slot count) of a Later or Schedule press: a frame the app sent as NEXT UP and a ref one of
+    its rows has."""
+    frame_id = _known_id(fields["id"], known)
+    ref = _todo_key(fields["ref"])
+    rows = (next_up or {}).get(frame_id)
+    if rows is None or ref not in rows:
+        raise Refused(R_ID)
+    return frame_id, ref, int(rows[ref])
+
+
 def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Collection[str] = (),
-                  meetings: Mapping[str, tuple[Collection[str], Collection[str]]] | None = None) -> Request:
+                  meetings: Mapping[str, tuple[Collection[str], Collection[str]]] | None = None,
+                  next_up: Mapping[str, Mapping[str, int]] | None = None) -> Request:
     """The page's ``post(kind, payload)`` as a Request (see the module doc), or Refused. ``retryable``: the frames
     whose Try again the app takes now (a retry about any other frame is refused). ``meetings``: for each "meeting" frame
-    the app sent, the ids of its cards and of its listed meetings (meeting_ids): a press about another is refused."""
+    the app sent, the ids of its cards and of its listed meetings (meeting_ids): a press about another is refused.
+    ``next_up``: for each NEXT UP frame the app sent, the refs of its rows and how many slots each was sent
+    (next_up_rows): a Later or Schedule press about another frame, row or slot is refused."""
     if type(kind) is not str or kind not in REQUEST_KINDS:
         raise Refused(R_KIND)
     if type(payload) is not str:
@@ -1845,6 +2001,28 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
     if kind == "go_item":
         fields = _fields(value, ("id", "token"), ("id", "token"))
         return Request("go_item", _known_id(fields["id"], known), token=_go_token(fields["token"]))
+    if kind == "later":
+        fields = _fields(value, ("id", "ref", "when", "at"), ("id", "ref"))
+        frame_id, ref, slots = _next_up_press(fields, known, next_up)
+        if ("when" in fields) == ("at" in fields):
+            raise Refused(R_FIELD)                   # one of them, never both and never neither
+        if "when" in fields:
+            return Request("later", frame_id, ref=ref, when=_choice(fields["when"], LATER_WORDS))
+        return Request("later", frame_id, ref=ref, at=_moment(fields["at"]))
+    if kind == "schedule":
+        fields = _fields(value, ("id", "ref", "slot", "at"), ("id", "ref"))
+        frame_id, ref, slots = _next_up_press(fields, known, next_up)
+        if ("slot" in fields) == ("at" in fields):
+            raise Refused(R_FIELD)
+        if "slot" in fields:
+            return Request("schedule", frame_id, ref=ref, slot=_number(fields["slot"], 0, slots - 1) if slots else _no_slot())
+        return Request("schedule", frame_id, ref=ref, at=_moment(fields["at"]))
+    if kind == "next_undo":
+        fields = _fields(value, ("token",), ("token",))
+        token = fields["token"]
+        if type(token) is not str or NEXT_UNDO_RE.fullmatch(token) is None:
+            raise Refused(R_FIELD)
+        return Request("next_undo", token=token)
     if kind == "setting":
         fields = _fields(value, ("id", "key", "on"), ("id", "key"))
         key = fields["key"]
