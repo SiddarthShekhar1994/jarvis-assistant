@@ -130,7 +130,7 @@ class StaticTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.js = (ASSETS / "board.js").read_text(encoding="utf-8")
         cls.css = (ASSETS / "board.css").read_text(encoding="utf-8")
-        cls.block = cls.js[cls.js.index("var HACK = {"):cls.js.index("// ---- the to-do tick")]
+        cls.block = cls.js[cls.js.index("var HACK = {"):cls.js.index("// ---- part 6, Ask's typed frames")]
         cls.hk_css = "\n".join(line for line in cls.css.splitlines() if ".hk-" in line)
 
     def test_the_page_s_caps_and_keys_are_pythons(self) -> None:

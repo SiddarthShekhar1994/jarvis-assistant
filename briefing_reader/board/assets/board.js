@@ -967,84 +967,6 @@
     }
   };
 
-  // ---- Hackathons (the "Next up" plan, part 6; the mock's view A) ---------------------------------------------------------
-  // A card for each open hackathon the app sent (1 to 4, the soonest apply-by first): its name, its organizer and "Apply by <day>", a
-  // one-line summary when there is one, and four buttons - Apply and Details (each posts "go_item" with its token: the app holds the
-  // links), Later (the NEXT UP rows' popover, the same "later" request about this card's ref) and Not for me (posts "hackathon" with the
-  // ref and the key "skip"; the app sets the row's Status in the owner's sheet and says so in a toast with Undo). The page never has a
-  // link, a place in the sheet or a word of the sheet but the words it is sent.
-  var HACK = {cap: 4, summary: 140};
-  var HACK_KEYS = ['ref', 'name', 'org', 'by', 'summary', 'apply', 'details', 'host'];
-
-  function hackOk(row) {                       // a card's fields: exactly its keys, each checked as board.protocol._hack_row does
-    return onlyKeys(row, HACK_KEYS) && ['ref', 'name', 'org', 'by'].every(function (key) { return key in row; })
-      && todoKey(row.ref) && words(row.name, CAPS.title) && row.name !== '' && words(row.org, CAPS.meta) && words(row.by, CAPS.meta)
-      && (row.summary === undefined || (words(row.summary, HACK.summary) && row.summary !== ''))
-      && (row.apply === undefined || (typeof row.apply === 'string' && GO_TOKEN.test(row.apply)))
-      && (row.details === undefined || (typeof row.details === 'string' && GO_TOKEN.test(row.details) && row.details !== row.apply))
-      && (row.host === undefined || (words(row.host, BRIEFING.host) && row.host !== '' && row.apply !== undefined));
-  }
-
-  KINDS.hackathons = function (body, frame) {
-    var data = frame.body;
-    if (!onlyKeys(data, ['rows', 'later', 'pick']) || !('rows' in data) || !('later' in data) || !('pick' in data)
-        || !list(data.rows, HACK.cap) || data.rows.length === 0 || !data.rows.every(hackOk)
-        || new Set(data.rows.map(function (row) { return row.ref; })).size !== data.rows.length
-        || !laterOk(data.later) || !pickOk(data.pick)) {
-      throw new TypeError('hackathons');
-    }
-    data.rows.forEach(function (row) {
-      todoSeq += 1;
-      var card = make('div', 'hk-card');
-      var name = make('div', 'hk-name', row.name);
-      name.id = 'hk-n-' + todoSeq;
-      var meta = make('div', 'hk-meta t-badge');
-      if (row.org) {
-        meta.appendChild(make('span', 'hk-org', row.org));
-      }
-      if (row.by) {
-        var by = make('span', 'hk-by');
-        by.append(WORDS.applyBy, make('b', '', row.by));
-        meta.appendChild(by);
-      }
-      if (row.host) {
-        meta.appendChild(make('span', 'hk-host', row.host));         // where Apply goes (never one of Jarvis's own sites)
-      }
-      card.appendChild(name);
-      if (meta.firstChild) {
-        card.appendChild(meta);
-      }
-      if (row.summary) {
-        card.appendChild(make('p', 'hk-sum', row.summary));
-      }
-      var acts = make('div', 'hk-acts');
-      function act(cls, label, press) {
-        var node = button('f-act hk-btn ' + cls, '', function (event) {
-          if (event && event.isTrusted === false) {          // only the owner's own click or key: a script's click is dropped
-            return;
-          }
-          press(event);
-        });
-        node.textContent = label;
-        node.id = 'hk-b-' + cls.split(' ')[0] + '-' + todoSeq;
-        node.setAttribute('aria-labelledby', node.id + ' ' + name.id);       // "Apply" + the card's own words, by reference
-        acts.appendChild(node);
-        return node;
-      }
-      if (row.apply) {
-        act('hk-apply', WORDS.apply, function () { post('go_item', {id: frame.id, token: row.apply}); });
-      }
-      if (row.details) {
-        act('hk-details', WORDS.details, function () { post('go_item', {id: frame.id, token: row.details}); });
-      }
-      var later = act('hk-later', WORDS.later, function () { openTdPop('later', later, frame.id, row, data, card); });
-      later.setAttribute('aria-haspopup', 'dialog');
-      act('hk-skip', WORDS.notForMe, function () { post('hackathon', {id: frame.id, ref: row.ref, key: 'skip'}); });
-      card.appendChild(acts);
-      body.appendChild(card);
-    });
-  };
-
   // ---- the to-do tick (PLAN-todo part 1; the mock's timings) ---------------------------------------------------------
 
   function tickMark() {                        // the check, drawn by its stroke offset (board.css .g-check)
@@ -1348,6 +1270,84 @@
     var caption = make('p', 'pic-cap');
     caption.append(make('span', 'pic-host', data.caption), make('span', 'pic-only t-badge', WORDS.pictureOnly));
     body.append(make('div', 'pic-slot'), caption);   // its JPEG comes in its own picture message, into the slot
+  };
+
+  // ---- Hackathons (the "Next up" plan, part 6; the mock's view A) ---------------------------------------------------------
+  // A card for each open hackathon the app sent (1 to 4, the soonest apply-by first): its name, its organizer and "Apply by <day>", a
+  // one-line summary when there is one, and four buttons - Apply and Details (each posts "go_item" with its token: the app holds the
+  // links), Later (the NEXT UP rows' popover, the same "later" request about this card's ref) and Not for me (posts "hackathon" with the
+  // ref and the key "skip"; the app sets the row's Status in the owner's sheet and says so in a toast with Undo). The page never has a
+  // link, a place in the sheet or a word of the sheet but the words it is sent.
+  var HACK = {cap: 4, summary: 140};
+  var HACK_KEYS = ['ref', 'name', 'org', 'by', 'summary', 'apply', 'details', 'host'];
+
+  function hackOk(row) {                       // a card's fields: exactly its keys, each checked as board.protocol._hack_row does
+    return onlyKeys(row, HACK_KEYS) && ['ref', 'name', 'org', 'by'].every(function (key) { return key in row; })
+      && todoKey(row.ref) && words(row.name, CAPS.title) && row.name !== '' && words(row.org, CAPS.meta) && words(row.by, CAPS.meta)
+      && (row.summary === undefined || (words(row.summary, HACK.summary) && row.summary !== ''))
+      && (row.apply === undefined || (typeof row.apply === 'string' && GO_TOKEN.test(row.apply)))
+      && (row.details === undefined || (typeof row.details === 'string' && GO_TOKEN.test(row.details) && row.details !== row.apply))
+      && (row.host === undefined || (words(row.host, BRIEFING.host) && row.host !== '' && row.apply !== undefined));
+  }
+
+  KINDS.hackathons = function (body, frame) {
+    var data = frame.body;
+    if (!onlyKeys(data, ['rows', 'later', 'pick']) || !('rows' in data) || !('later' in data) || !('pick' in data)
+        || !list(data.rows, HACK.cap) || data.rows.length === 0 || !data.rows.every(hackOk)
+        || new Set(data.rows.map(function (row) { return row.ref; })).size !== data.rows.length
+        || !laterOk(data.later) || !pickOk(data.pick)) {
+      throw new TypeError('hackathons');
+    }
+    data.rows.forEach(function (row) {
+      todoSeq += 1;
+      var card = make('div', 'hk-card');
+      var name = make('div', 'hk-name', row.name);
+      name.id = 'hk-n-' + todoSeq;
+      var meta = make('div', 'hk-meta t-badge');
+      if (row.org) {
+        meta.appendChild(make('span', 'hk-org', row.org));
+      }
+      if (row.by) {
+        var by = make('span', 'hk-by');
+        by.append(WORDS.applyBy, make('b', '', row.by));
+        meta.appendChild(by);
+      }
+      if (row.host) {
+        meta.appendChild(make('span', 'hk-host', row.host));         // where Apply goes (never one of Jarvis's own sites)
+      }
+      card.appendChild(name);
+      if (meta.firstChild) {
+        card.appendChild(meta);
+      }
+      if (row.summary) {
+        card.appendChild(make('p', 'hk-sum', row.summary));
+      }
+      var acts = make('div', 'hk-acts');
+      function act(cls, label, press) {
+        var node = button('f-act hk-btn ' + cls, '', function (event) {
+          if (event && event.isTrusted === false) {          // only the owner's own click or key: a script's click is dropped
+            return;
+          }
+          press(event);
+        });
+        node.textContent = label;
+        node.id = 'hk-b-' + cls.split(' ')[0] + '-' + todoSeq;
+        node.setAttribute('aria-labelledby', node.id + ' ' + name.id);       // "Apply" + the card's own words, by reference
+        acts.appendChild(node);
+        return node;
+      }
+      if (row.apply) {
+        act('hk-apply', WORDS.apply, function () { post('go_item', {id: frame.id, token: row.apply}); });
+      }
+      if (row.details) {
+        act('hk-details', WORDS.details, function () { post('go_item', {id: frame.id, token: row.details}); });
+      }
+      var later = act('hk-later', WORDS.later, function () { openTdPop('later', later, frame.id, row, data, card); });
+      later.setAttribute('aria-haspopup', 'dialog');
+      act('hk-skip', WORDS.notForMe, function () { post('hackathon', {id: frame.id, ref: row.ref, key: 'skip'}); });
+      card.appendChild(acts);
+      body.appendChild(card);
+    });
   };
 
   // ---- part 6, Ask's typed frames (DESIGN-SPEC 3.3): each body exactly its keys, every list 1 to its cap, every number
