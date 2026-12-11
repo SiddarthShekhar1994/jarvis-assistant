@@ -227,11 +227,13 @@ class RequestTests(unittest.TestCase):
         # todo on purpose (tests/test_todo_tick.py checks its fields and hostile shapes); the settings card added
         # setting on purpose (tests/test_settings_ui.py checks its fields and hostile shapes); the CODE screen added
         # code on purpose (tests/test_coder_frames.py checks its fields, its ask ids and hostile shapes); the MEETING
-        # screen added meeting on purpose (tests/test_meeting_frames.py: its keys, its card and meeting ids).
+        # screen added meeting on purpose (tests/test_meeting_frames.py: its keys, its card and meeting ids); the Next-up
+        # plan's part 1 added go_item on purpose (tests/test_go_links.py: its fields and hostile shapes).
         self.assertEqual(protocol.REQUEST_KINDS, ("ready", "layout", "focus", "open", "close", "pin", "bring_back",
                                                   "go_approvals", "clear", "restore", "show_new", "reading",
                                                   "focus_out", "landed", "big", "go", "chrome", "hold", "retry",
-                                                  "briefing", "todo", "setting", "code", "meeting", "send_these"))
+                                                  "briefing", "todo", "setting", "code", "meeting", "send_these",
+                                                  "go_item"))
         with self.assertRaises(protocol.Refused):
             protocol.check_request("retry", '{"id":"f1"}', self.known)     # f1 offers no Try again
         for kind in ("focus", "open", "close", "bring_back", "go_approvals", "send_these"):

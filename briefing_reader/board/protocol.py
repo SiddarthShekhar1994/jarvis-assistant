@@ -24,7 +24,8 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                                   "state" CALENDAR_STATES}]}
                     mail_thread  {"sender", "time", "text"}       (the text clamped to 3 lines by the page's style only)
                     mail_list    {"rows": [{"sender", "time", "subject", "meta", "unread"}]}
-                    todos        {"rows": [{"text", "meta", "state" open / waits / done, "key"?, "unsaved"?}], "note"?}
+                    todos        {"rows": [{"text", "meta", "state" open / waits / done, "key"?, "unsaved"?, "summary"?,
+                                  "go"?}], "note"?}
                                   ("key": the row's id for its tick - a Todo card's action id, a deadline's
                                   agenda.deadline_key or a Notion row's "nt-" and its page's 32 hex characters, 1 to
                                   TODO_KEY_CAP letters, digits, "-" or "_"; "" or absent: no box to press - a WAITS row
@@ -33,7 +34,10 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                                   Notion yet, so its badge says NOT SAVED in amber; "note": a code of TODO_NOTES - the
                                   page's own words under the list: "unsaved" (Notion did not answer, the changes are
                                   kept and sent at the next rescan) or "share" (the to-do database is not shared with
-                                  Jarvis); "" or absent: none. No word of the data is ever a note)
+                                  Jarvis); "" or absent: none. No word of the data is ever a note.
+                                  "summary": one line under the words (SUMMARY_CAP), only on a row with words; "go": the
+                                  row's Go token (GO_TOKEN_RE), never on a done row - the app keeps the link, the page
+                                  only asks for it by the token: the "go_item" request)
                     capture     {"rows": [{"text", "meta", "state" CAPTURE_STATES, "detail"}], "note"}   (build plan
                                   item 3: what a capture found - each item WAITS, ON YOUR CALENDAR, DECIDED, PAST or
                                   CAN'T ADD; "meta" its day and time, "detail" a second line (WORDS_CAP: a series' repeat
@@ -276,6 +280,12 @@ Out (page -> app): check_request(kind, payload, known, retryable=(), meetings=No
                           ticked it (true) or un-ticked it (false). The app looks the key up in that frame's rows and
                           in its own to-dos and does nothing when it is not a row it sent that can be ticked; nothing
                           of the row's words comes back
+      The Go of a to-do row:
+        go_item {"id", "token"}  the Go button of a "todos" frame's row: the frame (one the app sent) and the row's token
+                          ("g" and 20 lowercase hex characters) as the page was sent it. The app looks the token up in that
+                          frame's rows and in its own table of links and opens the link it holds - only a public https one -
+                          in the owner's browser; a token it does not know (or no longer has) does nothing. The page never
+                          has the link; nothing of the row's words comes back
       The settings card:
         setting {"id", "key", "on"?}  a press on a "settings" frame: the frame (one the app sent) and the key - a button's
                           own word (SETTING_ACTS) or "tick:<n>" (a row's box, n 1 to SETTING_N_MAX; "on": whether the
@@ -328,6 +338,7 @@ TIME_CAP = 16                    # a group's time ("9:41 AM", "13:05")
 ID_CAP = 40
 TITLE_CAP = 60                   # characters (DESIGN-SPEC 3.5: title 60, text 400)
 META_CAP = 40
+SUMMARY_CAP = 100                # a to-do row's one-line summary (go_links.SUMMARY_CAP)
 FACT_CAP = META_CAP              # a satellite's one fact: a meta's length (the page checks it as a meta)
 TEXT_CAP = 400
 WORDS_CAP = 160                  # what failed, or what is empty
@@ -432,6 +443,7 @@ BRIEFING_ROW_ACTS_CAP = 4
 BRIEFING_TOKEN_LEN = 8           # a row's token: this many lowercase hex characters
 BRIEFING_HOST_CAP = 120          # the host an Open opens (and the IDN warning)
 BRIEFING_TOKEN_RE = re.compile(r"[0-9a-f]{%d}" % BRIEFING_TOKEN_LEN)
+GO_TOKEN_RE = re.compile(r"g[0-9a-f]{20}")        # a to-do row's Go token (go_links.TOKEN_RE): the app holds the link
 # The settings card (plan "Jarvis changes Windows settings", part 3): its states, its rows' states, its buttons.
 # Part 6 (guided pages): guided (asks the owner to click Open that page), opened, info (a kind of ask with no recipe: steps
 # and maybe a page), off_limits (red, no button but Close); a "step" row is a numbered line of plain words (WORDS_CAP).
@@ -524,7 +536,7 @@ MEETING_VERSION_MAX = 99_999
 MEETING_MINUTES_MAX = 1_440
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
-                 "retry", "briefing", "todo", "setting", "code", "meeting", "send_these")
+                 "retry", "briefing", "todo", "setting", "code", "meeting", "send_these", "go_item")
 _ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals", "send_these"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
@@ -594,7 +606,7 @@ class Request:
     maximize: tuple[int, ...] = ()                   # ... and the maximise button's box (() none)
     row: int = 0                                     # briefing: the row of the frame its button is on ...
     act: str = ""                                    # ... the button's word (BRIEFING_ACTS) ...
-    token: str = ""                                  # ... and the row's token as the page had it
+    token: str = ""                                  # ... and the row's token as the page had it (go_item: the row's Go token)
     key: str = ""                                    # todo: the row's key as the page had it (``on``: ticked or not);
                                                      # setting: a button's word or "tick:<n>" (``on``: ticked or not);
                                                      # code: a button's word or "pick:<candidate key>"
@@ -779,8 +791,17 @@ def _todo_key(value: Any) -> str:
     return value
 
 
+def _go_token(value: Any) -> str:
+    """A to-do row's Go token: "g" and 20 lowercase hex characters (the app holds the link, the page never has it)."""
+    if type(value) is not str:
+        raise Refused(R_SHAPE)
+    if not GO_TOKEN_RE.fullmatch(value):
+        raise Refused(R_FIELD)
+    return value
+
+
 def _todo_row(value: Any) -> dict[str, Any]:
-    fields = _fields(value, ("text", "meta", "state", "key", "unsaved"))
+    fields = _fields(value, ("text", "meta", "state", "key", "unsaved", "summary", "go"))
     state = _choice(fields.get("state", "open"), TODO_STATES)
     text = _text(fields.get("text", ""), TITLE_CAP)
     key = fields.get("key", "")
@@ -793,6 +814,15 @@ def _todo_row(value: Any) -> dict[str, Any]:
         if not _flag(fields["unsaved"]) or state != "done" or key == "":   # only a done row with a box is "not saved"
             raise Refused(R_SHAPE)
         clean["unsaved"] = True
+    if "summary" in fields:                  # one line under the words; only a row with words has one
+        summary = _text(fields["summary"], SUMMARY_CAP)
+        if not summary or not text:
+            raise Refused(R_SHAPE)
+        clean["summary"] = summary
+    if "go" in fields:                       # a row with words that is not done has a Go (the app holds its link)
+        if not text or state == "done":
+            raise Refused(R_SHAPE)
+        clean["go"] = _go_token(fields["go"])
     return clean
 
 
@@ -1795,6 +1825,9 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
     if kind == "todo":
         fields = _fields(value, ("id", "key", "done"), ("id", "key", "done"))
         return Request("todo", _known_id(fields["id"], known), key=_todo_key(fields["key"]), on=_flag(fields["done"]))
+    if kind == "go_item":
+        fields = _fields(value, ("id", "token"), ("id", "token"))
+        return Request("go_item", _known_id(fields["id"], known), token=_go_token(fields["token"]))
     if kind == "setting":
         fields = _fields(value, ("id", "key", "on"), ("id", "key"))
         key = fields["key"]

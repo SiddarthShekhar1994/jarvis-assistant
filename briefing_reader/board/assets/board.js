@@ -22,6 +22,8 @@
   var PICTURE_PREFIX = 'data:image/jpeg;base64,';
   var BASE64 = /^[A-Za-z0-9+\/]*={0,2}$/;
   var ID = /^[A-Za-z0-9_-]{1,40}$/;
+  var SUMMARY_CAP = 100;                         // a to-do row's one-line summary (board.protocol.SUMMARY_CAP)
+  var GO_TOKEN = /^g[0-9a-f]{20}$/;              // a to-do row's Go token (board.protocol.GO_TOKEN_RE): the app holds the link
   var CAPS = {title: 60, meta: 40, text: 400, status_text: 160, status_meta: 40, waits: 60, rows: 8, spans: 32,
               ticks: 13, tick: 8, pill: 16, topic: 40, time: 16};
   var DAY_MINUTES = 1440;
@@ -129,7 +131,7 @@
     keysFirst: 'Enter open big · P pin', keysSecond: 'Del close · Esc ask bar', dot: '·',
     approvalsKey: 'Ctrl 3', pin: 'Pin', unpin: 'Unpin', openBig: 'Open big', close: 'Close', frameWord: ' frame',
     waits: 'Waits', done: 'Done', tick: 'Mark done', untick: 'Mark not done', pictureOnly: 'Picture only', unread: 'Unread',
-    notSaved: 'Not saved',
+    notSaved: 'Not saved', go: 'Go \u2197',
     board: 'Board', frame: ' frame', frames: ' frames', waitsCount: ' waits', all: 'All', pinned: 'Pinned',
     clear: 'Clear', show: 'Show', newAbove: 'New answer above', moreBelow: ' more below', boardCleared: 'Board cleared',
     pinsFull: '6 pins at most · unpin one first', strip: 'Frames on the board', waitsOnYou: ', waits on you',
@@ -336,14 +338,19 @@
         || (data.note !== undefined && data.note !== '' && TODO_NOTES.indexOf(data.note) < 0)) {
       throw new TypeError('todos');
     }
-    var rows = rowsOf(data, ['text', 'meta', 'state', 'key', 'unsaved'], function (row) {
+    var rows = rowsOf(data, ['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go'], function (row) {
       return words(row.text, CAPS.title) && words(row.meta, CAPS.meta) && TODO_STATES.indexOf(row.state) >= 0
+        && (row.summary === undefined          // one line under the words: only a row with words has one
+            || (words(row.summary, SUMMARY_CAP) && row.summary !== '' && row.text !== ''))
+        && (row.go === undefined               // a Go token (the app holds the link): a row with words, not done
+            || (typeof row.go === 'string' && GO_TOKEN.test(row.go) && row.text !== '' && row.state !== 'done'))
         && (row.key === undefined || row.key === ''       // a key: a row with words that is not WAITS (a box to press)
             || (todoKey(row.key) && row.text !== '' && row.state !== 'waits'))
         && (row.unsaved === undefined      // true only on a done row with a box: its change is kept here, not in Notion yet
             || (row.unsaved === true && row.state === 'done' && typeof row.key === 'string' && row.key !== ''));
-    }, ['key', 'unsaved']);
+    }, ['key', 'unsaved', 'summary', 'go']);
     var standing = false;                      // a row shows the owner's tick, not the app's state
+    var anyGo = rows.some(function (row) { return row.go !== undefined && row.text !== ''; });   // (the rows share a Go column)
     rows.forEach(function (row, index) {
       if (!row.text) {
         body.appendChild(more(row.meta));
@@ -362,7 +369,11 @@
       var line = make('div', 'td-row ' + state + (unsaved ? ' unsaved' : ''));
       var box = make(key ? 'button' : 'i', 'td-box');
       var text = make('span', 'td-text');
-      text.appendChild(make('span', '', row.text));   // inside, so the line through the words runs across wrapped lines
+      var title = make('span', '', row.text);
+      text.appendChild(title);                      // inside, so the line through the words runs across wrapped lines
+      if (row.summary) {
+        text.appendChild(make('div', 'td-sum', row.summary));   // one line under the words, clipped (never wrapped)
+      }
       var side = make('span', 'td-meta t-badge', state === 'waits' ? WORDS.waits
                       : state === 'done' ? (unsaved ? WORDS.notSaved : WORDS.done) : row.meta);
       var info = {frame: frame.id, key: key, order: order, meta: row.meta, done: state === 'done', box: box,
@@ -373,6 +384,17 @@
         box.appendChild(tickMark());
       }
       line.append(box, text, side);
+      if (anyGo) {
+        // The Go: a row with a token has the button, the others a gap of its width (see goButton).
+        line.classList.add('has-go');
+        if (row.go && state !== 'done') {
+          var go = goButton(frame.id, row.go);
+          go.textContent = WORDS.go;
+          line.appendChild(go);
+        } else {
+          line.appendChild(make('i', 'td-go-gap'));
+        }
+      }
       if (key) {
         // A real checkbox, named by reference (the page's "Mark done" + the row's words): no attribute holds a word of the
         // data. The press asks the app (post "todo") and plays the tick at once; the app's frame follows.
@@ -380,7 +402,7 @@
         info.word = make('span', '', state === 'done' ? WORDS.untick : WORDS.tick);
         info.word.hidden = true;
         info.word.id = 'td-w-' + todoSeq;
-        text.id = 'td-t-' + todoSeq;
+        title.id = 'td-t-' + todoSeq;
         box.type = 'button';
         box.setAttribute('role', 'checkbox');
         box.setAttribute('aria-checked', String(state === 'done'));
@@ -443,6 +465,12 @@
     }
     todoRows(info.frame, info.key).forEach(function (el) {
       tickTo(el, done, beat, done ? undefined : home);
+    });
+  }
+
+  function goButton(frameId, token) {          // a row's Go: it names the token only - the app holds the link and opens it in
+    return button('f-act td-go', '', function () {   // the owner's browser; nothing of the row comes back
+      post('go_item', {id: frameId, token: token});
     });
   }
 

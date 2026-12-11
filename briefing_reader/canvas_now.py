@@ -59,7 +59,7 @@ from typing import Any
 import shiboken6
 from PySide6.QtCore import QObject, QTimer
 
-from . import pictures, todo_done, todo_notion, todo_rescan
+from . import go_links, pictures, todo_done, todo_notion, todo_rescan
 from .board import frames as board_frames
 from .board import resting
 
@@ -301,13 +301,15 @@ class NowController(QObject):
         ticked = todo_done.done_keys(host)              # the deadlines the owner ticked on the board
         read_at = todo_rescan.as_of(host)               # when the sources were last read: "as of 2:10 PM" (part 3)
         hour24 = self._hour24()
+        links = getattr(getattr(self, "desk", None), "go_links", None)
+        go = go_links.todo_go(host, links) if links is not None else None     # (Go: the desk's own table of links)
         built = board_frames.from_todos(todos, deadlines, frame_id="now-todos", now=now, statuses=statuses,
-                                        done_keys=ticked, as_of=read_at, hour24=hour24, notion=notion, note=note)
+                                        done_keys=ticked, as_of=read_at, hour24=hour24, notion=notion, note=note, go=go)
         if (built.frame or {}).get("status") != "ok":
             return None                                 # nothing to do: no frame at rest
         return lambda frame_id: board_frames.from_todos(todos, deadlines, frame_id=frame_id, now=now,
                                                         statuses=statuses, done_keys=ticked, as_of=read_at,
-                                                        hour24=hour24, notion=notion, note=note)
+                                                        hour24=hour24, notion=notion, note=note, go=go)
 
     def _agents_changed(self) -> None:
         self._agents_at = None

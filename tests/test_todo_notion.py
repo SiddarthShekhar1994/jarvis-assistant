@@ -970,7 +970,7 @@ class PageTests(unittest.TestCase):
         renderer = self.renderer()
         self.assertIn("onlyKeys(data, ['rows', 'note'])", renderer)
         self.assertIn("TODO_NOTES.indexOf(data.note) < 0", renderer)
-        self.assertIn("['text', 'meta', 'state', 'key', 'unsaved']", renderer)
+        self.assertIn("['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go']", renderer)    # (summary, go: the Next-up plan)
         self.assertIn("row.unsaved === true && row.state === 'done'", renderer)
         self.assertIn("make('p', 'td-note', TODO_NOTE_WORDS[data.note])", renderer)     # the page's own words, by code
         self.assertNotIn("innerHTML", renderer)

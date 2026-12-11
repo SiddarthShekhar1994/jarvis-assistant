@@ -85,7 +85,8 @@ PROBE = Path(__file__).with_name("board_probe.py")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CASES = ("lockdown", "control", "media", "keys", "fallback", "shell", "kinds", "desk", "desk_x15", "ways", "lit", "big",
          "big_x15", "expiry", "reduced", "typed", "canvas", "canvas_layout", "canvas_ways", "canvas_fixes",
-         "canvas_resting", "canvas_now", "canvas_now_open", "canvas_hear", "canvas_5b", "capture", "todo_tick")
+         "canvas_resting", "canvas_now", "canvas_now_open", "canvas_hear", "canvas_5b", "capture", "todo_tick",
+         "todo_go")
 # Round 5: what each probe's engine is told of reduced motion (tests/board_probe.py NO_REDUCED_MOTION, REDUCED_MOTION).
 NO_REDUCED_MOTION = "--force-prefers-no-reduced-motion"
 REDUCED_MOTION = "--force-prefers-reduced-motion"
@@ -2686,3 +2687,54 @@ class TodoTickTests(BoardProbeCase):
         self.assertEqual((report["off_early"]["cls"], report["off_early"]["strike"]), ("td-row done", "100% 1.5px"))
         self.assertEqual((report["off_anim"], report["off_running"]), ("0", "0"))
         self.assertEqual(report["off_end"][-1]["cls"], "td-row done")
+
+
+class TodoGoTests(BoardProbeCase):
+    """The Next-up plan, part 1: a to-do row's summary and Go, in the real canvas page with real clicks."""
+
+    def test_a_row_with_a_target_shows_its_summary_and_a_go_a_row_without_one_shows_none(self) -> None:
+        report = self.report("todo_go")
+        self.assertTrue(report["ready"])
+        rows = {row["title"]: row for row in report["before"]}
+        survey = rows["Fill the Harbor Lights survey"]
+        self.assertEqual((survey["sum"], survey["go"], survey["gap"]), ("Survey link from the Harbor Lights mail.",
+                                                                        "Go \u2197", False))
+        self.assertEqual((rows["Final exam"]["sum"], rows["Final exam"]["go"]), ("On your calendar", "Go \u2197"))
+        budget = report["budget"]
+        self.assertEqual((budget["sum"], budget["go"], budget["gap"]), ("From the briefing", None, True))   # no Go control
+        self.assertEqual({row["meta_right"] for row in report["before"]}, {survey["meta_right"]})            # the meta lines up
+        self.assertEqual(survey["sum_clip"], ["nowrap", "ellipsis", "hidden", False])                       # one line, clipped
+        self.assertGreaterEqual(survey["go_box"][0], 40)
+
+    def test_a_real_click_on_go_asks_once_with_the_frame_and_the_token_only(self) -> None:
+        report = self.report("todo_go")
+        token = report["tokens"]["Fill the Harbor Lights survey"]
+        self.assertRegex(token, r"^g[0-9a-f]{20}$")
+        self.assertEqual(report["go_asked"], [["tg1", token]])
+        self.assertEqual(report["tick_asked_after_go"], [])                      # Go is not a tick
+        self.assertEqual(report["go_asked_after_gap"], 1)                        # the gap where a Go would be asks nothing
+        self.assertEqual(report["tokens"]["Send the budget notes"], "")
+
+    def test_the_page_never_holds_a_link_or_a_token_in_an_attribute_and_hostile_words_stay_text(self) -> None:
+        report = self.report("todo_go")
+        self.assertEqual(report["no_leak"], {"pwned": "undefined", "attrs": False, "made": 0, "links_in_text": False})
+        poster = next(row for row in report["before"] if row["title"].startswith("Print the poster"))
+        self.assertIn("<b>this</b>", poster["sum"])                              # shown as the words they are
+
+    def test_the_tick_still_asks_todo_alone_and_a_ticked_rows_go_goes(self) -> None:
+        report = self.report("todo_go")
+        self.assertEqual(len(report["tick_asked"]), 1)
+        frame_id, key, done = report["tick_asked"][0]
+        self.assertEqual((frame_id, done), ("tg1", True))
+        self.assertRegex(key, r"^[A-Za-z0-9_-]{1,40}$")
+        self.assertEqual(report["ticked"]["go_hidden"], "hidden")
+        self.assertEqual(report["go_asked_after_tick"], 0)
+        self.assertEqual((report["done_row"]["go"], report["done_row"]["gap"]), (None, True))   # the app's done frame: no Go
+
+    def test_a_body_with_a_bad_summary_or_token_is_refused_by_the_page_and_the_protocol(self) -> None:
+        report = self.report("todo_go")
+        self.assertEqual(report["page_refuses"], [False] * 8)
+        self.assertEqual(report["protocol_refuses"], [True] * 8)
+        self.assertEqual(report["bad_frames"], 0)
+        self.assertEqual(report["blocked"], {})
+        self.assertEqual(report["messages_refused"], {})

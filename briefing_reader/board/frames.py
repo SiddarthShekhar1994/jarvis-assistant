@@ -62,6 +62,7 @@ pictures.time_range, agenda.due_label and its "in 19 min", followups.age_words.
 from __future__ import annotations
 
 import base64
+import logging
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
@@ -73,6 +74,8 @@ from .. import actions, agenda, live, persona, pictures, todo_notion
 from ..followups import OWED, WAITING, age_words
 from ..text_prep import clock_parts, format_time
 from . import protocol
+
+logger = logging.getLogger(__name__)
 
 ELLIPSIS = "…"
 DOT = " · "
@@ -697,10 +700,29 @@ def _notion_meta(row: Any, now: datetime) -> str:
     return joined if code and protocol.units(joined) <= protocol.META_CAP else words
 
 
+def _with_go(built: dict[str, Any], go: Any, method: str, source: Any) -> dict[str, Any]:
+    """``built`` (a to-do row) with the one-line ``summary`` and the Go ``token`` that ``go.<method>(source)`` (go_links.TodoGo:
+    a Target) gives; a row that is done keeps its summary and has no Go. Nothing when ``go`` is None or it fails."""
+    if go is None:
+        return built
+    try:
+        target = getattr(go, method)(source)
+        summary = clean(getattr(target, "summary", "") or "", protocol.SUMMARY_CAP)
+        token = getattr(target, "token", "") or ""
+    except Exception as exc:  # noqa: BLE001 - a row without its summary and Go: the frame is still the list
+        logger.debug("Board: a to-do row's Go was not made (%s)", type(exc).__name__)
+        return built
+    if summary and built.get("text"):
+        built["summary"] = summary
+    if token and built.get("text") and built.get("state") != "done" and protocol.GO_TOKEN_RE.fullmatch(token):
+        built["go"] = token
+    return built
+
+
 def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str, now: datetime,
                statuses: Mapping[str, str] | None = None, done_keys: Collection[str] = (),
                as_of: datetime | None = None, hour24: bool = False, notion: Iterable[Any] = (),
-               note: str = "") -> Built:
+               note: str = "", go: Any = None) -> Built:
     """To-dos (see the module doc): a waiting one an amber diamond and WAITS, a done one a check and DONE, an open one
     its due words; dated ones by their due, undated after them, done ones last. Every open or done row has a ``key`` -
     a card's action id, a deadline's agenda.deadline_key - for its tick, and keeps its due words as its meta in either
@@ -711,7 +733,8 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
     unsaved) are rows of the owner's Notion to-do database: open or done, with a box; a done one that Notion has not
     taken yet (``unsaved``) says NOT SAVED. A card of the same day and words (agenda.same_title) is dropped in favour of
     its row. ``note`` is a code of protocol.TODO_NOTES (the line under the list); a note alone makes a frame of no
-    rows."""
+    rows. ``go`` (go_links.TodoGo, or None) gives each row its one-line ``summary`` and, when Jarvis knows where the task
+    is done, a ``go`` token the page asks for by ("go_item"); the links stay in Python."""
     frame_id = _check_id(frame_id)
     decided = statuses if isinstance(statuses, Mapping) else {}
     ticked = done_keys if isinstance(done_keys, (set, frozenset, tuple, list)) else ()
@@ -732,6 +755,7 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
                  "meta": _notion_meta(row, now), "state": "done" if finished else "open", "key": key}
         if finished and getattr(row, "unsaved", False) is True:
             built["unsaved"] = True
+        _with_go(built, go, "notion", row)
         items.append(((finished, point is None, point or datetime.max), built))
         keys.append((point.date() if point else None, title))
     notion_keys = list(keys)
@@ -764,8 +788,9 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
         if key:
             ids.add(key)
         items.append(((state == "done", point is None, point or datetime.max),
-                      {"text": clean(agenda.strip_lead(title) or pictures.NO_TITLE, protocol.TITLE_CAP),
-                       "meta": _due_words(due, now) if state != "waits" else "", "state": state, "key": key}))
+                      _with_go({"text": clean(agenda.strip_lead(title) or pictures.NO_TITLE, protocol.TITLE_CAP),
+                                "meta": _due_words(due, now) if state != "waits" else "", "state": state, "key": key},
+                               go, "card", action)))
         keys.append((point.date() if point else None, str(title or "")))
     for deadline in deadlines or ():
         due = getattr(deadline, "due", None)
@@ -782,8 +807,9 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
         ids.add(key)
         finished = key in ticked
         items.append(((finished, False, point),
-                      {"text": clean(agenda.strip_lead(title) or pictures.NO_TITLE, protocol.TITLE_CAP),
-                       "meta": _due_words(due, now), "state": "done" if finished else "open", "key": key}))
+                      _with_go({"text": clean(agenda.strip_lead(title) or pictures.NO_TITLE, protocol.TITLE_CAP),
+                                "meta": _due_words(due, now), "state": "done" if finished else "open", "key": key},
+                               go, "deadline", deadline)))
     if notion_keys:
         # the Notion list is the source: today's first, then the last week's overdue (newest first), then the coming
         # ones, then the undated (todo_notion.today_first, the owner's order); done rows still last
