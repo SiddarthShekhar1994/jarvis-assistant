@@ -212,6 +212,17 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                  and its "ref" (each once in the week, at most WEEK_KEEP_CAP) is what a week press may name; a "kept" or "waits"
                  one is a block already asked for, laid in the lanes with the events (no two in one lane overlap)
 
+      The Hackathons frame (the "Next up" plan, part 6; board.frames.from_hackathons builds it from the radar's sheet):
+        frame    + the kind "hackathons" {"rows": [{"ref", "name", "org", "by", "summary"?, "apply"?, "details"?, "host"?}], "later",
+                 "pick"}: 1 to HACK_CAP cards of open hackathons, the soonest apply-by first - "ref" (the card's stable name, as a
+                 to-do key: the app maps it to the sheet's row, the page never has a place in the sheet), the name (TITLE_CAP), the
+                 organizer (META_CAP, "" none), "by" (the apply-by day as words, "Fri Jan 9" / "today" / "tomorrow"; "" none - the
+                 page puts its own "Apply by" before it), "summary" (HACK_SUMMARY_CAP, only when there is one), "apply" and
+                 "details" (Go tokens, GO_TOKEN_RE: the app holds the links, public https only; Details only when its link is not
+                 Apply's) and "host" (the host Apply opens, BRIEFING_HOST_CAP, only with "apply"); "later" and "pick" are the
+                 Later popover's words, as on the NEXT UP frame. Every card has Later and Not for me; a press asks the "later"
+                 request (the same as a NEXT UP row's, about this frame's refs) or "hackathon"; Apply and Details ask "go_item"
+
       The CODE screen (coder part 4, PLAN-coder sections 2, 3, 5 and 6; coder.frames builds it from the job's state):
         frame    + the kind "code" {"state", "title", "project", "model", "ring", "blocks", "seconds", "turns", "max_turns",
                  "asks", "files_total", "now", "log", "files", "diff", "ask", "end", "pick", "reason", "acts"}: the whole
@@ -345,6 +356,11 @@ Out (page -> app): check_request(kind, payload, known, retryable=(), meetings=No
                           "keep" (with "refs": 1 to WEEK_KEEP_CAP of the blocks that frame suggests, each once: Keep, or Keep all
                           suggested) or "close" (its way back; no refs). The app asks for each block exactly as a Schedule press on
                           an offered slot does; the page never sends a time, a title or a link
+        hackathon {"id", "ref", "key"}  a press on a card of the Hackathons frame: the frame (one the app sent as that frame), the card's
+                          ref as that frame has it and the key - "skip" (Not for me: the app sets that row's Status to Skipped
+                          in the owner's sheet, on this click only, and says so in a toast with an Undo). A later press about
+                          this frame's refs is the "later" request above. The page never sends a link, a name or a place in the
+                          sheet
         next_undo {"token"}   the toast's Undo: a token (NEXT_UNDO_RE) the app put in a toast; an unknown or old one does nothing
       The settings card:
         setting {"id", "key", "on"?}  a press on a "settings" frame: the frame (one the app sent) and the key - a button's
@@ -512,6 +528,10 @@ TODO_KEY_CAP = 40                # a to-do row's key: an action id (16 hex), age
 NEXT_UP_TITLE = "NEXT UP"        # the Now group's to-dos frame (board.frames.NEXT_UP_TITLE): the only frame with Later / Schedule
 LATER_WORDS = ("tonight", "tomorrow", "weekend")      # a Later choice (next_up_time.LATER_WORDS says the same)
 LATER_CAP = len(LATER_WORDS)
+HACKATHONS_TITLE = "HACKATHONS"  # the Now group's Hackathons frame (board.frames.HACKATHONS_TITLE)
+HACK_CAP = 4                     # cards on it (hackathons.CAP)
+HACK_SUMMARY_CAP = 140           # a card's one-line summary
+HACK_ACTS = ("skip",)            # the "hackathon" request's keys
 SLOTS_CAP = 3                    # the free times a row's Schedule offers
 PICK_DAYS = 7                    # the picker's days (the next 7)
 PICK_FIRST_MIN, PICK_LAST_MIN, PICK_STEP_MIN = 7 * 60, 23 * 60, 30     # the picker's times: 7:00 to 23:00, every half hour
@@ -631,7 +651,7 @@ MEETING_MINUTES_MAX = 1_440
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
                  "retry", "briefing", "todo", "setting", "code", "meeting", "send_these", "go_item",
-                 "later", "schedule", "next_undo", "keep_block", "week")
+                 "later", "schedule", "next_undo", "keep_block", "week", "hackathon")
 _ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals", "send_these"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
@@ -1079,6 +1099,53 @@ def _todos_body(body: Any) -> dict[str, Any]:
     if "pick" in fields:
         clean["pick"] = _pick(fields["pick"])
     return clean
+
+
+def _hack_row(value: Any) -> dict[str, Any]:
+    keys = ("ref", "name", "org", "by", "summary", "apply", "details", "host")
+    fields = _fields(value, keys, ("ref", "name", "org", "by"))
+    name = _text(fields["name"], TITLE_CAP)
+    if not name:
+        raise Refused(R_SHAPE)
+    clean = {"ref": _todo_key(fields["ref"]), "name": name, "org": _text(fields["org"], META_CAP),
+             "by": _text(fields["by"], META_CAP)}
+    if "summary" in fields:                  # only when there is one
+        summary = _text(fields["summary"], HACK_SUMMARY_CAP)
+        if not summary:
+            raise Refused(R_SHAPE)
+        clean["summary"] = summary
+    for key in ("apply", "details"):         # the links stay in the app: a token each
+        if key in fields:
+            clean[key] = _go_token(fields[key])
+    if "details" in clean and clean.get("apply") == clean["details"]:
+        raise Refused(R_SHAPE)               # Details is only there when it goes somewhere Apply does not
+    if "host" in fields:
+        host = _text(fields["host"], BRIEFING_HOST_CAP)
+        if not host or "apply" not in clean:
+            raise Refused(R_SHAPE)
+        clean["host"] = host
+    return clean
+
+
+def _hackathons_body(body: Any) -> dict[str, Any]:
+    """The Hackathons frame: 1 to HACK_CAP cards of an open hackathon each, and the Later popover's words (the NEXT UP frame's)."""
+    fields = _fields(body, ("rows", "later", "pick"), ("rows", "later", "pick"))
+    rows = [_hack_row(item) for item in _list(fields["rows"], HACK_CAP)]
+    if not rows or len({row["ref"] for row in rows}) != len(rows):
+        raise Refused(R_SHAPE)
+    later = [_later_choice(item) for item in _list(fields["later"], LATER_CAP)]
+    if len({item["word"] for item in later}) != len(later):
+        raise Refused(R_SHAPE)
+    return {"rows": rows, "later": later, "pick": _pick(fields["pick"])}
+
+
+def hackathon_refs(message: Any) -> tuple[str, ...]:
+    """The refs of a checked Hackathons frame's cards (what a Later or Not for me press may be about); () for any other frame."""
+    if not isinstance(message, dict) or message.get("kind") != "hackathons":
+        return ()
+    body = message.get("body")
+    rows = body.get("rows") if isinstance(body, dict) else None
+    return tuple(row["ref"] for row in rows or () if isinstance(row, dict) and isinstance(row.get("ref"), str))
 
 
 def _capture_row(value: Any) -> dict[str, Any]:
@@ -1745,7 +1812,7 @@ KINDS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "number": _number_body,
     "approvals": _approvals_body, "agents": _agents_body,
     "briefing": _briefing_body, "settings": _settings_body, "code": _code_body, "meeting": _meeting_body,
-    "week": _week_body,
+    "week": _week_body, "hackathons": _hackathons_body,
 }
 
 
@@ -2134,12 +2201,15 @@ def _moment(value: Any) -> str:
 
 
 def _next_up_press(fields: dict[str, Any], known: Collection[str],
-                   next_up: Mapping[str, Mapping[str, int]] | None) -> tuple[str, str, int]:
+                   next_up: Mapping[str, Mapping[str, int]] | None,
+                   hacks: Mapping[str, Collection[str]] | None = None) -> tuple[str, str, int]:
     """(frame id, ref, the row's slot count) of a Later or Schedule press: a frame the app sent as NEXT UP and a ref one of
-    its rows has."""
+    its rows has. ``hacks`` (a Later press only): a Hackathons frame the app sent and a ref one of its cards has (no slots)."""
     frame_id = _known_id(fields["id"], known)
     ref = _todo_key(fields["ref"])
     rows = (next_up or {}).get(frame_id)
+    if rows is None and hacks is not None and frame_id in hacks and ref in hacks[frame_id]:
+        return frame_id, ref, 0
     if rows is None or ref not in rows:
         raise Refused(R_ID)
     return frame_id, ref, int(rows[ref])
@@ -2149,7 +2219,8 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
                   meetings: Mapping[str, tuple[Collection[str], Collection[str]]] | None = None,
                   next_up: Mapping[str, Mapping[str, int]] | None = None,
                   strips: Mapping[str, Collection[str]] | None = None,
-                  weeks: Mapping[str, Collection[str]] | None = None) -> Request:
+                  weeks: Mapping[str, Collection[str]] | None = None,
+                  hacks: Mapping[str, Collection[str]] | None = None) -> Request:
     """The page's ``post(kind, payload)`` as a Request (see the module doc), or Refused. ``retryable``: the frames
     whose Try again the app takes now (a retry about any other frame is refused). ``meetings``: for each "meeting" frame
     the app sent, the ids of its cards and of its listed meetings (meeting_ids): a press about another is refused.
@@ -2157,7 +2228,8 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
     (next_up_rows): a Later or Schedule press about another frame, row or slot is refused. ``strips``: for each calendar
     frame the app sent with a Today strip, the refs of the blocks it suggests (strip_refs): a keep_block press about another
     frame or ref is refused. ``weeks``: for each "week" frame the app sent, the refs of the blocks it suggests (week_refs): a week
-    press about another frame, or a Keep of another ref, is refused."""
+    press about another frame, or a Keep of another ref, is refused. ``hacks``: for each Hackathons frame the app sent, the refs of
+    its cards (hackathon_refs): a Later or hackathon press about another frame or ref is refused."""
     if type(kind) is not str or kind not in REQUEST_KINDS:
         raise Refused(R_KIND)
     if type(payload) is not str:
@@ -2229,7 +2301,7 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
         return Request("go_item", _known_id(fields["id"], known), token=_go_token(fields["token"]))
     if kind == "later":
         fields = _fields(value, ("id", "ref", "when", "at"), ("id", "ref"))
-        frame_id, ref, slots = _next_up_press(fields, known, next_up)
+        frame_id, ref, slots = _next_up_press(fields, known, next_up, hacks)
         if ("when" in fields) == ("at" in fields):
             raise Refused(R_FIELD)                   # one of them, never both and never neither
         if "when" in fields:
@@ -2268,6 +2340,13 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
         if not refs or len(set(refs)) != len(refs) or any(ref not in offered for ref in refs):
             raise Refused(R_ID)                      # a block this screen did not suggest (or none at all)
         return Request("week", frame_id, key=key, refs=tuple(refs))
+    if kind == "hackathon":
+        fields = _fields(value, ("id", "ref", "key"), ("id", "ref", "key"))
+        frame_id = _known_id(fields["id"], known)
+        ref = _todo_key(fields["ref"])
+        if ref not in (hacks or {}).get(frame_id, ()):
+            raise Refused(R_ID)                      # not a card of a Hackathons frame the app sent
+        return Request("hackathon", frame_id, ref=ref, key=_choice(fields["key"], HACK_ACTS))
     if kind == "next_undo":
         fields = _fields(value, ("token",), ("token",))
         token = fields["token"]

@@ -15,6 +15,10 @@ topic "Now", built only from what the app already holds (no read, no run, no mod
   when the page and the calendar were last read (todo_rescan). With ``[todo] notion_database`` set and read (or cached),
   the owner's Notion to-do database is the list instead of the page's and the calendar's deadlines (todo_notion; the
   cards stay), and a note under it says when Notion could not be reached or the database is not shared;
+* "HACKATHONS" (``hackathons``, the "Next up" plan part 6): up to four open hackathons from the Hackathons radar's sheet (rows with
+  Status New and an apply-by day of today or later, or none; the soonest first; those put off with Later left out), each a card with
+  Apply, Details, Later and Not for me (hackathons.Hackathons, board.frames.from_hackathons), only while there are some; the sheet is
+  read again when it changed (a radar run, a press here) and not otherwise;
 * the settings card (``settings``): a change of the owner's Windows settings by recipe (settings_ui.SettingsUi.view:
   asking for the owner's OK, being made, done with its Undo, put back, or Windows switching animations off again),
   first because it waits on the owner; only while the app holds one (board.frames.from_settings). A new card (the
@@ -73,7 +77,7 @@ SYNC_MS = 1500                    # the group is compared with what the app hold
 AGENTS_FRESH_S = 30.0             # the agents' lines are read again this often (and whenever the standing agents change)
 TOPIC = "Now"
 DAY_TITLE = "Today"
-SOURCES = ("settings", "approvals", "prep", "day", "todos", "agents")     # the group's order (what waits on the owner first)
+SOURCES = ("settings", "approvals", "prep", "day", "todos", "hackathons", "agents")     # the group's order (what waits on the owner first)
 
 
 NOTHING_BOOKED = "Nothing booked today"
@@ -158,7 +162,7 @@ class NowController(QObject):
         """source -> build(frame_id) -> Built | None, for each source that has something to show now."""
         found: dict[str, Callable[[str], Any]] = {}
         builders = {"settings": self._settings, "approvals": self._approvals, "prep": self._prep, "day": self._day,
-                    "todos": self._todos, "agents": self._agents}
+                    "todos": self._todos, "hackathons": self._hackathons, "agents": self._agents}
         for source in SOURCES:
             try:
                 build = builders[source]()
@@ -451,8 +455,34 @@ class NowController(QObject):
 
         return build
 
+    def _hackathons(self) -> Callable[[str], Any] | None:
+        """The Hackathons frame (hackathons.Hackathons.view: the radar's open rows that are not put off to later, at most 4); None
+        while there is none, Documents are off or the sheet is not there. Pure reads of what the app holds; nothing is sent."""
+        controller = getattr(self.host, "hackathons", None)
+        if controller is None:
+            return None
+        plan = None
+        later = getattr(self.host, "next_up", None)
+        if later is not None:
+            try:
+                plan = later.plan(self._hour24())
+            except Exception as exc:  # noqa: BLE001 - no Later's words: no card could offer it, so no frame
+                logger.debug("Now: Later's words were not read for the hackathons (%s)", type(exc).__name__)
+        if plan is None:
+            return None
+        today = plan.now.date()
+        view = controller.view(plan, today)
+        links = getattr(getattr(self, "desk", None), "go_links", None)
+        if not view.cards or links is None:
+            return None
+        return lambda frame_id: board_frames.from_hackathons(view.cards, total=view.total, later=view.later, frame_id=frame_id,
+                                                             today=today, plan=plan, token=links.token_for)
+
     def _agents_changed(self) -> None:
         self._agents_at = None
+        hacks = getattr(self.host, "hackathons", None)       # (a radar run may have landed rows: the sheet is read again)
+        if hacks is not None and hasattr(hacks, "invalidate"):
+            hacks.invalidate()
 
     def _agents(self) -> Callable[[str], Any] | None:
         standing = getattr(self.host, "standing", None)

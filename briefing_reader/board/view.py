@@ -13,7 +13,8 @@ its place when it can't be.
                           again: only one the app sent with "retry", once per sending), todoRequested(id, key, done) (the
                           box of a to-do frame's row: ticked or not), goItemRequested(id, token) (a to-do row's Go: the app holds the link),
                           laterRequested / scheduleRequested / nextUndoRequested (a NEXT UP row's Later and Schedule, the toast's Undo),
-                          keepBlockRequested(id, refs) (Keep on the Today strip's suggested blocks),
+                          keepBlockRequested(id, refs) (Keep on the Today strip's suggested blocks), hackathonRequested(id, ref, key)
+                          (a Hackathons card's Not for me; its Later is laterRequested),
                           settingRequested(id, key, on) (a settings frame's press: a row's
                           box "tick:<n>" or a button's word), codeRequested(id, key, ask) (a code frame's press),
                           meetingRequested(id, key, card, why) (a meeting frame's press; ``why``: the owner's optional
@@ -248,7 +249,8 @@ class BoardBridge(QObject):
                  meetings: Callable[[], Mapping[str, tuple[Collection[str], Collection[str]]]] | None = None,
                  next_up: Callable[[], Mapping[str, Mapping[str, int]]] | None = None,
                  strips: Callable[[], Mapping[str, Collection[str]]] | None = None,
-                 weeks: Callable[[], Mapping[str, Collection[str]]] | None = None) -> None:
+                 weeks: Callable[[], Mapping[str, Collection[str]]] | None = None,
+                 hacks: Callable[[], Mapping[str, Collection[str]]] | None = None) -> None:
         super().__init__(parent)
         self._known = known
         self._retryable = retryable
@@ -256,6 +258,7 @@ class BoardBridge(QObject):
         self._next_up = next_up
         self._strips = strips
         self._weeks = weeks
+        self._hacks = hacks
         self._retries: deque[float] = deque()
         self._deliver = deliver
         self._clock = clock
@@ -292,7 +295,8 @@ class BoardBridge(QObject):
                                              self._meetings() if kind == "meeting" and self._meetings else None,
                                              self._next_up() if kind in ("later", "schedule") and self._next_up else None,
                                              self._strips() if kind == "keep_block" and self._strips else None,
-                                             self._weeks() if kind == "week" and self._weeks else None)
+                                             self._weeks() if kind == "week" and self._weeks else None,
+                                             self._hacks() if kind in ("later", "hackathon") and self._hacks else None)
         except protocol.Refused as refused:
             self._drop(word, refused.reason)
             return
@@ -546,6 +550,7 @@ class BoardView(QWidget):
     keepBlockRequested = Signal(str, list)           # the Today strip's Keep (Keep both): the frame, the refs of the blocks
     weekRequested = Signal(str, str, list)           # the CALENDAR screen's press: the frame, its key (protocol.WEEK_ACTS: "keep"
     #                                                  with the refs of the blocks kept, or "close" with none)
+    hackathonRequested = Signal(str, str, str)       # a Hackathons card's Not for me: the frame, the card's ref, the key ("skip")
     todoRequested = Signal(str, str, bool)           # a to-do frame's box: the frame, the row's key, ticked (True) or not
     settingRequested = Signal(str, str, bool)        # a settings frame's press: the frame, its key ("tick:<n>" or a
     #                                                  button's word: protocol.SETTING_ACTS), ticked (True) or not
@@ -595,6 +600,7 @@ class BoardView(QWidget):
         self._next_rows: dict[str, dict[str, int]] = {}
         self._strip_refs: dict[str, tuple[str, ...]] = {}     # a calendar frame's suggested blocks (a keep_block's refs)
         self._week_refs: dict[str, tuple[str, ...]] = {}      # a "week" frame's suggested blocks (a week Keep's refs)
+        self._hack_refs: dict[str, tuple[str, ...]] = {}      # a Hackathons frame's cards (a Later or Not for me press's refs)
         # The app's frames as the page has them, in the order they came: each frame's last message and its picture's
         # data: URL. The read-only tiles show them if the board falls back (also after messages were queued or sent).
         self._frames: dict[str, dict[str, Any]] = {}
@@ -786,6 +792,11 @@ class BoardView(QWidget):
                 self._week_refs[frame_id] = protocol.week_refs(self._frames[frame_id])      # (kept, even with none: its Close)
             else:
                 self._week_refs.pop(frame_id, None)
+            cards = protocol.hackathon_refs(self._frames[frame_id])
+            if cards:
+                self._hack_refs[frame_id] = cards
+            else:
+                self._hack_refs.pop(frame_id, None)
             if group_id:
                 self._frame_group.setdefault(frame_id, group_id)
         elif kind == "remove":
@@ -797,6 +808,7 @@ class BoardView(QWidget):
             self._next_rows.clear()
             self._strip_refs.clear()
             self._week_refs.clear()
+            self._hack_refs.clear()
             self._frames.clear()
             self._pictures.clear()
             self._groups.clear()
@@ -823,6 +835,7 @@ class BoardView(QWidget):
         self._next_rows.pop(frame_id, None)
         self._strip_refs.pop(frame_id, None)
         self._week_refs.pop(frame_id, None)
+        self._hack_refs.pop(frame_id, None)
         self._frames.pop(frame_id, None)
         self._pictures.pop(frame_id, None)
         self._frame_group.pop(frame_id, None)
@@ -1034,7 +1047,7 @@ class BoardView(QWidget):
         bridge = BoardBridge(page, known=lambda: self._known, deliver=self._on_request, counts=self._requests,
                              retryable=lambda: self._retryable, meetings=lambda: self._meeting_ids,
                              next_up=lambda: self._next_rows, strips=lambda: self._strip_refs,
-                             weeks=lambda: self._week_refs)
+                             weeks=lambda: self._week_refs, hacks=lambda: self._hack_refs)
         channel.registerObject("bridge", bridge)
         page.setWebChannel(channel, self._main_world)
         view.setPage(page)
@@ -1213,6 +1226,8 @@ class BoardView(QWidget):
             self.keepBlockRequested.emit(request.frame_id, list(request.refs))
         elif kind == "week":
             self.weekRequested.emit(request.frame_id, request.key, list(request.refs))
+        elif kind == "hackathon":
+            self.hackathonRequested.emit(request.frame_id, request.ref, request.key)
         elif kind == "next_undo":
             self.nextUndoRequested.emit(request.token)
         elif kind == "setting":

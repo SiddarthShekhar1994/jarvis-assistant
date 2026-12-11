@@ -364,7 +364,7 @@ class DeskController(QObject):
             go_item.connect(self._on_go_item)
         for name, handler in (("laterRequested", self._on_later), ("scheduleRequested", self._on_schedule),
                               ("keepBlockRequested", self._on_keep_block), ("nextUndoRequested", self._on_next_undo),
-                              ("weekRequested", self._on_week)):
+                              ("weekRequested", self._on_week), ("hackathonRequested", self._on_hackathon)):
             signal = getattr(view, name, None)
             if signal is not None:
                 signal.connect(handler)
@@ -831,6 +831,9 @@ class DeskController(QObject):
         if message.get("kind") == "calendar":          # the Today strip's events: each has its own Google Calendar page
             rows = (body.get("strip") or {}).get("events") if isinstance(body.get("strip"), dict) else None
         shown = any(isinstance(item, dict) and item.get("go") == token for item in rows or ())
+        if message.get("kind") == "hackathons":        # a card's Apply or Details: the frame's own tokens, nothing else
+            shown = any(isinstance(item, dict) and token in (item.get("apply"), item.get("details"))
+                        for item in body.get("rows") or ())
         week = getattr(self.host, "week_ui", None)
         if not shown and frame_id == week_view.FRAME_ID and week is not None:     # the CALENDAR screen: an event's or a chip's Go
             shown = bool(week.shows(token))
@@ -853,12 +856,35 @@ class DeskController(QObject):
         return next((item for item in rows or () if isinstance(item, dict) and item.get("ref") == ref
                      and item.get("state") == "open" and item.get("text")), None)
 
+    def _hack_card(self, frame_id: str, ref: str) -> dict[str, Any] | None:
+        """The card of a Hackathons frame the app sent that has ``ref`` (what a Later or Not for me press may be about); None for any
+        other frame or ref."""
+        message = self.feed.frame_message(frame_id) or {}
+        if message.get("kind") != "hackathons":
+            return None
+        rows = (message.get("body") or {}).get("rows")
+        return next((item for item in rows or () if isinstance(item, dict) and item.get("ref") == ref), None)
+
+    def _on_hackathon(self, frame_id: str, ref: str, key: str) -> None:
+        """A press on a card of the Hackathons frame (board.protocol's "hackathon" request, checked: a frame the app sent as that frame,
+        one of its refs, the key "skip"): Not for me. The app's hackathons controller looks the ref up in its own table of the sheet's
+        rows and sets that row's Status to Skipped through the Documents' own cell edit - on this click only - and the toast says so with
+        its Undo. The page names a ref, never a link or a place in the sheet. Counted by word only."""
+        controller = getattr(self.host, "hackathons", None)
+        if self._hack_card(frame_id, ref) is None or controller is None or key != "skip":
+            self.counts["hackathon:refused"] += 1
+            return
+        outcome = controller.skip(ref, self._now().date())
+        self.counts["hackathon:taken" if outcome.ok else "hackathon:refused"] += 1
+        self.toast(outcome.text, outcome.undo)
+        self._refresh_now()
+
     def _on_later(self, frame_id: str, ref: str, when: str, at: str) -> None:
         """The Later of a NEXT UP row (board.protocol's "later" request, checked): only an open row this frame has goes to the app's
         next_up controller, which hides it until that time (a file on this PC; Notion is never written) and says so in a toast
         with its Undo. Counted by word only."""
         controller = getattr(self.host, "next_up", None)
-        row = self._next_up_row(frame_id, ref)
+        row = self._next_up_row(frame_id, ref) or self._hack_card(frame_id, ref)    # (a Hackathons card's Later is the same Later)
         moment = next_up_time.parse_moment(at) if at else None
         if row is None or controller is None or (at and moment is None) or bool(when) == bool(at):
             self.counts["later:refused"] += 1
@@ -943,6 +969,9 @@ class DeskController(QObject):
         runs the card's own Undo, only for a token it gave. Counted by word only."""
         controller = getattr(self.host, "next_up", None)
         taken = controller is not None and bool(controller.undo(token))
+        if not taken:                                  # (a Not for me's Undo: the hackathons controller gave that token)
+            hacks = getattr(self.host, "hackathons", None)
+            taken = hacks is not None and bool(hacks.undo(token))
         self.counts["next_undo:taken" if taken else "next_undo:refused"] += 1
         if taken:
             self._refresh_now()
