@@ -872,6 +872,12 @@ class DeskController(QObject):
         if taken:
             self._refresh_now()
 
+    def next_up_rows(self) -> list[dict[str, Any]]:
+        """The open NEXT UP rows now ({"ref", "text", "summary", "link"}) for typed or said Later and Schedule (app.next_up.say); []
+        while the Now group is not there."""
+        now = getattr(getattr(self, "canvas", None), "now", None)
+        return list(now.next_up_rows()) if now is not None else []
+
     def _next_up_done(self, word: str, outcome: Any) -> None:
         self.counts[f"{word}:taken" if outcome.ok else f"{word}:refused"] += 1
         self.toast(outcome.text, outcome.undo)

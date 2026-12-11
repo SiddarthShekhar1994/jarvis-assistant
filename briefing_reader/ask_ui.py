@@ -116,6 +116,11 @@ planner that hands a request to a task says so in AskOutcome.agent_task; the app
 have the words with the line breaks a paste left in the bar's field (``_lines_of``): only a task's reading of what they
 ask for at once sees them (agent.owner); the planner, the bar, Live and the conversation have them as one line.
 
+Next up (part 3b): ``set_next_up_gate(gate)`` makes ``submit`` ask ``gate(words, spoken)`` right after the gates above and before the
+shortcuts: "I'll do the survey tonight at 8", "postpone the lab write-up to tomorrow" and "undo" right after one are read by
+next_up_say and acted on exactly as the board's Schedule and Later buttons (next_up_ui.NextUp.say); True: answered (no planner
+run, no Claude); anything else goes on as before.
+
 Instant answers (instant_ui.InstantController, only while [instant] is on): ``set_instant(take)`` makes ``submit``
 ask ``take(words, spoken)`` after a running task's gate, "web:" and the memory, follow-up, plan and prep shortcuts,
 and before the desktop's words (so a timer never flies Jarvis onto the HUD) - also while a request runs or a sign-in
@@ -504,6 +509,7 @@ class AskController(QObject):
         self._instant_skip = False                                # submit_claude: these words are Claude's
         self._settings_gate: Callable[[str], bool] | None = None  # words said while a settings card waits (voice never approves)
         self._coder_gate: Callable[[str], bool] | None = None     # words said while a coding job runs (stop / backtrack only)
+        self._next_up_gate: Callable[[str, bool], bool] | None = None   # "do the survey tonight at 8": a NEXT UP row's Later / Schedule
         self._typed_lines = ("", "")          # the last words submitted and their line breaks (agent on: _lines_of)
         self.last_task_id = 0                  # the LIVE view task of the last finished Ask (0: none)
         # While outcomeReady is handled: the LIVE task of that answer (still open; NO_TASK otherwise).
@@ -559,6 +565,12 @@ class AskController(QObject):
         True: the job took them ("stop the job", "backtrack") or answered that a card needs a click. Typed words never
         come here."""
         self._coder_gate = gate
+
+    def set_next_up_gate(self, gate: Callable[[str, bool], bool] | None) -> None:
+        """``gate(words, spoken)`` is asked for typed or spoken words before any shortcut or planner run (see the module docs); True:
+        the words were a clear Later or Schedule of one NEXT UP row (or the Undo of the last) and the app answered them. It is
+        the board button's own path: voice approves nothing here and undoes nothing."""
+        self._next_up_gate = gate
 
     def set_instant(self, take: Callable[[str, bool], bool] | None) -> None:
         """While [instant] is on: ``take(words, spoken)`` is asked before the planner (see the module docs); True: Jarvis
@@ -788,6 +800,16 @@ class AskController(QObject):
             return
         found = NO_ROUTE
         forced_local = local_llm.forced_question(text) is not None    # "local:" too: the model on this PC only
+        if (text and self._next_up_gate is not None and forced_question(text) is None and not forced_local):
+            try:
+                taken = bool(self._next_up_gate(text, bool(getattr(self, "_spoken_now", False))))
+            except Exception as exc:  # noqa: BLE001 - what the list can't answer is Ask's, as before
+                logger.warning("Ask: the Next up list's own words failed (%s)", type(exc).__name__)
+                taken = False
+            if taken:
+                logger.info("Ask: answered by the Next up list (no planner run)")
+                self.bar.take_request(text)    # taken: the words leave the bar
+                return
         if text and forced_question(text) is None and not forced_local:   # "web:" always wins over a shortcut
             found = self._route(text)
             if found.kind in MEMORY_ROUTES:

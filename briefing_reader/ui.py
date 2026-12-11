@@ -7060,6 +7060,8 @@ class AppController(QObject):
         self._init_memory_state()
         self.ask: Any = self._create_ask(ask_factory)   # ask_ui.AskController, or None while [ask] is off
         self.instant: Any = self._create_instant()      # [instant]: Jarvis's own answers and timers, or None
+        if self.ask is not None:
+            self.ask.set_next_up_gate(self._next_up_say)   # "do the survey tonight at 8", "postpone it to tomorrow" (next_up_say)
         self._create_memory()                           # the productivity bundle's memory (needs Ask)
         self.productivity: Any = self._create_productivity()   # the bundle's day read and offers (needs Ask)
         self.meetings: Any = self._create_meetings()    # [meetings]: the meeting recorder, or None while it is off
@@ -10953,6 +10955,30 @@ class AppController(QObject):
         elif ok and action is not None:
             self._tr_note(action, "approve")         # the owner's click went through
         self._ca_schedule()          # the next card that may go by itself goes now (one at a time)
+
+    def _next_up_say(self, text: str, spoken: bool) -> bool:
+        """Typed or said Later / Schedule of a NEXT UP row, or its "undo" (ask_ui's next-up gate; next_up_ui.NextUp.say): the one
+        line goes to the conversation, the bar and (when replies are spoken) the voice, the board's toast says it with the Later's
+        Undo and the Now group is drawn again. Never approves anything: a calendar card follows [autonomy] and the owner's rules as
+        a board click would. False: the words are an ordinary Ask. Never logged: the words."""
+        if self.state == STATE_QUITTING:
+            return False
+        desk = getattr(getattr(self, "look", None), "desk", None)
+        rows = desk.next_up_rows if desk is not None else (lambda: [])
+        reply = self.next_up.say(text, rows, spoken=spoken)
+        if reply is None:
+            return False
+        self._you(text)
+        self._jarvis(reply.text)
+        if self.ask is not None:
+            self.ask.show_note(reply.text, hud_text=reply.text)
+        if self.config.assistant.speak_replies:
+            self._say(KIND_RESULT, reply.text)
+        if desk is not None:
+            if reply.toast:
+                desk.toast(reply.toast, reply.undo)
+            desk._refresh_now()  # noqa: SLF001
+        return True
 
     def _next_up_result(self, action_id: str, ok: bool) -> None:
         """A calendar card's call is in: when it is the block a NEXT UP row's Schedule asked for, the board's toast says so (with

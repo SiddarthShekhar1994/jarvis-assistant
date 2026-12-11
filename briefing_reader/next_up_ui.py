@@ -10,6 +10,8 @@ calls it); it does the rest:
                                  (``app._take_ask_cards``), and the app's own "on its own" path (calendar_auto, [autonomy]
                                  calendar, owner_rules, the 10-minute Undo) carries it out - or leaves it waiting on a click in
                                  Approvals, and the row says so. Nothing here calls Google
+    say(text, rows, spoken)      typed or said Later / Schedule / undo (part 3b, next_up_say): the one open row the words name, acted on
+                                 by the two calls above, one short line back; None for anything that is not that (an ordinary Ask)
     undo(token)                  the toast's Undo: a Later brought back at once, or the card's own Undo (``app.undo_action``)
     plan(hour24)                 next_up_time.Plan for one build of the frame (canvas_now)
     on_card_result(id, ok)       a card's call is in: the toast says it, or the row's mark goes when it failed
@@ -28,7 +30,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import actions, go_links, next_up_time
+from . import actions, go_links, next_up_say, next_up_time
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +54,16 @@ class Outcome:
     ok: bool
     text: str
     undo: str = ""
+    waits: bool = False           # a Schedule whose card waits for the owner's click (Approvals)
+
+
+@dataclasses.dataclass(frozen=True)
+class Reply:
+    """What a typed or said request came to: the one line to show and say, the board's toast words ("" none) and the toast's Undo."""
+
+    text: str
+    toast: str = ""
+    undo: str = ""
 
 
 class NextUp:
@@ -65,6 +77,7 @@ class NextUp:
         self.store = next_up_time.LaterStore(directory)       # (what is past goes at the first plan(): the app is not all built yet)
         self._tokens: OrderedDict[str, tuple[str, str, float]] = OrderedDict()   # token -> (what, ref or card id, when)
         self._titles: dict[str, str] = {}
+        self._last_say: tuple[str, str, str, str, float] | None = None   # (what, ref, card id, title, when) of the last typed one
 
     # ---- the clock and the calendar ----
 
@@ -191,7 +204,101 @@ class NextUp:
             logger.info("Next up: the block's mark was not kept")
         logger.info("Next up: a calendar block was asked for")
         waits = app._ca_kind(card) is None  # noqa: SLF001 - the card waits for a click (a rule, or [autonomy] calendar is off)
-        return Outcome(True, f"{WAITING}: {label}" if waits else f"Adding to Google Calendar: {label}")
+        return Outcome(True, f"{WAITING}: {label}" if waits else f"Adding to Google Calendar: {label}", waits=waits)
+
+    # ---- typed or said (part 3b) ----
+
+    def say(self, text: str, rows: Callable[[], list[dict[str, Any]]], *, spoken: bool = False) -> Reply | None:
+        """"I'll do the survey tonight at 8", "postpone the lab write-up to tomorrow", "undo" (next_up_say): the one open NEXT UP row
+        the words name gets what the board's button would give it - the same ``schedule`` (an hour, 30 minutes for a form, a survey
+        or a reply; the app's own cards and rules decide whether it goes at once or waits for a click) or ``later`` - and one short
+        line says so. ``rows``: the open rows ({"ref", "text", "summary", "link"}), asked for only once a form was read. None: not
+        one of these, or no row, so the words are an ordinary Ask. Two rows or more: a line naming up to three, nothing done. A
+        time that has passed, or is outside 7 AM to 11 PM or the next 7 days: a line, nothing done. Voice never undoes: said "undo"
+        only points at the click. Never calls Claude, Google or Notion itself; logs words and counts only."""
+        found = next_up_say.parse(text)
+        if found is None:
+            return None
+        if found.kind == next_up_say.KIND_UNDO:
+            return self._say_undo(spoken)
+        try:
+            listed = [row for row in rows() if isinstance(row, dict) and row.get("ref") and row.get("text")]
+        except Exception as exc:  # noqa: BLE001 - no list: an ordinary Ask
+            logger.debug("Next up: the rows were not read for typed words (%s)", type(exc).__name__)
+            return None
+        matched = next_up_say.match_rows(found.thing, listed)
+        if not matched:
+            return None
+        if len(matched) > 1:
+            names = [" ".join(str(row["text"]).split())[:60] for row in matched]
+            shown = names[:3]
+            more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+            joined = ", ".join(shown[:-1]) + f" or {shown[-1]}" if len(shown) > 1 else shown[0]
+            logger.info("Next up: typed words named %d rows; none was acted on", len(matched))
+            return Reply(f"Which one: {joined}{more}? Say more of its name.")
+        row = matched[0]
+        ref = str(row["ref"])
+        title = " ".join(str(row["text"]).split())[:80]
+        now = self._wall()
+        schedule = found.kind == next_up_say.KIND_SCHEDULE
+        when = next_up_say.resolve_when(found.when, now, need_time=schedule)
+        if when.error:
+            return Reply(f"{when.error}, so nothing was done for {title}.")
+        if schedule:
+            assert when.at is not None
+            minutes = next_up_time.block_minutes(title, row.get("summary", ""))
+            outcome = self.schedule(ref, title, str(row.get("link") or ""), when.at, minutes, offered=False)
+            if not outcome.ok:
+                return Reply(f"{outcome.text}, so nothing was added to your calendar for {title}.")
+            card = (self.store.block_of(ref, now) or {}).get("card", "")
+            self._last_say = ("card", ref, card, title, self._clock())
+            said_when = f"{_say_day(when.at, now)} {next_up_time.clock_words(when.at, self._hour24())}"
+            logger.info("Next up: typed words scheduled a row (%s)", "waits" if outcome.waits else "at once")
+            if outcome.waits:
+                return Reply(f"Okay: {title}, {said_when}, is waiting for your OK in Approvals.", outcome.text)
+            hint = ("Undo is a click: press it on the card in Approvals." if spoken else "Type undo to take it back.")
+            return Reply(f"Done: {title}, {said_when}, on your calendar. {hint}", outcome.text)
+        outcome = self.later(ref, word=when.word) if when.word else self.later(ref, at=when.at)
+        if not outcome.ok:
+            return Reply(f"{outcome.text}, so {title} stays on your list.")
+        choice = next_up_time.choice_for(when.word, now) if when.word else None
+        until = choice.at if choice is not None else when.at
+        self._last_say = ("later", ref, "", title, self._clock())
+        logger.info("Next up: typed words put a row off to later")
+        assert until is not None
+        return Reply(f"Okay, {title} comes back {_say_day(until, now)} at {next_up_time.clock_words(until, self._hour24())}.",
+                     outcome.text, outcome.undo)
+
+    def _say_undo(self, spoken: bool) -> Reply | None:
+        """"undo" right after a typed Later or Schedule (within next_up_say.UNDO_S): the same Undo the toast has. None when there is
+        nothing recent (the word is an ordinary Ask)."""
+        last = self._last_say
+        if last is None or self._clock() - last[4] > next_up_say.UNDO_S:
+            return None
+        what, ref, card, title, _when = last
+        if spoken:
+            return Reply("Undo is a click, not voice: press Undo on the board's toast or on the card in Approvals.")
+        app = self.app
+        if what == "later":
+            self._last_say = None
+            released = self.store.release(ref)
+            return Reply(f"Okay, {title} is back on your list." if released else f"{title} is back on your list already.")
+        if card in app._undos:  # noqa: SLF001
+            app.undo_action(card)
+            if card in app._jobs:  # noqa: SLF001 - the card's own Undo started
+                self._last_say = None
+                return Reply(f"Okay, taking {title} off your calendar.")
+            return Reply("I could not undo it just now: press Undo on the card in Approvals.")
+        state = self.card_state(card)
+        if state == next_up_time.STATE_ADDED:
+            self._last_say = None
+            return Reply("The 10 minutes for Undo are up: remove it in Google Calendar.")
+        if state == next_up_time.STATE_WAITS and card in app._jobs:  # noqa: SLF001
+            return Reply("It is still being added: type undo again in a moment.")
+        self._last_say = None
+        if state == next_up_time.STATE_WAITS:
+            return Reply(f"{title} is still waiting in Approvals, so nothing was added. Refuse it there if you don't want it.")
+        return Reply(f"There is nothing to undo for {title}.")
 
     # ---- the toast's Undo ----
 
@@ -238,4 +345,10 @@ class NextUp:
         return Outcome(True, f"{ADDED}: {label}" if label else ADDED, self._token("card", card_id) if offered else "")
 
 
-__all__ = ["NextUp", "Outcome"]
+def _say_day(at: datetime, now: datetime) -> str:
+    """"today", "tomorrow" or the weekday's name ("Saturday") for a time said back in words."""
+    ahead = (at.date() - now.date()).days
+    return "today" if ahead == 0 else "tomorrow" if ahead == 1 else at.strftime("%A")
+
+
+__all__ = ["NextUp", "Outcome", "Reply"]

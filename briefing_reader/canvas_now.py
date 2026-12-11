@@ -289,7 +289,22 @@ class NowController(QObject):
                 return True
         return False
 
-    def _todos(self) -> Callable[[str], Any] | None:
+    def next_up_rows(self) -> list[dict[str, Any]]:
+        """The open rows of the NEXT UP list as it would be drawn now, for typed or said Later and Schedule (next_up_ui.NextUp.say):
+        {"ref", "text", "summary", "link"} - the link is the row's Go as the desk's table has it ("" none). Pure reads: nothing
+        is sent, the frame is not touched."""
+        built = self._todos(probe=True)
+        links = getattr(getattr(self, "desk", None), "go_links", None)
+        found: list[dict[str, Any]] = []
+        for row in _rows_of(built) if built is not None else []:
+            if row.get("state") != "open" or not row.get("ref") or not row.get("text"):
+                continue
+            token = row.get("go")
+            found.append({"ref": row["ref"], "text": row["text"], "summary": row.get("summary", ""),
+                          "link": links.resolve(token) if links is not None and token else ""})
+        return found
+
+    def _todos(self, probe: bool = False) -> Any:
         from . import actions
 
         host = self.host
@@ -326,6 +341,8 @@ class NowController(QObject):
                                         briefing=top, next_up=True, plan=plan)
         if (built.frame or {}).get("status") != "ok":
             return None                                 # nothing to do: no frame at rest
+        if probe:
+            return built                                # (the rows as they are now: nothing is noted, nothing sent)
 
         def build(frame_id: str) -> Any:
             made_now = board_frames.from_todos(todos, deadlines, frame_id=frame_id, now=now, statuses=statuses,
