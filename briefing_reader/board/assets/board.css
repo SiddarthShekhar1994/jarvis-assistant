@@ -294,6 +294,8 @@ button.td-box:focus-visible, :root.keys button.td-box:focus { outline: 2px solid
 .td-row.done .td-sum { color: var(--ink-4); }
 .td-row.has-go { grid-template-columns: 16px minmax(0, 1fr) fit-content(40%) 56px; }
 .td-go { justify-self: end; width: 56px; justify-content: center; }
+.td-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }       /* a briefing item's buttons, under its summary */
+.td-acts .bf-act { height: 22px; padding: 0 8px; font-size: 11px; }
 .td-row.done .td-go { visibility: hidden; }              /* (a row the owner just ticked: nothing left to go to) */
 .td-note { margin: 8px 0 0; padding-top: 8px; border-top: 1px solid var(--line-faint); color: var(--amber-tx);
            font: 400 12px/17px var(--font-body); }

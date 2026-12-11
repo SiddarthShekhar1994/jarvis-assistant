@@ -211,6 +211,9 @@ def _key(title: Any) -> str:
     return " ".join(re.sub(r"[\W_]+", " ", agenda.strip_lead(str(title or "")).casefold()).split())
 
 
+title_key = _key        # the same rule for the "Next up" list's merge (board.frames.from_todos): exact, never fuzzy
+
+
 def followup_link(address: str, thread_id: str) -> str:
     """A follow-up's thread in Gmail, opened as ``address`` (gmail.thread_link: the builder "Open in Gmail" uses); ""
     without a usable thread id."""
@@ -282,6 +285,11 @@ class TodoGo:
         said = "On your calendar" if getattr(item, "origin", "") == agenda.ORIGIN_CALENDAR else "From the briefing"
         return self._target(link, self._why(title) or said)
 
+    def item(self, item: Any) -> Target:
+        """A briefing item shown in the "Next up" list (board.frames.NextUpItem): its own link, its why as the summary."""
+        return self._target(getattr(item, "link", ""), " ".join(str(getattr(item, "why", "") or "").split())
+                            or "From the briefing")
+
     def notion(self, row: Any) -> Target:
         """A Notion to-do: the link kept when Jarvis made the row from a card with one; else, for a Career row, a Gmail
         search for the title's words (summary "Opens your mail about ..."); else the Notion page. The summary is the
@@ -325,4 +333,4 @@ def open_with(link: str, opener: Callable[[str], bool]) -> bool:
 
 
 __all__ = ["GoLinks", "LINKS_FILE", "MAX_KEPT", "MAX_LINKS", "NotionLinkStore", "SEARCH_WORDS", "SUMMARY_CAP", "TOKEN_RE", "Target", "TodoGo", "followup_link", "mail_search_link",
-           "notion_page_link", "open_with", "public_https", "search_words", "todo_go"]
+           "notion_page_link", "open_with", "public_https", "search_words", "title_key", "todo_go"]

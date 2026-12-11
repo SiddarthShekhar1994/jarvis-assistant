@@ -6326,7 +6326,12 @@ TODO_GO_ROWS = """JSON.stringify(Array.from(document.querySelectorAll('#board .t
   var sum = r.querySelector('.td-sum');
   var gb = go ? go.getBoundingClientRect() : null;
   var mb = r.querySelector('.td-meta').getBoundingClientRect();
-  return {title: r.querySelector('.td-text > span').textContent, sum: sum ? sum.textContent : null, cls: r.className,
+  return {title: r.querySelector('.td-text > span').textContent,
+          acts: Array.from(r.querySelectorAll('.td-acts button')).map(function (b) { return b.textContent; }),
+          acts_inside: Array.from(r.querySelectorAll('.td-acts button')).every(function (b) {
+            var rb = r.getBoundingClientRect(), bb = b.getBoundingClientRect();
+            return bb.left >= rb.left && bb.right <= rb.right && bb.bottom <= rb.bottom + 1; }),
+          box: r.querySelector('.td-box').tagName, sum: sum ? sum.textContent : null, cls: r.className,
           go: go ? go.textContent : null, gap: !!r.querySelector('.td-go-gap'),
           go_hidden: go ? getComputedStyle(go).visibility : null, meta_right: Math.round(mb.right),
           sum_clip: sum ? [getComputedStyle(sum).whiteSpace, getComputedStyle(sum).textOverflow,
@@ -6348,6 +6353,7 @@ def todo_go_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
     from briefing_reader.actions import STATUS_CREATED, parse_action_line
     from briefing_reader.agenda import Deadline
     from briefing_reader.board import frames, protocol
+    from briefing_reader.board.frames import NextUpItem
     from briefing_reader.go_links import GoLinks, TodoGo
     from briefing_reader.rundown import RundownItem
     from briefing_reader.todo_notion import NotionTodo
@@ -6373,9 +6379,19 @@ def todo_go_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
     lab = NotionTodo("0123456789abcdef0123456789abcdef", "Lab write-up for the seminar", "Not started", date(2026, 11, 20),
                      "", kind="Homework")
 
+    # the briefing's own items (part 2: NEXT UP): one that is the Notion row above (its buttons go on that row, its tick stays)
+    # and one that is no row at all (a row of its own: no tick, its Go and buttons)
+    brief = [
+        NextUpItem(title="Prepare the Contoso demo", key="c1", why="Demo on Friday.", when="Fri", link="https://example.org/demo",
+                   acts=("review", "done", "not_important"), token="0a1b2c3d"),
+        NextUpItem(title="Lab write-up for the seminar", key="c2", why="Professor asked for it early.", acts=("review", "done"),
+                   token="1a2b3c4d"),
+    ]
+
     def model(*finished: str) -> dict[str, Any]:
         statuses = {card.id: ("done" if card.id in finished else STATUS_CREATED) for card in cards}
-        built = frames.from_todos(cards, [exam], frame_id="tg1", now=now, statuses=statuses, notion=[lab], go=go)
+        built = frames.from_todos(cards, [exam], frame_id="tg1", now=now, statuses=statuses, notion=[lab], go=go,
+                                  briefing=brief, title=frames.NEXT_UP_TITLE)
         return dict(built.frame, group="g1", changed=False)
 
     host, board = _canvas2_start(make, wait_until, pump, (1440, 900))
@@ -6383,6 +6399,8 @@ def todo_go_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
     board.set_motion("lively")
     go_asked: list[list[Any]] = []
     tick_asked: list[list[Any]] = []
+    briefing_asked: list[list[Any]] = []
+    board.briefingRequested.connect(lambda frame_id, row, act, token: briefing_asked.append([frame_id, row, act, token]))
     board.goItemRequested.connect(lambda frame_id, token: go_asked.append([frame_id, token]))
     board.todoRequested.connect(lambda frame_id, key, done: tick_asked.append([frame_id, key, done]))
     first = model()
@@ -6406,6 +6424,8 @@ def todo_go_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
                          QPoint(int(at["left"] + at["width"] / 2), int(at["top"] + at["height"] / 2)))
 
     report["before"] = rows()
+    report["next_up_title"] = main_world(board, "document.getElementById('title-tg1').textContent")
+    report["acts_rows"] = [row["title"] for row in report["before"]]
     stills = os.environ.get("JARVIS_PROBE_STILLS", "")
     if stills:
         Path(stills).mkdir(parents=True, exist_ok=True)
@@ -6415,6 +6435,14 @@ def todo_go_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
           return Array.from(el.attributes).some(function (a) { return /pwned|onerror|https?:|g[0-9a-f]{20}/.test(a.value); }); }),
         made: document.querySelectorAll('#board .frame img, #board .frame a, #board .frame script').length,
         links_in_text: /https?:/.test(document.querySelector('#board .frame').textContent)})"""))
+
+    # 0. a real click on a briefing item's own button asks "briefing" with the frame, the row's place, the word and its token
+    report["rows_order"] = [row["title"] for row in rows()]
+    click("button.bf-act", "Prepare the Contoso demo")
+    pump(0.4)
+    report["briefing_asked"] = [list(item) for item in briefing_asked]
+    report["tick_asked_after_act"] = [list(item) for item in tick_asked]
+    report["go_asked_after_act"] = len(go_asked)
 
     # 1. a real click on a row's Go asks once, with the frame and the token only
     click("button.td-go", "Harbor Lights")
@@ -6455,6 +6483,11 @@ def todo_go_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
         dict(base, body={"rows": [dict(row, go=token, state="done")]}),
         dict(base, body={"rows": [dict(row, go=token, text="", meta="+1 MORE")]}),
         dict(base, body={"rows": [dict(row, url="https://example.org/")]}),
+        dict(base, body={"rows": [dict(row, acts=["done"])]}),                                    # a button with no token
+        dict(base, body={"rows": [dict(row, acts=["rm"], act_token="0a1b2c3d")]}),                # a word that is not a button
+        dict(base, body={"rows": [dict(row, acts=["done", "done"], act_token="0a1b2c3d")]}),
+        dict(base, body={"rows": [dict(row, acts=["done"], act_token="0a1b2c3d", state="done")]}),
+        dict(base, body={"rows": [dict(row, acts=["done"], act_token="https://example.org/")]}),
     ]
     report["page_refuses"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in bad]
     refused = []
