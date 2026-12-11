@@ -10,8 +10,9 @@ Qt-free helpers (tested on their own):
         The rundown of one page on a worker thread (the ask thread: never beside an Ask). Cancelled already: Jarvis's
         own ranking, nothing checked or counted. A cached rundown costs no run and counts nothing. Otherwise the test
         guard (the real runner is refused while JARVIS_DESKTOP_TEST_GUARD=1),
-        Ask off, no engine, Claude Code not ready or Ask's caps reached give Jarvis's own ranking at once; a run that
-        starts counts in Ask's usage log (ask_usage.json) as one planner run, finished with its time and outcome word.
+        Ask off, no engine, Claude Code not ready, Ask paused (extra usage) or the briefing's own daily cap reached give
+        Jarvis's own ranking at once (Ask's hourly / daily caps never refuse it: bug hunt E-B7); a run that starts
+        counts in Ask's usage log (ask_usage.json) as one run of kind "rundown", finished with its time and outcome word.
     rundown_script(full, rundown, *, address) -> Script
         The script the reading screen plays: section 0 the rundown ("Four things today, sir." then what Jarvis says),
         then the whole page (models.Script.rundown: Play reads section 0 only, Read everything the whole page with its
@@ -57,6 +58,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from . import blocks, holo, hud
+from .ask.usage import KIND_RUNDOWN
 from .actions import EMAIL, IDN_WARNING, OPEN, REPLY, ProposedAction, idn_host, link_host, web_link_allowed
 from .briefing_prefs import (VERDICT_DONE, VERDICT_IMPORTANT, VERDICT_NOT_IMPORTANT, BriefingPrefs, PrefEntry,
                              prefs_path)
@@ -213,15 +215,16 @@ def run_rundown(request: RundownRequest, *, engine: Any = None, usage: Any = Non
     run_id = ""
     if usage is not None:
         try:
-            caps = usage.check()
+            caps = usage.check(rundown=True)          # Ask's caps never refuse the briefing (its own daily cap)
         except Exception as exc:  # noqa: BLE001
             logger.info("Rundown: Ask's caps were not read (%s)", type(exc).__name__)
             caps = None
         if caps is not None and not caps.allowed:
-            logger.info("Rundown: Ask's limit is reached; Jarvis's own ranking")
+            logger.info("Rundown: %s; Jarvis's own ranking", "Ask is paused" if getattr(caps, "held", False)
+                        else "the briefing's daily runs are used up")
             return fallback_rundown(request, reason="limit")
         try:
-            run_id = usage.start()
+            run_id = usage.start(kind=KIND_RUNDOWN)
         except Exception as exc:  # noqa: BLE001 - the run still counts in memory where it can
             logger.info("Rundown: the run was not counted (%s)", type(exc).__name__)
     started = time.monotonic()

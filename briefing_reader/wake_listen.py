@@ -61,6 +61,8 @@ RETRY_S = 5.0                     # a microphone that would not open is tried ag
 RETRY_MAX_S = 60.0                # time up to this (PortAudio is not started every few seconds all day)
 REFRESH_S = 600.0                 # PortAudio is started again this often while listening (a new default, new devices)
 SILENT_S = 20.0                   # a microphone that gives only digital silence this long is "silent_mic"
+SOUND_FRAMES = 17                 # sound only counts after this many 30 ms frames above muted in a row (about 0.5 s):
+                                  # a muted microphone's lone blips kept flipping "silent_mic" off (audit 2026-12-06)
 PREROLL_S = 1.6                   # handed over from before the wake (all of "Hey Jarvis", for a one-breath request)
 PREROLL_BYTES = int(PREROLL_S * wake.SAMPLE_RATE) * wake.BYTES_PER_SAMPLE
 AUDIO_LINE_MS = 50                # a hand-off's audio, this much a line (the talk hears it this soon)
@@ -324,13 +326,15 @@ class Listener:
         self._room_db: float | None = None
         self._recent = deque(maxlen=SPEAKING_FRAMES)
         self._last_sound = 0.0
+        self._sound_run = 0               # frames above muted in a row (see SOUND_FRAMES)
 
     def _levels(self, chunk: bytes, now: float) -> None:
         self._level_pending += chunk
         while len(self._level_pending) >= talk.FRAME_BYTES:
             db = talk.frame_db(bytes(self._level_pending[:talk.FRAME_BYTES]))
             del self._level_pending[:talk.FRAME_BYTES]
-            if db > talk.MUTED_DB:
+            self._sound_run = self._sound_run + 1 if db > talk.MUTED_DB else 0
+            if self._sound_run >= SOUND_FRAMES:
                 self._last_sound = now
                 if self.state == STATE_SILENT:
                     self._set_state(STATE_LISTENING, mic=self._mic[0], default=self._mic[1])

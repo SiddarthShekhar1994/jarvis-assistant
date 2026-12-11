@@ -60,8 +60,10 @@ FOLLOWUPS_FILE = "followups.json"
 NOREPLY_LOCALS = frozenset({"noreply", "no-reply", "no_reply", "donotreply", "do-not-reply", "do_not_reply",
                             "notification", "notifications", "notify", "mailer-daemon", "postmaster", "bounce",
                             "bounces", "newsletter", "digest", "calendar-notification"})
-CALENDAR_SUBJECT_RE = re.compile(r"^(?:invitation|updated invitation(?: with note)?|accepted|declined|"
-                                 r"tentatively accepted|cancel+ed event(?: with note)?)\s*:", re.IGNORECASE)
+# Google Calendar's own subjects. An organizer the owner never wrote to gets "Invitation from an unknown sender: ..."
+# with the organizer (a person) as sender: those topped "Waiting on you" (bug hunt L-B6).
+CALENDAR_SUBJECT_RE = re.compile(r"^(?:(?:updated )?invitation(?: from an unknown sender)?(?: with note)?|accepted|"
+                                 r"declined|tentatively accepted|cancel+ed event(?: with note)?)\s*:", re.IGNORECASE)
 CALENDAR_SENDER = "calendar-notification@google.com"
 # A subject that looks like account security or money: the thread is counted, never listed, and its
 # subject is not kept (narrower than ask.mail's search filter on purpose: "Code review for lab 3" is
