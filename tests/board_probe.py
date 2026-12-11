@@ -2257,6 +2257,27 @@ _HELD_HOOK = r"""(function () {
   return 1;
 })()"""
 
+# "It grows" is sampled by the page itself, by the grow's own clock: the first frame at least 60 ms into its 260 ms. A
+# Python wait of 60 ms after the card shows ran past the whole grow on a loaded PC (the "Next up" suite, 2026-12-11).
+_GROW_HOOK = r"""(function () {
+  window.__grow = null;
+  var began = performance.now();
+  function look() {
+    var card = document.querySelector('#big .big-card');
+    var grow = card ? card.getAnimations().filter(function (a) {
+      return !(a instanceof CSSTransition) && !(a instanceof CSSAnimation) && a.playState === 'running'; })[0] : null;
+    if (grow && grow.currentTime >= 60) {
+      var r = card.getBoundingClientRect();
+      window.__grow = {transform: getComputedStyle(card).transform, at: Math.round(grow.currentTime),
+                       card: {left: r.left, top: r.top, width: r.width, height: r.height}};
+    } else if (performance.now() - began < 10000) {
+      requestAnimationFrame(look);
+    }
+  }
+  requestAnimationFrame(look);
+  return 1;
+})()"""
+
 # Part 5c fixes, round 2: a test-only layout mark in the view's bottom-right corner, magenta while the page is laid out
 # wide (open big) and cyan at its own size; a MutationObserver repaints it before the next frame, so every frame Qt can
 # show carries the layout it was made for. (CSSOM: the page's policy allows it; no style sheet, no markup.)
@@ -2468,14 +2489,19 @@ def big_case(wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> di
     report["frame_start"] = start
     proxy = board.web_view().focusProxy()
     point = QPoint(int(start["left"] + start["width"] / 2), int(start["top"] + 30))
+    main_world(board, _GROW_HOOK)
     opening.clear()
     _double_click(proxy, point)
     opened_at = time.monotonic()
     wait_until(lambda: desk.big.state() == "open", 5)
     report["veil_shown"] = reading.desk_page().veil.shown()
     wait_until(lambda: page()["card"] is not None, 5)
-    pump(0.06)
-    report["mid_open"] = page()
+
+    def grown() -> Any:
+        return json.loads(main_world(board, "JSON.stringify(window.__grow)") or "null")
+
+    wait_until(lambda: grown() is not None, 5)
+    report["mid_open"] = {**page(), **(grown() or {})}        # the page's own mid-grow sample (none: the page's now)
     pump(0.7)
     report["open"] = page()
     report["open_view"] = list(board.geometry().getRect())
