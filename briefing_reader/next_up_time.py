@@ -516,13 +516,15 @@ class Plan:
         return self.store is not None and self.store.back(ref, self.now)
 
     def mark(self, ref: str) -> tuple[str, bool] | None:
-        """The words of the block already asked for this row ("✓ Sat 10 AM"; waiting: "Sat 10 AM waits for you") and whether it still
+        """The words of the block already asked for this row ("✓ Sat 10 AM", "✓ 7 PM" for today; waiting: "Sat 10 AM · waits") and whether it still
         waits for the owner's OK; None when there is none (or its card failed, was refused or is gone)."""
         entry = self.store.block_of(ref, self.now) if self.store is not None else None
         if entry is None or self.card_state is None:
             return None
         state = self.card_state(entry["card"])
         label = entry.get("label", "")
+        if label.startswith("Today "):
+            label = label[len("Today "):]              # today's block is just its time ("✓ 7 PM"); another day keeps its word
         if state == STATE_ADDED:
             return f"✓ {label}", False
         if state == STATE_WAITS:

@@ -592,7 +592,8 @@ class KeepTests(later.ScheduleFlowCase):
         self.done(card)
         self.assertEqual([call[0] for call in self.writes(self.personal)], ["create"])
         self.assertIn(card.id, self.c._undos)                                                # the 10-minute Undo
-        self.assertEqual(self.next_up.plan().mark(suggested["ref"]), (f"✓ {self.toasts[0][0].split(': ')[1]}", False))
+        self.assertEqual(self.next_up.plan().mark(suggested["ref"]),
+                         (f"✓ {self.toasts[0][0].split(': Today ')[1]}", False))              # today: the time alone, no "Today"
         self.assertTrue(self.toasts[0][0].startswith("Adding to Google Calendar: Today "), self.toasts)
         self.assertEqual(self.desk.counts["keep_block:taken"], 1)
         blocks = self.blocks()                                                               # drawn again: solid, and not suggested twice

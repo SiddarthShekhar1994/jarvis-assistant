@@ -6968,6 +6968,28 @@ SETTING_FRAME = """JSON.stringify((function () {
 })())"""
 
 
+BIG_DAY = """JSON.stringify((function () {
+  var card = document.querySelector('#big .big-card');
+  if (!card) { return null; }
+  var rows = card.querySelector('.cal-rows'), strip = card.querySelector('.cal-strip');
+  var box = function (x) { var r = x.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+  var rowTexts = Array.from(card.querySelectorAll('.cal-row')).map(function (x) { return x.children[0].textContent + ' ' + x.children[1].textContent; });
+  var parts = Array.from(card.querySelectorAll('.cal-sl, .cal-ad, .cal-st-hours span, .cal-now-mark b, .cal-sug-w, .cal-sg-t, .cal-sg-w, .cal-keep, '
+    + '.cal-rows .cal-time, .cal-rows .cal-title, .cal-rows .cal-meta, .cal-pill')).filter(function (x) {
+      return getComputedStyle(x).visibility !== 'hidden' && x.offsetParent !== null; }).map(function (x) { return [x.className + ':' + x.textContent.slice(0, 14)].concat(box(x)); });
+  var found = [];
+  for (var i = 0; i < parts.length; i += 1) {
+    for (var j = i + 1; j < parts.length; j += 1) {
+      var a = parts[i], b = parts[j];
+      if (a[1] < b[3] - 0.5 && b[1] < a[3] - 0.5 && a[2] < b[4] - 0.5 && b[2] < a[4] - 0.5) { found.push([a[0], b[0]]); }
+    }
+  }
+  return {strip: !!strip, rows_display: rows ? getComputedStyle(rows).display : null, rows: rowTexts, pills: card.querySelectorAll('.cal-pill').length,
+          now: card.querySelector('.cal-now-mark b') ? card.querySelector('.cal-now-mark b').textContent : null, touching: found,
+          strip_box: strip ? box(strip) : null, rows_box: rows ? box(rows) : null};
+})())"""
+
+
 STRIP_STATE = """JSON.stringify((function () {
   var root = document.querySelector('#board .cal-strip');
   if (!root) { return null; }
@@ -6995,7 +7017,42 @@ STRIP_STATE = """JSON.stringify((function () {
           rows: Array.from(document.querySelectorAll('#board .cal-row')).map(function (x) { return x.children[1].textContent; }),
           plot: [plot.left, plot.top, plot.right, plot.bottom], root: [rb.left, rb.top, rb.right, rb.bottom],
           caption: Array.from(root.querySelectorAll('.cal-sug .cal-sg')).map(function (x) { return x.textContent; }),
-          active: document.activeElement ? (document.activeElement.className + '|' + document.activeElement.textContent) : ''};
+          rows_display: document.querySelector('#board .cal-rows') ? getComputedStyle(document.querySelector('#board .cal-rows')).display : null,
+          pills: document.querySelectorAll('#board .cal-pill').length,
+          clash: Array.from(root.querySelectorAll('.cal-st-hours span[data-clash]')).map(function (x) { return x.textContent; }),
+          sug_rows: Array.from(root.querySelectorAll('.cal-sug .cal-sg')).map(function (x) {
+            var t = x.querySelector('.cal-sg-t').getBoundingClientRect(), w = x.querySelector('.cal-sg-w').getBoundingClientRect();
+            var k = x.querySelector('.cal-keep').getBoundingClientRect();
+            return {top: [t.top, w.top, k.top], title: [t.left, t.right], time: [w.left, w.right], keep: [k.left, k.right, k.top, k.bottom]};
+          }),
+          sug_head: root.querySelector('.cal-sug-w') ? (function () { var h = root.querySelector('.cal-sug-w').getBoundingClientRect();
+            return [h.left, h.top, h.right, h.bottom]; })() : null,
+          both: root.querySelector('.cal-keep-all') ? (function () { var b = root.querySelector('.cal-keep-all').getBoundingClientRect();
+            return [b.left, b.top, b.right, b.bottom]; })() : null,
+          touching: (function () {
+            var parts = [];
+            Array.from(root.querySelectorAll('.cal-sl, .cal-ad, .cal-st-hours span, .cal-now-mark b, .cal-sug-w, .cal-sg-t, .cal-sg-w, .cal-keep'))
+              .forEach(function (x) {
+                if (getComputedStyle(x).visibility === 'hidden' || x.offsetParent === null) { return; }
+                var r = x.getBoundingClientRect();
+                parts.push([x.className + ':' + x.textContent.slice(0, 14), r.left, r.top, r.right, r.bottom]);
+              });
+            Array.from(document.querySelectorAll('#board .cal-rows .cal-title, #board .cal-rows .cal-time, #board .cal-pill')).forEach(function (x) {
+              if (x.offsetParent === null) { return; }
+              var r = x.getBoundingClientRect();
+              parts.push([x.className + ':' + x.textContent.slice(0, 14), r.left, r.top, r.right, r.bottom]);
+            });
+            var found = [];
+            for (var i = 0; i < parts.length; i += 1) {
+              for (var j = i + 1; j < parts.length; j += 1) {
+                var a = parts[i], b = parts[j];
+                if (a[1] < b[3] - 0.5 && b[1] < a[3] - 0.5 && a[2] < b[4] - 0.5 && b[2] < a[4] - 0.5) { found.push([a[0], b[0]]); }
+              }
+            }
+            return found;
+          })(),
+          active: document.activeElement ? (document.activeElement.className + '|' + (function (e) {
+            var c = e.cloneNode(true); c.querySelectorAll('.cal-tip').forEach(function (x) { x.remove(); }); return c.textContent; })(document.activeElement)) : ''};
 })())"""
 
 
@@ -7120,6 +7177,18 @@ def day_strip_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settl
         Path(stills).mkdir(parents=True, exist_ok=True)
         host.grab().save(str(Path(stills) / "day_strip_1.png"))
 
+    # 1b. the frame opened big: the rows (every event again, the free gaps) come back under the strip; no second NOW badge
+    board.apply({"type": "big", "state": "open", "id": "ds1", "x": 0, "y": 0, "w": 1440, "h": 900})
+    wait_until(lambda: main_world(board, "board.counts().big") == "open", 5)
+    pump(1.0)
+    report["big"] = json.loads(main_world(board, BIG_DAY))
+    if stills:
+        host.grab().save(str(Path(stills) / "day_strip_big.png"))
+    board.apply({"type": "big", "state": "close", "id": ""})
+    wait_until(lambda: main_world(board, "board.counts().big") != "open", 5)
+    pump(1.0)
+    report["rest_after_big"] = state()["rows_display"]
+
     # 2. a real click on the first Keep asks once with the frame and the ref only; a second press meanwhile asks nothing
     keep_box = state()["keeps"][0]["box"]
     click(keep_box)
@@ -7158,6 +7227,16 @@ def day_strip_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settl
     report["event_click_asked"] = [list(item) for item in go_asked]
     click(box_of("#board .cal-ev", "Northwind sync"))
     report["event_without_page_asked"] = len(go_asked)
+    # 5b. a real hover shows the block's whole name and time (a tip: never an attribute); away again, it is gone
+    QTest.mouseMove(board.web_view().focusProxy(), centre(box_of("#board .cal-ev", "Northwind sync")))
+    pump(0.4)
+    tip_js = ("JSON.stringify(Array.from(document.querySelectorAll('#board .cal-tip')).filter(function (t) { return "
+              "getComputedStyle(t).display !== 'none'; }).map(function (t) { var r = t.getBoundingClientRect(); "
+              "return [t.textContent, r.top >= t.parentNode.getBoundingClientRect().bottom - 1]; }))")
+    report["hover_tip"] = json.loads(main_world(board, tip_js))
+    QTest.mouseMove(board.web_view().focusProxy(), QPoint(900, 700))
+    pump(0.4)
+    report["hover_tip_away"] = json.loads(main_world(board, tip_js))
 
     # 6. the strip a minute later: the clock's parts move, the buttons stay (and keep the keyboard)
     board.set_motion("lively")
@@ -7179,7 +7258,8 @@ def day_strip_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settl
     sug = first[0]["body"]["strip"]["blocks"]                              # (the two suggested starts, as the app keeps them)
     for block, card in zip(sug, ("a1b2c3d4e5f60001", "a1b2c3d4e5f60002")):
         start = datetime.fromisoformat(block["at"])
-        store.block(block["ref"], card, start, start + timedelta(minutes=block["end"] - block["start"]), "Today")
+        store.block(block["ref"], card, start, start + timedelta(minutes=block["end"] - block["start"]),
+                    next_up_time.when_words(start.replace(tzinfo=None), wall))
         cards[card] = "added"
     here2 = make_now()
     after = frames_now(here2)
@@ -7189,6 +7269,8 @@ def day_strip_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settl
     report["after_meta"] = after[0]["meta"]
     report["after_rows"] = [row["sched"] for row in after[1]["body"]["rows"] if row.get("sched")]
     if stills:
+        QTest.mouseMove(board.web_view().focusProxy(), QPoint(900, 700))           # (the pointer away: no frame lit, no tip)
+        pump(0.8)
         host.grab().save(str(Path(stills) / "day_strip_2.png"))
     report["kept_anim_lively"] = next(item["anim"] for item in report["after"]["items"] if "kept" in item["cls"])
     board.set_motion("off")

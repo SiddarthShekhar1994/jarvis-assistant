@@ -260,7 +260,9 @@
     }
     place(node, (item.start - first) / span, (item.end - item.start) / span);
     node.style.setProperty('--lane', String(item.lane));
-    node.append(make('span', 'cal-bt', item.title), make('span', 'cal-sr', ', ' + item.time + tail));
+    var tip = make('span', 'cal-tip', item.title + ' \u00b7 ' + item.time);   // the whole name and the time, on hover or focus
+    tip.setAttribute('aria-hidden', 'true');
+    node.append(make('span', 'cal-bt', item.title), make('span', 'cal-sr', ', ' + item.time + tail), tip);
     return node;
   }
 
@@ -275,7 +277,7 @@
     }, KEEP_HOLD_MS);
   }
 
-  function dayStrip(frameId, strip) {
+  function dayStrip(frameId, strip, clock) {
     var span = strip.last - strip.first;
     var root = make('div', 'cal-strip');
     var lanes = 1;
@@ -315,7 +317,7 @@
       place(past, 0, (strip.now_min - strip.first) / span);
       var line = make('i', 'cal-now-mark');
       line.setAttribute('aria-hidden', 'true');
-      line.appendChild(make('b', '', WORDS.stripNow));
+      line.appendChild(make('b', '', clock ? WORDS.stripNow + ' ' + clock : WORDS.stripNow));   // "NOW 6:40": the clock is its label
       place(line, (strip.now_min - strip.first) / span, 0);
       plot.append(past, line);
     }
@@ -339,6 +341,9 @@
       }
     });
     root.append(hours, plot);
+    if (strip.now_min >= 0 && typeof ResizeObserver === 'function') {
+      new ResizeObserver(function () { fitStrip(root); }).observe(root);     // (drawn once it has a width, and again at each resize)
+    }
     if (wanted.length) {                         // the suggested blocks, each with its Keep; Keep both for the two
       var line2 = make('div', 'cal-sug');
       var buttons = [];
@@ -374,6 +379,29 @@
     return root;
   }
 
+  function fitStrip(root) {                    // the NOW label has its own place: an hour label it would touch steps aside
+    var label = root.querySelector('.cal-now-mark b');
+    var space = root.getBoundingClientRect();
+    Array.prototype.forEach.call(root.querySelectorAll('.cal-st-hours span'), function (hour) {
+      hour.removeAttribute('data-clash');
+    });
+    if (!label) {
+      return;
+    }
+    label.removeAttribute('data-left');
+    var box = label.getBoundingClientRect();
+    if (box.right > space.right) {             // too near the end of the day: the label goes to the line's left
+      label.setAttribute('data-left', '');
+      box = label.getBoundingClientRect();
+    }
+    Array.prototype.forEach.call(root.querySelectorAll('.cal-st-hours span'), function (hour) {
+      var other = hour.getBoundingClientRect();
+      if (other.right + 6 > box.left && other.left - 6 < box.right) {
+        hour.setAttribute('data-clash', '');
+      }
+    });
+  }
+
   KINDS.calendar = function (body, frame) {
     var data = frame.body;
     if (!onlyKeys(data, ['first', 'last', 'now_min', 'ticks', 'spans', 'now', 'rows', 'strip'])
@@ -400,7 +428,7 @@
         && CALENDAR_STATES.indexOf(row.state) >= 0;
     });
     if (data.strip) {
-      body.appendChild(dayStrip(frame.id, data.strip));           // the Today strip takes the day bar's place
+      body.appendChild(dayStrip(frame.id, data.strip, data.now));  // the Today strip takes the day bar's place
     }
     if (bar && !data.strip) {
       var length = data.last - data.first;
@@ -428,7 +456,7 @@
     }
     var table = make('div', 'cal-rows');
     var horizon = -1;                          // the now-line goes between the past and what comes next
-    if (data.now) {
+    if (data.now && !data.strip) {             // (the Today strip has its own NOW mark: no second badge over the rows)
       horizon = rows.length;
       for (var index = 0; index < rows.length; index += 1) {
         if (rows[index].state !== 'past') {
@@ -2515,6 +2543,7 @@
     var plot = was.querySelector('.cal-plot'), fresh = now.querySelector('.cal-plot');
     Array.prototype.slice.call(plot.children).filter(stripClock).forEach(function (node) { node.remove(); });
     Array.prototype.slice.call(fresh.children).filter(stripClock).forEach(function (node) { plot.appendChild(node); });
+    fitStrip(was);
   }
 
   function patchDay(old, fresh) {

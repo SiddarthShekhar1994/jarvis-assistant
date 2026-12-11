@@ -2900,7 +2900,44 @@ class DayStripTests(BoardProbeCase):
         self.assertEqual(styles["Write the Tailspin lab report"], ("cal-bk", "dashed"))
         self.assertEqual(report["meta"], "Thu Dec 10 \u00b7 4 events \u00b7 2 suggested")
         self.assertTrue(before["past"] > 0 and before["past_bg"].startswith("repeating-linear-gradi"))
-        self.assertEqual(before["now_mark"], "Now")
+        self.assertEqual(before["now_mark"], "Now 6:40")                                 # the clock is the strip's NOW label
+
+    def test_the_board_size_shows_the_strip_only_and_the_list_under_it_comes_back_only_when_opened_big(self) -> None:
+        report = self.report("day_strip")
+        before = report["before"]
+        self.assertEqual(before["rows_display"], "none")                                 # no event twice at the board's size
+        self.assertEqual(before["pills"], 0)                                             # and no second NOW badge over the rows
+        for item in before["items"]:
+            self.assertRegex(item["sr"], r"^, \d", item["title"])                         # each block's time is in its name
+        big = report["big"]
+        self.assertTrue(big["strip"])
+        self.assertEqual((big["rows_display"], big["pills"]), ("grid", 0))
+        self.assertEqual(big["rows"][1:3], ["7:30-8:30 PM Contoso design review",
+                                            "8:00-9:00 PM Northwind sync with the Adatum team and Harbor Lights"])
+        self.assertGreaterEqual(big["rows_box"][1], big["strip_box"][3])                  # under the strip, not over it
+        self.assertEqual(report["rest_after_big"], "none")                                # back at the board: strip only
+        self.assertEqual(big["now"], "Now 6:40")
+
+    def test_nothing_touches_another_part_at_the_board_size_or_big_and_the_now_label_has_its_own_place(self) -> None:
+        report = self.report("day_strip")
+        for name, state in (("before", report["before"]), ("big", report["big"]), ("after", report["after"]),
+                            ("tomorrow", report["tomorrow"])):
+            self.assertEqual(state["touching"], [], name)
+        self.assertEqual(report["before"]["clash"], ["7 PM"])                             # the hour label the NOW label would touch
+
+    def test_each_suggestion_has_its_own_aligned_row_and_keep_both_stands_alone_at_the_end(self) -> None:
+        report = self.report("day_strip")
+        before = report["before"]
+        first, second = before["sug_rows"]
+        self.assertLess(before["sug_head"][3], min(first["top"]))                         # the word SUGGESTED above both rows
+        self.assertLess(max(first["top"]), min(second["top"]))                            # one row each, one under the other
+        self.assertLess(max(first["top"]) - min(first["top"]), 8)                         # title, time and Keep on one line
+        self.assertLess(max(second["top"]) - min(second["top"]), 8)
+        self.assertEqual(first["title"][0], second["title"][0])                           # the columns line up
+        self.assertEqual(first["time"], second["time"])
+        self.assertEqual(first["keep"][:2], second["keep"][:2])
+        self.assertGreater(before["both"][1], second["keep"][3] - 1)                      # Keep both under the Keeps, alone
+        self.assertEqual(round(before["both"][2]), round(first["keep"][1]))               # its end on their end
 
     def test_overlapping_blocks_do_not_collide_and_each_shows_one_clipped_name(self) -> None:
         report = self.report("day_strip")
@@ -2936,6 +2973,12 @@ class DayStripTests(BoardProbeCase):
         self.assertEqual(report["event_without_page_asked"], 1)
         self.assertEqual(report["tokens"]["Northwind sync with the Adatum team and Harbor Lights"], "")
 
+    def test_a_hover_shows_the_blocks_whole_name_and_time_below_it_and_away_it_is_gone(self) -> None:
+        report = self.report("day_strip")
+        self.assertEqual(report["hover_tip"],
+                         [["Northwind sync with the Adatum team and Harbor Lights \u00b7 8:00-9:00 PM", True]])
+        self.assertEqual(report["hover_tip_away"], [])
+
     def test_the_minute_patch_keeps_the_same_node_and_the_focus_and_moves_the_now_mark(self) -> None:
         report = self.report("day_strip")
         self.assertEqual(report["patched"], {"same": True, "mark_moved": True, "active": "f-act cal-keep", "keeps": 3, "before": 3})
@@ -2947,7 +2990,7 @@ class DayStripTests(BoardProbeCase):
         self.assertEqual([(item["cls"], item["style"]) for item in kept], [("cal-bk kept", "solid")] * 2)
         self.assertEqual(after["keeps"], [])
         self.assertEqual(report["after_meta"], "Thu Dec 10 \u00b7 4 events")
-        self.assertEqual(report["after_rows"], ["\u2713 Today", "\u2713 Today"])
+        self.assertEqual(report["after_rows"], ["\u2713 7 PM", "\u2713 9 PM"])           # the booked time, not the due word
         self.assertEqual((report["kept_anim_lively"], report["kept_anim_off"]), ("0.32s", "0s"))
         self.assertEqual(report["waits"], [["cal-bk kept", "solid"], ["cal-bk waits", "dashed"]])
 

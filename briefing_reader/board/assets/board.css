@@ -189,8 +189,13 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 }
 .cal-now-mark b {
   position: absolute; bottom: 100%; left: 4px; margin-bottom: 1px; width: max-content; white-space: nowrap; color: var(--holo-hi);
-  font: 600 9px/10px var(--font-mono); letter-spacing: .14em; text-transform: uppercase;
+  font: 600 9px/10px var(--font-mono); letter-spacing: .14em; text-transform: uppercase; font-variant-numeric: tabular-nums;
 }
+.cal-now-mark b[data-left] { left: auto; right: 4px; }                    /* too near the end of the day: to the line's left */
+.cal-st-hours span[data-clash] { visibility: hidden; }                    /* an hour label the NOW label would touch */
+/* The strip is the day in the board's size; the rows under it (every event again, the free gaps) are for the frame opened big. */
+.cal-strip ~ .cal-rows { display: none; }
+.big-card .cal-strip ~ .cal-rows { display: grid; }
 .cal-ev, .cal-bk {
   position: absolute; left: var(--at); width: var(--w); min-width: 6px; top: calc(8px + var(--lane, 0) * 28px); height: 24px;
   box-sizing: border-box; margin: 0; padding: 0 6px; display: block; text-align: left; overflow: hidden;
@@ -208,9 +213,18 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 @keyframes cal-kept { from { background-color: color-mix(in srgb, var(--holo) 10%, transparent); } }
 .cal-ev:focus-visible, :root.keys .cal-ev:focus, .cal-keep:focus-visible, :root.keys .cal-keep:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
 .cal-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.cal-sug { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 8px; }
-.cal-sug-w { color: var(--ink-4); font-size: 9px; line-height: 12px; letter-spacing: .14em; text-transform: uppercase; }
-.cal-sg { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.cal-tip { display: none; }
+.cal-ev:is(:hover, :focus-visible), .cal-bk:hover, :root.keys .cal-ev:focus { overflow: visible; z-index: 4; }
+:is(.cal-ev, .cal-bk):is(:hover, :focus-visible) > .cal-tip, :root.keys .cal-ev:focus > .cal-tip {
+  display: block; position: absolute; left: -1px; top: 100%; margin-top: 3px; padding: 2px 6px; width: max-content; max-width: 260px;
+  border: 1px solid var(--line-strong); background: rgba(2, 10, 14, .98); color: var(--ink-1); white-space: normal; text-align: left;
+  font: 400 11px/15px var(--font-body); unicode-bidi: plaintext; pointer-events: none;
+}
+/* The suggested blocks, one row each - title, time, Keep - on three columns, and Keep both alone at the end under the Keeps. */
+.cal-sug { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px 12px; margin-top: 10px; }
+.cal-sug-w { grid-column: 1 / -1; color: var(--ink-4); font-size: 9px; line-height: 12px; letter-spacing: .14em; text-transform: uppercase; }
+.cal-sg { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center; min-width: 0; }
+.cal-keep-all { grid-column: 1 / -1; justify-self: end; }
 .cal-sg-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-1); font: 400 13px/18px var(--font-body); unicode-bidi: plaintext; }
 .cal-sg-w { flex: none; color: var(--ink-3); font: 500 11px/14px var(--font-mono); letter-spacing: .04em; white-space: nowrap; }
 .cal-keep { flex: none; height: 24px; padding: 0 10px; font-size: 11px; }

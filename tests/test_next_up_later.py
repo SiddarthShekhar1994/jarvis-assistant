@@ -674,6 +674,19 @@ class ScheduleTests(ScheduleFlowCase):
         self.assertEqual(told.text, "Added to Google Calendar: Tomorrow 10 AM")
         self.assertRegex(told.undo, r"^u[0-9a-f]{12}$")
 
+    def test_a_block_today_is_marked_with_its_time_alone_and_one_on_another_day_with_its_day(self) -> None:
+        self.go()
+        today = datetime.combine(self.wall().date(), datetime.min.time())
+        self.next_up.schedule(self.REF, "Fill the Harbor Lights survey", FORM, today + timedelta(hours=19), 30, offered=False)
+        card = self.ask()[0]
+        self.done(card)
+        self.assertEqual(self.next_up.plan().mark(self.REF), ("✓ 7 PM", False))          # "✓ 7 PM", not "✓ Today" or "✓ Today 7 PM"
+        self.next_up.schedule(self.REF, "Fill the Harbor Lights survey", FORM, today + timedelta(days=3, hours=10), 30, offered=False)
+        later = [one for one in self.ask() if one.id != card.id][0]
+        self.done(later)
+        day = next_up_time.day_words(self.wall().date() + timedelta(days=3), self.wall().date())
+        self.assertEqual(self.next_up.plan().mark(self.REF), (f"✓ {day} 10 AM", False))   # three days on: the weekday and the time
+
     def test_the_toast_s_undo_is_the_cards_own_undo_and_removes_the_event_and_the_mark(self) -> None:
         self.go()
         self.next_up.schedule(self.REF, "Fill the Harbor Lights survey", FORM, self.tomorrow(10), 30, offered=False)
