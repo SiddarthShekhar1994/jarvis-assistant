@@ -7084,6 +7084,7 @@ class AppController(QObject):
         self.settings_ui: Any = self._create_settings()   # Windows settings by recipe: the card in Now (settings_ui)
         self.coder_ui: Any = self._create_coder()       # "Jarvis codes for you": the CODE screen's wiring (coder_ui)
         self.meeting_live: Any = self._create_meeting_live()   # [meetings] live: the MEETING screen's call (meeting_live_ui)
+        self.week_ui: Any = self._create_week()         # the CALENDAR screen: the week from today (week_ui), or None
         self.window.reading.set_find_actions(self.productivity is not None)   # offers' links in the Find list
         # Jarvis's own voice: silent unless injected; start() builds the real one ([assistant] speak).
         self._voice_injected = voice_factory is not None
@@ -10265,6 +10266,8 @@ class AppController(QObject):
         self._jobs.pop(action_id, None)
         if getattr(self, "instant", None) is not None:
             self.instant.forget_calendar()               # round 2: an Undo may have changed a calendar
+        if getattr(self, "week_ui", None) is not None:
+            self.week_ui.forget_calendar()               # the CALENDAR screen reads its week again (its cache is old now)
         offer = self._undos.get(action_id)
         action = offer.action if offer is not None else self._shown(action_id)
         status = getattr(outcome, "status", "")
@@ -10918,6 +10921,8 @@ class AppController(QObject):
         writes_running = running[1] if running is not None else bool(action is not None and action.carried)
         if getattr(self, "instant", None) is not None and not getattr(action, "sends_mail", False):
             self.instant.forget_calendar()               # round 2: a card changed a calendar: read it again next time
+        if getattr(self, "week_ui", None) is not None and not getattr(action, "sends_mail", False):
+            self.week_ui.forget_calendar()               # the CALENDAR screen: its week is read again from Google
         if writes_running and action is not None and not _adds_event(action):
             self._carried_result(action, result, error, status)
         else:   # the worker saved the result itself (writes_running)
@@ -19553,6 +19558,14 @@ class AppController(QObject):
         meetings.live = controller
         return controller
 
+    def _create_week(self) -> Any:
+        """week_ui.WeekController while the calendar is on (the canvas's CALENDAR button and its screen); None otherwise."""
+        if not self.config.calendar.enabled:
+            return None
+        from . import week_ui
+
+        return week_ui.WeekController(self, parent=self)
+
     def on_meeting(self, frame_id: str, key: str, card: str, why: str = "") -> bool:
         """A press on the MEETING screen (desk_ui, after the page's "meeting" request and its checks): the owner's own
         click, taken only when it can be now (meeting_live_ui.MeetingLiveUi.on_meeting); True when it was. ``why``: the
@@ -20231,6 +20244,8 @@ class AppController(QObject):
             self.coder_ui.shutdown()      # a coding job that runs is stopped (its files stay as they are)
         if getattr(self, "meeting_live", None) is not None:
             self.meeting_live.shutdown()  # a live call's transcript is saved, its Claude Code let go
+        if getattr(self, "week_ui", None) is not None:
+            self.week_ui.shutdown()       # the CALENDAR screen is not sent again
         if getattr(self, "task_feed", None) is not None:
             self.task_feed.shutdown()  # the task's panel and cards: before the HUD's windows go
         if getattr(self, "desktop", None) is not None:

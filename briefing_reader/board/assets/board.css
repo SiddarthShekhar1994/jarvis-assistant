@@ -2357,6 +2357,104 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
   animation: st-sheen calc(2800ms * var(--k)) ease-in-out calc(1000ms * var(--k)) infinite;
 }
 
+/* ---- the CALENDAR screen (the "Next up" plan, part 5: the owner-approved week mock). One layer over the canvas, drawn by
+   board.js (weekFrame), in the CODE and MEETING screens' own look: one framed panel (scan lines, corner brackets) with the title,
+   the legend, Keep all suggested and Close, then seven day columns on 7 AM to 11 PM rows. Events are solid, the blocks the owner
+   asked for solid (dashed while they wait on his OK), Jarvis's suggestions dashed with a Keep, what is due amber chips at the top
+   of its day. Overlapping events share lanes (the app says how many), one name per block, clipped by the block; the day heads and
+   the due band stay while the hours scroll. The board's own frames are out of sight meanwhile (week-on). Motion: every duration
+   x --k, only under :root.canvas:not(.motion-off), nothing endless; motion off: everything at rest, nothing hidden. ---- */
+:root.canvas.week-on body { visibility: hidden; }
+:root.canvas.week-on #canvas, :root.canvas.week-on #big, :root.canvas.week-on .td-toast { visibility: visible; }
+.wk { --wk-hour: 38px; --wk-axis: 52px; --wk-gap: 6px; }
+.wk .wk-panel { pointer-events: auto; position: absolute; left: var(--edge); right: var(--edge); top: 64px; bottom: var(--cd-bottom); padding: 14px 16px 12px; min-height: 0; }
+.wk-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 18px; padding-bottom: 10px; }
+.wk-title { margin: 0; font: 600 clamp(20px, 2vw, 28px)/1.05 var(--font-display); letter-spacing: .01em; text-transform: uppercase; color: #fff; white-space: nowrap; }
+.wk-legend { display: flex; gap: 16px; margin: 0; font-size: 10px; line-height: 14px; letter-spacing: .14em; text-transform: uppercase; color: var(--ink-4); }
+.wk-lg { display: inline-flex; align-items: center; gap: 7px; }
+.wk-sw { display: inline-block; width: 12px; height: 8px; border: 1px solid var(--holo); background: color-mix(in srgb, var(--holo-hi) 24%, transparent); }
+.wk-sw.sg { border-style: dashed; background: transparent; }
+.wk-sw.du { border-color: var(--amber); background: var(--amber); }
+.wk-note { flex: 1 1 200px; margin: 0; min-width: 0; color: var(--amber-tx); font: 400 12px/17px var(--font-body); }
+.wk-actions { display: flex; gap: 10px; margin-left: auto; }
+.wk-keepall { background: var(--holo); border-color: var(--holo); color: #001318; }
+.wk-keepall:hover:not([disabled]) { background: var(--holo-hi); border-color: var(--holo-hi); color: #001318; }
+.wk-keepall[aria-disabled="true"], .wk-b[aria-disabled="true"] { opacity: .55; cursor: default; }
+.wk-scroll {
+  position: relative; flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; scrollbar-width: thin;
+  scrollbar-color: rgba(var(--g-hi), .4) transparent; border-top: 1px solid var(--line-faint);
+}
+.wk-scroll:focus-visible, :root.keys .wk-scroll:focus { outline: 2px solid var(--focus); outline-offset: -2px; }
+/* the day heads and the due band: they stay at the top while the hours scroll */
+.wk-top, .wk-body { display: grid; grid-template-columns: var(--wk-axis) repeat(7, minmax(0, 1fr)); }
+.wk-top { position: sticky; top: 0; z-index: 6; background: rgba(3, 10, 13, .98); border-bottom: 1px solid var(--line); }
+.wk-dh { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; padding: 6px 8px 4px; min-width: 0; border-left: 1px solid var(--line-faint); }
+.wk-dn { color: var(--ink-4); font-size: 10px; line-height: 14px; letter-spacing: .18em; text-transform: uppercase; }
+.wk-dd { color: #fff; font: 600 22px/24px var(--font-display); }
+.wk-dh.today .wk-dn { color: var(--holo-hi); }
+.wk-dh.today .wk-dd { color: var(--holo-hi); text-shadow: 0 0 10px rgba(var(--g), .7); }
+.wk-more { margin-left: auto; color: var(--ink-4); font-size: 10px; line-height: 14px; letter-spacing: .08em; }
+.wk-bl { align-self: start; padding: 8px 0 0; color: var(--ink-4); font-size: 9px; line-height: 12px; letter-spacing: .16em; text-transform: uppercase; }
+.wk-band { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 5px 5px 6px; border-left: 1px solid var(--line-faint); }
+.wk-ad { display: flex; align-items: baseline; gap: 6px; min-width: 0; padding: 0 2px; }
+.wk-adw { flex: none; color: var(--ink-4); font-style: normal; font-size: 8.5px; line-height: 12px; letter-spacing: .12em; text-transform: uppercase; }
+.wk-adt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font: 400 11.5px/16px var(--font-body); unicode-bidi: plaintext; }
+.wk-chip {
+  position: relative; display: flex; align-items: center; gap: 4px; box-sizing: border-box; width: 100%; min-width: 0; height: 22px; margin: 0;
+  padding: 0 6px; text-align: left; border: 1px solid var(--amber); border-radius: 0; background: var(--amber-wash); color: var(--amber-tx);
+  font: 600 11px/20px var(--font-display);
+}
+.wk-ct { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: plaintext; }
+.wk-go { flex: none; font-style: normal; font-size: 11px; line-height: 20px; color: var(--amber); }
+.wk-chip.opens { cursor: pointer; transition: background-color calc(120ms * var(--k)); }
+.wk-chip.opens:hover { background: color-mix(in srgb, var(--amber) 24%, transparent); }
+.wk-chip:focus-visible, :root.keys .wk-chip:focus, .wk-b:focus-visible, :root.keys .wk-b:focus { outline: 2px solid var(--focus); outline-offset: 1px; }
+.wk-chips-more { padding: 0 2px; color: var(--ink-4); font-size: 9px; line-height: 12px; letter-spacing: .1em; text-transform: uppercase; }
+/* the hours */
+.wk-body { height: calc(16 * var(--wk-hour)); }
+.wk-axis { position: relative; }
+.wk-axis span { position: absolute; right: 8px; top: var(--top); transform: translateY(-50%); color: var(--ink-4); font-size: 9.5px; line-height: 12px; letter-spacing: .08em; white-space: nowrap; }
+.wk-axis span:first-child { transform: translateY(0); }
+.wk-axis span:last-child { transform: translateY(-100%); }
+.wk-col {
+  position: relative; min-width: 0; border-left: 1px solid var(--line-faint);
+  background: repeating-linear-gradient(180deg, transparent 0 calc(var(--wk-hour) - 1px), var(--line-faint) calc(var(--wk-hour) - 1px) var(--wk-hour));
+}
+.wk-col.today { background-color: rgba(var(--g), .045); }
+.wk-now { position: absolute; left: 0; right: 0; top: var(--top); height: 2px; margin-top: -1px; z-index: 3; background: var(--holo); box-shadow: 0 0 8px var(--holo); pointer-events: none; }
+.wk-now::before { content: ""; position: absolute; left: -4px; top: -3px; width: 8px; height: 8px; border-radius: 50%; background: var(--holo); box-shadow: 0 0 8px var(--holo); }
+.wk-b {
+  position: absolute; top: var(--top); height: var(--hgt); min-height: 18px; box-sizing: border-box; margin: 0; padding: 1px 5px; overflow: hidden;
+  left: calc(var(--lane) * 100% / var(--lanes) + 2px); width: calc(100% / var(--lanes) - 4px); min-width: 14px; text-align: left; display: block;
+  border: 1px solid var(--holo); border-radius: 0; background: color-mix(in srgb, var(--holo-hi) 18%, transparent); color: #fff; z-index: 2;
+  font: 600 11px/14px var(--font-display);
+}
+.wk-bt { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: plaintext; }
+.wk-bm { display: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font: 500 9.5px/12px var(--font-mono); letter-spacing: .06em; }
+.wk-b.tall .wk-bm { display: block; }
+.wk-b.ev.past { border-color: var(--line); background: color-mix(in srgb, var(--holo-hi) 7%, transparent); color: var(--ink-3); }
+.wk-b.ev.now { background: color-mix(in srgb, var(--holo) 30%, transparent); }
+.wk-b.opens { cursor: pointer; transition: background-color calc(120ms * var(--k)); }
+.wk-b.opens:hover { background: color-mix(in srgb, var(--holo-hi) 30%, transparent); }
+.wk-b.suggest { display: flex; align-items: center; gap: 6px; border-style: dashed; background: color-mix(in srgb, var(--holo) 8%, transparent); cursor: pointer; }
+.wk-b.suggest.tall { display: block; }
+.wk-b.suggest:hover:not([aria-disabled="true"]) { background: color-mix(in srgb, var(--holo-hi) 22%, transparent); border-color: var(--holo-hi); }
+.wk-b.suggest .wk-bt { flex: 1 1 auto; min-width: 0; }
+.wk-keep-tag { flex: none; padding: 0 5px; border: 1px solid var(--holo-hi); color: var(--holo-hi); font: 600 8.5px/12px var(--font-mono); font-style: normal; letter-spacing: .14em; text-transform: uppercase; }
+.wk-b.suggest.tall .wk-keep-tag { position: absolute; right: 4px; top: 3px; }
+.wk-b.suggest.tall .wk-bt { margin-right: 44px; }               /* (the KEEP tag has its own room: no name runs under it) */
+:root.canvas:not(.motion-off) .wk-b.kept { animation: cal-kept calc(320ms * var(--k)) var(--ease-out) both; }
+.wk-b.waits { border-style: dashed; border-color: var(--amber); background: var(--amber-wash); }
+.wk-tip { display: none; }
+.wk-b:is(:hover, :focus-visible), .wk-chip:is(:hover, :focus-visible) { overflow: visible; z-index: 7; }
+:is(.wk-b, .wk-chip):is(:hover, :focus-visible) > .wk-tip, :root.keys :is(.wk-b, .wk-chip):focus > .wk-tip {
+  display: block; position: absolute; left: -1px; top: 100%; margin-top: 3px; padding: 2px 6px; width: max-content; max-width: 260px;
+  border: 1px solid var(--line-strong); background: rgba(2, 10, 14, .98); color: var(--ink-1); white-space: normal; text-align: left;
+  font: 400 11px/15px var(--font-body); unicode-bidi: plaintext; pointer-events: none;
+}
+.wk .cd-btn.close { color: var(--ink-3); }
+:root.canvas:not(.motion-off) .wk.entering > .wk-panel { animation: cd-in calc(520ms * var(--k)) var(--ease-out) both; }
+
 /* ---- the MEETING screen (live meeting helper part 4: PLAN-meeting, the owner-approved "full flow" mock). One layer over the
    canvas, drawn by board.js (meetingFrame), in the CODE screen's own look: the strip with the call's timeline, the live
    captions, the canvas's own orb with a ring of bars round it (its left half the microphone, its right half the call), the
@@ -2698,3 +2796,4 @@ button.c-clock:focus-visible, :root.keys button.c-clock:focus { outline: 2px sol
 }
 .mt-list > .cd-hd { flex-wrap: nowrap; }
 .mt-list > .cd-hd .c-mono:not(.cd-hd-t) { margin-left: auto; }
+

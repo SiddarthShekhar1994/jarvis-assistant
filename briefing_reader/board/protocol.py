@@ -198,6 +198,20 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                  Part 6: "guided" (the owner's click on open_page opens a Settings page from the app's own fixed list;
                  amber), "opened", "info" (a kind of ask with no recipe: steps, a page when it has one) and "off_limits"
                  (red; its one button closes it): the rows are "step" lines, and no state here changes a setting
+      The CALENDAR screen (the "Next up" plan, part 5; week_view builds it from the calendar read and the NEXT UP rows):
+        frame    + the kind "week" {"first", "last" (the rows' minutes after midnight, WEEK_FIRST_MIN to WEEK_LAST_MIN), "now_min"
+                 (the now-line on the first day, -1 none), "ticks": [{"at", "text"}] (hour marks), "note" (WORDS_CAP: what the
+                 week could not show, "" none), "days": exactly WEEK_DAYS days from today on, each {"date" ("YYYY-MM-DD"), "name"
+                 ("THU"), "num" (the day of the month), "today", "allday": [titles], "more" (events left out for lack of
+                 lanes), "chips": [{"title", "go"?}] (what is due that day: a NEXT UP row or deadline; "go": its Go token),
+                 "chips_more" (chips left out), "events": [{"start", "end", "title", "time", "lane", "lanes" (the lanes its
+                 overlapping group shares, 1 to WEEK_LANES), "state" STRIP_EVENT_STATES, "go"?: a Go token that opens the event
+                 in Google Calendar}], "blocks": [{"ref", "at" ("YYYY-MM-DDTHH:MM" on that day), "start", "end", "title", "time",
+                 "lane", "lanes", "state" STRIP_BLOCK_STATES}]}. A screen of its own over the canvas, like "code" and "meeting":
+                 never a card on the board. A "suggest" block is dashed, alone in its lane, never over an event or another block,
+                 and its "ref" (each once in the week, at most WEEK_KEEP_CAP) is what a week press may name; a "kept" or "waits"
+                 one is a block already asked for, laid in the lanes with the events (no two in one lane overlap)
+
       The CODE screen (coder part 4, PLAN-coder sections 2, 3, 5 and 6; coder.frames builds it from the job's state):
         frame    + the kind "code" {"state", "title", "project", "model", "ring", "blocks", "seconds", "turns", "max_turns",
                  "asks", "files_total", "now", "log", "files", "diff", "ask", "end", "pick", "reason", "acts"}: the whole
@@ -327,6 +341,10 @@ Out (page -> app): check_request(kind, payload, known, retryable=(), meetings=No
                           with a strip) and the refs (1 to STRIP_KEEP_CAP, each once) of blocks that frame's strip suggests. The
                           app asks for each block exactly as a Schedule press on an offered slot does; the page never sends a
                           time, a title or a link
+        week {"id", "key", "refs"?}  a press on the CALENDAR screen ("week" frame): the frame (one the app sent) and the key -
+                          "keep" (with "refs": 1 to WEEK_KEEP_CAP of the blocks that frame suggests, each once: Keep, or Keep all
+                          suggested) or "close" (its way back; no refs). The app asks for each block exactly as a Schedule press on
+                          an offered slot does; the page never sends a time, a title or a link
         next_undo {"token"}   the toast's Undo: a token (NEXT_UNDO_RE) the app put in a toast; an unknown or old one does nothing
       The settings card:
         setting {"id", "key", "on"?}  a press on a "settings" frame: the frame (one the app sent) and the key - a button's
@@ -360,6 +378,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import datetime
 import json
 import math
 import re
@@ -400,6 +419,19 @@ STRIP_ALLDAY_CAP = 3             # ... all-day titles ...
 STRIP_TICKS_CAP = 16             # ... hour marks ...
 STRIP_LANES = 3                  # ... and lanes (overlapping events stack one under another)
 STRIP_KEEP_CAP = 2               # blocks one Keep press names (Keep both)
+# The CALENDAR screen (the "Next up" plan, part 5): the week from today, drawn in the page like MEETING and CODE.
+WEEK_DAYS = 7                    # the days it shows: today and the next 6
+WEEK_FIRST_MIN, WEEK_LAST_MIN = 7 * 60, 23 * 60     # its rows: 7 AM to 11 PM
+WEEK_TICKS_CAP = 17              # hour marks (every hour of those rows)
+WEEK_EVENTS_CAP = 14             # a day's events ...
+WEEK_BLOCKS_CAP = 6              # ... its blocks (the suggested and the owner's own) ...
+WEEK_CHIPS_CAP = 3               # ... its due chips ...
+WEEK_ALLDAY_CAP = 3              # ... its all-day titles ...
+WEEK_LANES = 3                   # ... and the lanes overlapping ones share
+WEEK_MORE_MAX = 99               # the count of what a day left out
+WEEK_KEEP_CAP = 5                # blocks one Keep press names (Keep all suggested)
+WEEK_NAME_CAP = 8                # a day's short name ("THU")
+WEEK_ACTS = ("keep", "close")    # the screen's presses: Keep (refs) and its way back
 PLACE_LIMIT = 1_000_000          # px: a layout's top / height beyond this is not a place
 BIG_LIMIT = 100_000              # px: the board's box in the wide view (open big) is at most this
 # Part 6, Ask's typed frames (DESIGN-SPEC 3.3; 3.5: a table 6 x 12). board.ask_frames checks the model's own fields
@@ -444,8 +476,8 @@ REC_CAP = 40                     # "REC 12:03 · No call audio"
 WAKE_CAP = 32                    # "Not listening: add-on missing" (wake_ui.SHORT_CAP: its few words, whole)
 APPROVALS_MAX = 999
 CANVAS_TONES = ("holo", "amber", "steel")
-CANVAS_BUTTONS = ("history", "board", "briefing", "approvals", "followups", "meetings", "agents", "documents", "code",
-                  "meeting", "live", "memory", "settings", "desktop", "minimize", "maximize", "close", "mute", "day",
+CANVAS_BUTTONS = ("history", "board", "briefing", "calendar", "approvals", "followups", "meetings", "agents", "documents",
+                  "code", "meeting", "live", "memory", "settings", "desktop", "minimize", "maximize", "close", "mute", "day",
                   "now", "mic_settings")
 # The window brief: "Hey Jarvis" on the canvas (wake_ui.WakeController.hearing) and the can't-hear note's microphone.
 HEAR_STATES = ("", "listening", "paused", "cant_hear", "other", "hearing")
@@ -599,7 +631,7 @@ MEETING_MINUTES_MAX = 1_440
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
                  "retry", "briefing", "todo", "setting", "code", "meeting", "send_these", "go_item",
-                 "later", "schedule", "next_undo", "keep_block")
+                 "later", "schedule", "next_undo", "keep_block", "week")
 _ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals", "send_these"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
@@ -1604,6 +1636,108 @@ def _meeting_body(body: Any) -> dict[str, Any]:
             "acts": acts}
 
 
+def _week_lanes(items: list[dict[str, Any]]) -> None:
+    """No two items of one lane overlap, and a lane is inside the lanes its item says it shares."""
+    for index, one in enumerate(items):
+        for other in items[:index]:
+            if one["lane"] == other["lane"] and one["start"] < other["end"] and other["start"] < one["end"]:
+                raise Refused(R_SHAPE)
+
+
+def _week_event(value: Any, first: int, last: int) -> dict[str, Any]:
+    keys = ("start", "end", "title", "time", "lane", "lanes", "state", "go")
+    fields = _fields(value, keys, keys[:-1])
+    start = _number(fields["start"], first, last)
+    lanes = _number(fields["lanes"], 1, WEEK_LANES)
+    event = {"start": start, "end": _number(fields["end"], start + 1, last), "title": _text(fields["title"], TITLE_CAP),
+             "time": _text(fields["time"], META_CAP), "lane": _number(fields["lane"], 0, lanes - 1), "lanes": lanes,
+             "state": _choice(fields["state"], STRIP_EVENT_STATES)}
+    if "go" in fields:
+        event["go"] = _go_token(fields["go"])
+    return event
+
+
+def _week_block(value: Any, first: int, last: int, day: str) -> dict[str, Any]:
+    keys = ("ref", "at", "start", "end", "title", "time", "lane", "lanes", "state")
+    fields = _fields(value, keys, keys)
+    start = _number(fields["start"], first, last)
+    lanes = _number(fields["lanes"], 1, WEEK_LANES)
+    block = {"ref": _todo_key(fields["ref"]), "at": _moment(fields["at"]), "start": start,
+             "end": _number(fields["end"], start + 1, last), "title": _text(fields["title"], TITLE_CAP),
+             "time": _text(fields["time"], META_CAP), "lane": _number(fields["lane"], 0, lanes - 1), "lanes": lanes,
+             "state": _choice(fields["state"], STRIP_BLOCK_STATES)}
+    if block["at"][:10] != day or int(block["at"][11:13]) * 60 + int(block["at"][14:]) != start:
+        raise Refused(R_SHAPE)                       # its time is that day's, and where it is drawn
+    if block["state"] == "suggest" and (block["lane"] != 0 or lanes != 1):
+        raise Refused(R_SHAPE)                       # a suggestion is never over anything: it has a lane to itself
+    return block
+
+
+def _week_chip(value: Any) -> dict[str, Any]:
+    fields = _fields(value, ("title", "go"), ("title",))
+    chip = {"title": _text(fields["title"], TITLE_CAP)}
+    if "go" in fields:
+        chip["go"] = _go_token(fields["go"])
+    return chip
+
+
+def _week_day(value: Any, first: int, last: int) -> dict[str, Any]:
+    keys = ("date", "name", "num", "today", "allday", "more", "chips", "chips_more", "events", "blocks")
+    fields = _fields(value, keys, keys)
+    day = _text(fields["date"], 10)
+    if _DAY.fullmatch(day) is None:
+        raise Refused(R_FIELD)
+    events = [_week_event(item, first, last) for item in _list(fields["events"], WEEK_EVENTS_CAP)]
+    blocks = [_week_block(item, first, last, day) for item in _list(fields["blocks"], WEEK_BLOCKS_CAP)]
+    _week_lanes(events + [block for block in blocks if block["state"] != "suggest"])
+    return {"date": day, "name": _text(fields["name"], WEEK_NAME_CAP), "num": _number(fields["num"], 1, 31),
+            "today": _flag(fields["today"]),
+            "allday": [_text(item, TITLE_CAP) for item in _list(fields["allday"], WEEK_ALLDAY_CAP)],
+            "more": _number(fields["more"], 0, WEEK_MORE_MAX),
+            "chips": [_week_chip(item) for item in _list(fields["chips"], WEEK_CHIPS_CAP)],
+            "chips_more": _number(fields["chips_more"], 0, WEEK_MORE_MAX), "events": events, "blocks": blocks}
+
+
+def _week_body(body: Any) -> dict[str, Any]:
+    """The CALENDAR screen (see the module doc): seven consecutive days from today, the rows' hours and the now-line; every
+    suggested block named once, at most WEEK_KEEP_CAP of them."""
+    keys = ("first", "last", "now_min", "ticks", "note", "days")
+    fields = _fields(body, keys, keys)
+    first = _number(fields["first"], 0, DAY_MINUTES)
+    last = _number(fields["last"], first + 1, DAY_MINUTES)
+    now_min = fields["now_min"]
+    if not (type(now_min) is int and (now_min == -1 or first <= now_min <= last)):
+        raise Refused(R_SHAPE)
+    days = [_week_day(item, first, last) for item in _list(fields["days"], WEEK_DAYS)]
+    if len(days) != WEEK_DAYS:
+        raise Refused(R_SHAPE)
+    try:
+        dates = [datetime.date.fromisoformat(day["date"]) for day in days]
+    except ValueError:
+        raise Refused(R_FIELD) from None             # (a day that is not on the calendar: "2026-02-31")
+    if any(dates[index + 1] - dates[index] != datetime.timedelta(days=1) for index in range(WEEK_DAYS - 1)):
+        raise Refused(R_SHAPE)                       # the days follow one another
+    if any(day["today"] for day in days[1:]) or (now_min >= 0 and not days[0]["today"]):
+        raise Refused(R_SHAPE)                       # only the first day can be today, and it has the now-line
+    refs = [block["ref"] for day in days for block in day["blocks"]]
+    if len(set(refs)) != len(refs) or sum(1 for day in days for block in day["blocks"]
+                                          if block["state"] == "suggest") > WEEK_KEEP_CAP:
+        raise Refused(R_SHAPE)
+    return {"first": first, "last": last, "now_min": now_min,
+            "ticks": [_tick(item, first, last) for item in _list(fields["ticks"], WEEK_TICKS_CAP)],
+            "note": _text(fields["note"], WORDS_CAP), "days": days}
+
+
+def week_refs(message: Any) -> tuple[str, ...]:
+    """The refs of the blocks a checked "week" frame suggests (what a week press may name); () for any other frame."""
+    if not isinstance(message, dict) or message.get("kind") != "week":
+        return ()
+    body = message.get("body")
+    return tuple(block["ref"] for day in (body.get("days") if isinstance(body, dict) else None) or ()
+                 for block in day.get("blocks") or () if isinstance(block, dict) and block.get("state") == "suggest"
+                 and isinstance(block.get("ref"), str))
+
+
 KINDS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "text": _text_body, "calendar": _calendar_body, "mail_thread": _mail_thread_body, "mail_list": _mail_list_body,
     "todos": _todos_body, "picture": _picture_body, "capture": _capture_body,
@@ -1611,6 +1745,7 @@ KINDS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "number": _number_body,
     "approvals": _approvals_body, "agents": _agents_body,
     "briefing": _briefing_body, "settings": _settings_body, "code": _code_body, "meeting": _meeting_body,
+    "week": _week_body,
 }
 
 
@@ -2013,14 +2148,16 @@ def _next_up_press(fields: dict[str, Any], known: Collection[str],
 def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Collection[str] = (),
                   meetings: Mapping[str, tuple[Collection[str], Collection[str]]] | None = None,
                   next_up: Mapping[str, Mapping[str, int]] | None = None,
-                  strips: Mapping[str, Collection[str]] | None = None) -> Request:
+                  strips: Mapping[str, Collection[str]] | None = None,
+                  weeks: Mapping[str, Collection[str]] | None = None) -> Request:
     """The page's ``post(kind, payload)`` as a Request (see the module doc), or Refused. ``retryable``: the frames
     whose Try again the app takes now (a retry about any other frame is refused). ``meetings``: for each "meeting" frame
     the app sent, the ids of its cards and of its listed meetings (meeting_ids): a press about another is refused.
     ``next_up``: for each NEXT UP frame the app sent, the refs of its rows and how many slots each was sent
     (next_up_rows): a Later or Schedule press about another frame, row or slot is refused. ``strips``: for each calendar
     frame the app sent with a Today strip, the refs of the blocks it suggests (strip_refs): a keep_block press about another
-    frame or ref is refused."""
+    frame or ref is refused. ``weeks``: for each "week" frame the app sent, the refs of the blocks it suggests (week_refs): a week
+    press about another frame, or a Keep of another ref, is refused."""
     if type(kind) is not str or kind not in REQUEST_KINDS:
         raise Refused(R_KIND)
     if type(payload) is not str:
@@ -2114,6 +2251,23 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
         if not refs or len(set(refs)) != len(refs) or any(ref not in offered for ref in refs):
             raise Refused(R_ID)                      # a block this frame's strip did not suggest (or none at all)
         return Request("keep_block", frame_id, refs=tuple(refs))
+    if kind == "week":
+        fields = _fields(value, ("id", "key", "refs"), ("id", "key"))
+        frame_id = _known_id(fields["id"], known)
+        if frame_id not in (weeks or {}):
+            raise Refused(R_ID)                      # not a CALENDAR screen the app sent
+        key = _choice(fields["key"], WEEK_ACTS)
+        if key == "close":
+            if "refs" in fields:
+                raise Refused(R_FIELD)
+            return Request("week", frame_id, key=key)
+        if "refs" not in fields:
+            raise Refused(R_FIELD)
+        refs = [_todo_key(item) for item in _list(fields["refs"], WEEK_KEEP_CAP)]
+        offered = weeks[frame_id]
+        if not refs or len(set(refs)) != len(refs) or any(ref not in offered for ref in refs):
+            raise Refused(R_ID)                      # a block this screen did not suggest (or none at all)
+        return Request("week", frame_id, key=key, refs=tuple(refs))
     if kind == "next_undo":
         fields = _fields(value, ("token",), ("token",))
         token = fields["token"]

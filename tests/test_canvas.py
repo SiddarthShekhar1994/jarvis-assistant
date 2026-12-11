@@ -730,6 +730,30 @@ class GoTests(CanvasApp):
             self.assertFalse(reading.header.isVisible(), word)
             self.assertTrue(reading.canvas_shown(), word)
 
+    def test_the_calendar_button_is_a_board_screen_not_a_dock_one(self) -> None:
+        # Next-up part 5: CALENDAR sits with BRIEFING and APPROVALS, opens the week in the page (like MEETING and CODE) and goes back the same way.
+        self.make()
+        board = self.started()
+        canvas = self.canvas()
+        words = self.last("canvas")["buttons"]
+        self.assertIn("calendar", words)
+        self.assertLess(words.index("briefing"), words.index("calendar"))
+        self.assertIn("calendar", protocol.CANVAS_BUTTONS)
+        self.assertIn("calendar", protocol.GO_WORDS)
+        self.assertNotIn("calendar", canvas_ui._SCREEN_SLOTS)            # (no dock slot: the week lives inside the page)
+        self.assertTrue(canvas.on_go("calendar"))
+        settle()
+        week = board.of_type("frame")[-1]
+        self.assertEqual((week["kind"], week["id"]), ("week", "week"))
+        self.assertEqual(self.reading.current_tab(), ui.SCREEN_HOME)    # still the canvas: no native screen opened
+        self.assertTrue(self.reading.canvas_shown())
+        self.assertTrue(board.request("week", id="week", key="close"))
+        settle()
+        self.assertFalse(self.c.week_ui._visible)         # noqa: SLF001
+        self.assertTrue(canvas.on_go("calendar"))                        # and again
+        self.assertTrue(canvas.on_go("calendar"))                        # pressed while up: away
+        self.assertFalse(self.c.week_ui._visible)           # noqa: SLF001
+
     def test_every_screen_the_sidebar_reached_has_its_word(self) -> None:
         self.make()
         self.started()
