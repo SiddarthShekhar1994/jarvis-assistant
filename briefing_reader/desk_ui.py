@@ -345,7 +345,7 @@ class DeskController(QObject):
         if go_item is not None:
             go_item.connect(self._on_go_item)
         for name, handler in (("laterRequested", self._on_later), ("scheduleRequested", self._on_schedule),
-                              ("nextUndoRequested", self._on_next_undo)):
+                              ("keepBlockRequested", self._on_keep_block), ("nextUndoRequested", self._on_next_undo)):
             signal = getattr(view, name, None)
             if signal is not None:
                 signal.connect(handler)
@@ -807,7 +807,10 @@ class DeskController(QObject):
         (rundown_ui.open_link). A token that is unknown, expired or not on the frame does nothing (a DEBUG line, no word
         of the row or the link). Counted by word only."""
         message = self.feed.frame_message(frame_id) or {}
-        rows = (message.get("body") or {}).get("rows") if message.get("kind") == "todos" else None
+        body = message.get("body") or {}
+        rows = body.get("rows") if message.get("kind") == "todos" else None
+        if message.get("kind") == "calendar":          # the Today strip's events: each has its own Google Calendar page
+            rows = (body.get("strip") or {}).get("events") if isinstance(body.get("strip"), dict) else None
         shown = any(isinstance(item, dict) and item.get("go") == token for item in rows or ())
         link = self.go_links.resolve(token) if shown else ""
         opener = getattr(getattr(self.host, "rundown", None), "open_link", None)
@@ -862,6 +865,46 @@ class DeskController(QObject):
         link = self.go_links.resolve(row.get("go", "")) if row.get("go") else ""
         minutes = next_up_time.block_minutes(title, row.get("summary", ""))
         self._next_up_done("schedule", controller.schedule(ref, title, link, start, minutes, offered=slot >= 0))
+
+    def _on_keep_block(self, frame_id: str, refs: list[str]) -> None:
+        """Keep (or Keep both) on the Today strip (board.protocol's "keep_block" request, checked): each ref must be a block the day
+        frame the app sent suggests, and the app's own table of what it last suggested (canvas_now's ``suggestion``) must say the same
+        time for it - the page sends neither a time nor a title nor a link. Each goes through the app's next_up controller exactly as
+        a Schedule press on an offered slot does (a free time, checked again against the calendar as it is now; its own cards, rules
+        and 10-minute Undo; the row gets its mark), and one toast says what came of them. Counted by word only."""
+        controller = getattr(self.host, "next_up", None)
+        now = getattr(getattr(self, "canvas", None), "now", None)
+        message = self.feed.frame_message(frame_id) or {}
+        strip = (message.get("body") or {}).get("strip") if message.get("kind") == "calendar" else None
+        blocks = {block.get("ref"): block for block in (strip or {}).get("blocks") or ()
+                  if isinstance(block, dict) and block.get("state") == "suggest"}
+        outcomes: list[Any] = []
+        for ref in refs:
+            block = blocks.get(ref)
+            made = now.suggestion(ref) if now is not None and block is not None else None
+            if controller is None or made is None or made.start.isoformat(timespec="minutes") != block.get("at"):
+                self.counts["keep_block:refused"] += 1
+                continue
+            outcomes.append(controller.schedule(ref, made.title, made.link, made.start, made.minutes, offered=True))
+        if not outcomes:
+            self._refresh_now()
+            return
+        for outcome in outcomes:
+            self.counts["keep_block:taken" if outcome.ok else "keep_block:refused"] += 1
+        if len(outcomes) == 1:
+            self.toast(outcomes[0].text, outcomes[0].undo)
+        else:
+            added = [item for item in outcomes if item.ok and not item.waits]
+            waits = [item for item in outcomes if item.ok and item.waits]
+            parts = []
+            if added:
+                parts.append(f"Adding {len(added)} blocks to Google Calendar")
+            if waits:
+                parts.append(f"{len(waits)} waiting for your OK in Approvals")
+            if len(added) + len(waits) < len(outcomes):
+                parts.append(f"{len(outcomes) - len(added) - len(waits)} not added")
+            self.toast(" · ".join(parts) if parts else outcomes[0].text)
+        self._refresh_now()
 
     def _on_next_undo(self, token: str) -> None:
         """The toast's Undo (board.protocol's "next_undo" request, checked): the app's next_up controller brings a row back or

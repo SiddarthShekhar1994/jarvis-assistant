@@ -394,6 +394,14 @@ class LaterStore:
         end = _moment_of(entry.get("end")) if entry else None
         return dict(entry) if entry and end is not None and now < end else None
 
+    def live_blocks(self, now: datetime) -> list[tuple[str, dict[str, str]]]:
+        """The blocks asked for that have not ended, by start: [(ref, {"card", "start", "end", "label"})] (the Today strip's solid
+        blocks of the owner's own)."""
+        found = [(ref, dict(entry)) for ref, entry in self._blocks.items()
+                 if (end := _moment_of(entry.get("end"))) is not None and now < end]
+        found.sort(key=lambda item: item[1].get("start", ""))
+        return found
+
     def ref_of_card(self, card: str) -> str:
         return next((ref for ref, entry in self._blocks.items() if entry.get("card") == card), "")
 
@@ -498,6 +506,7 @@ class Plan:
         self.card_state = card_state
         self.hidden_titles: set[str] = set()         # the words (go_links.title_key) of the rows left out: from_todos fills it
         self.titles: dict[str, str] = {}             # ref -> the row's whole title (from_todos fills it: the block's title)
+        self.due: dict[str, tuple[date | None, bool]] = {}   # ref -> (the day its due words name, overdue): from_todos fills it
         self._slots: dict[int, list[SlotOffer]] = {}
 
     def hidden(self, ref: str) -> bool:
