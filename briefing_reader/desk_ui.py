@@ -76,6 +76,7 @@ Logs: ids, kinds, counts, durations and statuses only - never a frame's words, a
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import re
@@ -83,7 +84,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -94,7 +95,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 from . import go_links, holo, hud, next_up_time, week_view
 from . import live as live_events
 from . import pictures, snapshots, todo_done, todo_notion, todo_rescan
-from .board import ask_frames
+from .board import answer_match, ask_frames
 from .board import feed as feed_mod
 from .board import frames as board_frames
 from .board import pins as board_pins
@@ -225,6 +226,22 @@ class _Answer:
         return f"_Answer(key={self.key}, pending={len(self.pending)}, done={self.done})"
 
 
+def _listed_tasks(todos: Any, deadlines: Any, notion: Any, now: Any) -> list[dict[str, Any]]:
+    """The tasks a to-do frame shows, as {"text", "day"} (the day it is due, or None): what an answer's timeline of the same tasks is
+    compared with (board.answer_match.mostly_listed)."""
+    found: list[dict[str, Any]] = []
+    for source, due_of in ((todos, lambda item: item.due()), (deadlines, lambda item: getattr(item, "due", None)),
+                           (notion, lambda item: getattr(item, "due", None))):
+        for item in source or ():
+            try:
+                due = due_of(item)
+            except Exception:  # noqa: BLE001 - an odd line: no day
+                due = None
+            day = due.date() if isinstance(due, datetime) else due if isinstance(due, date) else None
+            found.append({"text": str(getattr(item, "title", "") or ""), "day": day})
+    return found
+
+
 def _toast_outcomes(toast: Any, outcomes: list[Any]) -> None:
     """One toast for the blocks one Keep press asked for: the one block's own words (with its Undo), or how many were added, wait for
     the owner's OK or were not added. (``toast``: the desk's toast.)"""
@@ -270,6 +287,7 @@ class DeskController(QObject):
         self.quiet_groups: set[str] = set()     # part 3B: groups whose frames land without a sound (the canvas's "Now")
         self._made = False                  # the factory ran (once: one board for the window's life)
         self._answers: dict[int, _Answer] = {}
+        self._todo_listed: list[dict[str, Any]] = []       # the tasks the answer's to-do frame lists (part 7's guard)
         self._current = 0
         self._synthetic = 0
         self._formed = False                # the desk formed in this session (the hint counts once)
@@ -830,6 +848,8 @@ class DeskController(QObject):
         rows = body.get("rows") if message.get("kind") == "todos" else None
         if message.get("kind") == "calendar":          # the Today strip's events: each has its own Google Calendar page
             rows = (body.get("strip") or {}).get("events") if isinstance(body.get("strip"), dict) else None
+        if message.get("kind") in answer_match.KINDS:  # an answer's table or timeline: the marks of its NEXT UP items
+            rows = body.get("marks")
         shown = any(isinstance(item, dict) and item.get("go") == token for item in rows or ())
         if message.get("kind") == "hackathons":        # a card's Apply or Details: the frame's own tokens, nothing else
             shown = any(isinstance(item, dict) and token in (item.get("apply"), item.get("details"))
@@ -850,11 +870,25 @@ class DeskController(QObject):
         """The open row of a NEXT UP frame the app sent that has ``ref`` (what a Later or Schedule press may be about); None for any
         other frame or row."""
         message = self.feed.frame_message(frame_id) or {}
+        if message.get("kind") in answer_match.KINDS:     # an answer's table or timeline: a mark is the NEXT UP row it names
+            return self._marked_row(message, ref)
         if message.get("kind") != "todos" or message.get("title") != board_protocol.NEXT_UP_TITLE:
             return None
         rows = (message.get("body") or {}).get("rows")
         return next((item for item in rows or () if isinstance(item, dict) and item.get("ref") == ref
                      and item.get("state") == "open" and item.get("text")), None)
+
+    def _marked_row(self, message: dict[str, Any], ref: str) -> dict[str, Any] | None:
+        """The row an answer's mark with ``ref`` stands for: the mark's own go and free times (what the app sent in that frame), the
+        title and summary of the open NEXT UP row that has the ref NOW (the app's own table); None when the frame has no such mark or
+        that row is not an open NEXT UP row any more (put off, done, gone)."""
+        marks = (message.get("body") or {}).get("marks")
+        mark = next((item for item in marks or () if isinstance(item, dict) and item.get("ref") == ref), None)
+        row = next((item for item in self.next_up_rows() if item.get("ref") == ref), None)
+        if mark is None or row is None:
+            return None
+        return {"ref": ref, "state": "open", "text": row["text"], "summary": row.get("summary", ""),
+                "go": mark.get("go", ""), "slots": mark.get("slots") or []}
 
     def _hack_card(self, frame_id: str, ref: str) -> dict[str, Any] | None:
         """The card of a Hackathons frame the app sent that has ``ref`` (what a Later or Not for me press may be about); None for any
@@ -1193,10 +1227,11 @@ class DeskController(QObject):
         answer.cited = len(tuple(getattr(report, "sources", ()) or ())) if report is not None else 0
         entries += self._research_entries(outcome)
         entries += self._local_entries(outcome)
-        entries += self._frame_entries(outcome)
+        todo_entries = self._todo_entries(outcome, words)
+        entries += self._frame_entries(outcome, self._todo_listed if todo_entries else ())
         if not planned:
             entries += self._card_entries(outcome)
-        entries += self._todo_entries(outcome, words)
+        entries += todo_entries
         entries += self._followup_entries(words)
         if not entries:
             return
@@ -1324,7 +1359,7 @@ class DeskController(QObject):
         except Exception:  # noqa: BLE001 - unknown: not the canvas
             return False
 
-    def _frame_entries(self, outcome: Any) -> list[tuple[Any, ...]]:
+    def _frame_entries(self, outcome: Any, listed: Any = ()) -> list[tuple[Any, ...]]:
         """Part 6: the answer's typed frames (a table, a chart, a timeline, maths: board.ask_frames checked them), each
         with its source key - its kind and its title folded ("table:budget lines") - so a later answer with the same
         frame builds it again in its place (changed only when what it says differs). The canvas, part 2: a chart or a
@@ -1332,10 +1367,18 @@ class DeskController(QObject):
         data, keyed "number:" and its frame's key)."""
         entries: list[tuple[Any, ...]] = []
         numbers = self._on_canvas()
-        for index, frame in enumerate(getattr(outcome, "frames", ()) or ()):
-            if isinstance(frame, ask_frames.AskFrame):
+        today = self._now().date()
+        given = list(getattr(outcome, "frames", ()) or ())
+        kept, repeats = answer_match.drop_repeats([frame for frame in given if isinstance(frame, ask_frames.AskFrame)])
+        if repeats:                                  # (a timeline and a list of the same tasks: the list stays)
+            logger.info("Board: %d frame(s) that repeat another's items were left out", repeats)
+        shown = {id(frame) for frame in kept}
+        for index, frame in enumerate(given):
+            if isinstance(frame, ask_frames.AskFrame) and id(frame) in shown:
+                if listed and frame.kind == "timeline" and answer_match.mostly_listed(frame.kind, frame.body, listed, today):
+                    continue                        # (a timeline of tasks the answer's to-do list shows already: the list stays)
                 entries.append((f"ask:{index}",
-                                lambda frame_id, frame=frame: ask_frames.build(frame, frame_id=frame_id), "", "",
+                                lambda frame_id, frame=frame: self._with_marks(ask_frames.build(frame, frame_id=frame_id)), "", "",
                                 frame.key))
                 number = ask_frames.number_frame(frame) if numbers else None
                 if number is not None:
@@ -1343,6 +1386,25 @@ class DeskController(QObject):
                                     lambda frame_id, frame=number: ask_frames.build(frame, frame_id=frame_id), "", "",
                                     number.key))
         return entries
+
+    def _with_marks(self, built: Any) -> Any:
+        """The "Next up" plan, part 7: an answer's table row or timeline node that is an open NEXT UP row (its exact words, and for a
+        short title its day too: board.answer_match) gets that row's Go, Later and Schedule - the app's own tokens, refs and free times,
+        never a link or a time from the answer's text. Any trouble leaves the frame as the answer made it."""
+        try:
+            now = getattr(getattr(self, "canvas", None), "now", None)
+            message = built.frame
+            if now is None or message is None or message.get("kind") not in answer_match.KINDS:
+                return built
+            rows, later, pick, today = now.next_up_marks()
+            shown = copy.deepcopy(message)
+            if not rows or not answer_match.attach(shown, rows, today, later, pick):
+                return built
+            board_protocol.check_message(shown)         # (a body the board would refuse is never sent: the frame stays as made)
+            return board_frames.Built((shown, *built.messages[1:]), built.refused, built.not_ready)
+        except Exception as exc:  # noqa: BLE001 - the answer's frame as it is
+            logger.debug("Board: an answer's rows were not matched to NEXT UP (%s)", type(exc).__name__)
+            return built
 
     # ---- what the canvas's task card asks (part 2) --------------------------------------------------------------
 
@@ -1551,6 +1613,7 @@ class DeskController(QObject):
         read, so an empty list here is the app's own "none" too."""
         from . import actions
 
+        self._todo_listed = []
         proposed = [card for card in getattr(outcome, "cards", ()) if getattr(card, "kind", "") == actions.TODO]
         if not proposed and not about_todos(words):
             return []
@@ -1571,6 +1634,7 @@ class DeskController(QObject):
         notion, note = (mine.rows, mine.note) if mine is not None else ((), "")
         if not todos and not deadlines and not notion and not note and not self.feed.holds("todos"):
             return []
+        self._todo_listed = _listed_tasks(todos, deadlines, notion, self._now())      # (what the list shows: part 7's guard)
         ticked = todo_done.done_keys(host)
         links = getattr(self, "go_links", None)
         go = go_links.todo_go(host, links) if links is not None else None

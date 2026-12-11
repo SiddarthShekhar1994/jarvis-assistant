@@ -1353,11 +1353,72 @@
   // ---- part 6, Ask's typed frames (DESIGN-SPEC 3.3): each body exactly its keys, every list 1 to its cap, every number
   // finite and in the board's range, never a boolean; words as text and numbers' words made by the app ----------------
 
+  // An answer's table row or timeline node that is an open NEXT UP row (the "Next up" plan, part 7) has a mark: {at, ref?, go?, host?,
+  // slots?, sched?, sched_wait?} - the NEXT UP row's own token, ref and free times, sent by the app; the frame then has "later" and
+  // "pick" too (the NEXT UP frame's words). The marked item gets Go (posts "go_item" with the token) and Later and Schedule (the NEXT
+  // UP rows' popovers and requests, about that ref); the page never has a link and never takes a ref or a time from the item's words.
+  var MARK_KEYS = ['at', 'ref', 'go', 'host', 'slots', 'sched', 'sched_wait'];
+
+  function bodyKeys(data, keys) {              // a typed frame's body: exactly ``keys``, and the optional marks' three
+    return onlyKeys(data, keys.concat(['marks', 'later', 'pick'])) && keys.every(function (key) { return key in data; });
+  }
+
+  function markOk(mark, count) {
+    return onlyKeys(mark, MARK_KEYS) && whole(mark.at, 0, count - 1) && (mark.ref !== undefined || mark.go !== undefined)
+      && (mark.ref === undefined ? mark.slots === undefined && mark.sched === undefined && mark.sched_wait === undefined
+          : todoKey(mark.ref))
+      && (mark.go === undefined || (typeof mark.go === 'string' && GO_TOKEN.test(mark.go)))
+      && (mark.host === undefined || (words(mark.host, BRIEFING.host) && mark.host !== '' && mark.go !== undefined))
+      && (mark.slots === undefined || (list(mark.slots, 3) && mark.slots.length > 0 && mark.slots.every(slotOk)))
+      && (mark.sched === undefined || (words(mark.sched, CAPS.meta) && mark.sched !== ''))
+      && (mark.sched_wait === undefined || (mark.sched_wait === true && mark.sched !== undefined));
+  }
+
+  function marksOk(data, count) {              // no marks (and no popover words), or marks as the app makes them
+    if (data.marks === undefined) {
+      return data.later === undefined && data.pick === undefined;
+    }
+    if (!some(data.marks, count) || !data.marks.every(function (mark) { return markOk(mark, count); })
+        || new Set(data.marks.map(function (mark) { return mark.at; })).size !== data.marks.length) {
+      return false;
+    }
+    var refs = data.marks.filter(function (mark) { return mark.ref !== undefined; }).map(function (mark) { return mark.ref; });
+    if (new Set(refs).size !== refs.length) {
+      return false;
+    }
+    return refs.length > 0 ? (data.later !== undefined && laterOk(data.later) && data.pick !== undefined && pickOk(data.pick))
+                           : (data.later === undefined && data.pick === undefined);
+  }
+
+  function marksAt(data) {                     // the marks by the place of the item they are about
+    var found = {};
+    (data.marks || []).forEach(function (mark) { found[mark.at] = mark; });
+    return found;
+  }
+
+  function markButtons(frameId, mark, data, title) {   // an item's Go, and Later and Schedule (hover and keyboard focus show them)
+    var box = make('span', 'mk-acts' + (mark.go ? '' : ' no-go'));
+    if (mark.ref) {
+      box.appendChild(laterTools(frameId, mark, data, title));
+    }
+    if (mark.go) {
+      var go = goButton(frameId, mark.go);
+      go.textContent = WORDS.go;
+      var cell = make('span', 'td-go-cell');
+      cell.appendChild(go);
+      if (mark.host) {
+        cell.appendChild(make('span', 'td-host t-badge', mark.host));
+      }
+      box.appendChild(cell);
+    }
+    return box;
+  }
+
   // A table: Mono caps headers, tabular cells (a zero in INK_4), the changed row banded with its change bright, the
-  // change's delta line and a source footer. Full width: never paired.
+  // change's delta line and a source footer. Full width: never paired. A row that is a NEXT UP row has its buttons in a last column.
   KINDS.table = function (body, frame) {
     var data = frame.body;
-    if (!exactKeys(data, ['columns', 'rows', 'unit', 'changed', 'change', 'source'])
+    if (!bodyKeys(data, ['columns', 'rows', 'unit', 'changed', 'change', 'source'])
         || !some(data.columns, TABLE.columns) || !some(data.rows, TABLE.rows)
         || !data.columns.every(function (word) { return words(word, TABLE.column); })
         || !data.rows.every(function (row) {
@@ -1365,7 +1426,7 @@
             && row.every(function (cell) { return words(cell, TABLE.cell); });
         })
         || !whole(data.changed, -1, data.rows.length - 1) || !words(data.unit, TABLE.unit)
-        || !words(data.change, TABLE.change) || !words(data.source, TABLE.source)) {
+        || !words(data.change, TABLE.change) || !words(data.source, TABLE.source) || !marksOk(data, data.rows.length)) {
       throw new TypeError('table');
     }
     var table = make('table', 'tb');
@@ -1375,14 +1436,34 @@
       cell.scope = 'col';
       heads.appendChild(cell);
     });
+    var marked = marksAt(data);
+    if (data.marks) {
+      var gap = make('th', 'tb-ax');            // the buttons' column has no heading of its own
+      gap.setAttribute('aria-hidden', 'true');
+      heads.appendChild(gap);
+    }
     var top = make('thead');
     top.appendChild(heads);
     var rows = make('tbody');
     data.rows.forEach(function (row, index) {
-      var line = make('tr', index === data.changed ? 'hot' : '');
+      var line = make('tr', [index === data.changed ? 'hot' : '', marked[index] ? 'mk' : ''].filter(Boolean).join(' '));
+      var first = null;
       row.forEach(function (cell) {
-        line.appendChild(make('td', ZERO.test(cell) ? 'z' : '', cell));
+        var node = make('td', ZERO.test(cell) ? 'z' : '', cell);
+        first = first || node;
+        line.appendChild(node);
       });
+      if (data.marks) {
+        var side = make('td', 'tb-acts');
+        if (marked[index]) {
+          side.appendChild(markButtons(frame.id, marked[index], data, first));
+          if (marked[index].host) {
+            side.classList.add('hosted');
+            line.classList.add('hosted');
+          }
+        }
+        line.appendChild(side);
+      }
       rows.appendChild(line);
     });
     table.append(top, rows);
@@ -1438,47 +1519,98 @@
 
   // A timeline: nodes with their words - DONE a mint check, NEXT a cyan ring, DUE - and a TODAY marker. In a row of
   // its own up to four nodes from a 300 px frame (opened big, any number); otherwise one node per row, TODAY its own
-  // row. Small: pairs.
+  // row. Small: pairs. Nodes that share a time are one slot, their names stacked (never two names in one place); a long name
+  // ends in an ellipsis. A timeline with marks (an item is a NEXT UP row) is always one slot per row, with the item's buttons.
+  function timelineSlots(nodes) {              // consecutive nodes with the same words of time are one slot
+    var slots = [];
+    nodes.forEach(function (node, index) {
+      var last = slots[slots.length - 1];
+      if (last && node.when !== '' && last.when === node.when) {
+        last.nodes.push(node);
+        last.end = index;
+      } else {
+        slots.push({when: node.when, nodes: [node], first: index, end: index});
+      }
+    });
+    return slots;
+  }
+
+  function slotState(slot) {                   // a slot's dot: next first, then due, then done when every name is, else none
+    var states = slot.nodes.map(function (node) { return node.state; });
+    return states.indexOf('next') >= 0 ? 'next' : states.indexOf('due') >= 0 ? 'due'
+      : states.every(function (state) { return state === 'done'; }) ? 'done' : '';
+  }
+
+  function slotNode(slot, index, count, mark, frame, data) {
+    var state = slotState(slot);
+    var item = make('div', 'tl-n' + (index === 0 ? ' first' : '') + (index === count - 1 ? ' last' : '') + (state ? ' ' + state : '')
+                    + (mark ? ' mk' : '') + (mark && mark.host ? ' hosted' : ''));
+    var dot = make('i', 'tl-o');
+    if (state === 'done') {
+      dot.appendChild(glyph('check', 'tl-mark'));
+    }
+    var title = null;
+    item.append(dot, make('span', 'tl-when t-badge', slot.when));
+    if (slot.nodes.length === 1) {
+      var node = slot.nodes[0];
+      title = make('span', 'tl-words', node.words);
+      item.append(title, make('span', 'tl-state t-badge', node.state ? STATE_WORDS[node.state] : ''));
+    } else {
+      var names = make('div', 'tl-names');       // the names at one time, one under the other
+      slot.nodes.forEach(function (node) {
+        var one = make('div', 'tl-nm' + (node.state ? ' ' + node.state : ''));
+        var words_ = make('span', 'tl-words', node.words);
+        title = title || words_;
+        one.append(words_, make('span', 'tl-state t-badge', node.state ? STATE_WORDS[node.state] : ''));
+        names.appendChild(one);
+      });
+      item.appendChild(names);
+    }
+    if (mark) {
+      var side = markButtons(frame.id, mark, data, title);
+      side.classList.add('tl-side');
+      item.appendChild(side);
+    }
+    return item;
+  }
+
   KINDS.timeline = function (body, frame) {
     var data = frame.body;
-    if (!exactKeys(data, ['nodes', 'today']) || !some(data.nodes, TIMELINE.nodes)
+    if (!bodyKeys(data, ['nodes', 'today']) || !some(data.nodes, TIMELINE.nodes)
         || !data.nodes.every(function (node) {
           return exactKeys(node, ['when', 'words', 'state']) && words(node.when, TIMELINE.when)
             && words(node.words, TIMELINE.words) && NODE_STATES.indexOf(node.state) >= 0;
         })
-        || !whole(data.today, -1, data.nodes.length)) {
+        || !whole(data.today, -1, data.nodes.length) || !marksOk(data, data.nodes.length)) {
       throw new TypeError('timeline');
     }
-    var count = data.nodes.length;
-    var line = make('div', 'tline' + (count <= 4 ? ' few' : ''));   // (never "tl": a frame's corner)
+    var marked = marksAt(data);
+    var slots = data.marks ? data.nodes.map(function (node, index) {      // marks: one row for each node
+      return {when: node.when, nodes: [node], first: index, end: index};
+    }) : timelineSlots(data.nodes);
+    var count = slots.length;
+    var line = data.marks ? make('div', 'tlr') : make('div', 'tline' + (count <= 4 ? ' few' : ''));   // (never "tl": a frame's corner)
     line.style.setProperty('--n', String(count));
     var rail = make('i', 'tl-rail');
     rail.setAttribute('aria-hidden', 'true');
     line.appendChild(rail);
+    var before = slots.filter(function (slot) { return slot.end < data.today; }).length;   // TODAY stands before this slot
     var today = null;
     if (data.today >= 0) {
-      line.style.setProperty('--today', todayAt(data.today, count));
+      line.style.setProperty('--today', todayAt(before, count));
       var past = make('i', 'tl-past');
       past.setAttribute('aria-hidden', 'true');
       line.appendChild(past);
-      today = make('div', 'tl-today' + (data.today * 2 > count ? ' right' : ''));
+      today = make('div', 'tl-today' + (before * 2 > count ? ' right' : ''));
       today.appendChild(make('span', 't-badge', WORDS.today));
     }
-    data.nodes.forEach(function (node, index) {
-      if (today && index === data.today) {
+    slots.forEach(function (slot, index) {
+      if (today && index === before) {
         line.appendChild(today);
       }
-      var item = make('div', 'tl-n' + (index === 0 ? ' first' : '') + (index === count - 1 ? ' last' : '')
-                       + (node.state ? ' ' + node.state : ''));
-      var dot = make('i', 'tl-o');
-      if (node.state === 'done') {
-        dot.appendChild(glyph('check', 'tl-mark'));
-      }
-      item.append(dot, make('span', 'tl-when t-badge', node.when), make('span', 'tl-words', node.words),
-                  make('span', 'tl-state t-badge', node.state ? STATE_WORDS[node.state] : ''));
-      line.appendChild(item);
+      line.appendChild(slotNode(slot, index, count, marked[slot.first], frame, data));
     });
-    if (today && data.today === count) {
+    if (today && before === count) {
       line.appendChild(today);
     }
     body.appendChild(line);
