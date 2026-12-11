@@ -11,6 +11,11 @@ Checked: the toast's Undo (``document.elementFromPoint`` at its centre is the bu
 token) in the board and in the big frame; a Schedule popover's last free time pressed for real; the NEXT UP frame's rows (the board
 frame keeps its cap and "+N MORE", open big draws the whole list and scrolls to its last row, with no "+N MORE"); the rows' meta
 (no bare course code).
+
+And the rows past the board's own eight (the frame's "rest"), in the big view, with a real pointer: the list scrolled to one of them,
+its Later and Schedule shown by hovering it, each pressed at its real place - the menu opens and is on screen (the element at a
+choice's centre is that choice), a choice posts its request with that row's ref; and the same after the app sent the frame again
+(a changed meta, as it does when a list is read again) while the list was scrolled: the list stays where it was.
 """
 
 from __future__ import annotations
@@ -46,6 +51,36 @@ TOAST_LOOK = r"""JSON.stringify((function () {
   var top = document.elementFromPoint(x, y);
   return {x: x, y: y, hit_button: !!top && !!top.closest('.td-toast-undo'), hit: top ? top.className : null,
           inside: r.left >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight};
+})())"""
+
+
+REST_ROW = 20                                    # a row of the big list past the board's own eight (the list has 40)
+
+ROW_PLACE = r"""JSON.stringify((function (at, tool) {
+  var row = document.querySelectorAll('#big .big-card .td-row')[at];
+  var body = document.querySelector('#big .big-card .f-body');
+  if (!row || !body) { return null; }
+  var box = function (el) { var r = el.getBoundingClientRect(); return {left: r.left, top: r.top, width: r.width, height: r.height}; };
+  var tools = row.querySelectorAll('.td-tool'), r = row.getBoundingClientRect(), b = body.getBoundingClientRect();
+  return {title: row.querySelector('.td-text > span').textContent, text: box(row.querySelector('.td-text')),
+          tool: tools[tool] ? box(tools[tool]) : null, tools: tools.length, scroll: body.scrollTop,
+          visible: r.top >= b.top - 1 && r.bottom <= b.bottom + 1};
+})(%d, %d))"""
+
+HIT_AT = r"""JSON.stringify((function (x, y) {
+  var top = document.elementFromPoint(x, y);
+  return {tool: !!top && !!top.closest('.td-tool'), choice: !!top && !!top.closest('.td-slot'), hit: top ? top.className : null};
+})(%s, %s))"""
+
+POP_LOOK = r"""JSON.stringify((function () {
+  var p = document.querySelector('.td-pop');
+  if (!p) { return null; }
+  var r = p.getBoundingClientRect();
+  return {inside: r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight,
+          top: r.top, bottom: r.bottom, left: r.left, right: r.right,
+          items: Array.from(p.querySelectorAll('.td-slot')).map(function (b) {
+            var q = b.getBoundingClientRect(); return {text: b.textContent, left: q.left, top: q.top, width: q.width, height: q.height};
+          })};
 })())"""
 
 
@@ -92,7 +127,9 @@ def next_fixes_case(make: Any, wait_until: Any, pump: Any, main_world: Any, sett
     window = host.windowHandle()
     undo_asked: list[str] = []
     sched_asked: list[list[Any]] = []
+    later_asked: list[list[Any]] = []
     board.nextUndoRequested.connect(undo_asked.append)
+    board.laterRequested.connect(lambda frame_id, ref, when, at_: later_asked.append([frame_id, ref, when, at_]))
     board.scheduleRequested.connect(lambda frame_id, ref, slot, at_: sched_asked.append([frame_id, ref, slot, at_]))
     _canvas2_put(board, [frame])
     pump(2.5)
@@ -167,6 +204,87 @@ def next_fixes_case(make: Any, wait_until: Any, pump: Any, main_world: Any, sett
       return r.top >= w.top - 1 && r.bottom <= w.bottom + 1; })())"""))
     toast_and_undo("big")
     report["undo_asked"] = list(undo_asked)
+
+    # 5. a row past the board's own eight, in the big view: its Later and Schedule pressed with the real pointer
+    def scroll_to(at: int) -> None:
+        main_world(board, "(function () { var rows = document.querySelectorAll('#big .big-card .td-row');"
+                          "rows[%d].scrollIntoView({block: 'center'}); })()" % at)
+        pump(0.5)
+
+    def placed(at: int, tool_at: int) -> dict[str, Any] | None:
+        return json.loads(main_world(board, ROW_PLACE % (at, tool_at)) or "null")
+
+    def hit(box: dict[str, float]) -> Any:
+        p = point(box)
+        return json.loads(main_world(board, HIT_AT % (p.x(), p.y())))
+
+    def press_tool(tag: str, at: int, tool_at: int) -> dict[str, Any] | None:
+        """Hover the row (the pointer arrives from elsewhere), then press its Later (0) or Schedule (1) where it stands."""
+        QTest.mouseMove(window, QPoint(300, SIZE[1] - 30))
+        pump(0.3)
+        row_at = placed(at, tool_at)
+        report[f"{tag}_row"] = row_at
+        if row_at is None or row_at["tool"] is None:
+            return None
+        QTest.mouseMove(window, point(row_at["text"]))
+        pump(0.6)
+        row_at = placed(at, tool_at)
+        report[f"{tag}_tool_hit"] = hit(row_at["tool"])
+        click(point(row_at["tool"]))
+        look_ = json.loads(main_world(board, POP_LOOK) or "null")
+        report[f"{tag}_pop"] = look_
+        return look_
+
+    def press_choice(tag: str, look_: dict[str, Any] | None) -> None:
+        if not look_ or not look_["items"]:
+            return
+        choice = look_["items"][0]
+        report[f"{tag}_choice_hit"] = hit(choice)
+        later_before, sched_before = len(later_asked), len(sched_asked)
+        click(point(choice))
+        report[f"{tag}_later_asked"] = later_asked[later_before:]
+        report[f"{tag}_schedule_asked"] = [list(item) for item in sched_asked[sched_before:]]
+        report[f"{tag}_pop_after"] = main_world(board, "document.querySelectorAll('.td-pop').length")
+
+    def near(row_at: dict[str, Any] | None, look_: dict[str, Any] | None) -> float | None:
+        """How far the menu is (vertically) from the button it came from: 0 when they touch or overlap in height."""
+        if not row_at or not row_at["tool"] or not look_:
+            return None
+        tool = row_at["tool"]
+        below = look_["top"] - (tool["top"] + tool["height"])
+        above = tool["top"] - look_["bottom"]
+        return max(0.0, below, above)
+
+    scroll_to(REST_ROW)
+    report["rest_title"] = (placed(REST_ROW, 0) or {}).get("title")
+    press_choice("rest_later", press_tool("rest_later", REST_ROW, 0))
+    press_choice("rest_schedule", press_tool("rest_schedule", REST_ROW, 1))
+
+    # 5b. the list scrolled deep (a third of the way, then to its very end): the first row whole at the top of the view - its Later and
+    #     Schedule open a menu that is on screen, next to the button (not a scroll's worth of pixels away), and a choice posts
+    for tag, deep in (("deep_mid", 333), ("deep_end", 100000)):
+        main_world(board, "(function () { document.querySelector('#big .big-card .f-body').scrollTop = %d; })()" % deep)
+        pump(0.5)
+        top_row = json.loads(main_world(board, """JSON.stringify((function () {
+          var b = document.querySelector('#big .big-card .f-body').getBoundingClientRect();
+          var rows = Array.from(document.querySelectorAll('#big .big-card .td-row'));
+          return rows.findIndex(function (r) { return r.getBoundingClientRect().top >= b.top + 10; }); })())"""))
+        report[f"{tag}_at"] = top_row
+        for kind, tool_at in (("later", 0), ("schedule", 1)):
+            name = f"{tag}_{kind}"
+            press_choice(name, press_tool(name, top_row, tool_at))
+            report[f"{name}_near"] = near(report[f"{name}_row"], report[f"{name}_pop"])
+
+    # 6. the app sends the frame again while the list is scrolled (a changed meta): the list stays where it was, and the same row's
+    #    Later still works at the place it stands
+    scroll_to(REST_ROW)
+    report["redraw_scroll_before"] = (placed(REST_ROW, 0) or {}).get("scroll")
+    again = json.loads(json.dumps(frame))
+    again["meta"] = "40 · read again"
+    _canvas2_put(board, [again])
+    pump(1.0)
+    report["redraw_row"] = placed(REST_ROW, 0)
+    press_choice("redraw_later", press_tool("redraw_later", REST_ROW, 0))
     counts = board.counts()
     report["blocked"] = counts.get("blocked", {})
     report["requests_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}

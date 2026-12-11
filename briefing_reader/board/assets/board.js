@@ -4757,6 +4757,8 @@
     var inside = card.contains(document.activeElement) && document.activeElement !== card;
     var held = boxFocus(card);
     var heldSetting = settingFocus(card);
+    var oldBody = card.querySelector(':scope > .f-body');
+    var scrolled = oldBody ? oldBody.scrollTop : 0;      // the frame again (the app read its list again): the list stays where it was
     card.replaceChildren.apply(card, parts);
     body.addEventListener('scroll', function () { cutCue(body); }, {passive: true});
     if ((held && refocusBox(body, held)) || (heldSetting && refocusSetting(body, heldSetting))) {
@@ -4767,6 +4769,10 @@
     }
     if (card.isConnected) {
       fitBig(card, rec);                       // (a card that grows yet is fitted once it is in the view: grow)
+      if (scrolled > 0) {
+        body.scrollTop = scrolled;             // (never past the new list's end: the browser stops it there)
+        cutCue(body);
+      }
     }
   }
 
