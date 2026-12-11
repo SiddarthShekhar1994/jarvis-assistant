@@ -85,7 +85,7 @@ PROBE = Path(__file__).with_name("board_probe.py")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CASES = ("lockdown", "control", "media", "keys", "fallback", "shell", "kinds", "desk", "desk_x15", "ways", "lit", "big",
          "big_x15", "expiry", "reduced", "typed", "canvas", "canvas_layout", "canvas_ways", "canvas_fixes",
-         "canvas_resting", "canvas_now", "canvas_hear", "canvas_5b", "capture", "todo_tick")
+         "canvas_resting", "canvas_now", "canvas_now_open", "canvas_hear", "canvas_5b", "capture", "todo_tick")
 # Round 5: what each probe's engine is told of reduced motion (tests/board_probe.py NO_REDUCED_MOTION, REDUCED_MOTION).
 NO_REDUCED_MOTION = "--force-prefers-no-reduced-motion"
 REDUCED_MOTION = "--force-prefers-reduced-motion"
@@ -2461,6 +2461,26 @@ class CanvasNowRowsTests(BoardProbeCase):
         self.assertEqual(report["messages_refused"], {})                  # its "rest" group message taken
         self.assertEqual(report["blocked"], {})
         self.assertEqual(list(report["allowed"]), ["jarvis-board"])
+
+
+class CanvasNowOpenTests(BoardProbeCase):
+    """A folded tile of the resting group "Now" opens when it is clicked, and stays open (tests/board_probe.py
+    "canvas_now_open"; the bug hunt's L-B7: the Now tiles only lit up). An answer on top, the group under it, its frames
+    folded to tiles in a window that is not tall: the group's rows spread a lone open frame over most of the width, so
+    the tiles of the answer (and the group's others) had no room beside it, no pack held it whole and it folded straight back."""
+
+    def test_a_clicked_now_tile_opens_and_stays_open_through_the_resends(self) -> None:
+        report = self.report("canvas_now_open")
+        self.assertTrue(report["ready"])
+        self.assertEqual(len(report["tries"]), 15)
+        for row in report["tries"]:
+            with self.subTest(size=row["size"], pick=row["pick"]):
+                self.assertTrue(row["settled"])
+                self.assertIn("target", row)                                  # a tile was there to click
+                self.assertEqual(row["after_click"][1:], ["full", "true"], row)    # open: a whole frame, asked open
+                if row["pick"] >= 0:                                          # (-1: the answer's tile, the control)
+                    self.assertEqual(len(row["tiles"]), 4, row)               # every Now frame was a tile
+                    self.assertEqual(row["after_resends"][1:], ["full", "true"], row)    # still open after the resends
 
 
 class Canvas5BTests(BoardProbeCase):

@@ -5,10 +5,12 @@ Jarvis's integration. While it is set:
 
 READ     ``query_body()`` is the one POST databases/{id}/query (a read in Notion's API): rows whose Status is not Done,
          by Due date ascending, page after page. ``parse_results`` turns the rows into ``NotionTodo`` (a row with no
-         ARCHIVE in its Year); ``visible`` keeps those due from PAST_DAYS ago to AHEAD_DAYS ahead (the due date, else
-         the To Do Date) and the undated ones In progress, in ``today_first`` order (the owner's choice, 2026-11-30): today's,
-         then the last week's overdue (newest first), then the coming ones by date, then the undated. A property
-         that is missing or renamed only leaves its field out and is counted in one log line; a row never raises.
+         ARCHIVE in its Year; its Type select, when the database has one, is ``kind``, and ``do_date_only`` says the
+         date is the To Do Date, the row having no Due date: career.py reads both); ``visible`` keeps those due from
+         PAST_DAYS ago to AHEAD_DAYS ahead (the due date, else the To Do Date) and the undated ones In progress, in
+         ``today_first`` order (the owner's choice, 2026-11-30): today's, then the last week's overdue (newest first),
+         then the coming ones by date, then the undated. A property that is missing or renamed only leaves its field
+         out and is counted in one log line; a row never raises.
 CACHE    the last good read is kept in ``todo_notion.json`` (``TodoNotionStore``); with Notion out of reach the frame
          shows it, and its "as of" is that read's time. Both files carry the database's id (normalized): a file of
          another database than ``[todo] notion_database`` now names is ignored whole (one log line, no id), so a change
@@ -69,6 +71,10 @@ PROPS = {
     "course_code": "Course code",  # rich text
     "year": "Year",              # multi-select; a row with ARCHIVE in it is left out
 }
+# Read when present, never required (no "missing" warning without it): the row's Type select ("Career", "Homework", ...).
+# career.py makes a Career row with a real Due date a career action the rundown keeps and the nudges remind of.
+TYPE_PROP = "Type"
+TYPE_CAP = 60
 STATUS_DONE = "Done"
 STATUS_NOT_STARTED = "Not started"
 STATUS_IN_PROGRESS = "In progress"
@@ -107,6 +113,11 @@ class NotionTodo:
     server: str = ""
     prior: str = ""
     unsaved: bool = False         # done here, not in Notion yet (the badge says NOT SAVED); never kept in a file
+    kind: str = ""                # the Type select's name ("Career", "Homework", ...); "" when it has none
+    do_date_only: bool = False    # ``due`` is the To Do Date (the row has no Due date): a plan, not a deadline
+    created: str = ""             # Notion's created_time (ISO, UTC): when the row was filed ("" unknown)
+    looks_done: str = ""          # the day of a mail that shows it done (career_done; "" none): never nagged, never
+                                  # marked Done by Jarvis (only the owner's tick does that)
 
     @property
     def key(self) -> str:
@@ -219,10 +230,19 @@ def parse_results(results: Iterable[Any], today: date | None = None) -> Parsed:
             due = _day(found["do_date"].get("date"))
         title = _plain(found["title"].get("title")) if found["title"] else ""
         code = _plain(found["course_code"].get("rich_text")) if found["course_code"] else ""
+        has_due = found["due"] is not None and _day(found["due"].get("date")) is not None   # (not the To Do Date)
+        props = page.get("properties")
+        type_value = props.get(TYPE_PROP) if isinstance(props, Mapping) else None
+        type_select = type_value.get("select") if isinstance(type_value, Mapping) else None
+        type_name = type_select.get("name") if isinstance(type_select, Mapping) else None
+        kind = " ".join(type_name.split())[:TYPE_CAP] if isinstance(type_name, str) else ""
         if today is not None and not (low <= due <= high if due is not None else status_name == STATUS_IN_PROGRESS):
             outside += 1
             continue
-        rows.append(NotionTodo(page_id, title[:TITLE_CAP], status_name, due, code[:CODE_CAP], server=status_name))
+        created = page.get("created_time")
+        rows.append(NotionTodo(page_id, title[:TITLE_CAP], status_name, due, code[:CODE_CAP], server=status_name,
+                               kind=kind, do_date_only=due is not None and not has_due,
+                               created=created[:40] if isinstance(created, str) else ""))
         if len(rows) >= MAX_ROWS:
             break
     count = len(rows) + skipped + outside
@@ -316,7 +336,8 @@ def _status_name(value: object) -> str:
 
 def _row_to_json(row: NotionTodo) -> dict[str, str]:
     return {"id": row.page_id, "title": row.title, "status": row.status, "server": row.server, "prior": row.prior,
-            "due": row.due.isoformat() if row.due else "", "code": row.course_code}
+            "due": row.due.isoformat() if row.due else "", "code": row.course_code, "type": row.kind,
+            "do_date_only": row.do_date_only, "created": row.created, "looks_done": row.looks_done}
 
 
 def _row_from_json(value: object) -> NotionTodo | None:
@@ -332,8 +353,24 @@ def _row_from_json(value: object) -> NotionTodo | None:
     except ValueError:
         return None
     status = _status_name(value.get("status"))
+    kind = value.get("type")                      # (a file from before the Type was read: "", read again at once)
     return NotionTodo(page_id, title[:TITLE_CAP], status, due, code[:CODE_CAP],
-                      server=_status_name(value.get("server")) or status, prior=_status_name(value.get("prior")))
+                      server=_status_name(value.get("server")) or status, prior=_status_name(value.get("prior")),
+                      kind=" ".join(kind.split())[:TYPE_CAP] if isinstance(kind, str) else "",
+                      do_date_only=value.get("do_date_only") is True,
+                      created=value["created"][:40] if isinstance(value.get("created"), str) else "",
+                      looks_done=value["looks_done"][:10] if isinstance(value.get("looks_done"), str) else "")
+
+
+def saved_titles(directory: Path) -> list[tuple[str, str]]:
+    """The saved rows' (title, due day "YYYY-MM-DD" or "") of the last good read, done or not, of whichever database
+    (read only; a standing agent's check that a to-do it would propose is already on the list). [] when none."""
+    data = _read_json(Path(directory) / TODO_NOTION_FILE)
+    rows = data.get("rows") if data is not None else None
+    if not isinstance(rows, list):
+        return []
+    found = (_row_from_json(item) for item in rows[:MAX_ROWS])
+    return [(row.title, row.due.isoformat() if row.due else "") for row in found if row is not None]
 
 
 # --------------------------------------------------------------------------
@@ -355,7 +392,25 @@ class TodoNotionStore:
         self._pending_at: dict[str, str] = {}
         self.failed: set[str] = set()                 # pending changes a write was tried for and could not make
         self.unshared = False                         # the last read: not shared with Jarvis (401, 403, 404)
+        self.done_marks: dict[str, str] = {}          # page id -> the day of a mail that shows it done (career_done)
         self._load()
+        self.done_marks = {row.page_id: row.looks_done for row in self.rows if row.looks_done}
+
+    def apply_marks(self, marks: dict[str, str]) -> bool:
+        """The rows a mail shows done (career_done.run_pass: page id -> day) say so (NotionTodo.looks_done); a read
+        later keeps them. Memory and the cache file only: Notion is never written. True when a row changed."""
+        self.done_marks = {key: str(value)[:10] for key, value in dict(marks).items() if isinstance(key, str)}
+        changed = False
+        rows = []
+        for row in self.rows:
+            mark = self.done_marks.get(row.page_id, "")
+            if mark != row.looks_done:
+                row, changed = replace(row, looks_done=mark), True
+            rows.append(row)
+        if changed:
+            self.rows = rows
+            self._save_cache()
+        return changed
 
     # -- what is known ------------------------------------------------------
 
@@ -391,6 +446,9 @@ class TodoNotionStore:
             target = self.pending.get(row.page_id)
             if target is not None and target != row.status:
                 row = replace(row, status=target, prior=row.status if target == STATUS_DONE else row.prior)
+            mark = self.done_marks.get(row.page_id, "")
+            if mark != row.looks_done:
+                row = replace(row, looks_done=mark)
             kept.append(row)
         returned = {row.page_id for row in kept}
         kept += [old for old in self.rows if old.page_id in self.pending and old.page_id not in returned]
@@ -615,5 +673,5 @@ def sync(client: NotionClient, database_id: str, pending: Mapping[str, str], *, 
 
 
 __all__ = ["ARCHIVE", "FAILED", "KEY_PREFIX", "NOTE_SHARE", "NOTE_UNSAVED", "NotionTodo", "NotionView", "OK", "OUTBOX_FILE",
-           "PROPS", "Parsed", "REFUSED", "STATUS_DONE", "SyncResult", "TODO_NOTION_FILE", "TodoNotionStore", "key_of",
+           "PROPS", "Parsed", "REFUSED", "STATUS_DONE", "SyncResult", "TODO_NOTION_FILE", "TodoNotionStore", "key_of", "saved_titles",
            "page_id_of", "parse_results", "query_body", "status_properties", "sync", "view_of", "visible"]

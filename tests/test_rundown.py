@@ -580,14 +580,14 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(raw.isascii())
         self.assertNotIn(b"\r", raw)
 
-    def test_keeps_the_last_four(self) -> None:
-        stamps = [f"2026-11-{day} 07:02 PST|AM" for day in (25, 26, 27, 28, 29)]
+    def test_keeps_the_last_eight(self) -> None:
+        stamps = [f"2026-11-{day} 07:02 PST|AM" for day in range(20, 29)]
         for stamp in stamps:
             self.cache.put(self.made(stamp))
         self.assertIsNone(self.cache.get(stamps[0]))
         for stamp in stamps[1:]:
             self.assertIsNotNone(self.cache.get(stamp))
-        self.assertEqual(len(json.loads(self.path.read_text(encoding="ascii"))["entries"]), 4)
+        self.assertEqual(len(json.loads(self.path.read_text(encoding="ascii"))["entries"]), 8)
 
     def test_same_stamp_replaced(self) -> None:
         stamp = "2026-11-29 07:02 PST|AM"

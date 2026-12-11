@@ -126,8 +126,9 @@ from PySide6.QtWidgets import (
 from . import (alive, approvals_view, batch, brief_view, briefing_view, context_view, docs_view, find_view,
                followups_view, live_view, meetings_view, memory_view, offer_view, plan_view, settings_view,
                standing_view, states_view, transcript_view, voice_approve, voice_fx)
-from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, desk_view, digest, overrides, owner_rules,
-               todo_auto, todo_done, todo_notion, todo_rescan, trust)
+from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, career_daily, career_done,
+               desk_view, digest,
+               overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan, trust)
 from . import dock as dock_mod
 from .standing import inbox as inbox_run
 from . import holo, home, hud, window_chrome
@@ -197,6 +198,7 @@ from .agenda import (
     DEADLINE_KEY_PREFIX,
     Deadline,
     agenda_window,
+    calendar_wins,
     deadline_key,
     deadlines_from_events,
     due_label,
@@ -5399,6 +5401,7 @@ _GREETING_REPEAT_S = 120.0        # an open of a hidden or minimized window gree
 _LOCK_RECHECK_MS = 5000           # a held announcement checks the lock screen again this often
 DEFAULT_TICK_MS = 60_000          # the cards whose default ("I'll do this at 5 PM unless you say no") is due go this often (E5)
 DIGEST_TICK_MS = 30_000          # the "needs you" digest looks this often whether its time has come (E7)
+CAREER_DAILY_READ_WAIT = timedelta(minutes=10)   # the day's career line waits this long at most for the first To-do read
 _CONVERSATION_SAVE_MS = 500       # conversation.json is written this long after the conversation changed
 _CONVERSATION_PRUNE_MS = 3600 * 1000   # ... and hourly: an entry leaves it within the hour after a day
 
@@ -6978,6 +6981,32 @@ class AppController(QObject):
         self._digest_timer = QTimer(self)
         self._digest_timer.setInterval(DIGEST_TICK_MS)
         self._digest_timer.timeout.connect(self._digest_tick)
+        # Career first (career.py, 2026-12-08): on the same tick, a toast the day before and on the due day of each open
+        # Career to-do of the Notion database, once each (the data folder's career_nudges.json); held like the digest.
+        self._career_nudges = career.NudgeLedger(Path(config.data_dir) / career.NUDGE_FILE)
+        self._digest_timer.timeout.connect(self._career_tick)
+        # Bug hunt 2026-12-08 item 5: a career row a mail shows done (career_done.py: completion mail, a reply he sent)
+        # is never nagged; the To-dos frame says "looks done (mail Dec 3)". Gmail metadata, read-only, on a thread.
+        self._career_done = career_done.DoneStore(Path(config.data_dir) / career_done.DONE_FILE)
+        self._career_done_lock = threading.Lock()
+        self._career_done_result: dict[str, str] | None = None
+        self._career_done_busy = False
+        self._career_done_at: datetime | None = None
+        if self._tn is not None:
+            self._tn.apply_marks(self._career_done.marks(self._tn.rows))
+        self._digest_timer.timeout.connect(self._career_done_tick)
+        # Bug hunt 2026-12-08: Claude Code's sign-in, watched on the same tick (signin_watch.py): told once when it is
+        # signed out (held like the digest), and when it is back a fallback briefing is made again with Claude.
+        self._signin = signin_watch.SigninWatch(Path(config.data_dir) / signin_watch.SIGNIN_FILE, self._signin_check)
+        self._digest_timer.timeout.connect(self._signin_tick)
+        # Bug hunt 2026-12-08 item 6: the rundown waits for Play and was never played on Dec 7-8. Once a day the career
+        # actions are SAID on the same tick (career_daily.py), held like the digest and while the owner would not hear
+        # it (no audio device, Remote Desktop without audio); the day it was told is kept in career_daily.json.
+        self._career_daily = career_daily.Ledger(Path(config.data_dir) / career_daily.DAILY_FILE)
+        self._career_daily_read_at = self._tn.read_at if self._tn is not None else None
+        self._career_daily_since: datetime | None = None
+        self._career_daily_hold = ""
+        self._digest_timer.timeout.connect(self._career_daily_tick)
         self._digest_timer.start()
         # Chief of staff part E5 (act_default.py): "I'll do this at 5 PM unless you say no". Once a minute the cards whose
         # default is due are carried out through the "on my own" path; ``_ad_off``: a card that was due but not done (a rule,
@@ -11419,6 +11448,19 @@ class AppController(QObject):
         self._render_agenda()
         if mine:
             self._rescan_answered(todo_rescan.SOURCE_CALENDAR, ok=not problem)
+        self.rundown.inputs_landed()     # a rundown waiting for the calendar (or made before it) goes on
+
+    def rundown_calendar_pending(self, *, ask: bool) -> bool:
+        """The window's first calendar read has not landed yet (rundown_ui waits a few seconds for it): ``ask``
+        starts it (quietly) when nobody has. False with the calendar off, after any answer (events, signed out, not set
+        up, an error) and when it cannot be started."""
+        if self.state == STATE_QUITTING or not self.config.calendar.enabled or self._agenda_events is not None:
+            return False
+        if self._agenda_status not in (_AGENDA_INIT, _AGENDA_LOADING):
+            return False
+        if self._agenda_job is None and ask:
+            self._request_agenda(quiet=True)
+        return self._agenda_job is not None
 
     def _agenda_covers(self, start: datetime, end: datetime) -> bool:
         """The last read covers the agenda day from ``start`` to ``end``."""
@@ -11498,7 +11540,8 @@ class AppController(QObject):
         agenda = self.config.agenda
         from_calendar = deadlines_from_events(self._agenda_events or (), now, agenda.deadline_days,
                                               agenda.deadline_keywords)
-        items = merge_deadlines(self._page_deadlines, from_calendar, now, agenda.deadline_days)
+        page = calendar_wins(self._page_deadlines or (), self._agenda_events or (), now)   # rebooked calls
+        items = merge_deadlines(page, from_calendar, now, agenda.deadline_days)
         self._merged_deadlines = list(items)   # a day plan's deadline rows (_mode_inputs)
         panel.set_deadlines(_deadline_rows(items, now), f"No deadlines in the {_next_days(agenda.deadline_days)}")
         panel.set_deadlines_meta(_plural(agenda.deadline_days, "day"))   # the horizon: "14 DAYS"
@@ -12157,6 +12200,190 @@ class AppController(QObject):
         except Exception as exc:  # noqa: BLE001 - a digest never stops the app
             logger.warning("Digest: the check failed (%s)", type(exc).__name__)
 
+    def _career_tick(self) -> None:
+        """Every DIGEST_TICK_MS: the day before and on the due day of each open Career to-do (career.due_nudges), one
+        toast naming them, given once each; held (and given at the next tick that may) while _digest_holds says so:
+        locked, a recording, focus mode, a call, the quiet hours. Never raises."""
+        store = getattr(self, "_tn", None)
+        if self.state != STATE_READING or self._shut_down or store is None or store.unshared:
+            return
+        try:
+            now = self._now()
+            nudges = career.due_nudges(store.rows, now.date(), self._career_nudges)
+            if not nudges or self._digest_holds(now):
+                return
+            self._post_toast(career.nudge_line(nudges, self._address()), states_view.VIEW_TEXT, TOAST_VIEW)
+            self._career_nudges.mark((nudge.key for nudge in nudges), now.date())
+            logger.info("Career: a reminder of %d career action(s) (%d due today)", len(nudges),
+                        sum(1 for nudge in nudges if nudge.phase == career.PHASE_DAY))
+        except Exception as exc:  # noqa: BLE001 - a reminder never stops the app
+            logger.warning("Career: the reminder check failed (%s)", type(exc).__name__)
+
+    def _career_done_readers(self) -> dict[str, Any]:
+        """The accounts whose mail Jarvis may read (Ask's readers: gmail_read); {} when there are none."""
+        sources = getattr(getattr(getattr(self, "ask", None), "planner", None), "sources", None)
+        readers = getattr(sources, "readers", None)
+        return dict(readers) if isinstance(readers, Mapping) else {}
+
+    def _career_done_tick(self) -> None:
+        """Every DIGEST_TICK_MS: a pass's answer is taken (the rows a mail shows done say so, the shown rundown is made
+        again when that changed what it says); at most every career_done.PASS_EVERY a new pass starts on a thread of its
+        own when a career row is due a look. Gmail metadata only; Notion is never written. Never raises."""
+        store = getattr(self, "_tn", None)
+        if self._shut_down or self.state == STATE_QUITTING or store is None or store.unshared:
+            return
+        try:
+            with self._career_done_lock:
+                result, self._career_done_result = self._career_done_result, None
+            if result is not None:
+                self._career_done_busy = False
+                if store.apply_marks(result):
+                    logger.info("Career done check: %d career row(s) look done; the briefing follows", len(result))
+                    self.rundown.remake_if_changed("a career to-do looks done")
+                return
+            now = self._now()
+            if self._career_done_busy or (self._career_done_at is not None
+                                          and now - self._career_done_at < career_done.PASS_EVERY):
+                return
+            self._career_done_at = now
+            rows = tuple(store.rows)
+            done_store = self._career_done
+            if not any(probe is not None and done_store.due(probe, now)
+                       for probe in (career_done.probe_of(row) for row in rows)):
+                return
+            readers = self._career_done_readers()
+            if not readers:
+                return
+            self._career_done_busy = True
+            lock = self._career_done_lock
+
+            def work() -> None:
+                marks: dict[str, str] | None
+                try:
+                    marks = career_done.run_pass(rows, readers, done_store, now)
+                except Exception as exc:  # noqa: BLE001 - nothing changes this time
+                    logger.warning("Career done check: the pass failed (%s)", type(exc).__name__)
+                    marks = done_store.marks(rows)
+                with lock:
+                    self._career_done_result = marks
+
+            threading.Thread(target=work, name="career-done", daemon=True).start()
+        except Exception as exc:  # noqa: BLE001 - the check never stops the app
+            self._career_done_busy = False
+            logger.warning("Career done check: not started (%s)", type(exc).__name__)
+
+    def _signin_check(self) -> str:
+        """On the watcher's thread: Claude Code's readiness problem ("" signed in; "skip" when Ask is off or the test
+        guard is on: no change). --version, --help and auth status only, never a model request."""
+        from .ask import cli
+        from .desktop.backend import real_backend_blocked
+
+        ask = getattr(self, "ask", None)
+        engine = getattr(getattr(ask, "planner", None), "engine", None)
+        if engine is None or not bool(getattr(self.config.ask, "enabled", False)):
+            return "skip"
+        if isinstance(getattr(engine, "runner", None), cli.SubprocessRunner) and real_backend_blocked():
+            return "skip"
+        ready = engine.readiness(refresh=True)
+        return "" if getattr(ready, "ok", False) else str(getattr(ready, "problem", "") or "error")
+
+    def _signin_tick(self) -> None:
+        """Every DIGEST_TICK_MS: the sign-in watcher's news (signin_watch). Signed out: one line in the chat, a toast
+        and the line spoken, once (held while _digest_holds says so, then given at the next tick that may). Signed in
+        again: a line and a toast that replaces the old one (only when he was told), and the shown page's fallback
+        rundown made again with Claude. Never raises."""
+        watch = getattr(self, "_signin", None)
+        if watch is None or self.state != STATE_READING or self._shut_down:
+            return
+        try:
+            told = watch.told
+            change = watch.tick()
+            address = self._address()
+            if change == signin_watch.BACK:
+                if told:
+                    line = signin_watch.BACK_LINE.format(comma=f", {address}" if address else "")
+                    self._jarvis(line, tone=hud.TONE_IDLE, context=False)
+                    self._post_toast(line, TOAST_TIMER_TEXT, TOAST_TIMER)
+                remade = bool(self.rundown.remake_fallback()) if getattr(self, "rundown", None) is not None else False
+                logger.info("Claude sign-in: back (told before: %s; fallback briefing made again: %s)", told, remade)
+            if watch.out and not watch.told and not self._digest_holds(self._now()):
+                line = (signin_watch.OUT_LINE.format(address=address) if address
+                        else signin_watch.OUT_LINE.replace(", {address}", ""))
+                self._jarvis(line, tone=hud.TONE_IDLE, context=False)
+                self._post_toast(signin_watch.OUT_TOAST, TOAST_TIMER_TEXT, TOAST_TIMER)
+                spoken = self._say(KIND_NOTICE, line, key="signin:out")
+                watch.mark_told()
+                logger.info("Claude sign-in: the owner was told it is signed out (spoken: %s)", spoken)
+        except Exception as exc:  # noqa: BLE001 - the watcher never stops the app
+            logger.warning("Claude sign-in: the check failed (%s)", type(exc).__name__)
+
+    def _career_daily_audio(self) -> str:
+        """career_daily.audio_hold for the default audio output now ("" when unknown: as if it would be heard)."""
+        try:
+            from PySide6.QtMultimedia import QMediaDevices
+
+            device = QMediaDevices.defaultAudioOutput()
+            has_device = not device.isNull()
+            name = device.description() if has_device else ""
+        except Exception:  # noqa: BLE001 - unknown: as if it would be heard
+            return ""
+        return career_daily.audio_hold(has_device, name, career_daily.remote_session())
+
+    def _career_daily_holds(self, now: datetime) -> str:
+        """Why the day's career line waits now: _digest_holds (locked, a recording, focus mode, a call, the quiet hours),
+        the briefing plays, Jarvis is speaking, or the owner would not hear it (career_daily.audio_hold)."""
+        hold = self._digest_holds(now)
+        if hold:
+            return hold
+        player = getattr(self, "player", None)
+        if player is not None and player.state in (PLAYING, WAITING):
+            return "the briefing plays"
+        try:
+            if bool(self.voice.speaking):
+                return "Jarvis is speaking"
+        except Exception:  # noqa: BLE001 - unknown: not speaking
+            pass
+        return self._career_daily_audio()
+
+    def _career_daily_tick(self) -> None:
+        """Every DIGEST_TICK_MS: once a day the career actions are said (career_daily.line), without Play - after this
+        window's first To-do read and the first look for done rows (at most CAREER_DAILY_READ_WAIT; the saved copy may be
+        a day old), and only while nothing holds it (_career_daily_holds); then the day is kept in career_daily.json so
+        a restart does not say it again. A chat line too, so it is in the conversation. Never raises."""
+        store = getattr(self, "_tn", None)
+        ledger = getattr(self, "_career_daily", None)
+        if ledger is None or store is None or store.unshared or self.state != STATE_READING or self._shut_down:
+            return
+        try:
+            now = self._now()
+            today = now.date()
+            if ledger.told(today):
+                return
+            if self._career_daily_since is None:
+                self._career_daily_since = now
+            fresh = store.read_at is not None and store.read_at != self._career_daily_read_at
+            if ((not fresh or self._career_done_busy)
+                    and now - self._career_daily_since < CAREER_DAILY_READ_WAIT):
+                return
+            text = career_daily.line(store.rows, today, self._address())
+            if not text:
+                return
+            hold = self._career_daily_holds(now)
+            if hold:
+                if hold != self._career_daily_hold:
+                    logger.info("Career daily: held (%s)", hold)
+                    self._career_daily_hold = hold
+                return
+            self._career_daily_hold = ""
+            self._jarvis(text, tone=hud.TONE_IDLE, context=False)
+            spoken = self._say(KIND_NOTICE, text, key=f"career-daily:{today:%Y%m%d}")
+            ledger.mark(today)
+            soon, late = career_daily.counts(store.rows, today)
+            logger.info("Career daily: told %d due soon and %d overdue (%s)", soon, late,
+                        "spoken" if spoken else "text only")
+        except Exception as exc:  # noqa: BLE001 - the line never stops the app
+            logger.warning("Career daily: the check failed (%s)", type(exc).__name__)
+
     def _say_digest(self, slot: datetime, now: datetime) -> None:
         """The one line of the digest at ``slot``: how many waiting cards it tells (and the standing agents' other items),
         in the existing wording ("Three proposals are waiting for your OK, sir."). Nothing new waiting: the time passes
@@ -12806,8 +13033,10 @@ class AppController(QObject):
 
         page_cards = [action for action in self._actions if action.source == SOURCE_BRIEFING]
         try:
+            store = getattr(self, "_tn", None)
             context = briefing_context(self._briefing, self._pending_page_actions(), self._page_deadlines,
-                                       config=self.config, now=self._now())
+                                       config=self.config, now=self._now(),
+                                       todos=tuple(store.rows) if store is not None and not store.unshared else ())
         except Exception as exc:  # noqa: BLE001 - the Ask goes on with the calendar alone
             logger.warning("Ask: could not prepare the briefing for the request (%s)", type(exc).__name__)
             context = None
@@ -15572,6 +15801,7 @@ class AppController(QObject):
         self._render_followups()
         if view is None or view.scanning or view.scanned_at is None or view.off:
             return
+        self.rundown.inputs_landed()     # a rundown made before the first scan landed is made again with it (once)
         counts = (len(view.waiting), len(view.owed))
         if counts != self._followups_shown:
             self._followups_shown = counts

@@ -62,7 +62,7 @@ from .briefing_prefs import (VERDICT_DONE, VERDICT_IMPORTANT, VERDICT_NOT_IMPORT
                              prefs_path)
 from .models import ITEM_INTRO, ITEM_NOTE, ITEM_TEXT, Briefing, Script, ScriptItem, Section
 from .persona import count_words, sentences, with_address
-from .rundown import (ORIGIN_CLAUDE, Rundown, RundownCache, RundownItem, RundownRequest, apply_prefs,
+from .rundown import (BLIND_CALENDAR, BLIND_FOLLOWUPS, NO_FOLLOWUPS_PART, ORIGIN_CLAUDE, Rundown, RundownCache, RundownItem, RundownRequest, apply_prefs,
                       build_request, cache_path, cached_rundown, calendar_entries, fallback_rundown, make_rundown,
                       stamp_of, template_say)
 from .standing.inbox import enabled as inbox_enabled, latest_inbox_counts
@@ -96,6 +96,7 @@ OPEN_ALL_MAX = 10
 EXCERPT_CAP = 140
 HOST_CAP = 60                   # the host shown on a row (cut from its start: its end says whose site it is)
 WAIT_GRACE_S = 8.0              # Play while the rundown is made: past this, Jarvis's own ranking plays at once
+CALENDAR_WAIT_S = 8.0           # a page's rundown waits at most this long for the window's first calendar read
 DAYS_AHEAD = 7
 _OPENER_RE = re.compile(r"^here'?s your (?:morning |evening )?rundown\.?$", re.IGNORECASE)
 _WEEKDAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
@@ -171,6 +172,8 @@ def item_acts(item: RundownItem, action: ProposedAction | None, *, decided: bool
     acts: list[str] = []
     if item.is_day:
         return (ACT_PLAN_TOMORROW, ACT_DONE)
+    if item.is_group:
+        return (ACT_DONE,)          # the overdue career to-dos' card: each is ticked off in the To-dos frame
     if action is not None and not decided:
         if action.kind in (REPLY, EMAIL) and action.body:
             acts += [ACT_SEND, ACT_EDIT]
@@ -431,6 +434,9 @@ class RundownController(QObject):
         self._block_rows: dict[str, list[tuple[str, str, str]]] = {}   # a briefing block's frame id -> its rows (as _rows)
         self.counts: dict[str, int] = {}
         self.panel: BriefingAnswersPanel | None = None
+        self._holding = ""                              # the page whose rundown waits for the first calendar read ...
+        self._hold_started = 0.0                        # ... since (clock)
+        self._held: set[str] = set()                    # pages that waited once (never twice)
 
     # ---- the rundown of a page ----------------------------------------------------------------------------------
 
@@ -447,11 +453,12 @@ class RundownController(QObject):
         return made.shown if made is not None else None
 
     def pending(self, briefing: Briefing | None) -> bool:
-        """This page's rundown is being made now and nothing of it shows yet."""
+        """This page's rundown is being made now (or waits for the window's first calendar read) and nothing of it
+        shows yet."""
         if not self.enabled or briefing is None:
             return False
         key = self.key_of(briefing)
-        return self._running == key and key not in self._made
+        return (self._running == key or self._holding == key) and key not in self._made
 
     def waited_s(self, briefing: Briefing | None) -> float:
         """How long this page's rundown has been waited for (0 when it is not pending)."""
@@ -469,6 +476,8 @@ class RundownController(QObject):
             return made.shown
         if self._running == key:
             return None
+        if self._hold(key):
+            return None
         try:
             request = self._request(briefing)
         except Exception as exc:  # noqa: BLE001 - the request can't be made: Jarvis's ranking of the page alone
@@ -482,11 +491,112 @@ class RundownController(QObject):
             logger.info("Rundown: the cache was not read (%s)", type(exc).__name__)
             kept = None
         if kept is not None:
+            if kept.cache_key and kept.cache_key != request.cache_key:   # made earlier with the follow-ups read
+                request = dataclasses.replace(request, cache_key=kept.cache_key)
             shown = self._keep(key, request, kept)
             self._ready_soon(key)
             return shown
         self._start(key, request)
         return None
+
+    # ---- the reads the rundown needs (bug hunt T-B2 / E-B1) --------------------------------------------------------
+
+    def _calendar_out(self, *, ask: bool) -> bool:
+        """The window's first calendar read has not landed (``ask``: start it when nobody has). False without the
+        app's hook (a test fake), with the calendar off, or when it cannot be read at all."""
+        check = getattr(self.app, "rundown_calendar_pending", None)
+        try:
+            return bool(check(ask=ask)) if callable(check) else False
+        except Exception as exc:  # noqa: BLE001 - never a wait because of a broken check
+            logger.info("Rundown: the calendar's state was not read (%s)", type(exc).__name__)
+            return False
+
+    def _followups_read(self) -> bool:
+        """The first follow-up scan has landed (or there is none to wait for: the bundle or the list is off)."""
+        view = self.app._prod_call("followups")
+        return view is None or bool(getattr(view, "off", False)) or getattr(view, "scanned_at", None) is not None
+
+    def _hold(self, key: str) -> bool:
+        """This page's rundown waits (at most CALENDAR_WAIT_S, once per page) for the window's first calendar read:
+        True while it does. The follow-up scan (30-70 s at a window's start) is never waited for: the rundown is
+        made again when it lands (inputs_landed)."""
+        if self._holding == key:
+            if self.clock() - self._hold_started < CALENDAR_WAIT_S and self._calendar_out(ask=False):
+                return True
+            self._holding = ""
+            return False
+        if key in self._held or not self._calendar_out(ask=True):
+            return False
+        self._held.add(key)
+        self._holding, self._hold_started = key, self.clock()
+        self._started_at = self._hold_started
+        logger.info("Rundown: waits up to %.0f s for the calendar's first read", CALENDAR_WAIT_S)
+        QTimer.singleShot(int(CALENDAR_WAIT_S * 1000) + 50, self, self.inputs_landed)
+        return True
+
+    def inputs_landed(self) -> bool:
+        """The calendar read or a follow-up scan landed (the app calls this; the hold's timer too). A rundown that
+        waits for the calendar is made now; a shown rundown made before a read landed is made again once (the cache
+        first) when what it was made from has changed. True when a rundown was made or started."""
+        briefing = getattr(self.app, "_briefing", None)
+        if not self.enabled or briefing is None:
+            return False
+        key = self.key_of(briefing)
+        if self._holding == key:
+            if self.clock() - self._hold_started < CALENDAR_WAIT_S and self._calendar_out(ask=False):
+                return False
+            self._holding = ""
+            waited = self.clock() - self._hold_started
+            logger.info("Rundown: the wait for the calendar ended after %.1f s", waited)
+            self.ensure(briefing)               # in at once (readyChanged soon) or started (readyChanged when done)
+            return True
+        made = self._made.get(key)
+        if made is None or made.request is None or not made.final or self._running == key or not made.request.blind:
+            return False
+        still = set()
+        if BLIND_CALENDAR in made.request.blind and self._calendar_out(ask=False):
+            still.add(BLIND_CALENDAR)
+        if BLIND_FOLLOWUPS in made.request.blind and not self._followups_read():
+            still.add(BLIND_FOLLOWUPS)
+        if still == set(made.request.blind):
+            return False
+        return self._remake(key, briefing, made, f"the {', '.join(sorted(set(made.request.blind) - still))} landed")
+
+    def remake_if_changed(self, why: str) -> bool:
+        """Something the rundown is made from changed (career_done: a career row a mail shows done): the shown page's
+        rundown is made again when its request's key differs (the cache first). True when it was."""
+        briefing = getattr(self.app, "_briefing", None)
+        if not self.enabled or briefing is None:
+            return False
+        key = self.key_of(briefing)
+        made = self._made.get(key)
+        if made is None or made.request is None or not made.final or self._running == key:
+            return False
+        return self._remake(key, briefing, made, why)
+
+    def _remake(self, key: str, briefing: Briefing, made: _Made, why: str) -> bool:
+        try:
+            request = self._request(briefing)
+        except Exception as exc:  # noqa: BLE001 - the shown rundown stays
+            logger.warning("Rundown: not made again (%s)", type(exc).__name__)
+            return False
+        shown_key = made.shown.cache_key or made.request.cache_key
+        if request.cache_key in (shown_key, shown_key + NO_FOLLOWUPS_PART):   # nothing new (or nobody waits on one)
+            made.request = request              # the same answer: nothing to make again
+            logger.info("Rundown: %s; the rundown already has what it says", why)
+            return False
+        try:
+            kept = cached_rundown(request, self.cache, answers=False)
+        except Exception:  # noqa: BLE001
+            kept = None
+        if kept is not None:
+            logger.info("Rundown: %s; a kept rundown made with it shows", why)
+            self._keep(key, request, kept)
+            self._ready_soon(key)
+            return True
+        logger.info("Rundown: %s; the rundown is made again", why)
+        self._start(key, request)
+        return True
 
     def _ready_soon(self, key: str) -> None:
         """readyChanged for a rundown that was in at once (the board's group, a waiting announcement), once the call
@@ -534,6 +644,27 @@ class RundownController(QObject):
             threading.Thread(target=self._job(seq, key, request, claude=False), name="rundown", daemon=True).start()
         logger.info("Rundown: started on the %s", where)
 
+    def remake_fallback(self) -> bool:
+        """Claude Code is signed in again (signin_watch): the shown page's rundown, when it is Jarvis's own ranking made
+        because Claude Code was not ready, is made again with Claude (one run on the ask thread; the fallback shows
+        meanwhile). True when a run started."""
+        briefing = getattr(self.app, "_briefing", None)
+        if not self.enabled or briefing is None:
+            return False
+        key = self.key_of(briefing)
+        made = self._made.get(key)
+        if (made is None or self._running == key or made.shown.origin == ORIGIN_CLAUDE
+                or made.shown.reason != "not_ready"):
+            return False
+        try:
+            request = self._request(briefing)
+        except Exception as exc:  # noqa: BLE001 - the fallback stays
+            logger.warning("Rundown: not made again (%s)", type(exc).__name__)
+            return False
+        logger.info("Rundown: Claude Code is back; the fallback rundown is made again")
+        self._start(key, request)
+        return True
+
     def fallback_now(self, briefing: Briefing | None) -> Rundown | None:
         """The rundown is still out (behind a long Ask): Jarvis's own ranking of this page shown at once, and Claude's
         in its place when it lands. None when nothing is pending for this page."""
@@ -572,7 +703,17 @@ class RundownController(QObject):
             events=calendar_entries(getattr(app, "_agenda_events", None) or ()), followups=followups,
             notes=tuple(getattr(app, "_memory_all", ()) or ()), prefs=self.prefs, now=app._now(),
             max_items=self.max_items, max_questions=self.max_questions,
-            ignore_names=tuple(app.config.sections.ignore), inbox=self._inbox_counts())
+            ignore_names=tuple(app.config.sections.ignore), inbox=self._inbox_counts(), todos=self._todo_rows(),
+            calendar_read=not self._calendar_out(ask=False), followups_read=self._followups_read())
+
+    def _todo_rows(self) -> tuple[Any, ...]:
+        """The Notion To-do's rows the store holds (todo_notion.TodoNotionStore.rows; () when the database is off or
+        unread): the rundown keeps their career actions (rundown.ensure_career)."""
+        store = getattr(self.app, "_tn", None)
+        try:
+            return tuple(getattr(store, "rows", ()) or ()) if store is not None and not store.unshared else ()
+        except Exception:  # noqa: BLE001 - no rows then: the rundown is made from the page alone
+            return ()
 
     def _job(self, seq: int, key: str, request: RundownRequest, *, claude: bool) -> Callable[[], None]:
         maker = self.maker
@@ -710,8 +851,10 @@ class RundownController(QObject):
                 text = _excerpt(action.body) if waits and action is not None else item.why
                 opens = (action.link if action is not None and not decided and action.kind == OPEN else item.link)
                 token = row_token("item", item.key)
+                due = "" if not item.when or item.is_day else (
+                    item.when.upper() if item.when.startswith("Overdue") else f"DUE {item.when.upper()}")
                 rows.append(board_frames.BriefingRow(
-                    chip=item.kind.upper(), due=f"DUE {item.when.upper()}" if item.when and not item.is_day else "",
+                    chip=item.kind.upper(), due=due,
                     title=item.title, text=text, lines=item.lines, acts=acts, waits=waits, token=token,
                     host=link_note(opens) if ACT_OPEN in acts else ""))
                 keys.append(("item", item.key, token))
@@ -752,7 +895,9 @@ class RundownController(QObject):
                     title=f"{count} {'opportunity' if count == 1 else 'opportunities'} worth a look", foot=foot))))
         days = [row for row in rundown.deadlines if today <= row.date <= today + timedelta(days=DAYS_AHEAD)]
         if days:
-            listed = [(_day_lead(row.date, today), row.label, row.time) for row in days]
+            listed = [(_day_lead(row.date, today), row.label,
+                       f"{row.time} (moved from {row.moved_from})" if row.moved_from else row.time)
+                      for row in days]
             entries.append((SOURCE_DAYS, lambda frame_id, listed=listed: board_frames.from_briefing_list(
                 listed, frame_id=frame_id, title="Next 7 days", note="Full list in the Day view.")))
         if rundown.newsletters:
@@ -848,7 +993,7 @@ class RundownController(QObject):
                 self.open_link(item.link)
         elif act == ACT_PLAN_TOMORROW:
             app.plan_tomorrow_from_briefing()
-        elif act == ACT_DONE and item.is_day:
+        elif act == ACT_DONE and (item.is_day or item.is_group):
             self._hidden_days.add(item.key)
             self.reapply()
             app.on_rundown_answered()

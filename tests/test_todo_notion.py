@@ -321,7 +321,7 @@ class ParseTests(unittest.TestCase):
     def test_a_row_is_its_title_status_due_day_and_course_code(self) -> None:
         parsed = todo_notion.parse_results([page(P1, "Essay draft", status="In progress", due=day(3), code="BIO 101")])
         self.assertEqual(parsed.rows, (todo_notion.NotionTodo(P1, "Essay draft", "In progress", TODAY + timedelta(3),
-                                                              "BIO 101", server="In progress"),))
+                                                              "BIO 101", server="In progress", kind="Homework"),))
         self.assertEqual(parsed.rows[0].key, "nt-" + P1)
         self.assertEqual((parsed.missing, parsed.skipped), ((), 0))
 

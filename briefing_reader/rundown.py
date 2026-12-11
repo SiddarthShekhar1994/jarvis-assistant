@@ -61,6 +61,25 @@ passed. Nothing from "Logged", "Flags", count lines, Ignore or any other section
 
 A grouped day item (a packed tomorrow) has a key starting "day:" and is never matched against saved answers.
 
+Career first (2026-12-08; career.py): ``build_request(..., todos=)`` takes the rows of the owner's Notion To-do's
+database (todo_notion.NotionTodo); its open Career rows with a real Due date, from a week overdue to two days ahead,
+go to the run fenced as CAREER and stay on the request. ``ensure_career(rundown, request)`` - run on Claude's answer,
+on the cached one and on the fallback - keeps them, whatever the model chose: an exam due within a day stays first,
+then up to career.SLOTS cards (career.pick: a card each for the upcoming ones, assessments and ATS tasks first, and
+ONE card, key CAREER_GROUP_KEY, for two or more overdue ones: "13 career tasks overdue", the best four as its lines),
+then the model's other career and job items, then the rest. Everything else due today (any kind) keeps one slot at
+least, ahead of the career actions due later (the career cards are one fewer when there is any): in the order, the
+career actions due today and the overdue card, then the rest due today, then the career actions due in the next two
+days; when there is no room for a card each, the last of the due-today items share ONE card, key TODAY_GROUP_KEY
+("Two more due today", each a line, Done only, said as "Also due today: ..."), so neither a homework due tonight
+nor a career action is dropped. A deadline of the page due later today that the model left out (no item is about
+it, not answered done / not important, not a career to-do's) is added to them; past four on the shared card, its last
+line and the say count the rest ("and three more on the deadline list"). What the say does not name of them is said
+first (after
+an opening greeting): "Career first: ..., due tomorrow." and "Overdue career tasks: Fabrikam assessment, 5 days; ...". A
+saved "done" / "not important" answer about one leaves it out (a card's Done / Not important buttons); the overdue
+card has Done only (this session), never a saved answer: each overdue row is ticked off in the To-dos frame.
+
 Logs hold counts, kinds, durations, origins and reason words only: never a title, name, subject or address.
 """
 
@@ -75,15 +94,16 @@ import secrets
 import tempfile
 import threading
 import unicodedata
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import atomic
+from . import atomic, career
 from .actions import OPEN, REPLY, ProposedAction
-from .agenda import Deadline
+from .agenda import Deadline, calendar_wins
 from .briefing_prefs import (
     DROP_VERDICTS,
     TEXT_WORDS_CAP,
@@ -126,6 +146,9 @@ KINDS = (KIND_SCHOOL, KIND_CAREER, KIND_JOB, KIND_EXTRACURRICULAR, KIND_PERSONAL
 DEFAULT_IGNORE = ("Ignore",)
 DEFAULT_TIMEOUT_S = 90.0
 DAY_KEY_PREFIX = "day:"
+CAREER_GROUP_KEY = "career:overdue"   # the one card of the overdue career to-dos (career.GROUP_PREFIX)
+TODAY_GROUP_PREFIX = "today:"
+TODAY_GROUP_KEY = "today:more"        # the one card of the due-today items with no slot of their own (ensure_career)
 PACKED_EVENTS = 4            # timed meetings tomorrow that make it a packed day (the fallback's grouped item)
 
 MAX_ITEMS = 5
@@ -146,7 +169,7 @@ PAGE_CAP = 24_000            # characters of page text in one request
 DATA_LINE_CAP = 600          # characters of one data line
 UPDATED_CAP = 40             # the page's "Updated" stamp is said outside the fences only when it is a time this short
 CACHE_FILE = "rundown_cache.json"
-CACHE_KEEP = 4
+CACHE_KEEP = 8                 # two pages a day, each made blind (window start) and with the reads
 CACHE_VERSION = 2              # 2: keyed by cache_key (stamp, content hash, date)
 URGENT_HOURS = 48
 
@@ -202,6 +225,13 @@ class RundownItem:
         """A grouped day ("Tomorrow is packed"): Plan tomorrow, never a saved answer."""
         return self.key.startswith(DAY_KEY_PREFIX)
 
+    @property
+    def is_group(self) -> bool:
+        """A shared card (the overdue career to-dos', the due-today items' with no slot of their own): Done hides it for
+        the session, never a saved answer (each row is ticked off in the To-dos frame, or answered on a card of its
+        own)."""
+        return self.key.startswith((career.GROUP_PREFIX, TODAY_GROUP_PREFIX))
+
 
 @dataclass(frozen=True)
 class Opportunity:
@@ -221,12 +251,14 @@ class Newsletter:
 
 @dataclass(frozen=True)
 class DeadlineRow:
-    """One of the next 7 days' deadlines: ``time`` is "5 PM" when the page gave one, else ""."""
+    """One of the next 7 days' deadlines: ``time`` is "5 PM" when the page gave one, else ""; ``moved_from`` the page's
+    own time when the calendar's was taken instead (agenda.calendar_wins; "" none)."""
 
     key: str = field(repr=False)
     date: date
     label: str = field(repr=False)
     time: str = ""
+    moved_from: str = ""
 
 
 @dataclass(frozen=True)
@@ -306,6 +338,13 @@ class RundownRequest:
     cache_key: str = ""                  # cache_key_of(the page, today): its stamp, a hash of its lines, the date
     link_sources: tuple[LinkSource, ...] = field(default=(), repr=False)
     inbox_say: str = field(default="", repr=False)    # the morning inbox run's sentence for the say ("" none)
+    career: tuple[Any, ...] = field(default=(), repr=False)   # career.actions(the To-do's rows, today)
+    # What was not read yet when the request was made (BLIND_CALENDAR, BLIND_FOLLOWUPS): the window remakes the rundown
+    # once they land (rundown_ui.RundownController.inputs_landed).
+    blind: frozenset[str] = field(default=frozenset(), repr=False)
+
+
+BLIND_CALENDAR, BLIND_FOLLOWUPS = "calendar", "follow-ups"
 
 
 @dataclass(frozen=True)
@@ -833,13 +872,21 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
                   events: Sequence[CalendarEntry] = (), followups: Sequence[Any] = (), notes: Sequence[str] = (),
                   prefs: BriefingPrefs | Sequence[PrefEntry] | None = None, now: datetime | None = None,
                   max_items: int = MAX_ITEMS, max_questions: int = MAX_QUESTIONS,
-                  ignore_names: Sequence[str] = DEFAULT_IGNORE, inbox: Any = None) -> RundownRequest:
+                  ignore_names: Sequence[str] = DEFAULT_IGNORE, inbox: Any = None,
+                  todos: Sequence[Any] = (), calendar_read: bool = True,
+                  followups_read: bool = True) -> RundownRequest:
     """Everything one rundown needs, and the run's stdin with every piece of data fenced (see the module docs).
-    ``inbox``: today's morning inbox run's InboxCounts (standing.inbox.latest_inbox_counts), None when it did not run."""
+    ``inbox``: today's morning inbox run's InboxCounts (standing.inbox.latest_inbox_counts), None when it did not run.
+    ``todos``: the Notion To-do's rows (todo_notion.NotionTodo; the store's, not only the frame's): its career actions
+    are fenced as CAREER and kept on the request (ensure_career). ``calendar_read`` / ``followups_read`` False: the
+    window's first calendar read / follow-up scan has not landed yet (request.blind; the cache key then has no
+    follow-up part, and cached_rundown may take a rundown of the same page made with the follow-ups read)."""
     aware_now = now
     wall = _wall(now)
     today = wall.date()
     nonce = secrets.token_hex(8)
+    # A meeting's time is the calendar's (rebooked calls): the prompt, the board's rows and the fallback all see it.
+    deadlines = tuple(calendar_wins(deadlines, events, now if now is not None else datetime.now().astimezone()))
     header = briefing.header
     entries = _pref_entries(prefs)
     max_items = min(max(1, int(max_items)), MAX_ITEMS)
@@ -854,6 +901,7 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
     page_rows = [_render_line(line) for line in briefing.lines]
     deadline_rows = [f"{(due.isoformat(sep=' ', timespec='minutes') if isinstance(due, datetime) else due.isoformat())}"
                      f" | {_one_line(item.title)}{' | ' + _one_line(item.source) if item.source else ''}"
+                     f"{f' | time from the calendar (the page said {item.moved_from})' if item.moved_from else ''}"
                      for item, due in sorted(((d, d.due) for d in deadlines), key=lambda pair: _sort_key(pair[1]))]
     action_rows = []
     for action in usable_actions:
@@ -877,6 +925,7 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
                 if isinstance(entry.start, datetime) else "all day")
         event_rows.append(f"{day} {when} | {entry.title}")
     followup_rows = []
+    followup_ids: list[str] = []          # the cache key's part: who and what, never the hours (they change all day)
     for item in followups:
         kind = str(getattr(item, "kind", "") or "").casefold()
         who = _one_line(getattr(item, "who", "") or "")
@@ -884,7 +933,11 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
         hours = getattr(item, "hours", 0)
         waiting = "they wait for his reply" if kind == "owed" else "he waits for their reply"
         followup_rows.append(f"{who or 'someone'} | {subject or '(no subject)'} | {waiting} | {hours} h")
+        followup_ids.append(repr((kind, who.casefold(), subject.casefold())))
     note_rows = [_one_line(note) for note in notes if isinstance(note, str) and note.strip()]
+    career_rows = career.actions(todos, today)
+    career_lines = [f"{row.due.isoformat()} | {career.when_words(row, today)} | {_one_line(row.title)}"
+                    for row in sorted(career_rows, key=lambda row: (row.due, row.title.casefold()))]
 
     links: set[str] = set()
     for line in briefing.lines:
@@ -922,28 +975,51 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
         _fence("NOTES", note_rows, nonce, cap=8000),
         _fence("SAVED_ANSWERS", _pref_lines(entries), nonce, cap=6000),
     ]
+    if career_lines:
+        blocks.append(_fence("CAREER", career_lines, nonce, cap=6000))
     inbox_say = inbox_sentence(inbox)
     if inbox is not None:
         blocks.append(_fence("INBOX", [_inbox_row(inbox)], nonce, cap=600))
     outro = ["", "PAGE is the Notion briefing, DEADLINES its deadline list, ACTIONS its proposed actions (use their ids "
                  "as action_ref), CALENDAR today's and tomorrow's events, FOLLOWUPS mail threads waiting on a reply, "
                  "NOTES the owner's own notes, SAVED_ANSWERS what the owner said about earlier items."
+                 + (" CAREER his open career to-dos (due date | how soon or how late | title): each is a career "
+                    "action; put them first (after an exam due within a day), say the overdue ones as overdue."
+                    if career_lines else "")
                  + (" INBOX what the morning inbox run did overnight (Jarvis adds that sentence to the say himself)."
                     if inbox is not None else "")
                  + " Answer with the JSON only."]
     prompt = "\n".join(intro) + "\n" + "\n\n".join(blocks) + "\n" + "\n".join(outro) + "\n"
+    blind = frozenset(name for name, read in ((BLIND_CALENDAR, calendar_read), (BLIND_FOLLOWUPS, followups_read))
+                      if not read)
+    # What changes the answer is in the key: the calendar's next two days and who waits on a reply (bug hunt T-B2:
+    # a rundown made blind before the reads landed was "kept" all slot). No follow-up part while the scan is out.
+    key_parts = f"|cal:{_short_hash(event_rows)}" + (f"|fu:{_short_hash(sorted(followup_ids))}"
+                                                     if followups_read else "")
     request = RundownRequest(prompt=prompt, nonce=nonce, page_stamp=stamp_of(header), run=run, now=wall,
                              sections=sections, deadlines=tuple(deadlines),
                              actions=usable_actions, events=soon, prefs=entries, links=frozenset(links),
                              action_ids=frozenset(action.id for action in usable_actions), max_items=max_items,
                              max_questions=max_questions,
                              cache_key=cache_key_of(briefing, today, deadlines=deadlines, actions=actions)
-                             + (f"|inbox:{hashlib.sha256(inbox_say.encode()).hexdigest()[:8]}" if inbox_say else ""),
-                             link_sources=_link_sources(sections, deadlines), inbox_say=inbox_say)
+                             + (f"|inbox:{hashlib.sha256(inbox_say.encode()).hexdigest()[:8]}" if inbox_say else "")
+                             + (f"|career:{hashlib.sha256(repr(career_lines).encode()).hexdigest()[:8]}"
+                                if career_lines else "")
+                             + key_parts,
+                             link_sources=_link_sources(sections, deadlines), inbox_say=inbox_say,
+                             career=career_rows, blind=blind)
     logger.info("Rundown: request of %d page line(s), %d deadline(s), %d action(s), %d event(s), %d follow-up(s), "
-                "%d note(s), %d answer(s) (%d characters)", len(briefing.lines), len(deadlines), len(usable_actions),
-                len(soon), len(followup_rows), len(note_rows), len(entries), len(prompt))
+                "%d note(s), %d answer(s), %d career action(s) (%d characters)%s", len(briefing.lines), len(deadlines),
+                len(usable_actions), len(soon), len(followup_rows), len(note_rows), len(entries), len(career_rows),
+                len(prompt), f"; not read yet: {', '.join(sorted(blind))}" if blind else "")
     return request
+
+
+def _short_hash(rows: Sequence[str]) -> str:
+    return hashlib.sha256(repr(tuple(rows)).encode("utf-8", "surrogatepass")).hexdigest()[:8]
+
+
+NO_FOLLOWUPS_PART = f"|fu:{_short_hash([])}"     # the key's follow-up part when the scan found nobody
 
 
 # --------------------------------------------------------------------------
@@ -1041,7 +1117,8 @@ def deadline_rows(request: RundownRequest) -> tuple[DeadlineRow, ...]:
         if not label:
             continue
         rows.append(DeadlineRow(normalise_key(label) or label.casefold(), day, label,
-                                short_time(deadline.due) if isinstance(deadline.due, datetime) else ""))
+                                short_time(deadline.due) if isinstance(deadline.due, datetime) else "",
+                                getattr(deadline, "moved_from", "") or ""))
     return tuple(rows)
 
 
@@ -1383,6 +1460,8 @@ def _spoken_item(item: RundownItem) -> str:
     if item.is_day or not when or when.split()[0].casefold() in title.casefold():
         return title
     first, _, rest = when.partition(" ")
+    if first == "Overdue":
+        return f"{title}, {when.casefold()}"
     if first in ("Today", "Tomorrow"):
         words = first.casefold() + (f" at {rest}" if rest else "")
     else:
@@ -1431,9 +1510,320 @@ def fallback_rundown(request: RundownRequest, *, reason: str = "") -> Rundown:
                       questions=tuple(questions), origin=ORIGIN_FALLBACK, page_stamp=request.page_stamp,
                       made_at=request.now, reason=reason, cache_key=request.cache_key)
     rundown = apply_prefs(rundown, request.prefs, say=False, max_questions=request.max_questions)
-    kept =rundown.items[:request.max_items]
-    return replace(rundown, items=kept, say=_with_inbox(template_say(kept, rundown.opportunities, rundown.questions,
-                                                                     request.run, today), request.inbox_say))
+    return ensure_career(rundown, request, template=True)      # it keeps request.max_items of them
+
+
+# --------------------------------------------------------------------------
+# Career first (career.py)
+# --------------------------------------------------------------------------
+
+_EXAM_RE = re.compile(r"\b(?:exams?|finals?|midterms?|quiz(?:zes)?|tests?)\b", re.IGNORECASE)
+# Work about an exam that is not the exam: "Mock Final 4", "final review", "MATH final: practice set B".
+_NOT_EXAM_RE = re.compile(r"\b(?:mock|practice|review|study|prep(?:are)?|worksheet|super set|set [a-z0-9]|session|"
+                          r"backplanning|instructions)\b", re.IGNORECASE)
+_CAREER_KINDS = (KIND_CAREER, KIND_JOB)
+_GREETING_RE = re.compile(r"^(?:good (?:morning|afternoon|evening)|morning|evening|hello|hi|hey|here'?s)\b",
+                          re.IGNORECASE)
+_TIME_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)$", re.IGNORECASE)
+
+
+def _exam_soon(item: RundownItem, now: datetime) -> bool:
+    """A school exam (final, midterm, quiz, test; not a mock final, a review or a practice set) due today, or tomorrow
+    before this time of day (a date alone: yes)."""
+    if item.kind != KIND_SCHOOL or not item.when or not _EXAM_RE.search(item.title) or _NOT_EXAM_RE.search(item.title):
+        return False
+    first, _, rest = item.when.partition(" ")
+    if first == "Today":
+        return True
+    if first != "Tomorrow":
+        return False
+    match = _TIME_RE.match(rest.strip())
+    if match is None:
+        return True
+    hour = int(match.group(1)) % 12 + (12 if match.group(3).upper() == "PM" else 0)
+    return (hour, int(match.group(2) or 0)) <= (now.hour, now.minute)
+
+
+def _org_tokens(title: str) -> frozenset[str]:
+    """The words before a title's first colon when they are a name of at most three words ("Northwind", "Tailspin
+    Talent")."""
+    head, colon, _ = title.partition(":")
+    return match_tokens(head) if colon and 0 < len(head.split()) <= 3 else frozenset()
+
+
+def _row_tokens(row: Any) -> frozenset[str]:
+    return match_tokens(career.display_title(row.title), cap=TEXT_WORDS_CAP)
+
+
+def _about_row(item: RundownItem, row: Any) -> bool:
+    """A rundown item is about this career to-do: two of their words are the same, or the to-do's organisation is in
+    the item's words and the item is a career or job item."""
+    words = match_tokens(f"{item.key} {item.title} {item.why}", cap=TEXT_WORDS_CAP)
+    row_words = _row_tokens(row)
+    org = _org_tokens(row.title)
+    if len(words & row_words) >= 2 and (not org or org <= words or item.kind in _CAREER_KINDS):
+        return True
+    return bool(org) and org <= words and item.kind in _CAREER_KINDS
+
+
+def _say_names_row(tokens: frozenset[str], row: Any) -> bool:
+    """The say (its match tokens) already names this career to-do: its organisation and one more of its words, or
+    three of its words."""
+    row_words = _row_tokens(row)
+    org = _org_tokens(row.title)
+    if org and org <= tokens and len((row_words - org) & tokens) >= 1:
+        return True
+    return len(row_words & tokens) >= 3
+
+
+def _career_item(row: Any, today: date, twin: RundownItem | None) -> RundownItem:
+    """The card of an upcoming (or a lone overdue) career to-do: the model's own item about it (its words, link and
+    action kept), else one made from the row; its date as the row says ("Overdue 3 days" once past)."""
+    when = career.when_label(row, today) or when_label(row.due, today)
+    display = career.display_title(row.title)
+    key = normalise_key(display) or normalise_key(row.title)
+    if twin is not None:
+        kind = twin.kind if twin.kind in _CAREER_KINDS else KIND_CAREER
+        return replace(twin, key=key or twin.key, when=when, kind=kind)
+    return RundownItem(key=key, title=_clip(display, TITLE_CAP),
+                       why=f"Career to-do, {career.when_words(row, today)}", when=when, kind=KIND_CAREER)
+
+
+def _overdue_card(rows: Sequence[Any], today: date) -> RundownItem:
+    """The one card of two or more overdue career to-dos: the best GROUP_LINES of them, each with how late."""
+    lines = tuple(_clip(f"{career.display_title(row.title)} - overdue {career.late_words(row, today)}", LINE_CAP)
+                  for row in rows[:career.GROUP_LINES])
+    return RundownItem(key=CAREER_GROUP_KEY, title=f"{_number_word(len(rows)).capitalize()} career tasks overdue",
+                       why=_clip(career.overdue_list(rows, today), WHY_CAP), when="Overdue", kind=KIND_CAREER,
+                       lines=lines)
+
+
+def _career_sentences(upcoming: Sequence[Any], group: Sequence[Any], today: date, *, first: bool = True) -> list[str]:
+    """What Jarvis says about the career actions: one sentence each upcoming one, one for the overdue ones; ``first``:
+    the first sentence starts "Career first: "."""
+    lines = [f"{career.spoken_title(row.title)}, {career.when_words(row, today)}." for row in upcoming]
+    if len(group) > 1:
+        lines.append(f"Overdue career tasks: {career.overdue_list(group, today)}.")
+    elif group:
+        lines.append(f"{career.spoken_title(group[0].title)}, {career.when_words(group[0], today)}.")
+    if lines and first:
+        lines[0] = f"Career first: {lines[0]}"
+    return lines
+
+
+def _due_today(item: RundownItem) -> bool:
+    """An item due (or happening) today, any kind: its date says "Today"."""
+    return not item.is_day and not item.is_group and item.when.partition(" ")[0] == "Today"
+
+
+def _today_words(item: RundownItem) -> str:
+    """"Worksheet 41 at 11:59 PM": a due-today item's title and its time, for a list of them."""
+    _, _, at = item.when.partition(" ")
+    return item.title.rstrip(" .!?") + (f" at {at}" if at.strip() else "")
+
+
+def _today_card(items: Sequence[RundownItem], *, more: bool) -> RundownItem:
+    """The one card of the due-today items there is no room for on cards of their own (two or more): each one a line.
+    ``more``: others due today have cards of their own ("Two more due today", else "Two due today")."""
+    kinds = Counter(item.kind for item in items)
+    words = [_today_words(item) for item in items]
+    if len(words) > MAX_LINES:            # the last line holds the rest; the board's deadline list has them all
+        words = words[:MAX_LINES - 1] + [f"and {_number_word(len(words) - MAX_LINES + 1)} more: "
+                                         + "; ".join(words[MAX_LINES - 1:])]
+    lines = tuple(_clip(line, LINE_CAP) for line in words)
+    return RundownItem(key=TODAY_GROUP_KEY,
+                       title=f"{_number_word(len(items)).capitalize()}{' more' if more else ''} due today",
+                       why=_clip("Also due today: " + "; ".join(_today_words(item) for item in items), WHY_CAP),
+                       when="Today", kind=kinds.most_common(1)[0][0], lines=lines)
+
+
+_NUMBER_RE = re.compile(r"\d+")
+
+
+def _covers(item: RundownItem, title: str) -> bool:
+    """``item`` is about the deadline ``title``: it has every one of its words, or all but one when its own title adds
+    no word of its own ("final and cheat sheet" covers "final exam and cheat sheet"), and every number ("Module 13
+    Reading" never covers "Module 13 Project", nor "Essay 2" "Essay 3"; the item's title has no other number)."""
+    words = match_tokens(title, cap=TEXT_WORDS_CAP)
+    text = f"{item.key} {item.title} {' '.join(item.lines)}"
+    numbers = set(_NUMBER_RE.findall(title))
+    if not numbers <= set(_NUMBER_RE.findall(text)) or not set(_NUMBER_RE.findall(item.title)) <= numbers:
+        return False
+    have = match_tokens(text, cap=TEXT_WORDS_CAP)
+    missing = words - have
+    if not words or len(words & have) < min(2, len(words)):
+        return False
+    return not missing or (len(missing) == 1 and not match_tokens(item.title, cap=TEXT_WORDS_CAP) - words)
+
+
+def _page_due_today(request: RundownRequest, items: Sequence[RundownItem], live: Sequence[Any]) -> list[RundownItem]:
+    """The page's deadlines due later today that no item is about (the model may leave them out): an item each, so a
+    homework due tonight is never missing from the rundown. Not one already past, answered done / not important, or
+    about a career to-do (its career card has it)."""
+    found: list[RundownItem] = []
+    for deadline in request.deadlines:
+        title = _clip(_plain(deadline.title), TITLE_CAP)
+        if not title or _day_of(deadline.due) != request.now.date():
+            continue
+        if isinstance(deadline.due, datetime) and _wall(deadline.due) < request.now:
+            continue
+        key = normalise_key(title) or title.casefold()
+        if _verdict(request.prefs, key, title) in DROP_VERDICTS:
+            continue
+        if any(item.key == key or _covers(item, title) for item in [*items, *found]):
+            continue
+        item = RundownItem(key=key, title=title, why="Due today", when=when_label(deadline.due, request.now.date()),
+                           kind=infer_kind(title), link=next(iter(_links_in(deadline.title)), ""))
+        if not any(_about_row(item, row) for row in live):
+            found.append(item)
+    return found
+
+
+TODAY_SAID = 4                     # due-today items named in the "Also due today" sentence; the rest are counted
+
+
+def _also_today(items: Sequence[RundownItem]) -> list[str]:
+    """"Also due today: A at 5 PM; B; and three more on the deadline list." (a long list never crowds the say)."""
+    if not items:
+        return []
+    names = [_today_words(item) for item in items[:TODAY_SAID]]
+    rest = len(items) - len(names)
+    tail = f"; and {_number_word(rest)} more on the deadline list" if rest else ""
+    return [f"Also due today: {'; '.join(names)}{tail}."]
+
+
+def ensure_career(rundown: Rundown, request: RundownRequest, *, template: bool = False) -> Rundown:
+    """``rundown`` with the request's career actions kept (see the module docs): exams due within a day first, then the
+    career actions due today and the overdue ones' one card, then everything else due today (any kind; when there is
+    no room for each, the last of them share one card, "Two more due today"), then the career actions due in the next
+    two days, the model's other career and job items, the rest; at most request.max_items. ``template``: the say is
+    made again (the fallback's); else what the say does not name of them gets sentences after the first, and
+    sentences about items that fell off go."""
+    rows = request.career
+    today = request.now.date()
+    items = list(rundown.items)
+    limit = request.max_items
+    if not rows:
+        if not template:
+            return rundown
+        kept = items[:limit]
+        return replace(rundown, items=tuple(kept), say=_with_inbox(template_say(
+            kept, rundown.opportunities, rundown.questions, request.run, today), request.inbox_say))
+    live = [row for row in rows
+            if _verdict(request.prefs, normalise_key(career.display_title(row.title)),
+                        career.display_title(row.title)) not in DROP_VERDICTS]
+    added = _page_due_today(request, items, live)
+    items += added
+    exams = sorted((item for item in items if _exam_soon(item, request.now)),
+                   key=lambda item: item.when.partition(" ")[0] != "Today")[:limit]      # today's before tomorrow's
+    # Whatever else is due today keeps one slot at least (its own cards, or one card they share), so the career cards
+    # never push it off the rundown, and it never pushes them off.
+    other_today = any(_due_today(item) and item not in exams and not any(_about_row(item, row) for row in live)
+                      for item in items)
+    ahead, behind = career.pick(live, today, max(0, min(career.SLOTS, limit - len(exams) - int(other_today))))
+    taken: set[int] = {id(item) for item in exams}
+    sources: dict[str, list[int]] = {}          # a card's key -> the ids of the model's items it stands for
+    twins = 0
+
+    def twin_of(row: Any) -> RundownItem | None:
+        nonlocal twins
+        twin = next((item for item in items if id(item) not in taken and not item.is_day and _about_row(item, row)),
+                    None)
+        if twin is not None:
+            taken.add(id(twin))
+            twins += 1
+        return twin
+
+    def card_of(row: Any) -> tuple[Any, RundownItem]:
+        twin = twin_of(row)
+        card = _career_item(row, today, twin)
+        if twin is not None:
+            sources.setdefault(card.key, []).append(id(twin))
+        return row, card
+
+    # Career actions due today and the overdue ones; then the rest due today, ahead of the career actions due later
+    # (a homework due tonight is never traded for a Workday task due on Thursday).
+    now_cards = [card_of(row) for row in ahead if row.due <= today]
+    group_rows: list[Any] = []
+    if len(behind) > 1:
+        folded_twins = [twin for row in behind[:career.GROUP_LINES] if (twin := twin_of(row)) is not None]
+        sources[CAREER_GROUP_KEY] = [id(twin) for twin in folded_twins]   # the model's card about one: in the group's
+        group_rows = list(behind)
+        now_cards.append((None, _overdue_card(behind, today)))
+    elif behind:
+        now_cards.append(card_of(behind[0]))
+    soon_cards = [card_of(row) for row in ahead if row.due > today]
+    due_today = [item for item in items if id(item) not in taken and _due_today(item)]
+    taken.update(id(item) for item in due_today)
+    room = limit - len(exams) - len(now_cards) - len(soon_cards)
+    today_cards, folded = list(due_today), []
+    if len(due_today) > room:
+        cut = max(0, room - 1)
+        today_cards, folded = due_today[:cut], due_today[cut:]
+        if room >= 1:
+            group = _today_card(folded, more=bool(today_cards))
+            sources[group.key] = [id(item) for item in folded]
+            today_cards.append(group)
+    others = [item for item in items if id(item) not in taken]
+    ordered = (exams + [card for _, card in now_cards] + today_cards + [card for _, card in soon_cards]
+               + [item for item in others if item.kind in _CAREER_KINDS]
+               + [item for item in others if item.kind not in _CAREER_KINDS])
+    final: list[RundownItem] = []
+    seen: set[str] = set()
+    for item in ordered:
+        if item.key not in seen:
+            seen.add(item.key)
+            final.append(item)
+    final = [replace(item, rank=number) for number, item in enumerate(final[:limit], start=1)]
+    kept_keys = {item.key for item in final}
+    covered = {ident for key in kept_keys for ident in sources.get(key, ())}
+    dropped = [item for item in items if item.key not in kept_keys and id(item) not in covered and item not in added]
+    # Due today but no slot even for the shared card (an exam and four career cards): never dropped unsaid.
+    unplaced = [item for item in due_today if item.key not in kept_keys and id(item) not in covered]
+    now_rows = [row for row, card in now_cards if row is not None and card.key in kept_keys]
+    soon_rows = [row for row, card in soon_cards if card.key in kept_keys]
+    behind_kept = group_rows if CAREER_GROUP_KEY in kept_keys else []
+    if template:
+        lead = [f"{_spoken_item(item)}." for item in exams if item.key in kept_keys]
+        now_lines = _career_sentences(now_rows, behind_kept, today)
+        today_lines = [f"{_spoken_item(item)}." for item in today_cards if not item.is_group and item.key in kept_keys]
+        lines = (lead + now_lines + today_lines + _also_today(folded if room >= 1 else unplaced)
+                 + _career_sentences(soon_rows, [], today, first=not now_lines))
+        rest = [item for item in final if item.kind not in _CAREER_KINDS and item not in exams
+                and item not in today_cards and not _due_today(item) and not item.is_group]
+        tail = _sentences(template_say(rest, rundown.opportunities, rundown.questions, request.run, today))
+        opener, tail = tail[:1], [sentence for sentence in tail[1:] if sentence != "Nothing urgent on the page."]
+        tail = [re.sub(r"^First, ", "Also, ", sentence) for sentence in tail]
+        say = _with_inbox(_trim_words(" ".join(opener + lines + tail)), request.inbox_say)
+    else:
+        gone = [item for item in dropped if item not in unplaced and item not in added]
+        say = _drop_sentences(rundown.say, gone) if gone else rundown.say
+        tokens = match_tokens(say, cap=TEXT_WORDS_CAP)
+        unsaid_now = [row for row in now_rows if not _say_names_row(tokens, row)]
+        # The overdue ones are said together: again in full when the say misses one of the first GROUP_SAID.
+        unsaid_behind = (behind_kept if any(not _say_names_row(tokens, row) for row in behind_kept[:career.GROUP_SAID])
+                         else [])
+        now_lines = _career_sentences(unsaid_now, unsaid_behind, today)
+        # Every item due today is said: the ones the say does not name yet (the page's, a shared card's).
+        unsaid_today = [item for item in due_today if not _names_item(tokens, item)
+                        and (item.key in kept_keys or id(item) in covered or item in unplaced)]
+        # An exam within a day the say does not name (the page's, or one the model left unsaid): said first.
+        lines = ([f"{_spoken_item(item)}." for item in exams if item.key in kept_keys and not _names_item(tokens, item)]
+                 + now_lines + _also_today(unsaid_today)
+                 + _career_sentences([row for row in soon_rows if not _say_names_row(tokens, row)], [], today,
+                                     first=not now_lines))
+        if lines:
+            # Career first: at the very start, or right after an opening greeting ("Good morning.").
+            sentences = _sentences(say)
+            lead = 1 if sentences and _GREETING_RE.match(sentences[0]) else 0
+            say = " ".join(sentences[:lead] + lines + sentences[lead:])
+        say = _trim_words(say)
+    logger.info("Rundown: career first: %d career action(s) open (%d overdue), %d card(s) of upcoming ones%s, "
+                "%d of the model's folded in, %d exam(s) ahead of them, %d due today (%d from the page's deadlines, %d on a "
+                "shared card, %d with no slot), %d item(s) fell off", len(live), len(behind), len(ahead),
+                ", 1 overdue card" if len(behind) > 1 else "", twins, len(exams), len(due_today), len(added),
+                len(folded) if room >= 1 else 0, len(unplaced), len(dropped))
+    return replace(rundown, items=tuple(final), say=say)
 
 
 # --------------------------------------------------------------------------
@@ -1506,7 +1896,7 @@ def apply_prefs(rundown: Rundown, prefs: BriefingPrefs | Sequence[PrefEntry] | N
     rest: list[RundownItem] = []
     removed: list[RundownItem] = []
     for item in rundown.items:
-        verdict = None if item.is_day else _verdict(entries, item.key, item.title)
+        verdict = None if item.is_day or item.is_group else _verdict(entries, item.key, item.title)
         if verdict in DROP_VERDICTS:
             removed.append(item)
         elif verdict == VERDICT_IMPORTANT:
@@ -1603,11 +1993,19 @@ def cached_rundown(request: RundownRequest, cache: RundownCache | None, *, answe
     applied; None when there is none. A cheap file read: safe on the GUI thread."""
     if cache is None or not request.cache_key:
         return None
-    kept = cache.get(request.cache_key)
+    kept = None
+    if BLIND_FOLLOWUPS in request.blind:
+        # The follow-up scan is still out (a window that just opened): the same page's rundown made with the scan
+        # read (earlier today) beats one made blind; its own key says which (the window compares it when it lands).
+        kept = cache.newest(request.cache_key + "|fu:")
+    earlier = kept is not None
+    if kept is None:
+        kept = cache.get(request.cache_key)
     if kept is None:
         return None
-    kept = replace(kept, deadlines=deadline_rows(request), made_at=request.now)
-    logger.info("Rundown: this page's rundown was kept (%s, %s)", kept.origin, kept.counts)
+    kept = ensure_career(replace(kept, deadlines=deadline_rows(request), made_at=request.now), request)
+    logger.info("Rundown: this page's rundown was kept (%s, %s)%s", kept.origin, kept.counts,
+                " (made with the follow-ups read earlier)" if earlier else "")
     return apply_prefs(kept, request.prefs, max_questions=request.max_questions) if answers else kept
 
 
@@ -1627,8 +2025,8 @@ def make_rundown(request: RundownRequest, *, engine: ClaudeEngine | None = None,
         logger.info("Rundown: Jarvis's own ranking (%s): %s", why or "-", fallback.counts)
         return fallback
     if cache is not None and request.cache_key:
-        cache.put(rundown)
-    result = apply_prefs(rundown, request.prefs, max_questions=request.max_questions)
+        cache.put(rundown)                     # the model's own answer: ensure_career runs again on every read
+    result = apply_prefs(ensure_career(rundown, request), request.prefs, max_questions=request.max_questions)
     logger.info("Rundown: made by Claude: %s", result.counts)
     return result
 
@@ -1747,6 +2145,15 @@ class RundownCache:
         with self._lock:
             entries = self._read()
         entry = next((entry for entry in entries if entry["stamp"] == key), None)
+        return rundown_from_dict(entry["rundown"]) if entry is not None else None
+
+    def newest(self, prefix: str) -> Rundown | None:
+        """The newest rundown whose cache key starts with ``prefix``, or None."""
+        if not prefix:
+            return None
+        with self._lock:
+            entries = self._read()
+        entry = next((entry for entry in entries if entry["stamp"].startswith(prefix)), None)
         return rundown_from_dict(entry["rundown"]) if entry is not None else None
 
     def put(self, rundown: Rundown) -> bool:

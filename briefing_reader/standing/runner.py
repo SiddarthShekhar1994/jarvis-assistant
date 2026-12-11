@@ -56,10 +56,13 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+from .. import signin_watch, todo_notion
+from ..actions import CALENDAR, TODO
 from ..ask import stream
-from . import agents, radar, rules, schedule
+from . import agents, dupes, radar, rules, schedule
 from . import inbox as inbox_mod
 from .mailwatch import Batch, anything_new, new_mail, read_message
 from .model import (KIND_AGENT, KIND_RULE, TRIGGER_EVERY, TRIGGER_MAIL, TRIGGER_MANUAL, TRIGGER_TIME, Agent, Rule,
@@ -107,6 +110,7 @@ class Deps:
     # alias -> the Google account (sub) it is signed in to now ("" unknown or not the bound one); None: not checked
     binding: Callable[[str], str] | None = None
     busy: Callable[[], bool] = lambda: False                   # Windows says busy (presentation, ...) or a call
+    todos: Callable[[], Sequence[tuple[str, str]]] = lambda: ()   # the To-do rows' (title, due day): read only
     time_zone_name: str = ""
     deadline_s: float = DEADLINE_S
 
@@ -505,8 +509,10 @@ class _Check:
             if due.state == schedule.MISSED:
                 self.write(agent, trigger=TRIGGER_TIME, status=RUN_MISSED, started=self.now, slot=due.key)
             if not due.runs:
-                return
-            entry["due_key"] = due.key
+                if not self.slot_retry(entry):
+                    return
+            else:
+                entry["due_key"] = due.key
             due_kind = TRIGGER_TIME
         elif trigger.kind == TRIGGER_EVERY:
             due = schedule.due_every(trigger, self.now, parse_stamp(entry.get("last_run")))
@@ -582,8 +588,12 @@ class _Check:
         from .cards import record
 
         cards = []
+        repeats = 0
         for card, line, key in made:
             if self.state.proposed(agent.id, key):
+                continue
+            if self.repeats(card, key):
+                repeats += 1
                 continue
             cards.append(record(card, line=line, job={"kind": KIND_AGENT, "id": agent.id}, key=key))
             self.state.note_proposed(agent.id, key, self.now.date())
@@ -603,6 +613,25 @@ class _Check:
                    counts={"mails": len(items), "events": len(events), "cards": len(cards)})
         logger.info("Standing: agent %s ran (%s): %d mail(s), %d event(s), %d card(s)", agent.id, due_kind,
                     len(items), len(events), len(cards))
+        if repeats:
+            logger.info("Standing: agent %s: %d card(s) left out (proposed before in other words, or already a To-do)",
+                        agent.id, repeats)
+
+    def repeats(self, card: Any, key: str) -> bool:
+        """A to-do or calendar card that is the same thing as one proposed before by any job (its title reworded, the
+        same due day: L-B5 of the bug hunt of 2026-12-08), declined or not, or a to-do already on the To-do list."""
+        if card.kind not in (TODO, CALENDAR):
+            return False
+        if dupes.twin_key(key, (other for job in self.state.data["proposed"].values() for other in job)):
+            return True
+        if card.kind != TODO:
+            return False
+        try:
+            rows = list(self.deps.todos())
+        except Exception:  # noqa: BLE001 - the list can't be read: the card is kept
+            rows = []
+        title, due = dupes.split_key(key)
+        return bool(dupes.twin_row(title, due, rows))
 
     def lands_sheet(self, agent: Agent) -> tuple[str, list[Any]] | None:
         """An agent landing in a sheet: (its name, its columns), read only from the docs folder (never a row; nothing
@@ -636,9 +665,43 @@ class _Check:
         return rows
 
     def backing_off(self, job: Agent | Rule) -> bool:
-        """The job failed lately and its wait (BACKOFF_MINUTES) is not over: no mail or interval run yet."""
-        until = parse_stamp(self.state.job(job.id).get("retry_at"))
-        return until is not None and self.now < until
+        """The job failed lately and its wait (BACKOFF_MINUTES) is not over: no mail or interval run yet. A wait for a
+        failure because Claude Code was signed out ends as soon as the window saw it signed in again (E-B12 of the bug
+        hunt of 2026-12-08: a mail agent waited ~4 h after the sign-in came back)."""
+        entry = self.state.job(job.id)
+        until = parse_stamp(entry.get("retry_at"))
+        if until is None or self.now >= until:
+            return False
+        if signin_watch.back_since(Path(self.config.data_dir) / signin_watch.SIGNIN_FILE,
+                                   parse_stamp(entry.get("signed_out_at"))):
+            logger.info("Standing: %s %s: Claude Code is signed in again, so its wait ends now", job.kind, job.id)
+            return False
+        return True
+
+    def slot_retry(self, entry: dict[str, Any]) -> bool:
+        """A set-time slot whose run failed (E-B11 of the bug hunt: "next try after +10 min" was never kept) is tried
+        again once its wait is over, while the slot is still on time (catch_up_hours, at least
+        schedule.CHECK_WINDOW_MIN); a slot that is too old is let go."""
+        slot = entry.get("retry_slot")
+        if not isinstance(slot, str) or not slot or slot != entry.get("due_key"):
+            entry.pop("retry_slot", None)
+            return False
+        try:
+            moment = datetime.strptime(slot, "%Y-%m-%d %H:%M")
+        except ValueError:
+            entry.pop("retry_slot", None)
+            return False
+        window = timedelta(minutes=max(schedule.CHECK_WINDOW_MIN, int(self.cfg.catch_up_hours) * 60))
+        wall = self.now.astimezone().replace(tzinfo=None) if self.now.tzinfo is not None else self.now
+        if wall - moment > window:
+            entry.pop("retry_slot", None)
+            return False
+        until = parse_stamp(entry.get("retry_at"))
+        if until is not None and self.now < until and not signin_watch.back_since(
+                Path(self.config.data_dir) / signin_watch.SIGNIN_FILE, parse_stamp(entry.get("signed_out_at"))):
+            return False
+        entry.pop("retry_slot", None)                   # a failure sets it again
+        return True
 
     def failed(self, job: Agent | Rule, outcome: Any, *, trigger: str, started: datetime,
                counts: Mapping[str, int]) -> None:
@@ -658,6 +721,12 @@ class _Check:
             wait = BACKOFF_MINUTES[min(fails, len(BACKOFF_MINUTES)) - 1]
             retry_at = self.deps.clock() + timedelta(minutes=wait)
             entry.update(fails=fails, retry_at=stamp(retry_at))
+            if trigger == TRIGGER_TIME and entry.get("due_key"):
+                entry["retry_slot"] = entry["due_key"]  # tried again (slot_retry), as the line below promises
+        if failure.kind == stream.NOT_SIGNED_IN:
+            entry["signed_out_at"] = stamp(self.deps.clock())
+        else:
+            entry.pop("signed_out_at", None)
         detail = failure.detail if isinstance(failure.detail, str) and _DETAIL_RE.fullmatch(failure.detail) else ""
         self.write(job, trigger=trigger, status=RUN_FAILED, started=started, problem=failure.kind, detail=detail,
                    counted=not free, fails=fails, retry_at=stamp(retry_at) if retry_at is not None else None,
@@ -671,6 +740,8 @@ class _Check:
         entry = self.state.job(job.id)
         entry.pop("fails", None)
         entry.pop("retry_at", None)
+        entry.pop("retry_slot", None)
+        entry.pop("signed_out_at", None)
 
     def capped(self, job: Agent | Rule, what: str) -> None:
         entry = self.state.job(job.id)
@@ -829,6 +900,7 @@ def real_deps(config: Any, instance: str) -> Deps:
 
     return Deps(readers=readers, engine=StandingEngine(config.ask, StandingFiles(config.data_dir)),
                 calendars=calendars, notes=notes, own=own, tidy=tidy_clients, written_to=history.knows,
+                todos=lambda: todo_notion.saved_titles(config.data_dir),
                 binding=binding,
                 busy=lambda: schedule.busy(bool(getattr(getattr(config, "voice", None), "quiet_in_calls", True))),
                 app_running=lambda: hotkey.mutex_exists("Local\\" + instance),

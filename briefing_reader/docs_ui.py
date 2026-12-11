@@ -1189,7 +1189,11 @@ class DocsController(QObject):
             keyed = sheet.copy()
             if not keyed.keys:
                 keyed.keys = [sheet.columns[0].id]
-            items = proposals.merge_rows(keyed, typed, **source) if typed else []
+            left_out: list[str] = []
+            items = proposals.merge_rows(keyed, typed, **source, left_out=left_out) if typed else []
+            if left_out:
+                logger.info("Docs: %s: %d agent row(s) left out (%d with a key column empty, %d already there)",
+                            item_id, len(left_out), left_out.count("incomplete"), left_out.count("repeat"))
             for item in items:
                 item["by"] = by
             if not items:

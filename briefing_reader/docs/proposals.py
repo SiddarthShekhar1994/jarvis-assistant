@@ -23,7 +23,7 @@ from __future__ import annotations
 import difflib
 import re
 import secrets
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from . import model
@@ -269,22 +269,40 @@ def describe(item: dict[str, Any]) -> str:
 
 
 def merge_rows(sheet: SheetData, rows: Sequence[dict[str, Any]], *, source: str, run: str,
-               made: str) -> list[dict[str, Any]]:
+               made: str, left_out: list[str] | None = None) -> list[dict[str, Any]]:
     """An agent's rows as pending changes: a row whose key columns (all filled) match a kept row's becomes pending
     cell changes for the cells that differ (none: nothing); every other row is a pending new row. ``rows`` hold typed
-    cells by column id."""
+    cells by column id.
+
+    A row with a key column empty (a company with no role: L-B4/E-B2 of the bug hunt of 2026-12-08, 91 such rows in
+    20 minutes, some twice) is never a new row: it can't be told apart from the next one like it. When its filled keys
+    match a kept or waiting row it is that row (nothing changes); else it is left out. ``left_out`` gets one word per
+    row left out ("incomplete" or "repeat")."""
     keys = [key for key in sheet.keys if sheet.column(key) is not None]
     out: list[dict[str, Any]] = []
+
+    def folded(cells: Mapping[str, Any], names: Sequence[str]) -> tuple[str, ...]:
+        return tuple(model.fold(str(cells.get(key, "") or "")) for key in names)
+
     for cells in rows:
         match = None
-        if keys and all(cells.get(key) is not None for key in keys):
-            wanted = tuple(model.fold(str(cells[key])) for key in keys)
-            match = next((row for row in sheet.rows
-                          if tuple(model.fold(str(row.cells.get(key, ""))) for key in keys) == wanted), None)
+        if keys and not all(cells.get(key) is not None for key in keys):
+            filled = [key for key in keys if cells.get(key) is not None]
+            wanted = folded(cells, filled)
+            others = [row.cells for row in sheet.rows] + [item.get("cells") or {} for item in sheet.pending + out
+                                                         if item.get("kind") == KIND_ROW]
+            known = bool(filled) and any(folded(other, filled) == wanted for other in others)
+            if left_out is not None:
+                left_out.append("repeat" if known else "incomplete")
+            continue
+        if keys:
+            wanted = folded(cells, keys)
+            match = next((row for row in sheet.rows if folded(row.cells, keys) == wanted), None)
             if match is None:   # a duplicate of a row that already waits is dropped too
                 waiting = [item for item in sheet.pending + out if item.get("kind") == KIND_ROW]
-                if any(tuple(model.fold(str((item.get("cells") or {}).get(key, ""))) for key in keys) == wanted
-                       for item in waiting):
+                if any(folded(item.get("cells") or {}, keys) == wanted for item in waiting):
+                    if left_out is not None:
+                        left_out.append("repeat")
                     continue
         if match is None:
             out.append(sheet_row(cells, source=source, run=run, made=made))

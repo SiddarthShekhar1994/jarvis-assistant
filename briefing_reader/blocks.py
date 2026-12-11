@@ -187,8 +187,8 @@ def build_parts(rundown: Rundown, today: date, *,
             if item_view is not None:
                 acts, sub, host = item_view(item)
             else:
-                acts = ((("open",) if item.link else ()) + ("done", "not_important")) if not item.is_day \
-                    else ("plan_tomorrow", "done")
+                acts = (("plan_tomorrow", "done") if item.is_day else ("done",) if item.is_group
+                        else (("open",) if item.link else ()) + ("done", "not_important"))
                 sub, host = item.why, host_of(item.link) if item.link else ""
             due = item.when if item.when and not item.is_day else ""
             rows.append(BlockRow(

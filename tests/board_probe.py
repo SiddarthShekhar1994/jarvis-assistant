@@ -156,6 +156,10 @@ Cases:
     canvas_now  the resting group "Now" (its group message "rest") with 3, 4 and 5 frames at 1120x700, 1389x868 and
                1920x1080: the layout in numbers and the group's rows (each row's frames, their lines, widths, heights,
                bottoms and any cut); with JARVIS_PROBE_STILLS set, a still of each saved there
+    canvas_now_open  an answer of 10 frames on top, the resting group "Now" under it (board.feed, as NowController puts it)
+               folded to tiles at 1389x700, 1280x720 and 1100x700: a real click on each Now tile (and on a folded tile of the
+               answer, the control) opens it, and it stays open through the group's resends (the day with two more
+               events and back, each with its changed light)
     canvas_hear  the window brief at 1389x868: HEY JARVIS listening, paused and can't hear you (amber only then), the
                app's few words for the other problems, the can't-hear note with the microphone's name as text and its
                one button (a real press posts "mic_settings"), clear of the frames and the ask line; hostile names as
@@ -1110,6 +1114,8 @@ def main(case: str) -> dict[str, Any]:
         report.update(send_these_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_now":
         report.update(canvas_now_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "canvas_now_open":
+        report.update(canvas_now_open_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_hear":
         report.update(canvas_hear_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_5b":
@@ -5144,9 +5150,10 @@ CANVAS_NOW_SIZES = ((1120, 700), (1389, 868), (1920, 1080))
 CANVAS_NOW_COUNTS = (3, 4, 5)
 
 
-def canvas_now_frames(count: int) -> list[dict[str, Any]]:
+def canvas_now_frames(count: int, later: bool = False) -> list[dict[str, Any]]:
     """The resting group "Now" as canvas_now builds it, with made-up content: what waits, the day, the to-dos, the
-    agents (and a fifth, a mail list, as mail_entries would add it): ``count`` of them, 3 to 5."""
+    agents (and a fifth, a mail list, as mail_entries would add it): ``count`` of them, 3 to 5. ``later``: the day
+    has two more events (the same group a sync later)."""
     from datetime import datetime, timedelta
 
     from briefing_reader import pictures
@@ -5163,6 +5170,9 @@ def canvas_now_frames(count: int) -> list[dict[str, Any]]:
               CalendarEvent("Lunch with Maya", start=at(13), end=at(14)),
               CalendarEvent("Study group", start=at(15), end=at(16)),
               CalendarEvent("Gym", start=at(18), end=at(19))]
+    if later:
+        events += [CalendarEvent("Dinner", start=at(19, 30), end=at(20, 30)),
+                   CalendarEvent("Film club", start=at(21), end=at(22))]
     picture = pictures.plan_picture({"personal": events}, (), day=now.date(), now=now)
     day = dict(board_frames.from_picture(picture, frame_id="n2", now=now, title="Today").messages[0])
     approvals = dict(resting.from_approvals(3, [("REPLY · WORK", "Re: Budget numbers"),
@@ -5248,6 +5258,105 @@ def canvas_now_case(make: Any, wait_until: Any, pump: Any, main_world: Any, sett
     settle_end(report, board)
     return report
 
+
+# ---- a folded tile of the resting group "Now" opens, and stays open through the group's resends ----------------------
+
+NOW_OPEN_SOURCES = ("approvals", "day", "todos", "agents")        # the Now group's sources, in its order
+NOW_OPEN_SIZES = ((1389, 700), (1280, 720), (1100, 700))          # windows where an answer's tiles crowd the Now group
+
+NOW_OPEN_LOOK = r"""JSON.stringify((function (ids) {
+  var look = board.layout(), found = {};
+  ids.forEach(function (id) {
+    var title = document.getElementById('title-' + id), f = title && title.closest('.frame');
+    var item = look && look.items.filter(function (i) { return i.id === id; })[0];
+    if (!f || !item) { found[id] = null; return; }
+    var s = f.querySelector('.f-sat').getBoundingClientRect();
+    found[id] = {sat: f.classList.contains('sat'), kind: item.kind, lines: item.cell ? item.cell[3] : 0,
+                 asked: f.querySelector('.f-sat').getAttribute('aria-expanded'), row: [s.left, s.top, s.width, s.height]};
+  });
+  return found;
+})(%s))"""
+
+
+def _now_open_messages(feed: Any, frames: list[dict[str, Any]], again: bool) -> list[dict[str, Any]]:
+    """What the app sends for the Now group's ``frames`` put into ``feed`` (board.feed.BoardFeed.put, as
+    canvas_now.NowController puts them: the group under the answer, "rest"; ``again``: a sync's resend)."""
+    messages: list[dict[str, Any]] = []
+    for rank, frame in enumerate(frames):
+        messages += feed.put(2, frame["id"], [dict(frame, id=feed.frame_id(2, frame["id"]))], when="", topic="Now",
+                             rank=float(rank), again=again, below=not again, rest=True)
+    return messages
+
+
+def canvas_now_open_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """An answer of 10 frames on top and the resting group "Now" (4 frames, put by board.feed as NowController puts
+    them) under it, in windows where the Now frames fold to tiles: a real click (pointer in, press, release) on each Now
+    tile in turn - and on a folded tile of the answer, the control - then the Now group's resends as its sync sends
+    them (the day with two more events, then back: the changed light plays each time, 1.5 s apart). For each: is the
+    tile open after the click, and still open after the resends."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from briefing_reader.board import feed as feed_mod
+
+    report: dict[str, Any] = {"tries": []}
+    host, board = _canvas2_start(make, wait_until, pump, NOW_OPEN_SIZES[0])
+    report["ready"] = board.is_ready()
+    board.set_motion("lively")                                 # as the owner has it: the changed light plays
+    proxy = board.web_view().focusProxy()
+    for size in NOW_OPEN_SIZES:
+        host.resize(*size)
+        board.setGeometry(0, 0, *size)
+        pump(0.4)
+        for pick in (-1, 0, 1, 2, 3):                          # -1: the control, a folded tile of the answer
+            board.apply({"type": "clear"})
+            pump(0.2)
+            feed = feed_mod.BoardFeed()
+            answer = canvas2_frames(10)
+            now = [dict(frame, id=source) for frame, source in zip(canvas_now_frames(4), NOW_OPEN_SOURCES)]
+            later = [dict(frame, id=source) for frame, source in zip(canvas_now_frames(4, later=True), NOW_OPEN_SOURCES)]
+            messages: list[dict[str, Any]] = []
+            for frame in answer:
+                messages += feed.put(1, frame["id"], [dict(frame, id=feed.frame_id(1, frame["id"]))],
+                                     when="9:41 AM", topic="Dana's budget")
+            messages += _now_open_messages(feed, now, False)
+            for message in messages:
+                board.apply(message)
+            board.apply({"type": "bar", "frames": len(messages), "waits": 0, "pinned": 0, "compact": False})
+            board.apply({"type": "desk", "state": "enter"})
+            now_ids = [feed.frame_id(2, source) for source in NOW_OPEN_SOURCES]
+            answer_ids = [feed.frame_id(1, frame["id"]) for frame in answer]
+            every = json.dumps(now_ids + answer_ids)
+
+            def look() -> dict[str, Any]:
+                return json.loads(main_world(board, NOW_OPEN_LOOK % every))
+
+            settled = _canvas2_settled(board, main_world, pump, size, least=1.0)
+            start = look()
+            folded = [key for key in (answer_ids if pick < 0 else now_ids) if start[key] and start[key]["sat"]]
+            row = {"size": list(size), "pick": pick, "settled": settled, "tiles": folded}
+            if (pick >= 0 and now_ids[pick] in folded) or (pick < 0 and folded):
+                target = folded[-1] if pick < 0 else now_ids[pick]
+                point = start[target]["row"]
+                at = QPoint(int(point[0] + point[2] / 2), int(point[1] + point[3] / 2))
+                QTest.mouseMove(proxy, at)
+                pump(0.3)
+                QTest.mousePress(proxy, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, at)
+                pump(0.1)
+                QTest.mouseRelease(proxy, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, at)
+                pump(0.8)
+                after = look()[target]
+                row.update(target=target, after_click=[after["sat"], after["kind"], after["asked"]])
+                if pick >= 0:                                   # the resends: the day says more, then less
+                    for resend in (later, now, later):
+                        for message in _now_open_messages(feed, resend, True):
+                            board.apply(message)
+                        pump(1.5)
+                    kept = look()[target]
+                    row["after_resends"] = [kept["sat"], kept["kind"], kept["asked"]]
+            report["tries"].append(row)
+    settle_end(report, board)
+    return report
 
 def canvas_hear_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
     """The window brief in the real page at the owner's 1389x868: HEY JARVIS's three states (its mark, the page's own

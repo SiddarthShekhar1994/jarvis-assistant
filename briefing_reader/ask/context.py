@@ -119,11 +119,13 @@ class AccountInfo:
 class BriefingContext:
     """Today's briefing as Ask may see it: the cards still waiting for a decision (never the
     decided ones), the readable sections (heading, lines; never the Ignore section) and the
-    Deadlines lines."""
+    Deadlines lines; ``career`` the owner's career actions from the Notion To-do's (career.ask_lines), said first
+    when he asks what is due or what to do."""
 
     pending: tuple[ProposedAction, ...] = ()
     sections: tuple[tuple[str, tuple[str, ...]], ...] = ()
     deadlines: tuple[str, ...] = ()
+    career: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -367,6 +369,11 @@ def _briefing_block(briefing: BriefingContext | None) -> tuple[str, int]:
     if briefing is None:
         return "No briefing is loaded.", 0
     lines: list[str] = []
+    if briefing.career:   # first, so a long briefing never cuts them (the bug hunt of 2026-12-08)
+        lines.append("Career actions (the owner's open Career to-dos; they come first when he asks what is due or "
+                     "what to do):")
+        lines += [f"- {data(item, 200)}" for item in briefing.career]
+    before = len(lines)
     if briefing.pending:
         lines.append("Waiting for your OK:")
         lines += [_structured_text(action) for action in briefing.pending]
@@ -386,7 +393,7 @@ def _briefing_block(briefing: BriefingContext | None) -> tuple[str, int]:
             break
         text += line + "\n"
         kept += 1
-    shown = max(0, min(len(briefing.pending), kept - 1)) if briefing.pending else 0
+    shown = max(0, min(len(briefing.pending), kept - before - 1)) if briefing.pending else 0
     return text.rstrip("\n"), shown
 
 
@@ -757,7 +764,7 @@ def day_window(now: datetime, days_back: int, days_ahead: int) -> tuple[datetime
 
 
 def briefing_from_script(sections: Sequence[Any], pending: Sequence[ProposedAction],
-                         deadlines: Sequence[str] = ()) -> BriefingContext:
+                         deadlines: Sequence[str] = (), career: Sequence[str] = ()) -> BriefingContext:
     """BriefingContext from text_prep Script sections (models.Section): the sections that are not
     ignored (intro and outro left out), each item's display text; ``pending`` the briefing's cards
     still waiting for a decision (Calendar lines and key=value lines without an error)."""
@@ -771,4 +778,4 @@ def briefing_from_script(sections: Sequence[Any], pending: Sequence[ProposedActi
             kept.append((getattr(section, "title", ""), items))
     actions = tuple(action for action in pending
                     if action.decidable and (action.kind == CALENDAR or action.structured))
-    return BriefingContext(pending=actions, sections=tuple(kept), deadlines=tuple(deadlines))
+    return BriefingContext(pending=actions, sections=tuple(kept), deadlines=tuple(deadlines), career=tuple(career))
