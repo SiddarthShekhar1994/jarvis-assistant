@@ -892,6 +892,38 @@ def _plan_body(plan: Any) -> dict[str, Any]:
                                "from": day.first} for day in plan.pick_days()], "h24": bool(plan.hour24)}}
 
 
+def _fold_notion(rows: Iterable[Any], now: datetime) -> list[Any]:
+    """The Notion rows with each task once (NEXT UP only): rows of the same words (go_links.fold_key: lead word, case,
+    punctuation and a last "only" aside), the same due day (or both none) and the same state (open or done) are one task.
+    The one kept is the one due soonest, then the one with a course code, then the one with the longer title, then the
+    first. A row with no usable key, or with no words, is never folded. Other rows keep their order."""
+    rows = list(rows or ())
+    groups: dict[tuple[str, date | None, bool], list[int]] = {}
+    for index, row in enumerate(rows):
+        words = go_links.fold_key(getattr(row, "title", ""))
+        if not words or not todo_key(getattr(row, "key", "")):
+            continue
+        point = _due_point(getattr(row, "due", None), now)
+        groups.setdefault((words, point.date() if point else None, bool(getattr(row, "done", False))), []).append(index)
+    drop: set[int] = set()
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+
+        def better(index: int) -> tuple[Any, ...]:
+            row = rows[index]
+            point = _due_point(getattr(row, "due", None), now)
+            code = str(getattr(row, "course_code", "") or "")
+            return (point or datetime.max, not any(char.isalpha() for char in code),
+                    -len(str(getattr(row, "title", "") or "")), index)
+
+        keep = min(members, key=better)
+        drop.update(index for index in members if index != keep)
+    if drop:
+        logger.debug("Board: %d repeated Notion row(s) folded", len(drop))
+    return [row for index, row in enumerate(rows) if index not in drop]
+
+
 def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str, now: datetime,
                statuses: Mapping[str, str] | None = None, done_keys: Collection[str] = (),
                as_of: datetime | None = None, hour24: bool = False, notion: Iterable[Any] = (),
@@ -934,7 +966,7 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
     items: list[tuple[tuple[Any, ...], dict[str, Any], _Ref]] = []   # (order, row, what it is)
     keys: list[tuple[Any, str]] = []
     ids: set[str] = set()
-    for row in notion or ():
+    for row in (_fold_notion(notion, now) if next_up else notion or ()):
         key = todo_key(getattr(row, "key", ""))
         title_ = str(getattr(row, "title", "") or "")
         due = getattr(row, "due", None)
@@ -1011,8 +1043,9 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
     item_of: dict[int, NextUpItem] = {}         # id(row) -> the briefing item it is
     claimed: set[int] = set()
     for index, item in enumerate(brief):
-        name = go_links.title_key(item.title)
+        name = go_links.fold_key(item.title)              # (a last "only" aside: the Notion row's "X only" is the item "X")
         words_ok = go_links.matchable(item.title)         # (a title with no words of its own needs the same day too)
+        page = go_links.notion_page_of(item.link)         # (an item that links a Notion row's own page is that row)
 
         def is_it(entry: tuple[tuple[Any, ...], dict[str, Any], _Ref]) -> bool:
             if id(entry[1]) in rank_of:
@@ -1020,7 +1053,9 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
             ref = entry[2]
             if item.action_id and ref.card == item.action_id:
                 return True
-            if go_links.title_key(ref.title) != name:
+            if page and todo_notion.page_id_of(entry[1].get("key", "")) == page:
+                return True
+            if go_links.fold_key(ref.title) != name:
                 return False
             return words_ok or (item.due is not None and ref.point is not None and ref.point.date() == item.due)
 
