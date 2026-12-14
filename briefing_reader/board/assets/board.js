@@ -175,11 +175,12 @@
   var GLYPHS = {text: 'read-all', calendar: 'calendar', mail_thread: 'mail', mail_list: 'inbox', todos: 'todos',
                 picture: 'image', table: 'table', chart: 'chart', timeline: 'timeline', maths: 'maths',
                 number: 'chart', approvals: 'diamond', agents: 'board', capture: 'calendar', briefing: 'todos',
-                settings: 'settings', hackathons: 'calendar'};
+                settings: 'settings', hackathons: 'calendar', review: 'calendar'};
   var KIND_WORDS = {text: 'Answer', calendar: 'Calendar', mail_thread: 'Mail', mail_list: 'Mail list',
                     todos: 'To-dos', picture: 'Picture', table: 'Table', chart: 'Chart', timeline: 'Timeline',
                     maths: 'Maths', number: 'Number', approvals: 'Waits for your OK', agents: 'Agents',
-                    capture: 'Capture', briefing: 'Briefing', settings: 'Windows settings', hackathons: 'Hackathons'};
+                    capture: 'Capture', briefing: 'Briefing', settings: 'Windows settings', hackathons: 'Hackathons',
+                    review: 'Week in review'};
   // A capture's row states in words (build plan item 3): the non-colour cue of each.
   var CAPTURE_WORDS = {waits: 'Waits', on_calendar: 'On your calendar', decided: 'Decided', past: 'Past',
                        cant_add: "Can't add"};
@@ -1292,6 +1293,248 @@
     var caption = make('p', 'pic-cap');
     caption.append(make('span', 'pic-host', data.caption), make('span', 'pic-only t-badge', WORDS.pictureOnly));
     body.append(make('div', 'pic-slot'), caption);   // its JPEG comes in its own picture message, into the slot
+  };
+
+  // ---- the weekly review (weekly review part 3; the approved mock, work/weekly-review/mock-weekly-review.html) -----------------
+  // One frame, "WEEK IN REVIEW": a strip of the four numbers (time booked with its split by kind, done, slipped, next week - a number the
+  // app could not read says why in a note instead), then two columns - SLIPPED (a row each: the words, "Was Fri", and on hover or focus
+  // Carry to Mon and Schedule, always Go; the NEXT UP rows' classes, popover and toast) and NEXT WEEK (free hours, the suggested blocks,
+  // Keep N blocks and Open next week). A press posts "review" with a key and a ref the app sent, Schedule posts "schedule" with a slot
+  // the app offered or a picker time, Go posts "go_item": the page never has a link, a time to book or a word of a row but the words it
+  // is sent. Nothing here ticks a to-do: the rows have no box.
+  var REVIEW = {stats: ['time', 'done', 'slipped', 'next'], bars: 4, lines: 4, rows: 6, blocks: 5, note: 80, figure: 8, unit: 12};
+  var REVIEW_WORDS = {time: 'Time booked', done: 'Done', slipped: 'Slipped', next: 'Next week', stillOpen: ' still open',
+                      carry: 'Carry to Mon', carryAll: 'Carry all to Mon', keep: 'Keep ', keepBlocks: ' blocks', keepOne: ' block',
+                      kept: 'Kept', openWeek: 'Open next week ↗', later: 'Later', noBlocks: 'No blocks to suggest.',
+                      nothingSlipped: 'Nothing slipped.', more: ' more',
+                      carryNote: 'Carry puts a to-do back on your list for Monday at 9 AM, first in its group. Notion is not changed.'};
+  var REVIEW_ROW_KEYS = ['text', 'meta', 'state', 'ref', 'summary', 'go', 'host', 'slots', 'sched', 'sched_wait', 'later', 'career'];
+
+  function reviewLinesOk(lines, cap) {
+    return list(lines, cap) && lines.every(function (line) {
+      return onlyKeys(line, ['n', 'text']) && 'n' in line && 'text' in line && words(line.n, REVIEW.figure) && words(line.text, CAPS.meta)
+        && line.text !== '';
+    });
+  }
+
+  function reviewStatOk(stat) {
+    var keys = ['key', 'figure', 'unit', 'note', 'bars', 'lines'];
+    return onlyKeys(stat, keys) && keys.every(function (key) { return key in stat; }) && REVIEW.stats.indexOf(stat.key) >= 0
+      && words(stat.figure, REVIEW.figure) && words(stat.unit, REVIEW.unit) && words(stat.note, REVIEW.note)
+      && list(stat.bars, REVIEW.bars) && stat.bars.every(function (bar) {
+        return onlyKeys(bar, ['name', 'text', 'pct']) && words(bar.name, CAPS.meta) && bar.name !== '' && words(bar.text, REVIEW.unit)
+          && whole(bar.pct, 0, 100);
+      }) && reviewLinesOk(stat.lines, REVIEW.lines)
+      && (stat.figure !== '' || (stat.bars.length === 0 && stat.lines.length === 0 && stat.note !== ''));
+  }
+
+  function reviewRowOk(row) {
+    return onlyKeys(row, REVIEW_ROW_KEYS) && ['text', 'meta', 'state', 'ref'].every(function (key) { return key in row; })
+      && words(row.text, CAPS.title) && row.text !== '' && words(row.meta, CAPS.meta) && row.state === 'open' && todoKey(row.ref)
+      && (row.summary === undefined || (words(row.summary, SUMMARY_CAP) && row.summary !== ''))
+      && (row.go === undefined || (typeof row.go === 'string' && GO_TOKEN.test(row.go)))
+      && (row.host === undefined || (words(row.host, BRIEFING.host) && row.host !== '' && row.go !== undefined))
+      && (row.slots === undefined || (list(row.slots, 3) && row.slots.length > 0 && row.slots.every(slotOk)))
+      && (row.sched === undefined || (words(row.sched, CAPS.meta) && row.sched !== ''))
+      && (row.sched_wait === undefined || (row.sched_wait === true && row.sched !== undefined))
+      && (row.later === undefined || (words(row.later, CAPS.meta) && row.later !== '' && row.slots === undefined && row.sched === undefined))
+      && (row.career === undefined || row.career === true);
+  }
+
+  function reviewOk(data) {
+    if (!onlyKeys(data, ['stats', 'slipped', 'next']) || !('stats' in data) || !('slipped' in data) || !('next' in data)) {
+      return false;
+    }
+    var slipped = data.slipped, ahead = data.next;
+    if (!list(data.stats, 4) || data.stats.length !== 4 || !data.stats.every(reviewStatOk)
+        || !data.stats.every(function (stat, at) { return stat.key === REVIEW.stats[at]; })
+        || !onlyKeys(slipped, ['rows', 'more', 'note', 'pick']) || !('rows' in slipped) || !('more' in slipped) || !('note' in slipped)
+        || !list(slipped.rows, REVIEW.rows) || !slipped.rows.every(reviewRowOk) || !whole(slipped.more, 0, 999)
+        || new Set(slipped.rows.map(function (row) { return row.ref; })).size !== slipped.rows.length
+        || !words(slipped.note, REVIEW.note) || (slipped.pick !== undefined && !pickOk(slipped.pick))
+        || !onlyKeys(ahead, ['note', 'lines', 'blocks']) || !('note' in ahead) || !('lines' in ahead) || !('blocks' in ahead)
+        || !words(ahead.note, REVIEW.note) || !reviewLinesOk(ahead.lines, REVIEW.lines) || !list(ahead.blocks, REVIEW.blocks)) {
+      return false;
+    }
+    return ahead.blocks.every(function (block) {
+      return onlyKeys(block, ['ref', 'text', 'when', 'state']) && todoKey(block.ref) && words(block.text, CAPS.title) && block.text !== ''
+        && words(block.when, CAPS.meta) && ['suggest', 'kept', 'waits'].indexOf(block.state) >= 0;
+    }) && new Set(ahead.blocks.map(function (block) { return block.ref; })).size === ahead.blocks.length;
+  }
+
+  function reviewStat(stat) {
+    var box = make('div', 'rv-stat rv-' + stat.key);
+    box.appendChild(make('div', 'rv-label t-badge', REVIEW_WORDS[stat.key]));
+    var fig = make('div', 'rv-fig' + (stat.figure === '' ? ' none' : ''));
+    if (stat.figure !== '') {
+      fig.appendChild(make('span', 'rv-num', stat.figure));
+      if (stat.unit) {
+        fig.appendChild(make('span', 'rv-unit', stat.unit));
+      }
+      box.appendChild(fig);
+    }
+    stat.bars.forEach(function (bar) {
+      var line = make('div', 'rv-bar');
+      var track = make('i', 'rv-track');
+      var fill = make('i', 'rv-fill');
+      fill.style.width = bar.pct + '%';
+      track.appendChild(fill);
+      line.append(make('span', 'rv-bar-name', bar.name), track, make('span', 'rv-bar-val t-badge', bar.text));
+      box.appendChild(line);
+    });
+    stat.lines.forEach(function (line) {
+      var item = make('div', 'rv-line');
+      if (line.n !== '') {
+        item.appendChild(make('b', 'rv-n', line.n));
+      }
+      item.appendChild(make('span', 'rv-line-text', line.text));
+      box.appendChild(item);
+    });
+    if (stat.note) {
+      box.appendChild(make('p', 'rv-note' + (stat.figure === '' ? ' unread' : ''), stat.note));
+    }
+    return box;
+  }
+
+  KINDS.review = function (body, frame) {
+    var data = frame.body;
+    if (!reviewOk(data)) {
+      throw new TypeError('review');
+    }
+    function act(cls, label, press) {          // a button of the frame: only the owner's own click or key (a script's click is dropped)
+      return button('f-act rv-btn ' + cls, '', function (event) {
+        if (event && event.isTrusted === false) {
+          return;
+        }
+        press(event);
+      });
+    }
+    var strip = make('div', 'rv-stats');
+    data.stats.forEach(function (stat) { strip.appendChild(reviewStat(stat)); });
+    var cols = make('div', 'rv-cols');
+    // ---- slipped
+    var slipped = data.slipped;
+    var slip = make('section', 'rv-sec rv-slip');
+    var head = make('div', 'rv-head');
+    var title = make('h3', 'rv-h', REVIEW_WORDS.slipped);
+    head.appendChild(title);
+    if (slipped.rows.length) {
+      head.appendChild(make('span', 'rv-count t-badge', (slipped.rows.length + slipped.more) + REVIEW_WORDS.stillOpen));
+    }
+    var open = slipped.rows.filter(function (row) { return row.later === undefined; });
+    if (open.length > 1) {
+      var all = act('rv-all', '', function () { post('review', {id: frame.id, key: 'carry_all'}); });
+      all.textContent = REVIEW_WORDS.carryAll;
+      head.appendChild(all);
+    }
+    slip.appendChild(head);
+    if (slipped.note) {
+      slip.appendChild(make('p', 'rv-note unread', slipped.note));
+    } else if (!slipped.rows.length) {
+      slip.appendChild(make('p', 'rv-empty', REVIEW_WORDS.nothingSlipped));
+    }
+    slipped.rows.forEach(function (row) {
+      todoSeq += 1;
+      var line = make('div', 'td-row open rv-row has-go' + (row.later !== undefined ? ' carried' : '') + (row.career ? ' career' : ''));
+      var text = make('span', 'td-text');
+      var name = make('span', '', row.text);
+      name.id = 'rv-t-' + todoSeq;
+      text.appendChild(name);
+      if (row.later !== undefined) {
+        text.appendChild(make('em', 'td-back t-badge', REVIEW_WORDS.later));
+      }
+      if (row.summary) {
+        text.appendChild(make('div', 'td-sum', row.summary));
+      }
+      var meta = row.later !== undefined ? row.later + ' ✓' : (row.sched || row.meta);
+      var side = make('span', 'td-meta t-badge' + (row.later !== undefined ? ' sched' : row.sched ? (row.sched_wait ? ' sched wait' : ' sched') : ''),
+                      meta);
+      line.append(text, side);
+      if (row.later === undefined) {
+        var tools = make('span', 'td-tools');
+        var carry = button('f-act td-tool rv-carry', '', function (event) {
+          if (event && event.isTrusted === false) {
+            return;
+          }
+          post('review', {id: frame.id, key: 'carry', ref: row.ref});
+        });
+        carry.textContent = REVIEW_WORDS.carry;
+        carry.id = 'rv-b-carry-' + todoSeq;
+        carry.setAttribute('aria-labelledby', carry.id + ' ' + name.id);
+        tools.appendChild(carry);
+        if (!row.sched) {
+          var sched = button('f-act td-tool rv-sched', '', function () {
+            openTdPop('schedule', sched, frame.id, row, slipped, line);
+          });
+          sched.textContent = WORDS.schedule;
+          sched.id = 'rv-b-sched-' + todoSeq;
+          sched.setAttribute('aria-labelledby', sched.id + ' ' + name.id);
+          sched.setAttribute('aria-haspopup', 'dialog');
+          tools.appendChild(sched);
+        }
+        line.appendChild(tools);
+      }
+      if (row.go) {
+        var go = goButton(frame.id, row.go);
+        go.textContent = WORDS.go;
+        var cell = make('span', 'td-go-cell');
+        cell.appendChild(go);
+        if (row.host) {
+          cell.appendChild(make('span', 'td-host t-badge', row.host));
+        }
+        line.appendChild(cell);
+      } else {
+        line.appendChild(make('i', 'td-go-gap'));
+      }
+      slip.appendChild(line);
+    });
+    if (slipped.more > 0) {
+      slip.appendChild(more('+' + slipped.more + REVIEW_WORDS.more));
+    }
+    if (slipped.rows.length && !slipped.note) {
+      slip.appendChild(make('p', 'rv-note', REVIEW_WORDS.carryNote));
+    }
+    // ---- next week
+    var ahead = data.next;
+    var nxt = make('section', 'rv-sec rv-next');
+    var nhead = make('div', 'rv-head');
+    nhead.appendChild(make('h3', 'rv-h', REVIEW_WORDS.next));
+    var suggest = ahead.blocks.filter(function (block) { return block.state === 'suggest'; });
+    if (suggest.length) {
+      var keep = act('rv-keep', '', function () {
+        post('review', {id: frame.id, key: 'keep', refs: suggest.map(function (block) { return block.ref; })});
+      });
+      keep.textContent = REVIEW_WORDS.keep + suggest.length + (suggest.length === 1 ? REVIEW_WORDS.keepOne : REVIEW_WORDS.keepBlocks);
+      nhead.appendChild(keep);
+    } else if (ahead.blocks.length) {
+      nhead.appendChild(make('span', 'rv-kept t-badge', REVIEW_WORDS.kept + ' ✓'));
+    }
+    var week = act('rv-week', '', function () { post('review', {id: frame.id, key: 'open_week'}); });
+    week.textContent = REVIEW_WORDS.openWeek;
+    nhead.appendChild(week);
+    nxt.appendChild(nhead);
+    if (ahead.note) {
+      nxt.appendChild(make('p', 'rv-note unread', ahead.note));
+    }
+    ahead.lines.forEach(function (line) {
+      var item = make('div', 'rv-line');
+      if (line.n !== '') {
+        item.appendChild(make('b', 'rv-n', line.n));
+      }
+      item.appendChild(make('span', 'rv-line-text', line.text));
+      nxt.appendChild(item);
+    });
+    ahead.blocks.forEach(function (block) {
+      var item = make('div', 'rv-block ' + block.state);
+      item.appendChild(make('span', 'rv-block-text', block.text));
+      item.appendChild(make('span', 'rv-block-when t-badge', block.when + (block.state === 'kept' ? ' ✓' : '')));
+      nxt.appendChild(item);
+    });
+    if (!ahead.note && !ahead.blocks.length) {
+      nxt.appendChild(make('p', 'rv-empty', REVIEW_WORDS.noBlocks));
+    }
+    cols.append(slip, nxt);
+    body.append(strip, cols);
   };
 
   // ---- Hackathons (the "Next up" plan, part 6; the mock's view A) ---------------------------------------------------------
@@ -6536,7 +6779,8 @@
     if (!body || data.status !== 'ok') {
       return false;
     }
-    return (rec.kind === 'table' && body.columns.length >= 4) || (rec.kind === 'timeline' && body.nodes.length > 4);
+    return rec.kind === 'review' || (rec.kind === 'table' && body.columns.length >= 4)
+      || (rec.kind === 'timeline' && body.nodes.length > 4);
   }
 
   function frameCols(rec, m) {
@@ -6583,10 +6827,13 @@
     });
   }
 
-  var SHORT_KINDS = {approvals: true, agents: true, todos: true, capture: true, briefing: true, settings: true, hackathons: true};   // as tall as their rows
+  var SHORT_KINDS = {approvals: true, agents: true, todos: true, capture: true, briefing: true, settings: true, hackathons: true, review: true};   // as tall as their rows
 
   function frameLines(rec, m, headed, wide) { // the lines a frame takes: a row at least, more for what it holds
     var most = Math.min(m.rows, m.rows >= 4 ? 3 : 2) * m.sub;      // (its group's head over it counted; ``wide``:
+    if (rec.kind === 'review') {               // the weekly review: a strip over two columns, as tall as they are (a screen at most)
+      most = m.rows * m.sub;
+    }
     if (rec.kind === 'picture' && rec.data && rec.data.status === 'ok') {     // its width in columns, else its own)
       return Math.min(m.rows, 2) * m.sub;      // a page picture: two rows, the picture filling them
     }
@@ -6685,12 +6932,18 @@
   }
 
   function restRows(occ, m, members, from, narrow) {   // the group's frames in even rows, from ``from`` on; null: no room
-    var counts = restCounts(members.length, restAcross(m)), cells = new Map(), spots = [], at = 0;
+    // The weekly review (one frame: a strip over two columns) has the first row to itself, the full width, when other frames follow it.
+    var lead = members.filter(function (rec) { return rec.kind === 'review'; }).slice(0, 1);
+    var others = lead.length && members.length > 1 ? members.filter(function (rec) { return rec !== lead[0]; }) : members.slice();
+    var rowsOfFrames = lead.length && members.length > 1 ? [lead] : [];
+    restCounts(others.length, restAcross(m)).forEach(function (count) {
+      rowsOfFrames.push(others.splice(0, count));
+    });
+    var cells = new Map(), spots = [];
     var line = from ? from.cy : 0, last = from;
-    for (var row = 0; row < counts.length; row += 1) {
-      var frames = members.slice(at, at + counts[row]);
-      at += counts[row];
-      var spot = restSpot(occ, m, frames, row > 0 ? '' : (counts.length === 1 ? 'alone' : 'first'), line, last, narrow);
+    for (var row = 0; row < rowsOfFrames.length; row += 1) {
+      var frames = rowsOfFrames[row];
+      var spot = restSpot(occ, m, frames, row > 0 ? '' : (rowsOfFrames.length === 1 ? 'alone' : 'first'), line, last, narrow);
       if (!spot) {
         return null;
       }

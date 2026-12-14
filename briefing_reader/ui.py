@@ -6959,6 +6959,8 @@ class AppController(QObject):
         self._store = action_store
         self._todo_done = todo_done.TodoDoneStore(Path(config.data_dir) / todo_done.TODO_DONE_FILE)   # ticked deadlines
         self.week_ledger = week_ledger.WeekLedger(config.data_dir)   # ticks and Schedule blocks for the weekly review (week_ledger.py)
+        self.weekly_review_shown: Any = None       # the weekly_review.Review the Now group's "Week in review" frame draws (None: no frame)
+        self.weekly_review_events: Any = None      # next week's calendar events for that frame's Schedule times (None: none offered)
         # The Notion to-do database ([todo] notion_database; todo_notion): its last good read, the ticks not sent yet. None
         # while the setting is empty: nothing of it exists then and the list is the page's and the calendar's.
         self._tn_db = str(getattr(getattr(config, "todo", None), "notion_database", "") or "")
@@ -10453,6 +10455,38 @@ class AppController(QObject):
             week_ledger.note(self.week_ledger, "tick", key, kind, title)
         else:
             week_ledger.note(self.week_ledger, "untick", key)
+
+    def show_weekly_review(self, review: Any, events: Any = None) -> None:
+        """Hold ``review`` (weekly_review.Review) so the Now group draws its "Week in review" frame, which is brought up at once (and
+        comes back if the owner had closed the one before). ``events``: next week's calendar events (gcal.EventBrief), for the free
+        times of a slipped row's Schedule; None: none offered (Pick a time still is). Part 4 builds the review and decides when; the
+        frame only draws what is held. Never raises."""
+        self.weekly_review_shown = review
+        self.weekly_review_events = list(events) if events is not None else None
+        if review is not None:
+            logger.info("Weekly review: a review is shown (%d slipped)", len(getattr(review, "slipped", ()) or ()))
+        self._tell_now_group("review_changed")
+
+    def close_weekly_review(self, refresh: bool = True) -> None:
+        """The owner closed the "Week in review" frame (or part 4 puts it away): nothing is held and the ledger notes that this week's
+        review was closed, so it is not shown again for that week. ``refresh``: the Now group is told (False from the group's own sync, which
+        has taken the frame away already). Never raises."""
+        review, self.weekly_review_shown, self.weekly_review_events = self.weekly_review_shown, None, None
+        if review is None:
+            return
+        week_ledger.note(self.week_ledger, "close_review", review.week_start)
+        logger.info("Weekly review: closed")
+        if refresh:
+            self._tell_now_group("refresh")
+
+    def _tell_now_group(self, method: str) -> None:
+        try:
+            desk = getattr(getattr(self, "look", None), "desk", None)
+            now = getattr(getattr(desk, "canvas", None), "now", None)
+            if now is not None:
+                getattr(now, method)()
+        except Exception as exc:  # noqa: BLE001 - the Now group's next sync draws it
+            logger.debug("Weekly review: the Now group was not told (%s)", type(exc).__name__)
 
     def deny_action(self, action_id: str) -> None:
         if self._decision_click_too_soon() or self._locked_out(action_id):

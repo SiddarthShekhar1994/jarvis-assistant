@@ -1213,6 +1213,188 @@ def from_hackathons(cards: Iterable[Any], *, total: int, later: int, frame_id: s
     return Built((_frame(frame_id, "hackathons", HACKATHONS_TITLE, meta=meta, body=body),))
 
 
+REVIEW_TITLE = protocol.REVIEW_TITLE
+REVIEW_NOTES = {"signed_out": "Google Calendar is not signed in", "failed": "Google Calendar could not be read",
+                "share": "Share the to-do database with Jarvis in Notion", "unread": "The to-dos could not be read"}
+REVIEW_KINDS = (("meetings", "Meetings"), ("classes", "Classes"), ("blocks", "Jarvis blocks"), ("other", "Other"))
+REVIEW_SCHEDULE_DAYS = 5                 # Schedule on a slipped row offers free times on the 5 days from next Monday
+_WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTH_NAMES = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _hours(minutes: int) -> str:
+    """Whole minutes as hours, one decimal only when it is not whole: 510 -> "8.5", 780 -> "13"."""
+    tenths = int(minutes / 6 + 0.5)
+    return f"{tenths // 10}" if tenths % 10 == 0 else f"{tenths / 10:.1f}"
+
+
+def _review_note(code: Any, fallback: str = "failed") -> str:
+    return REVIEW_NOTES.get(str(code or ""), REVIEW_NOTES[fallback])
+
+
+def _review_stats(review: Any) -> list[dict[str, Any]]:
+    """The four numbers of the review (see protocol._review_stat); a section that could not be read has its note and no number."""
+    def stat(key: str, figure: str = "", unit: str = "", note: str = "", bars: list[dict[str, Any]] | None = None,
+             lines: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        return {"key": key, "figure": figure, "unit": unit, "note": cut(note, protocol.REVIEW_NOTE_CAP),
+                "bars": bars or [], "lines": lines or []}
+
+    found: list[dict[str, Any]] = []
+    # ---- time booked
+    if review.time_read:
+        total = int(review.total_min)
+        bars = [{"name": name, "text": f"{_hours(getattr(review, f'{kind}_min'))} h",
+                 "pct": min(100, int(100 * getattr(review, f"{kind}_min") / total + 0.5)) if total > 0 else 0}
+                for kind, name in REVIEW_KINDS] if total > 0 else []
+        if total <= 0:
+            found.append(stat("time", "0", "h", "Nothing booked on the calendar"))
+        elif total < 60:
+            found.append(stat("time", str(total), "min", bars=bars))
+        else:
+            found.append(stat("time", _hours(total), "h", bars=bars))
+    else:
+        found.append(stat("time", note=_review_note(review.time_note)))
+    # ---- done
+    parts = ((review.done_ticks, "to-dos ticked"), (review.done_cards, "cards carried out"),
+             (review.done_own, "done on its own"), (review.done_runs, "agent runs"))
+    lines = [{"n": str(count), "text": words} for count, words in parts if count > 0]
+    since = getattr(review, "done_since", None)
+    note = ""
+    if isinstance(since, datetime):
+        note = f"Counted since {_MONTH_NAMES[since.month - 1]} {since.day}"
+    elif not lines:
+        note = "Nothing counted yet"
+    found.append(stat("done", str(int(review.done)), note=note, lines=lines))
+    # ---- slipped
+    if review.todos_read:
+        count = len(review.slipped)
+        career_count = sum(1 for row in review.slipped if row.career)
+        lines = []
+        if career_count:
+            lines.append({"n": str(career_count), "text": "career"})
+        if count - career_count:
+            lines.append({"n": str(count - career_count), "text": "other"})
+        if count:
+            found.append(stat("slipped", str(count), lines=lines,
+                              note="Due so far this week, still open" if review.partial else "Due this week, still open"))
+        else:
+            found.append(stat("slipped", "0", note="All handled. Nothing left from this week"))
+    else:
+        found.append(stat("slipped", note=_review_note(review.todos_note, "unread")))
+    # ---- next week
+    if review.next_read:
+        lines = []
+        if review.todos_read and review.next_due:
+            lines.append({"n": str(review.next_due), "text": "due"})
+        if review.suggested:
+            lines.append({"n": str(len(review.suggested)), "text": "blocks suggested" if len(review.suggested) != 1
+                          else "block suggested"})
+        if review.busiest_day is not None and review.busiest_min > 0:
+            lines.append({"n": "", "text": f"Busiest day: {_WEEKDAY_NAMES[review.busiest_day.weekday()]}"})
+        found.append(stat("next", str(review.next_events), "events" if review.next_events != 1 else "event", lines=lines))
+    else:
+        found.append(stat("next", note=_review_note(review.next_note)))
+    return found
+
+
+def from_review(review: Any, now: datetime, *, frame_id: str = "now-review", plan: Any = None, events: Iterable[Any] | None = None,
+                hour24: bool = False, zone: str = "", own: Iterable[str] = (),
+                token: Callable[[str], str] | None = None) -> Built:
+    """The weekly review frame (weekly review part 3): "WEEK IN REVIEW" with the dates of the week as its meta ("Mon 7 - Sun 13 Dec", then
+    "so far" while the week is not over). ``review``: weekly_review.Review (plain data; read by name only, so this module never
+    imports it). The body (protocol._review_body) is the stat strip - time booked with its split by kind, done (and "Counted since
+    Dec 13" when the ledger began inside the week), slipped and next week - the slipped rows (a NEXT UP row's fields: no box, Go,
+    "Was Fri", "Career"; the Schedule popover's free times on the 5 days from next Monday from ``events``, the next week's calendar,
+    and the picker's days from then; a row already carried says so (``later``) and one already scheduled shows its time) and next
+    week's suggested blocks (dashed until Keep, then kept or waiting for the owner). A section that could not be read says so in its
+    note instead of a number. ``plan``: next_up_time.Plan (the rows put off or booked, the picker's days); ``token``: a link -> its Go
+    token (go_links.GoLinks.token_for; the links stay in Python). ``now``: the clock (a naive wall time in ``zone`` is best). Built()
+    when ``review`` is None."""
+    from .. import next_up_time
+
+    if review is None:
+        return Built()
+    frame_id = _check_id(frame_id)
+    wall = _wall(now)
+    # ---- slipped rows
+    first_monday = review.next_start
+    held: list[dict[str, Any]] = []
+    for item in review.slipped:
+        title = clean(item.title, protocol.TITLE_CAP)
+        if not title or not protocol.is_todo_key(item.ref):
+            continue
+        row: dict[str, Any] = {"text": title, "meta": "", "state": "open", "ref": item.ref}
+        if item.due is not None:
+            row["meta"] = f"Was {_WEEKDAY_NAMES[item.due.weekday()]}"
+        notes = []
+        if item.career:
+            row["career"] = True
+            notes.append("Career")
+        if item.missed is not None:
+            notes.append(f"Booked {_WEEKDAY_NAMES[item.missed.weekday()]} {next_up_time.clock_words(item.missed, hour24)}, it passed")
+        if notes:
+            row["summary"] = clean(" · ".join(notes), protocol.SUMMARY_CAP)
+        link = getattr(item, "go", "") or ""
+        made = token(link) if token is not None and link else ""
+        if made and protocol.GO_TOKEN_RE.fullmatch(made):
+            row["go"] = made
+            host = go_host(link)
+            if host:
+                row["host"] = host
+        if plan is not None:
+            plan.titles.setdefault(item.ref, agenda.strip_lead(str(item.title or "")))
+            if plan.hidden(item.ref):
+                words = plan.store.label(item.ref) if getattr(plan, "store", None) is not None else ""
+                row["later"] = clean(words or "Later", protocol.META_CAP)
+            else:
+                mark = plan.mark(item.ref)
+                if mark is not None:
+                    row["sched"], waiting = mark
+                    if waiting:
+                        row["sched_wait"] = True
+        held.append(row)
+    if events is not None and first_monday is not None:
+        for row in held:
+            if "later" in row or "sched" in row:
+                continue
+            minutes = next_up_time.block_minutes(row["text"], row.get("summary", ""))
+            slots = next_up_time.offer_slots(events, wall, zone=zone, minutes=minutes, hour24=hour24, own=own,
+                                             start_day=first_monday, days=REVIEW_SCHEDULE_DAYS)
+            if slots:
+                row["slots"] = [{"at": slot.at.isoformat(timespec="minutes"), "text": clean(slot.text, protocol.META_CAP)}
+                                for slot in slots[:protocol.SLOTS_CAP]]
+    shown, extra = held[:protocol.REVIEW_SLIPPED_CAP], max(0, len(held) - protocol.REVIEW_SLIPPED_CAP)
+    slipped: dict[str, Any] = {"rows": shown, "more": min(999, extra),
+                               "note": "" if review.todos_read else cut(_review_note(review.todos_note, "unread"), protocol.REVIEW_NOTE_CAP)}
+    if plan is not None and shown and first_monday is not None:
+        days = [{"day": item.day.isoformat(), "text": clean(item.text, protocol.PICK_DAY_CAP), "from": item.first}
+                for item in plan.pick_days() if item.day >= first_monday]
+        if days:
+            slipped["pick"] = {"days": days, "h24": bool(plan.hour24)}
+    # ---- next week
+    blocks: list[dict[str, Any]] = []
+    for item in review.suggested[:protocol.REVIEW_BLOCKS_CAP]:
+        title = clean(item.title, protocol.TITLE_CAP)
+        if not title or not protocol.is_todo_key(item.ref):
+            continue
+        state = "suggest"
+        mark = plan.mark(item.ref) if plan is not None else None
+        if mark is not None:
+            state = "waits" if mark[1] else "kept"
+        blocks.append({"ref": item.ref, "text": title, "when": next_up_time.carry_words(item.start, hour24), "state": state})
+    lines = []
+    if review.next_read and review.free_min >= 30:
+        lines.append({"n": _hours(review.free_min), "text": "free hours, 8 AM to 10 PM" if not hour24 else "free hours, 08:00 to 22:00"})
+    ahead = {"note": "" if review.next_read else cut(_review_note(review.next_note), protocol.REVIEW_NOTE_CAP),
+             "lines": lines, "blocks": blocks if review.next_read else []}
+    body = {"stats": _review_stats(review), "slipped": slipped, "next": ahead}
+    first, last = review.week_start, review.week_end
+    meta = f"{_WEEKDAY_NAMES[first.weekday()]} {first.day} - {_WEEKDAY_NAMES[last.weekday()]} {last.day} {_MONTH_NAMES[last.month - 1]}"
+    if review.partial:
+        meta = f"{meta}{DOT}so far"
+    return Built((_frame(frame_id, "review", REVIEW_TITLE, meta=meta, body=body),))
+
+
 def _capture_more(count: int) -> dict[str, Any]:
     return {"text": "", "meta": _more_words(count), "state": "past", "detail": ""}
 

@@ -7,7 +7,8 @@ autonomy_log.py):
      "ticks":   {ref: {"kind": "notion" | "deadline" | "card", "title": text, "at": ISO time}},
      "blocks":  {card id: {"ref": row ref, "title": text, "start": wall time, "end": wall time, "made_at": ISO time,
                            "status": "made" | "added" | "undone" | "failed" | "dropped"}},
-     "history": {week start (YYYY-MM-DD): {count name: whole number}}}
+     "history": {week start (YYYY-MM-DD): {count name: whole number}},
+     "closed":  {week start (YYYY-MM-DD): ISO time the owner closed that week's review frame}}
 
 ``ticks``    a to-do the owner ticked on the board (the Notion row, a deadline row or a Todo card). An un-tick removes it. A tick
              is kept even when Notion later refuses the write and the row goes back to open (the owner did it; the revert is a
@@ -17,6 +18,8 @@ autonomy_log.py):
              kept but never counted (``blocks_between`` skips them), so a block that never stood is not a block Jarvis made.
              ``start`` and ``end`` are wall times in the calendar's zone, as next_up_time keeps them.
 ``history``  counts only (no titles), one row per week, the newest HISTORY_WEEKS weeks.
+``closed``   the weeks whose review frame the owner closed (weekly review part 3), so it is not shown again for that week; a date
+             and a time only, the newest HISTORY_WEEKS weeks.
 
 Ticks and blocks older than KEEP_DAYS days are dropped. A missing, corrupt or unreadable file is an empty ledger. Titles are in
 the file only: logs hold kinds, statuses and counts, never a title or a ref.
@@ -107,6 +110,7 @@ class WeekLedger:
         self._ticks: dict[str, dict[str, str]] = {}
         self._blocks: dict[str, dict[str, str]] = {}
         self._history: dict[str, dict[str, int]] = {}
+        self._closed: dict[str, str] = {}
         self._first: datetime | None = None
         self._load()
         if self._first is None:                      # a new ledger starts now, and says so in its file
@@ -226,12 +230,33 @@ class WeekLedger:
         """When the ledger started (the review says "counted since ..." from it)."""
         return self._first or _aware(self._clock())
 
+    # ---- the review frame closed ------------------------------------------------------------------
+
+    def close_review(self, week_start: date) -> bool:
+        """The owner closed the review frame of the week that starts on ``week_start``: it is not shown again for that week."""
+        if isinstance(week_start, datetime):
+            week_start = week_start.date()
+        if not isinstance(week_start, date):
+            return False
+        with self._lock:
+            self._closed[week_start.isoformat()] = _aware(self._clock()).isoformat(timespec="seconds")
+            while len(self._closed) > HISTORY_WEEKS:
+                del self._closed[min(self._closed)]
+            return self._save()
+
+    def review_closed(self, week_start: date) -> bool:
+        """Whether the review frame of the week that starts on ``week_start`` was closed."""
+        if isinstance(week_start, datetime):
+            week_start = week_start.date()
+        with self._lock:
+            return isinstance(week_start, date) and week_start.isoformat() in self._closed
+
     # ---- clear ------------------------------------------------------------------------------------
 
     def clear(self) -> bool:
         """Forget everything (Settings' clear). The ledger starts again from now."""
         with self._lock:
-            self._ticks, self._blocks, self._history = {}, {}, {}
+            self._ticks, self._blocks, self._history, self._closed = {}, {}, {}, {}
             self._first = _aware(self._clock())
             return self._save()
 
@@ -297,11 +322,22 @@ class WeekLedger:
                 self._history[key] = _clean_counts(counts)
         while len(self._history) > HISTORY_WEEKS:
             del self._history[min(self._history)]
+        closed = data.get("closed")
+        for week, stamp in (closed.items() if isinstance(closed, dict) else ()):
+            try:
+                key = date.fromisoformat(week).isoformat()
+            except (TypeError, ValueError):
+                continue
+            if _stamp(stamp) is not None:
+                self._closed[key] = stamp
+        while len(self._closed) > HISTORY_WEEKS:
+            del self._closed[min(self._closed)]
         self._prune_locked(_aware(self._clock()))
 
     def _save(self) -> bool:
         body = {"version": VERSION, "first": self._first.isoformat(timespec="seconds") if self._first else "",
-                "ticks": self._ticks, "blocks": self._blocks, "history": self._history}
+                "ticks": self._ticks, "blocks": self._blocks, "history": self._history,
+                "closed": self._closed}
         text = json.dumps(body, ensure_ascii=True, indent=1, sort_keys=True) + "\n"
         part: str | None = None
         try:

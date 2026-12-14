@@ -87,9 +87,12 @@ class Result:
         return found
 
 
-def days(now: datetime) -> list[date]:
-    """The 7 days the screen shows: ``now``'s date and the 6 after it."""
-    return [now.date() + timedelta(days=index) for index in range(DAYS)]
+def days(now: datetime, start: date | None = None) -> list[date]:
+    """The 7 days the screen shows: ``now``'s date and the 6 after it; ``start`` (the weekly review's "Open next week": a Monday
+    to come) the 7 days from that day instead (a day before today is never the first: the screen is a week from today at the
+    earliest)."""
+    first = start if start is not None and start > now.date() else now.date()
+    return [first + timedelta(days=index) for index in range(DAYS)]
 
 
 @dataclass
@@ -265,29 +268,34 @@ _FITS = ((protocol.WEEK_EVENTS_CAP, protocol.TITLE_CAP), (10, 40), (7, 30), (5, 
 
 def build(events: Iterable[Any] | None, now: datetime, *, zone: str = "", hour24: bool = False, plan: Any = None,
           rows: Iterable[Due] = (), titles: dict[str, str] | None = None, token: Callable[[str], str] = lambda _link: "",
-          note: str = "") -> Result:
+          note: str = "", start: date | None = None) -> Result:
     """The week from ``now`` (a naive wall time in ``zone``, the calendar's): ``events`` the calendar's events (gcal.CalendarEvent;
     None: not read, so no event and no suggestion), ``plan`` the NEXT UP frame's next_up_time.Plan (the blocks already asked for),
     ``rows`` the open NEXT UP rows (see Due), ``titles`` ref -> a row's words (for the blocks it asked for), ``token`` link -> the Go
     token ("" none) of an event's Google Calendar page, ``note`` what the screen says when the week could not be shown whole
-    ("" none). Pure: nothing is read or written."""
+    ("" none). ``start``: a day to come the week starts on instead of today (the weekly review's "Open next week"; no day is
+    "today" then). Pure: nothing is read or written."""
     listed = list(events) if events is not None else None
     wanted = list(rows)
     for per_day, cap in _FITS:
-        made = _build(listed, now, zone, hour24, plan, wanted, titles or {}, token, note, per_day, cap)
+        made = _build(listed, now, zone, hour24, plan, wanted, titles or {}, token, note, per_day, cap, start)
         if _fits(made.body):
             break
     return made
 
 
 def _build(events: list[Any] | None, now: datetime, zone: str, hour24: bool, plan: Any, rows: list[Due], titles: dict[str, str],
-          token: Callable[[str], str], note: str, per_day: int, cap: int) -> Result:
-    week = days(now)
-    now_min = now.hour * 60 + now.minute
+          token: Callable[[str], str], note: str, per_day: int, cap: int, start: date | None = None) -> Result:
+    week = days(now, start)
+    today = now.date()
+    ahead = week[0] > today                      # the week starts on a day to come: no today, no now-line, suggestions from its first day
+    if ahead:
+        now = datetime.combine(week[0], time(0, 0))
+    now_min = -1 if ahead else now.hour * 60 + now.minute
     per: dict[date, tuple[list[_Cell], list[str], int]] = {}
     solid: dict[date, list[_Cell]] = {}
     for day in week:
-        cells, allday = _day_events(events or (), day, zone, now_min if day == now.date() else -1, hour24, token, cap)
+        cells, allday = _day_events(events or (), day, zone, now_min if day == today else -1, hour24, token, cap)
         blocks = _blocks_of(plan, day, now, titles, cells, hour24, cap) if plan is not None else []
         solid[day] = blocks
         kept, left_out = lanes(cells + blocks)
@@ -322,7 +330,7 @@ def _build(events: list[Any] | None, now: datetime, zone: str, hour24: bool, pla
                                    "lane": 0, "lanes": 1, "state": "suggest"})
         shown_chips = chips[day][:protocol.WEEK_CHIPS_CAP]
         out.append({
-            "date": day.isoformat(), "name": _WEEKDAYS[day.weekday()], "num": day.day, "today": day == now.date(),
+            "date": day.isoformat(), "name": _WEEKDAYS[day.weekday()], "num": day.day, "today": day == today,
             "allday": allday[:protocol.WEEK_ALLDAY_CAP], "more": min(protocol.WEEK_MORE_MAX, left_out + extra),
             "chips": shown_chips, "chips_more": min(protocol.WEEK_MORE_MAX, len(chips[day]) - len(shown_chips)),
             "events": events_out, "blocks": blocks_out[:protocol.WEEK_BLOCKS_CAP]})

@@ -232,6 +232,16 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                  Later popover's words, as on the NEXT UP frame. Every card has Later and Not for me; a press asks the "later"
                  request (the same as a NEXT UP row's, about this frame's refs) or "hackathon"; Apply and Details ask "go_item"
 
+      The weekly review frame (weekly review part 3; board.frames.from_review builds it from weekly_review.Review; title REVIEW_TITLE):
+        frame    + the kind "review" {"stats", "slipped", "next"}: "stats" is the strip, exactly one each of REVIEW_STATS in that
+                 order ({"key", "figure", "unit", "note", "bars", "lines"}, every key present: the figure as words, a time stat's split by
+                 kind ("name", "text", "pct") and a stat's lines ("n", "text"); an unread number has no figure and says so in "note"); "slipped" {"rows", "more", "note",
+                 "pick"?}: up to REVIEW_SLIPPED_CAP to-do rows (a NEXT UP row's fields plus "career"; "later" only on a row already
+                 carried to Monday - then no slots) and the picker's days for Schedule; "next" {"note", "lines", "blocks"}: up to
+                 REVIEW_BLOCKS_CAP suggested blocks, each "suggest" (dashed: Keep takes it), "kept" or "waits". The rows' refs map
+                 to the app's held review: a "later" request about one is refused by the app (the frame has its own Carry), a
+                 "schedule" or "go_item" about one is taken as on NEXT UP
+
       The CODE screen (coder part 4, PLAN-coder sections 2, 3, 5 and 6; coder.frames builds it from the job's state):
         frame    + the kind "code" {"state", "title", "project", "model", "ring", "blocks", "seconds", "turns", "max_turns",
                  "asks", "files_total", "now", "log", "files", "diff", "ask", "end", "pick", "reason", "acts"}: the whole
@@ -370,6 +380,12 @@ Out (page -> app): check_request(kind, payload, known, retryable=(), meetings=No
                           in the owner's sheet, on this click only, and says so in a toast with an Undo). A later press about
                           this frame's refs is the "later" request above. The page never sends a link, a name or a place in the
                           sheet
+        review {"id", "key", "ref"?, "refs"?}  a press on the "review" frame: the frame (one the app sent as that frame) and the key
+                          (REVIEW_ACTS) - "carry" (with "ref": a slipped row not yet carried: it is put off to Monday 9 AM, the same
+                          Later, with a toast and an Undo), "carry_all" (no ref: every slipped row, one toast, one Undo), "keep"
+                          (with "refs": 1 to REVIEW_BLOCKS_CAP of the frame's still-suggested blocks, each once) or "open_week"
+                          (no ref: the CALENDAR screen from next Monday). Nothing is ticked and nothing is written to Notion; the
+                          page never sends a time, a title or a link
         next_undo {"token"}   the toast's Undo: a token (NEXT_UNDO_RE) the app put in a toast; an unknown or old one does nothing
       The settings card:
         setting {"id", "key", "on"?}  a press on a "settings" frame: the frame (one the app sent) and the key - a button's
@@ -541,6 +557,17 @@ HACKATHONS_TITLE = "HACKATHONS"  # the Now group's Hackathons frame (board.frame
 HACK_CAP = 4                     # cards on it (hackathons.CAP)
 HACK_SUMMARY_CAP = 140           # a card's one-line summary
 HACK_ACTS = ("skip",)            # the "hackathon" request's keys
+REVIEW_TITLE = "WEEK IN REVIEW"  # the Now group's weekly review frame (board.frames.REVIEW_TITLE)
+REVIEW_STATS = ("time", "done", "slipped", "next")     # its stat strip, in this order, each once
+REVIEW_FIGURE_CAP = 8            # a stat's big number ("29", "4.5") ...
+REVIEW_UNIT_CAP = 12             # ... and its unit ("h", "events")
+REVIEW_BARS_CAP = 4              # the time stat's split by kind ...
+REVIEW_LINES_CAP = 4             # ... a stat's lines of words
+REVIEW_NOTE_CAP = 80             # ... and its one short note
+REVIEW_SLIPPED_CAP = 6           # slipped rows shown ("more": those past them)
+REVIEW_BLOCKS_CAP = 5            # next week's suggested blocks (WEEK_KEEP_CAP)
+REVIEW_BLOCK_STATES = ("suggest", "kept", "waits")     # a suggested block: dashed, on the calendar, waiting for the owner
+REVIEW_ACTS = ("carry", "carry_all", "keep", "open_week")   # the "review" request's keys
 SLOTS_CAP = 3                    # the free times a row's Schedule offers
 TODO_REST_CAP = 300              # the rows of a to-do frame's "rest": what open big shows past the board's own rows (and one "+N MORE")
 TODOS_MESSAGE_CAP = 256 * 1024   # bytes of JSON in a to-do frame (the "rest" makes it long; every other message keeps MESSAGE_CAP)
@@ -662,7 +689,7 @@ MEETING_MINUTES_MAX = 1_440
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
                  "retry", "briefing", "todo", "setting", "code", "meeting", "send_these", "go_item",
-                 "later", "schedule", "next_undo", "keep_block", "week", "hackathon")
+                 "later", "schedule", "next_undo", "keep_block", "week", "hackathon", "review")
 _ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals", "send_these"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
@@ -1162,6 +1189,114 @@ def hackathon_refs(message: Any) -> tuple[str, ...]:
     body = message.get("body")
     rows = body.get("rows") if isinstance(body, dict) else None
     return tuple(row["ref"] for row in rows or () if isinstance(row, dict) and isinstance(row.get("ref"), str))
+
+
+def _review_stat(value: Any) -> dict[str, Any]:
+    keys = ("key", "figure", "unit", "note", "bars", "lines")
+    fields = _fields(value, keys, keys)
+    figure = _text(fields["figure"], REVIEW_FIGURE_CAP)
+    note = _text(fields["note"], REVIEW_NOTE_CAP)
+    bars = []
+    for item in _list(fields["bars"], REVIEW_BARS_CAP):
+        part = _fields(item, ("name", "text", "pct"), ("name", "text", "pct"))
+        name = _text(part["name"], META_CAP)
+        if not name:
+            raise Refused(R_SHAPE)
+        bars.append({"name": name, "text": _text(part["text"], REVIEW_UNIT_CAP), "pct": _number(part["pct"], 0, 100)})
+    lines = []
+    for item in _list(fields["lines"], REVIEW_LINES_CAP):
+        part = _fields(item, ("n", "text"), ("n", "text"))
+        text = _text(part["text"], META_CAP)
+        if not text:
+            raise Refused(R_SHAPE)
+        lines.append({"n": _text(part["n"], REVIEW_FIGURE_CAP), "text": text})
+    if not figure and (bars or lines or not note):       # a number that could not be read says why, in a note, and shows nothing else
+        raise Refused(R_SHAPE)
+    return {"key": _choice(fields["key"], REVIEW_STATS), "figure": figure, "unit": _text(fields["unit"], REVIEW_UNIT_CAP),
+            "note": note, "bars": bars, "lines": lines}
+
+
+def _review_row(value: Any) -> dict[str, Any]:
+    """A slipped to-do of the review frame: a NEXT UP row's fields (ref, words, meta "Was Fri", summary, Go and its host, free times,
+    the block already asked for) with no box (the review never ticks), no briefing buttons and no key, and its own ``career`` mark and
+    ``later`` (words of the Monday it was carried to)."""
+    if type(value) is not dict:
+        raise Refused(R_SHAPE)
+    plain = {key: item for key, item in value.items() if key not in ("career", "later")}
+    if any(key in plain for key in ("key", "unsaved", "acts", "act_token", "back")):
+        raise Refused(R_FIELD)
+    clean = _todo_row(plain)
+    if "ref" not in clean or not clean["text"]:
+        raise Refused(R_SHAPE)
+    del clean["key"]                           # (a to-do's tick key: this row has no box)
+    if "career" in value:
+        if not _flag(value["career"]):
+            raise Refused(R_SHAPE)
+        clean["career"] = True
+    if "later" in value:                       # carried: its words ("Mon 9 AM"); it has no Schedule or free times then
+        later = _text(value["later"], META_CAP)
+        if not later or "slots" in clean or "sched" in clean:
+            raise Refused(R_SHAPE)
+        clean["later"] = later
+    return clean
+
+
+def _review_block(value: Any) -> dict[str, Any]:
+    fields = _fields(value, ("ref", "text", "when", "state"), ("ref", "text", "when", "state"))
+    text = _text(fields["text"], TITLE_CAP)
+    if not text:
+        raise Refused(R_SHAPE)
+    return {"ref": _todo_key(fields["ref"]), "text": text, "when": _text(fields["when"], META_CAP),
+            "state": _choice(fields["state"], REVIEW_BLOCK_STATES)}
+
+
+def _review_body(body: Any) -> dict[str, Any]:
+    """The weekly review frame (weekly review part 3; board.frames.from_review builds it from weekly_review.Review): the stat strip
+    (the four numbers, each in its own words; a number that could not be read says so in its note), the slipped list (rows, how many
+    more, a note, the picker's days for Schedule) and next week (lines, up to REVIEW_BLOCKS_CAP suggested blocks). Every key present."""
+    fields = _fields(body, ("stats", "slipped", "next"), ("stats", "slipped", "next"))
+    stats = [_review_stat(item) for item in _list(fields["stats"], len(REVIEW_STATS))]
+    if [stat["key"] for stat in stats] != list(REVIEW_STATS):
+        raise Refused(R_SHAPE)
+    slipped = _fields(fields["slipped"], ("rows", "more", "note", "pick"), ("rows", "more", "note"))
+    rows = [_review_row(item) for item in _list(slipped["rows"], REVIEW_SLIPPED_CAP)]
+    if len({row["ref"] for row in rows}) != len(rows):
+        raise Refused(R_SHAPE)
+    clean_slipped: dict[str, Any] = {"rows": rows, "more": _number(slipped["more"], 0, 999),
+                                     "note": _text(slipped["note"], REVIEW_NOTE_CAP)}
+    if "pick" in slipped:
+        clean_slipped["pick"] = _pick(slipped["pick"])
+    ahead = _fields(fields["next"], ("note", "lines", "blocks"), ("note", "lines", "blocks"))
+    lines = []
+    for item in _list(ahead["lines"], REVIEW_LINES_CAP):
+        part = _fields(item, ("n", "text"), ("n", "text"))
+        text = _text(part["text"], META_CAP)
+        if not text:
+            raise Refused(R_SHAPE)
+        lines.append({"n": _text(part["n"], REVIEW_FIGURE_CAP), "text": text})
+    blocks = [_review_block(item) for item in _list(ahead["blocks"], REVIEW_BLOCKS_CAP)]
+    if len({block["ref"] for block in blocks}) != len(blocks):
+        raise Refused(R_SHAPE)
+    return {"stats": stats, "slipped": clean_slipped,
+            "next": {"note": _text(ahead["note"], REVIEW_NOTE_CAP), "lines": lines, "blocks": blocks}}
+
+
+def review_refs(message: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(the refs of a checked review frame's slipped rows that Carry may name, the refs of the next week blocks that Keep may name -
+    those still "suggest"); ((), ()) for any other frame."""
+    if not isinstance(message, dict) or message.get("kind") != "review":
+        return (), ()
+    body = message.get("body")
+    if not isinstance(body, dict):
+        return (), ()
+    slipped = body.get("slipped")
+    rows = slipped.get("rows") if isinstance(slipped, dict) else None
+    ahead = body.get("next")
+    blocks = ahead.get("blocks") if isinstance(ahead, dict) else None
+    return (tuple(row["ref"] for row in rows or () if isinstance(row, dict) and isinstance(row.get("ref"), str)
+                  and "later" not in row),
+            tuple(block["ref"] for block in blocks or () if isinstance(block, dict) and block.get("state") == "suggest"
+                  and isinstance(block.get("ref"), str)))
 
 
 def _capture_row(value: Any) -> dict[str, Any]:
@@ -1891,7 +2026,7 @@ KINDS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "number": _number_body,
     "approvals": _approvals_body, "agents": _agents_body,
     "briefing": _briefing_body, "settings": _settings_body, "code": _code_body, "meeting": _meeting_body,
-    "week": _week_body, "hackathons": _hackathons_body,
+    "week": _week_body, "hackathons": _hackathons_body, "review": _review_body,
 }
 
 
@@ -2264,6 +2399,11 @@ def next_up_rows(message: Any) -> dict[str, int]:
         marks = body.get("marks") if isinstance(body, dict) else None
         return {mark["ref"]: len(mark.get("slots") or ()) for mark in marks or ()
                 if isinstance(mark, dict) and isinstance(mark.get("ref"), str)}
+    if isinstance(message, dict) and message.get("kind") == "review":     # the weekly review's slipped rows: Schedule's slots
+        body = message.get("body")
+        slipped = body.get("slipped") if isinstance(body, dict) else None
+        return {row["ref"]: len(row.get("slots") or ()) for row in (slipped.get("rows") if isinstance(slipped, dict) else None) or ()
+                if isinstance(row, dict) and isinstance(row.get("ref"), str) and "later" not in row}
     if not isinstance(message, dict) or message.get("kind") != "todos" or message.get("title") != NEXT_UP_TITLE:
         return {}
     body = message.get("body")
@@ -2306,7 +2446,8 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
                   next_up: Mapping[str, Mapping[str, int]] | None = None,
                   strips: Mapping[str, Collection[str]] | None = None,
                   weeks: Mapping[str, Collection[str]] | None = None,
-                  hacks: Mapping[str, Collection[str]] | None = None) -> Request:
+                  hacks: Mapping[str, Collection[str]] | None = None,
+                  reviews: Mapping[str, tuple[Collection[str], Collection[str]]] | None = None) -> Request:
     """The page's ``post(kind, payload)`` as a Request (see the module doc), or Refused. ``retryable``: the frames
     whose Try again the app takes now (a retry about any other frame is refused). ``meetings``: for each "meeting" frame
     the app sent, the ids of its cards and of its listed meetings (meeting_ids): a press about another is refused.
@@ -2315,7 +2456,9 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
     frame the app sent with a Today strip, the refs of the blocks it suggests (strip_refs): a keep_block press about another
     frame or ref is refused. ``weeks``: for each "week" frame the app sent, the refs of the blocks it suggests (week_refs): a week
     press about another frame, or a Keep of another ref, is refused. ``hacks``: for each Hackathons frame the app sent, the refs of
-    its cards (hackathon_refs): a Later or hackathon press about another frame or ref is refused."""
+    its cards (hackathon_refs): a Later or hackathon press about another frame or ref is refused. ``reviews``: for each weekly review
+    frame the app sent, the refs of its slipped rows and of its blocks that can still be kept (review_refs): a review press about
+    another frame, row or block is refused."""
     if type(kind) is not str or kind not in REQUEST_KINDS:
         raise Refused(R_KIND)
     if type(payload) is not str:
@@ -2433,6 +2576,30 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
         if ref not in (hacks or {}).get(frame_id, ()):
             raise Refused(R_ID)                      # not a card of a Hackathons frame the app sent
         return Request("hackathon", frame_id, ref=ref, key=_choice(fields["key"], HACK_ACTS))
+    if kind == "review":
+        fields = _fields(value, ("id", "key", "ref", "refs"), ("id", "key"))
+        frame_id = _known_id(fields["id"], known)
+        if frame_id not in (reviews or {}):
+            raise Refused(R_ID)                      # not a weekly review frame the app sent
+        key = _choice(fields["key"], REVIEW_ACTS)
+        rows, blocks = reviews[frame_id]
+        if key == "carry":
+            if "refs" in fields or "ref" not in fields:
+                raise Refused(R_FIELD)
+            ref = _todo_key(fields["ref"])
+            if ref not in rows:
+                raise Refused(R_ID)                  # not a slipped row of that frame (or one already carried)
+            return Request("review", frame_id, key=key, ref=ref)
+        if key == "keep":
+            if "ref" in fields or "refs" not in fields:
+                raise Refused(R_FIELD)
+            refs = [_todo_key(item) for item in _list(fields["refs"], REVIEW_BLOCKS_CAP)]
+            if not refs or len(set(refs)) != len(refs) or any(ref not in blocks for ref in refs):
+                raise Refused(R_ID)                  # a block this frame did not offer (or none at all)
+            return Request("review", frame_id, key=key, refs=tuple(refs))
+        if "ref" in fields or "refs" in fields:
+            raise Refused(R_FIELD)                   # carry_all and open_week name nothing: the app holds the review
+        return Request("review", frame_id, key=key)
     if kind == "next_undo":
         fields = _fields(value, ("token",), ("token",))
         token = fields["token"]

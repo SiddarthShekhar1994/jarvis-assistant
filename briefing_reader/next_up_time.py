@@ -183,16 +183,32 @@ def pick_days(now: datetime) -> list[PickDay]:
     return days
 
 
-def valid_pick(at: Any, now: datetime) -> bool:
+def valid_pick(at: Any, now: datetime, days: int = PICK_DAYS) -> bool:
     """A picked time the app takes: a naive time on the hour or half hour, 7:00 to 23:00, on one of the next 7 days (today
-    included) and still to come."""
+    included; ``days``: that many instead) and still to come."""
     if not isinstance(at, datetime) or at.tzinfo is not None or at.second or at.microsecond or at.minute % STEP_MIN:
         return False
     if not datetime.combine(at.date(), PICK_FIRST) <= at <= datetime.combine(at.date(), PICK_LAST):
         return False
-    if not now.date() <= at.date() < now.date() + timedelta(days=PICK_DAYS):
+    if not now.date() <= at.date() < now.date() + timedelta(days=days):
         return False
     return at > now
+
+
+CARRY_AT = time(9, 0)            # the weekly review's Carry: the Monday coming, 9 AM
+CARRY_DAYS = 8                   # (a Monday after 9 AM carries to the next one: 7 days ahead, which a picker time may not be)
+
+
+def carry_monday(now: datetime) -> datetime:
+    """When the weekly review's "Carry to Mon" brings a row back: the first Monday 9 AM after ``now`` (on a Sunday: tomorrow's
+    9 AM, as the Later choice "Tomorrow" is; on a Monday before 9 AM: 9 AM today)."""
+    at = datetime.combine(now.date() + timedelta(days=(7 - now.weekday()) % 7), CARRY_AT)
+    return at if at > now else at + timedelta(days=7)
+
+
+def carry_words(at: datetime, hour24: bool = False) -> str:
+    """"Mon 9 AM" ("Mon 09:00"): what the Carry's toast and a carried row say."""
+    return f"{_WEEKDAYS[at.weekday()]} {clock_words(at, hour24)}"
 
 
 def parse_moment(text: Any) -> datetime | None:
@@ -241,24 +257,28 @@ def _ceil_half_hour(moment: datetime) -> datetime:
 
 
 def offer_slots(events: Iterable[Any], now: datetime, *, zone: str = "", minutes: int = BLOCK_MIN, hour24: bool = False,
-                own: Iterable[str] = (), limit: int = SLOTS_MAX) -> list[SlotOffer]:
+                own: Iterable[str] = (), limit: int = SLOTS_MAX, start_day: date | None = None,
+                days: int = SLOT_DAYS) -> list[SlotOffer]:
     """Up to ``limit`` free times of ``minutes`` for a block, from now to the end of the day after tomorrow, between 8 AM and
     11 PM, on the half hours, never over an event (ask/dayplan.free_slots: the free stretches of the owner's calendar). The
     earliest of each day first, then later ones (3 hours apart on one day); in time order. ``events``: gcal.CalendarEvent or
-    EventBrief; ``now``: a naive wall time in ``zone``. [] when nothing is free."""
+    EventBrief; ``now``: a naive wall time in ``zone``. [] when nothing is free. ``start_day`` and ``days`` (the weekly review's
+    Schedule: next Monday, 5 days) look at ``days`` days from ``start_day`` instead of today's ``SLOT_DAYS``; a day before now
+    is never offered, and the words are said from ``now`` ("Mon 4-4:30 PM"). The defaults are the old behaviour."""
     briefs = [event if isinstance(event, EventBrief) else brief_of(event) for event in events or ()]
     by_account = {"": briefs}
     earliest = _ceil_half_hour(now + timedelta(minutes=START_MARGIN_MIN))
     length = timedelta(minutes=max(STEP_MIN, int(minutes)))
     spread = timedelta(minutes=SPREAD_MIN)
     pool: list[tuple[datetime, datetime]] = []
-    for ahead in range(SLOT_DAYS):
-        day = now.date() + timedelta(days=ahead)
+    first_day = start_day if start_day is not None else now.date()
+    for ahead in range(max(0, int(days))):
+        day = first_day + timedelta(days=ahead)
         start = max(datetime.combine(day, SLOT_FIRST), earliest)
         end = datetime.combine(day, SLOT_LAST)
         if end - start < length:
             continue
-        window = dayplan.PlanWindow(day, start, end, zone, "today" if ahead == 0 else "tomorrow")
+        window = dayplan.PlanWindow(day, start, end, zone, "today" if day == now.date() else "tomorrow")
         for stretch in dayplan.free_slots(by_account, window, own=tuple(own)):
             first = _ceil_half_hour(stretch.start)
             while first + length <= stretch.end:
@@ -549,5 +569,5 @@ class Plan:
 
 
 __all__ = ["BACK_HOURS", "span_is_free", "Choice", "LATER_FILE", "LaterStore", "PickDay", "Plan", "SlotOffer", "STATE_ADDED", "STATE_WAITS",
-           "block_minutes", "brief_of", "choice_for", "clock_words", "day_words", "later_choices", "offer_slots", "parse_moment",
+           "block_minutes", "brief_of", "choice_for", "carry_monday", "carry_words", "clock_words", "day_words", "later_choices", "offer_slots", "parse_moment",
            "pick_days", "range_words", "ref_of", "valid_pick", "when_words"]

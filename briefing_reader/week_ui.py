@@ -5,12 +5,14 @@
 as the MEETING and CODE screens are) and comes down again on the button once more or on its Close.
 
     go_calendar()       the screen up (or, pressed again, away); one read of Google Calendar for the 7 days, off the GUI thread,
-                        cached CACHE_S seconds; nothing is written
+                        cached CACHE_S seconds; nothing is written. ``go_calendar(start_day=<a day to come>)`` (the weekly review's
+                        "Open next week"): the week from that day instead of today, and the screen stays up when it was up already
     forget_calendar()   the calendar changed (a card's event was made, moved, cancelled or undone: ui.BriefingApp's card results): the
                         cache goes and, while the screen is up, the week is read again and drawn from that fresh read
     keep(refs)          Keep / Keep all suggested: each block the screen last suggested is asked for through NextUp.schedule exactly
                         like the Today strip's Keep (a free time checked again against the week as read and against the window's
-                        calendar, the app's own cards, rules and 10-minute Undo, the row's mark); returns the outcomes
+                        calendar, the app's own cards, rules and 10-minute Undo, the row's mark); returns the outcomes.
+                        ``keep(refs, suggestions=[...])`` (the weekly review's Keep N blocks): the blocks the review suggested instead
     shows(token)        a Go token the screen shows (an event's page, a due chip's link): what a go_item press may name
     close()             the screen away
 
@@ -24,8 +26,8 @@ import concurrent.futures
 import json
 import logging
 import time
-from collections.abc import Callable
-from datetime import datetime, timedelta
+from collections.abc import Callable, Sequence
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from PySide6.QtCore import QObject, QTimer, Signal
@@ -63,6 +65,7 @@ class WeekController(QObject):
         self.rows_getter: Callable[[], list[Any]] | None = None       # the open NEXT UP rows (default: the desk's: canvas_now.week_rows)
         self.token_for: Callable[[str], str] | None = None            # link -> Go token (default: the desk's table of links)
         self._visible = False                           # the screen is wanted on the canvas
+        self._start: date | None = None                 # the day the week starts on when it is not today (the review's next week)
         self._sent = False
         self._sig = ""
         self._closed = False
@@ -86,15 +89,24 @@ class WeekController(QObject):
     def _count(self, word: str) -> None:
         self.counts[word] = self.counts.get(word, 0) + 1
 
-    def go_calendar(self) -> bool:
+    def go_calendar(self, start_day: date | None = None) -> bool:
         """The canvas's CALENDAR button: the screen up, or - pressed again while it is up - away. Reads the week once if the last read
-        is older than CACHE_S; the screen is up at once (with what it has, and says it is reading)."""
+        is older than CACHE_S; the screen is up at once (with what it has, and says it is reading). ``start_day`` (a day after today:
+        the weekly review's Open next week): the week starts on that day; the screen is then put up (never taken away) and its
+        calendar read is for that week."""
         if self._closed:
             return False
         self._count("go")
-        if self._visible and self._sent:
+        start = start_day if isinstance(start_day, date) and not isinstance(start_day, datetime) else None
+        if start is not None and start <= self.host._plan_now_wall().date():  # noqa: SLF001
+            start = None                                # (today or past: this week, as always)
+        if start is None and start_day is None and self._visible and self._sent:
             self.close()
             return True
+        if start != self._start:                        # another week: the old read is not this one's
+            self._start = start
+            self._gen += 1
+            self._events, self._events_at = None, None
         self._visible = True
         self._timer.start()
         self._load(force=False)
@@ -107,6 +119,10 @@ class WeekController(QObject):
     def close(self) -> None:
         """The screen away (its Close, the button again, or the page dropped it for the MEETING or CODE screen)."""
         self._visible = False
+        if self._start is not None:                     # (a week from a day to come was read: the next opening reads this week)
+            self._start = None
+            self._gen += 1
+            self._events, self._events_at = None, None
         self._timer.stop()
         self._remove()
 
@@ -173,7 +189,7 @@ class WeekController(QObject):
         if self._loading() and self._events is None and not note:
             note = week_view.NOTE_READING
         return week_view.build(self._events, wall, zone=zone, hour24=hour24, plan=plan, rows=rows, titles=titles,
-                               token=token, note=note)
+                               token=token, note=note, start=self._start)
 
     def push(self, force: bool = False) -> bool:
         """The screen sent to the board when it changed (or ``force``). Nothing is sent while the screen is not wanted."""
@@ -246,8 +262,9 @@ class WeekController(QObject):
             self._problem = NOTE_NOT_SET_UP
             return
         wall = self.host._plan_now_wall()  # noqa: SLF001
-        start = datetime.combine(wall.date() - timedelta(days=READ_BACK_DAYS), datetime.min.time())
-        end = datetime.combine(wall.date() + timedelta(days=READ_AHEAD_DAYS), datetime.min.time())
+        first_day = self._start or wall.date()
+        start = datetime.combine(first_day - timedelta(days=READ_BACK_DAYS), datetime.min.time())
+        end = datetime.combine(first_day + timedelta(days=READ_AHEAD_DAYS), datetime.min.time())
         try:
             ids = tuple(self.host.config.agenda.calendars) or ("primary",)
         except Exception:  # noqa: BLE001
@@ -319,19 +336,22 @@ class WeekController(QObject):
 
     # ---- the screen's presses ----------------------------------------------------------------------------------------------
 
-    def keep(self, refs: list[str]) -> list[Any]:
+    def keep(self, refs: list[str], suggestions: Sequence[Any] | None = None) -> list[Any]:
         """Keep (or Keep all suggested): each ref the screen last suggested goes through NextUp.schedule exactly as a Keep on the Today
         strip does (``offered``: its time must still be free on the calendar the window read, and to come). The time must also be free
         on the week as this screen read it. Returns the outcomes (next_up_ui.Outcome), one per block taken up; a ref the screen did not
-        suggest, or one whose time was taken since, is left out (counted)."""
+        suggest, or one whose time was taken since, is left out (counted). ``suggestions`` (day_strip.Suggestion, the weekly review's
+        blocks for next week): these are the blocks a ref may name instead of the screen's own; the screen's read is used for the
+        free check only while it covers the block's day."""
         controller = getattr(self.host, "next_up", None)
         found: list[Any] = []
+        offered = {item.ref: item for item in suggestions} if suggestions is not None else self._suggested
         for ref in refs:
-            made = self._suggested.get(ref)
+            made = offered.get(ref)
             if controller is None or made is None:
                 self._count("keep:refused")
                 continue
-            if self._events is not None and not self._free_here(made.start, made.minutes):
+            if self._events is not None and self._covers(made.start) and not self._free_here(made.start, made.minutes):
                 self._count("keep:taken_time")
                 continue
             found.append(controller.schedule(ref, made.title, made.link, made.start, made.minutes, offered=True))
@@ -339,6 +359,12 @@ class WeekController(QObject):
             self._count("keep:asked")
             self.push()                                  # the blocks as asked for (a dashed one waits on the owner), no new read
         return found
+
+    def _covers(self, moment: datetime) -> bool:
+        """The week as this screen read it reaches the day of ``moment`` (a week asked for from a day to come, or a block past the read's end,
+        is not checked against a read that does not hold its day)."""
+        first = (self._start or self.host._plan_now_wall().date()) - timedelta(days=READ_BACK_DAYS)  # noqa: SLF001
+        return first <= moment.date() <= first + timedelta(days=READ_BACK_DAYS + READ_AHEAD_DAYS - 1)
 
     def _free_here(self, start: datetime, minutes: int) -> bool:
         from . import next_up_time

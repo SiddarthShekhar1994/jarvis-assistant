@@ -19,6 +19,11 @@ topic "Now", built only from what the app already holds (no read, no run, no mod
   Status New and an apply-by day of today or later, or none; the soonest first; those put off with Later left out), each a card with
   Apply, Details, Later and Not for me (hackathons.Hackathons, board.frames.from_hackathons), only while there are some; the sheet is
   read again when it changed (a radar run, a press here) and not otherwise;
+* "WEEK IN REVIEW" (``review``, weekly review part 3): the review the app holds (``host.weekly_review_shown``, a weekly_review.Review; part 4
+  builds it and says when) as one frame at the top - the four numbers, the slipped to-dos with Carry to Mon / Schedule / Go, next
+  week's blocks with Keep and Open next week (board.frames.from_review) - only while the app holds one; its Close puts it away
+  (``host.close_weekly_review``: the ledger notes it, so that week's review is not shown again). The frame never ticks a to-do and
+  never writes Notion;
 * the settings card (``settings``): a change of the owner's Windows settings by recipe (settings_ui.SettingsUi.view:
   asking for the owner's OK, being made, done with its Undo, put back, or Windows switching animations off again),
   first because it waits on the owner; only while the app holds one (board.frames.from_settings). A new card (the
@@ -77,7 +82,8 @@ SYNC_MS = 1500                    # the group is compared with what the app hold
 AGENTS_FRESH_S = 30.0             # the agents' lines are read again this often (and whenever the standing agents change)
 TOPIC = "Now"
 DAY_TITLE = "Today"
-SOURCES = ("settings", "approvals", "prep", "day", "todos", "hackathons", "agents")     # the group's order (what waits on the owner first)
+SOURCES = ("review", "settings", "approvals", "prep", "day", "todos", "hackathons", "agents")     # the group's order (the weekly review,
+#                                                                              then what waits on the owner first)
 
 
 NOTHING_BOOKED = "Nothing booked today"
@@ -161,7 +167,7 @@ class NowController(QObject):
     def entries(self) -> dict[str, Callable[[str], Any]]:
         """source -> build(frame_id) -> Built | None, for each source that has something to show now."""
         found: dict[str, Callable[[str], Any]] = {}
-        builders = {"settings": self._settings, "approvals": self._approvals, "prep": self._prep, "day": self._day,
+        builders = {"review": self._review, "settings": self._settings, "approvals": self._approvals, "prep": self._prep, "day": self._day,
                     "todos": self._todos, "hackathons": self._hackathons, "agents": self._agents}
         for source in SOURCES:
             try:
@@ -188,6 +194,47 @@ class NowController(QObject):
             found[f"mail-{alias}"] = (lambda frame_id, alias=alias, messages=messages:
                                       board_frames.from_unread(alias, messages, frame_id=frame_id, now=now))
         return found
+
+    def _review(self) -> Callable[[str], Any] | None:
+        """The weekly review the app holds (``host.weekly_review_shown``); None while it holds none. Pure reads: nothing is sent."""
+        review = getattr(self.host, "weekly_review_shown", None)
+        if review is None:
+            return None
+        events = getattr(self.host, "weekly_review_events", None)
+        links = getattr(getattr(self, "desk", None), "go_links", None)
+        plan = None
+        controller = getattr(self.host, "next_up", None)
+        if controller is not None:
+            try:
+                plan = controller.plan(self._hour24())
+            except Exception as exc:  # noqa: BLE001 - the review without the marks of Later and Schedule
+                logger.debug("Now: Later and Schedule were not read for the review (%s)", type(exc).__name__)
+        wall, zone = self._wall_zone(plan, self._now())
+        own = getattr(plan, "own", ()) if plan is not None else ()
+        return lambda frame_id: board_frames.from_review(
+            review, wall, frame_id=frame_id, plan=plan, events=events, hour24=self._hour24(), zone=zone, own=own,
+            token=links.token_for if links is not None else None)
+
+    def review_changed(self) -> None:
+        """The app holds a review (host.show_weekly_review): the group is brought up if it is not on the canvas and the frame is put up
+        (or sent again) at once, not at the next sync; a frame of an earlier review the owner closed is taken away first, so this one
+        is a new frame, not a closed one revived."""
+        if not self._started or self.canvas.fallen() or self._feed().clearing():
+            return
+        feed = self._feed()
+        if self._answer:
+            frame_id = feed.frame_id(self._answer, "review")
+            if "review" in self._closed or (frame_id in feed.frame_ids() and feed.flags(frame_id).get("closed")):
+                self._closed.discard("review")
+                self._ids.pop("review", None)
+                if frame_id in feed.frame_ids():
+                    messages = feed.remove(frame_id)
+                    if messages:
+                        self.desk._send(messages)  # noqa: SLF001 - the desk's own send
+        if not self._answer or not self.on_canvas():
+            self.show()
+        else:
+            self.refresh()
 
     def _settings(self) -> Callable[[str], Any] | None:
         """The settings card, while the app holds one (settings_ui.SettingsUi.view: plain data; None when nothing shows)."""
@@ -613,6 +660,8 @@ class NowController(QObject):
                 # the owner closed it (or it left for room): it stays away until the group comes back
                 if source == "prep" and feed.flags(frame_id).get("closed"):
                     self._drop_prep()                           # his Close on a prep frame puts that brief away
+                if source == "review" and feed.flags(frame_id).get("closed") and hasattr(self.host, "close_weekly_review"):
+                    self.host.close_weekly_review(refresh=False)  # his Close on the review: it is not held (nor shown for that week) again
                 self._closed.add(source)
                 del self._ids[source]
         entries = {source: build for source, build in self.entries().items() if source not in self._closed}

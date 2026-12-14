@@ -390,7 +390,8 @@ class DeskController(QObject):
             go_item.connect(self._on_go_item)
         for name, handler in (("laterRequested", self._on_later), ("scheduleRequested", self._on_schedule),
                               ("keepBlockRequested", self._on_keep_block), ("nextUndoRequested", self._on_next_undo),
-                              ("weekRequested", self._on_week), ("hackathonRequested", self._on_hackathon)):
+                              ("weekRequested", self._on_week), ("hackathonRequested", self._on_hackathon),
+                              ("reviewRequested", self._on_review)):
             signal = getattr(view, name, None)
             if signal is not None:
                 signal.connect(handler)
@@ -862,6 +863,9 @@ class DeskController(QObject):
         if message.get("kind") == "hackathons":        # a card's Apply or Details: the frame's own tokens, nothing else
             shown = any(isinstance(item, dict) and token in (item.get("apply"), item.get("details"))
                         for item in body.get("rows") or ())
+        if message.get("kind") == "review":            # a slipped row's Go: the frame's own tokens, nothing else
+            slipped = body.get("slipped") if isinstance(body.get("slipped"), dict) else {}
+            shown = any(isinstance(item, dict) and item.get("go") == token for item in slipped.get("rows") or ())
         week = getattr(self.host, "week_ui", None)
         if not shown and frame_id == week_view.FRAME_ID and week is not None:     # the CALENDAR screen: an event's or a chip's Go
             shown = bool(week.shows(token))
@@ -880,6 +884,10 @@ class DeskController(QObject):
         message = self.feed.frame_message(frame_id) or {}
         if message.get("kind") in answer_match.KINDS:     # an answer's table or timeline: a mark is the NEXT UP row it names
             return self._marked_row(message, ref)
+        if message.get("kind") == "review":               # the weekly review's slipped rows (Schedule on one; Carry is its own request)
+            slipped = (message.get("body") or {}).get("slipped")
+            return next((item for item in (slipped or {}).get("rows") or () if isinstance(item, dict) and item.get("ref") == ref
+                         and item.get("text") and "later" not in item), None)
         if message.get("kind") != "todos" or message.get("title") != board_protocol.NEXT_UP_TITLE:
             return None
         rows = _todo_rows(message)
@@ -926,7 +934,8 @@ class DeskController(QObject):
         next_up controller, which hides it until that time (a file on this PC; Notion is never written) and says so in a toast
         with its Undo. Counted by word only."""
         controller = getattr(self.host, "next_up", None)
-        row = self._next_up_row(frame_id, ref) or self._hack_card(frame_id, ref)    # (a Hackathons card's Later is the same Later)
+        review = (self.feed.frame_message(frame_id) or {}).get("kind") == "review"   # (a review's rows have Carry, never this Later)
+        row = None if review else self._next_up_row(frame_id, ref) or self._hack_card(frame_id, ref)    # (a Hackathons card's Later is the same Later)
         moment = next_up_time.parse_moment(at) if at else None
         if row is None or controller is None or (at and moment is None) or bool(when) == bool(at):
             self.counts["later:refused"] += 1
@@ -1005,6 +1014,54 @@ class DeskController(QObject):
             self.counts["week:taken" if outcome.ok else "week:refused"] += 1
         _toast_outcomes(self.toast, outcomes)
         self._refresh_now()
+
+    def _on_review(self, frame_id: str, key: str, ref: str, refs: list[str]) -> None:
+        """A press on the weekly review frame (board.protocol's "review" request, checked: a review frame the app sent; Carry names one of
+        its slipped rows, Keep blocks it offered). The page names refs only: the app holds the review (``host.weekly_review_shown``)
+        and does the rest - Carry (and Carry all): the same Later as NEXT UP's, to the first Monday 9 AM, one toast and one Undo; Keep:
+        WeekController.keep for the blocks the review suggested (a free time, checked again; the app's own cards, rules and 10-minute
+        Undo); Open next week: the CALENDAR screen from next Monday. Never ticks a to-do and never writes Notion. Counted by word only."""
+        review = getattr(self.host, "weekly_review_shown", None)
+        message = self.feed.frame_message(frame_id) or {}
+        if review is None or message.get("kind") != "review":
+            self.counts["review:refused"] += 1
+            return
+        if key in ("carry", "carry_all"):
+            controller = getattr(self.host, "next_up", None)
+            if key == "carry":
+                targets = [ref] if self._review_row(message, ref) is not None else []
+            else:
+                targets = [item.ref for item in review.slipped if board_protocol.is_todo_key(item.ref)]
+            outcome = controller.carry(targets) if controller is not None and targets else None
+            if outcome is None:
+                self.counts["review:refused"] += 1
+                return
+            self.counts["review:carried" if outcome.ok else "review:refused"] += 1
+            self.toast(outcome.text, outcome.undo)
+            self._refresh_now()
+        elif key == "keep":
+            week = getattr(self.host, "week_ui", None)
+            outcomes = week.keep(list(refs), suggestions=list(review.suggested)) if week is not None else []
+            if not outcomes:
+                self.counts["review:refused"] += 1
+                return
+            for outcome in outcomes:
+                self.counts["review:kept" if outcome.ok else "review:refused"] += 1
+            _toast_outcomes(self.toast, outcomes)
+            self._refresh_now()
+        elif key == "open_week":
+            week = getattr(self.host, "week_ui", None)
+            opened = week is not None and bool(week.go_calendar(review.next_start))
+            self.counts["review:opened" if opened else "review:refused"] += 1
+        else:
+            self.counts["review:refused"] += 1
+
+    @staticmethod
+    def _review_row(message: dict[str, Any], ref: str) -> dict[str, Any] | None:
+        """The slipped row of a review frame the app sent that has ``ref`` and is not carried; None for any other."""
+        slipped = (message.get("body") or {}).get("slipped")
+        return next((item for item in (slipped or {}).get("rows") or () if isinstance(item, dict) and item.get("ref") == ref
+                     and "later" not in item), None)
 
     def _on_next_undo(self, token: str) -> None:
         """The toast's Undo (board.protocol's "next_undo" request, checked): the app's next_up controller brings a row back or

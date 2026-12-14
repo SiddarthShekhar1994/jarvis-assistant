@@ -143,8 +143,11 @@ class NextUp:
 
     # ---- Later ----
 
-    def later(self, ref: str, *, word: str = "", at: datetime | None = None) -> Outcome:
-        """Put the row off: to a choice the frame offered (``word``) or a picked time (``at``). Never writes Notion."""
+    def later(self, ref: str, *, word: str = "", at: datetime | None = None, label: str = "",
+              reach: int = next_up_time.PICK_DAYS) -> Outcome:
+        """Put the row off: to a choice the frame offered (``word``) or a picked time (``at``). Never writes Notion. ``label`` and
+        ``reach`` (the weekly review's Carry): the words the toast and the row say ("Mon 9 AM" for a Sunday's tomorrow) and how many
+        days ahead the time may be."""
         now = self._wall()
         if word:
             choice = next_up_time.choice_for(word, now)
@@ -152,13 +155,33 @@ class NextUp:
                 return Outcome(False, NOT_OFFERED)
             until, label = choice.at, choice.text
         else:
-            if at is None or not next_up_time.valid_pick(at, now):
+            if at is None or not next_up_time.valid_pick(at, now, reach):
                 return Outcome(False, PASSED)
-            until, label = at, next_up_time.when_words(at, now, self._hour24())
+            until, label = at, label or next_up_time.when_words(at, now, self._hour24())
         if not self.store.hide(ref, until, label, now):
             return Outcome(False, PASSED)
         logger.info("Next up: a row was put off to later")
         return Outcome(True, f"Later: {label}", self._token("later", ref))
+
+    def carry(self, refs: list[str]) -> Outcome:
+        """The weekly review's Carry to Mon (one row) and Carry all to Mon (several): each row is put off to the first Monday 9 AM
+        (next_up_time.carry_monday) - the same Later, so nothing is written to Notion - and ONE toast says so, with one Undo that
+        brings every one of them back. A row already put off is left as it is. False (and the PASSED words) when none was put off."""
+        now = self._wall()
+        at = next_up_time.carry_monday(now)
+        label = next_up_time.carry_words(at, self._hour24())
+        done: list[str] = []
+        for ref in refs:
+            if self.store.hidden(ref, now):
+                continue
+            outcome = self.later(ref, at=at, label=label, reach=next_up_time.CARRY_DAYS)
+            if outcome.ok:
+                self._tokens.pop(outcome.undo, None)      # (one token for the whole carry, below)
+                done.append(ref)
+        if not done:
+            return Outcome(False, PASSED)
+        logger.info("Next up: %d row(s) were carried to Monday", len(done))
+        return Outcome(True, f"Later: {label}", self._token("later", "\n".join(done)))
 
     # ---- Schedule ----
 
@@ -334,9 +357,9 @@ class NextUp:
             return False
         what, key = item[0], item[1]
         if what == "later":
-            released = self.store.release(key)
-            logger.info("Next up: a row put off was brought back%s", "" if released else " (it was not put off any more)")
-            return released
+            released = [self.store.release(each) for each in key.split("\n")]      # (a carry of several rows: all come back)
+            logger.info("Next up: %d row(s) put off were brought back (%d still put off)", len(released), len(released) - sum(released))
+            return any(released)
         if what == "card":
             offer = self.app._undos.get(key)  # noqa: SLF001
             if offer is None:
