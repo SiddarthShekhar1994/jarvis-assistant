@@ -129,7 +129,7 @@ from . import (alive, approvals_view, batch, brief_view, briefing_view, context_
 from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, career_daily, career_done,
                desk_view, digest,
                go_links, hackathons, next_up_ui, overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan,
-               trust)
+               trust, week_ledger)
 from . import dock as dock_mod
 from .standing import inbox as inbox_run
 from . import holo, home, hud, window_chrome
@@ -6958,6 +6958,7 @@ class AppController(QObject):
             action_store = ActionStore(config.data_dir / ACTIONS_FILE)
         self._store = action_store
         self._todo_done = todo_done.TodoDoneStore(Path(config.data_dir) / todo_done.TODO_DONE_FILE)   # ticked deadlines
+        self.week_ledger = week_ledger.WeekLedger(config.data_dir)   # ticks and Schedule blocks for the weekly review (week_ledger.py)
         # The Notion to-do database ([todo] notion_database; todo_notion): its last good read, the ticks not sent yet. None
         # while the setting is empty: nothing of it exists then and the list is the page's and the calendar's.
         self._tn_db = str(getattr(getattr(config, "todo", None), "notion_database", "") or "")
@@ -10291,6 +10292,7 @@ class AppController(QObject):
             own = done is not None and not done.undone and not done.failed    # Jarvis did it by itself
             self._undos.pop(action_id, None)
             self._carried.pop(action_id, None)
+            self.next_up.on_card_undone(action_id)           # a Schedule block undone is not one the weekly review counts
             self._hints[action_id] = UNDONE_NOTES.get(action.kind, "Undone.")
             self._activity(hud.TAG_STOP, f"Undone: {_action_phrase(action)}",
                            f"{kind_label(action).upper()} {DOT} {UNDO_GONE_SUB.get(action.kind, 'undone')}")
@@ -10414,14 +10416,17 @@ class AppController(QObject):
             if target is None:                         # not a page of its last read (or the cache), or as it is asked
                 return False
             logger.info("A Notion to-do was %s on the board", "ticked" if done else "un-ticked")
+            self._ledger_tick(key, "notion", getattr(self._tn.row(page_id), "title", ""), bool(done))
             self._tn_request(query=False)
             return True
         if key.startswith(DEADLINE_KEY_PREFIX):
             now = self._now()
-            if key not in {deadline_key(item.title, item.due, now) for item in self._merged_deadlines}:
+            titles = {deadline_key(item.title, item.due, now): item.title for item in self._merged_deadlines}
+            if key not in titles:
                 return False
             logger.info("A deadline was %s on the board", "ticked" if done else "un-ticked")
             self._todo_done.set(key, bool(done))
+            self._ledger_tick(key, "deadline", titles[key], bool(done))
             return True
         action = self._current(key)
         if action is None or action.kind != TODO or key in self._jobs or key in self._undos:
@@ -10433,12 +10438,21 @@ class AppController(QObject):
         if not changed:
             return False
         logger.info("Action %s %s on the board", key, "ticked" if done else "un-ticked")
+        self._ledger_tick(key, "card", _activity_title(action), bool(done))
         self._hints.pop(key, None)
         self._show_card_state(key)
         if done:
             self._activity(hud.TAG_DONE, f"Done: {_activity_title(action)}", kind_label(action).upper())
         self._refresh_actions_ui()
         return True
+
+    def _ledger_tick(self, key: str, kind: str, title: str, done: bool) -> None:
+        """The weekly review's tick ledger (week_ledger.py): a tick is kept, an un-tick removes it; never raises. A tick Notion
+        refuses later stays here (nothing calls this for the revert)."""
+        if done:
+            week_ledger.note(self.week_ledger, "tick", key, kind, title)
+        else:
+            week_ledger.note(self.week_ledger, "untick", key)
 
     def deny_action(self, action_id: str) -> None:
         if self._decision_click_too_soon() or self._locked_out(action_id):

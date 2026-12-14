@@ -15,6 +15,10 @@ calls it); it does the rest:
     undo(token)                  the toast's Undo: a Later brought back at once, or the card's own Undo (``app.undo_action``)
     plan(hour24)                 next_up_time.Plan for one build of the frame (canvas_now)
     on_card_result(id, ok)       a card's call is in: the toast says it, or the row's mark goes when it failed
+    on_card_undone(id)           a card's Undo went through (the block is not counted by the weekly review any more)
+
+Each block asked for, added, undone, failed or dropped is also noted in the weekly review's ledger (week_ledger.py): a few lines,
+never able to break the block (``week_ledger.note``).
 
 A toast goes to the page as the board's "toast" message (``desk.toast``). Logs: words and counts only, never a title or a link.
 """
@@ -30,7 +34,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import actions, go_links, next_up_say, next_up_time
+from . import actions, go_links, next_up_say, next_up_time, week_ledger
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +126,7 @@ class NextUp:
         self.store.purge(now)
         for ref, entry in list(self._blocks().items()):
             if self.store.block_of(ref, now) is not None and not self.card_state(entry["card"]):
+                week_ledger.note(self._ledger(), "block_status", entry["card"], week_ledger.STATUS_DROPPED)   # refused or gone
                 self.store.unblock(ref)
         zone = ""
         try:
@@ -211,6 +216,7 @@ class NextUp:
                     stay.clear()
                 stay.add(card.id)
         app._take_ask_cards([card])  # noqa: SLF001 - the app's own way in for a card of Ask: its rules take it from here
+        week_ledger.note(self._ledger(), "block_made", card.id, ref, card.title, start, end)    # the weekly review's count
         if not self.store.block(ref, card.id, start, end, label):
             logger.info("Next up: the block's mark was not kept")
         logger.info("Next up: a calendar block was asked for")
@@ -341,9 +347,18 @@ class NextUp:
 
     # ---- a card's result ----
 
+    def _ledger(self) -> Any:
+        """The weekly review's ledger (week_ledger.py) the app holds; None when it has none."""
+        return getattr(self.app, "week_ledger", None)
+
+    def on_card_undone(self, card_id: str) -> None:
+        """A calendar card's Undo went through (ui._on_undo_result): a block Schedule asked for is no longer one the review counts."""
+        week_ledger.note(self._ledger(), "block_status", card_id, week_ledger.STATUS_UNDONE)
+
     def on_card_result(self, card_id: str, ok: bool) -> Outcome | None:
         """A calendar card's call is in. For a block Schedule asked for: ok - the toast says it, with the card's Undo; failed -
         the row's mark goes and the toast says so. None for any other card."""
+        week_ledger.note(self._ledger(), "block_status", card_id, week_ledger.STATUS_ADDED if ok else week_ledger.STATUS_FAILED)
         ref = self.store.ref_of_card(card_id)
         if not ref:
             return None
