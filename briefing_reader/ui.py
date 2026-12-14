@@ -129,7 +129,7 @@ from . import (alive, approvals_view, batch, brief_view, briefing_view, context_
 from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, career_daily, career_done,
                desk_view, digest,
                go_links, hackathons, next_up_ui, overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan,
-               trust, week_ledger)
+               trust, week_ledger, weekly_review_ui)
 from . import dock as dock_mod
 from .standing import inbox as inbox_run
 from . import holo, home, hud, window_chrome
@@ -7075,7 +7075,7 @@ class AppController(QObject):
         self.ask: Any = self._create_ask(ask_factory)   # ask_ui.AskController, or None while [ask] is off
         self.instant: Any = self._create_instant()      # [instant]: Jarvis's own answers and timers, or None
         if self.ask is not None:
-            self.ask.set_next_up_gate(self._next_up_say)   # "do the survey tonight at 8", "postpone it to tomorrow" (next_up_say)
+            self.ask.set_next_up_gate(self._words_gate)   # "weekly review" (review_say), then "do the survey tonight at 8" (next_up_say)
         self._create_memory()                           # the productivity bundle's memory (needs Ask)
         self.productivity: Any = self._create_productivity()   # the bundle's day read and offers (needs Ask)
         self.meetings: Any = self._create_meetings()    # [meetings]: the meeting recorder, or None while it is off
@@ -7100,6 +7100,11 @@ class AppController(QObject):
         self.coder_ui: Any = self._create_coder()       # "Jarvis codes for you": the CODE screen's wiring (coder_ui)
         self.meeting_live: Any = self._create_meeting_live()   # [meetings] live: the MEETING screen's call (meeting_live_ui)
         self.week_ui: Any = self._create_week()         # the CALENDAR screen: the week from today (week_ui), or None
+        # The weekly review (weekly_review_ui.py): on the 30-second tick the Sunday frame comes up (and goes at Monday 04:00);
+        # "weekly review" typed or said asks for it (review_say, the Ask gate below).
+        self.weekly_review: Any = weekly_review_ui.WeeklyReviewController(
+            self, marks=weekly_review_ui.Marks(Path(config.data_dir) / weekly_review_ui.MARKS_FILE), inline=PROD_INLINE, parent=self)
+        self._digest_timer.timeout.connect(self._weekly_review_tick)
         self.window.reading.set_find_actions(self.productivity is not None)   # offers' links in the Find list
         # Jarvis's own voice: silent unless injected; start() builds the real one ([assistant] speak).
         self._voice_injected = voice_factory is not None
@@ -10474,7 +10479,8 @@ class AppController(QObject):
         review, self.weekly_review_shown, self.weekly_review_events = self.weekly_review_shown, None, None
         if review is None:
             return
-        week_ledger.note(self.week_ledger, "close_review", review.week_start)
+        if not getattr(review, "partial", False):       # (a "week so far" is not the week's review: the Sunday one still comes)
+            week_ledger.note(self.week_ledger, "close_review", review.week_start)
         logger.info("Weekly review: closed")
         if refresh:
             self._tell_now_group("refresh")
@@ -11021,6 +11027,47 @@ class AppController(QObject):
         elif ok and action is not None:
             self._tr_note(action, "approve")         # the owner's click went through
         self._ca_schedule()          # the next card that may go by itself goes now (one at a time)
+
+    def _words_gate(self, text: str, spoken: bool) -> bool:
+        """The Ask bar's first words gate: "weekly review" (review_say), then Later / Schedule of a NEXT UP row (next_up_say). The two
+        read different words, so the order only saves time. False: an ordinary Ask."""
+        return self._review_say(text, spoken) or self._next_up_say(text, spoken)
+
+    def _review_say(self, text: str, spoken: bool) -> bool:
+        """"weekly review", "how was my week", "review last week" (review_say): the review is made now on any day and put on the board
+        (weekly_review_ui.ask); its one line, "Week so far: ..." while the week is not over, goes to the conversation, the bar and (when
+        replies are spoken) the voice. No planner run, no Claude. False: the words are an ordinary Ask. Never logged: the words."""
+        from . import review_say
+
+        controller = getattr(self, "weekly_review", None)
+        found = review_say.parse(text)
+        if found is None or controller is None or self.state == STATE_QUITTING:
+            return False
+
+        def answer(review: Any, line: str) -> None:
+            reply = line if review is not None and line else review_say.FAILED_LINE
+            self._jarvis(reply)
+            if self.ask is not None:
+                self.ask.show_note(reply, hud_text=reply)
+            if self.config.assistant.speak_replies:
+                self._say(KIND_RESULT, reply)
+
+        self._you(text)
+        if not controller.ask(answer, last=found.last):
+            answer(None, "")
+        return True
+
+    def _say_review(self, text: str, key: str) -> bool:
+        """The weekly review's one spoken line (weekly_review_ui): a chat line too, so it is in the conversation."""
+        self._jarvis(text, tone=hud.TONE_IDLE, context=False)
+        return self._say(KIND_NOTICE, text, key=key)
+
+    def _weekly_review_tick(self) -> None:
+        """Every DIGEST_TICK_MS: the weekly review's own check (weekly_review_ui.tick); never raises."""
+        controller = getattr(self, "weekly_review", None)
+        if controller is None or self.state != STATE_READING or self._shut_down:
+            return
+        controller.tick()
 
     def _next_up_say(self, text: str, spoken: bool) -> bool:
         """Typed or said Later / Schedule of a NEXT UP row, or its "undo" (ask_ui's next-up gate; next_up_ui.NextUp.say): the one
@@ -20307,6 +20354,8 @@ class AppController(QObject):
             self.meeting_live.shutdown()  # a live call's transcript is saved, its Claude Code let go
         if getattr(self, "week_ui", None) is not None:
             self.week_ui.shutdown()       # the CALENDAR screen is not sent again
+        if getattr(self, "weekly_review", None) is not None:
+            self.weekly_review.shutdown()   # the weekly review is not made or said any more
         if getattr(self, "task_feed", None) is not None:
             self.task_feed.shutdown()  # the task's panel and cards: before the HUD's windows go
         if getattr(self, "desktop", None) is not None:

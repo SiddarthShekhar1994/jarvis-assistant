@@ -131,7 +131,7 @@ _MISSING = object()
 _KNOWN_TABLES = ("voice", "prompt", "polling", "sections", "notion", "calendar", "actions",
                  "accounts", "schedule", "hotkey", "agenda", "display", "ask", "research", "assistant", "live",
                  "productivity", "ui", "meetings", "desktop", "agent", "talk", "instant", "standing", "look",
-                 "docs", "wake", "mcp", "microsoft", "local_model", "briefing", "todo", "coder", "autonomy")
+                 "docs", "wake", "mcp", "microsoft", "local_model", "briefing", "todo", "coder", "autonomy", "review")
 # Library loggers kept at WARNING, also under --debug. The Google sign-in libraries log the
 # authorization code, the access token and the refresh token at DEBUG (requests_oauthlib),
 # before Jarvis could register them for redaction, so they never get DEBUG here.
@@ -644,6 +644,33 @@ class WakeConfig:
 WAKE_FLAGS = ("approve_by_voice",)
 
 
+REVIEW_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+@dataclass(frozen=True)
+class ReviewConfig:
+    """``[review]``: the weekly review (weekly_review_ui.py; the table may be absent from config.toml: these defaults hold). On
+    ``day`` (a 3-letter weekday: "sun") from ``time`` ("18:00", the calendar's clock) the "Week in review" frame comes up on its own,
+    once a week (a catch-up the next open that day or the next); ``speak``: Jarvis also says one short line about it once, when audio
+    is allowed (the daily career line's holds). ``enabled`` False: nothing comes up on its own ("weekly review" typed or said still
+    answers). Changing ``enabled`` or ``speak`` in Settings > On and off takes effect at once (``set_live``)."""
+
+    enabled: bool = True
+    day: str = "sun"
+    time: str = "18:00"
+    speak: bool = True
+
+    def set_live(self, name: str, value: bool) -> None:
+        """Settings > On and off (settings_switches.py): one switch changed in the running app; the same value is written to
+        config.toml first, so the next start agrees."""
+        if name not in REVIEW_FLAGS or not isinstance(value, bool):
+            raise ValueError("not a [review] switch")
+        object.__setattr__(self, name, value)
+
+
+REVIEW_FLAGS = ("enabled", "speak")
+
+
 @dataclass(frozen=True)
 class DocsConfig:
     """``[docs]``: documents and datasheets kept on this PC (build plan item 5; on by default; the table may be absent
@@ -866,6 +893,7 @@ class Config:
     todo: TodoConfig = field(default_factory=TodoConfig)
     coder: CoderConfig = field(default_factory=CoderConfig)
     autonomy: AutonomyConfig = field(default_factory=AutonomyConfig)
+    review: ReviewConfig = field(default_factory=ReviewConfig)
     # Settings changed in the app (overrides.py: settings.json in the data folder, merged before the parsers): the
     # "table.key" names in use here, and what config.toml alone gives each of them. hash=False keeps Config hashable.
     overridden: frozenset[str] = frozenset()
@@ -1024,6 +1052,7 @@ def load_config(project_root: Path | None = None, *,
         todo=_parse_todo(doc),
         coder=_parse_coder(doc),
         autonomy=_parse_autonomy(doc),
+        review=_parse_review(doc),
         overridden=overridden,
         toml_values=MappingProxyType(toml_values),
     )
@@ -1922,6 +1951,14 @@ def _parse_autonomy(doc: Mapping[str, Any]) -> AutonomyConfig:
                           inbox_max_file=r.integer("inbox_max_file", d.inbox_max_file, *AUTONOMY_INBOX_MAX_FILE),
                           defaults=r.boolean("defaults", d.defaults),
                           defaults_at=r.time_of_day("defaults_at", d.defaults_at))
+
+
+def _parse_review(doc: Mapping[str, Any]) -> ReviewConfig:
+    """``[review]`` from config.toml, or the defaults (on, Sunday 18:00, spoken) when the table is absent."""
+    d = ReviewConfig()
+    r = _TableReader(doc, "review", _field_names(ReviewConfig))
+    return ReviewConfig(enabled=r.boolean("enabled", d.enabled), day=r.choice("day", d.day, REVIEW_DAYS),
+                        time=r.time_of_day("time", d.time), speak=r.boolean("speak", d.speak))
 
 
 def _parse_coder(doc: Mapping[str, Any]) -> CoderConfig:

@@ -555,8 +555,8 @@ class NowSourceTests(unittest.TestCase):
         here = types.SimpleNamespace(host=types.SimpleNamespace(), desk=types.SimpleNamespace())
         self.assertIsNone(canvas_now.NowController._review(here))  # noqa: SLF001
 
-    def test_the_source_is_first_and_the_builder_is_known_to_the_group(self) -> None:
-        self.assertEqual(canvas_now.SOURCES[0], "review")
+    def test_the_source_comes_right_after_settings_and_the_builder_is_known_to_the_group(self) -> None:
+        self.assertEqual(canvas_now.SOURCES[:2], ("settings", "review"))   # Settings, opened on purpose, stays first
         self.assertEqual(len(canvas_now.SOURCES), len(set(canvas_now.SOURCES)))
 
 

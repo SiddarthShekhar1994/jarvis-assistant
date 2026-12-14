@@ -82,7 +82,7 @@ SYNC_MS = 1500                    # the group is compared with what the app hold
 AGENTS_FRESH_S = 30.0             # the agents' lines are read again this often (and whenever the standing agents change)
 TOPIC = "Now"
 DAY_TITLE = "Today"
-SOURCES = ("review", "settings", "approvals", "prep", "day", "todos", "hackathons", "agents")     # the group's order (the weekly review,
+SOURCES = ("settings", "review", "approvals", "prep", "day", "todos", "hackathons", "agents")     # the group's order (Settings when asked, the weekly review,
 #                                                                              then what waits on the owner first)
 
 

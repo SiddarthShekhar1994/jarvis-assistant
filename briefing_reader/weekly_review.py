@@ -259,7 +259,7 @@ def build(*, now: datetime, zone: str, last_week: Sequence[EventBrief] | None, n
           ledger: Any = None, notion: todo_notion.NotionView | None = None, deadlines: Iterable[agenda.Deadline] = (),
           cards: Mapping[str, Mapping[str, str]] | None = None, autonomy: Iterable[Any] = (), standing_runs: int = 0,
           done_keys: Collection[str] = (), links: Mapping[str, str] | None = None, own: Collection[str] = (),
-          calendar_note: str = "", day_start: str = DAY_START, day_end: str = DAY_END) -> Review:
+          calendar_note: str = "", day_start: str = DAY_START, day_end: str = DAY_END, week_of: date | None = None) -> Review:
     """The review at ``now`` (aware, or a naive wall time in ``zone``, the personal calendar's).
 
     ``last_week`` / ``next_week``: the calendar's event briefs (gcal.EventBrief) of the week reviewed and of the week after it;
@@ -268,9 +268,16 @@ def build(*, now: datetime, zone: str, last_week: Sequence[EventBrief] | None, n
     ``deadlines``: the page's and the calendar's deadlines as they were found - NOT cut to the coming days (agenda.merge_deadlines
     drops what is past, which is what slipped). ``cards``: the stored decisions {card id: {status, at, kind}} (actions.ActionStore's
     entries). ``autonomy``: autonomy_log.Done entries. ``standing_runs``: standing agent runs in the week. ``done_keys``: deadline
-    keys ticked (todo_done). ``links``: row ref -> the link Go opens. ``own``: the owner's own addresses."""
+    keys ticked (todo_done). ``links``: row ref -> the link Go opens. ``own``: the owner's own addresses. ``week_of``: a date in
+    a week that is already over ("review last week" asked in the middle of this one): that week, whole, instead of week_bounds'."""
     links = links or {}
     first, last, partial = week_bounds(now, zone)
+    if week_of is not None:
+        first = week_of - timedelta(days=week_of.weekday())
+        if first + timedelta(days=7) <= dayplan.to_wall(now, zone).date():
+            last, partial = first + timedelta(days=6), False
+        else:
+            first, last, partial = week_bounds(now, zone)       # (not over: the week so far, as asked without it)
     now_at = instant(now, zone)
     now_wall = dayplan.to_wall(now, zone)
     today = now_wall.date()
