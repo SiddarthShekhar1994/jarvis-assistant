@@ -69,11 +69,13 @@ PRESETS: tuple[Preset, ...] = (
             ("Status", "choice", ("New", "Applied", "Interview", "Offer", "Closed"))), 2),
     Preset("hackathons", "Hackathons", "Hackathons radar",
            "Watch my hackathon mail: for each hackathon I could join add a row with its name, who runs it, the "
-           "registration deadline, the link and the status New; line up a to-do for a registration deadline within 7 "
-           "days. Leave out hackathons I only hear about after they close.",
+           "registration deadline, the link, the status New, a one-line summary (what it is, its format, the prize or "
+           "theme if the mail says) and the apply link when the mail has a separate registration link; line up a "
+           "to-do for a registration deadline within 7 days. Leave out hackathons I only hear about after they close.",
            (("kind", "mail"),), ("hackathon", "hackathons"), 0, (PROPOSE_TODO,), "Hackathons",
            (_text("Hackathon"), _text("Organizer"), ("Deadline", "date", ()), ("Link", "link", ()),
-            ("Status", "choice", ("New", "Registered", "Submitted", "Skipped"))), 1),
+            ("Status", "choice", ("New", "Registered", "Submitted", "Skipped")), _text("Summary"),
+            ("Apply", "link", ())), 1),
     Preset("deadlines", "Deadlines", "Deadlines radar",
            "Every morning, from my deadline mail and my calendar for the next 14 days, list each deadline or due "
            "date: add a row with what is due, the due date, who set it, the link and the status Open; line up a "
@@ -93,6 +95,42 @@ PRESETS: tuple[Preset, ...] = (
            "urgent mail, and draft up to 3 replies for me to check. Leave everything else alone.",
            (("kind", "time"), ("times", (INBOX_TIME,))), (), 0, (PROPOSE_REPLY,), "", (), 1, INBOX_QUERY),
 )
+
+
+# Columns a preset gained after sheets were made from it (the "Next up" plan, part 6: the Hackathons frame). They are only ever
+# APPENDED to a sheet that lacks them (docs_ui.import_runs proposes them as a pending column change, kept first by Keep): no column
+# of an older sheet is renamed, reordered or removed, and its old rows simply have them empty.
+GROWN: dict[str, tuple[str, ...]] = {"hackathons": ("Summary", "Apply")}
+# What the run is told each of those columns holds (it sees a sheet's columns, never its rows).
+HINTS: dict[str, dict[str, str]] = {
+    "hackathons": {"Summary": "one line, at most 140 characters: what it is, its format, the prize or theme if the mail says; "
+                              "empty when the mail says none of that",
+                   "Apply": "the registration or apply link when the mail has one separate from Link; else empty"},
+}
+
+
+def preset_named(name: Any) -> Preset | None:
+    """The preset whose agent name is ``name`` (case and spacing aside), or None."""
+    folded = " ".join(str(name or "").split()).casefold()
+    return next((preset for preset in PRESETS if preset.name.casefold() == folded), None)
+
+
+def grown_columns(name: Any, have: Iterable[str]) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
+    """The columns of the preset an agent named ``name`` was made from that were added later (GROWN) and are not in ``have`` (the
+    sheet's column names, case aside), as (name, type, choices) in the preset's order: what an older sheet lacks. () for any other
+    agent or a sheet that has them."""
+    preset = preset_named(name)
+    if preset is None or preset.key not in GROWN:
+        return ()
+    present = {" ".join(str(item).split()).casefold() for item in have}
+    return tuple(column for column in preset.columns
+                 if column[0] in GROWN[preset.key] and column[0].casefold() not in present)
+
+
+def column_hints(name: Any) -> dict[str, str]:
+    """What each late column of the agent's preset holds, in words for the run ({} for any other agent)."""
+    preset = preset_named(name)
+    return dict(HINTS.get(preset.key, {})) if preset is not None else {}
 
 
 def preset_of(key: Any) -> Preset | None:

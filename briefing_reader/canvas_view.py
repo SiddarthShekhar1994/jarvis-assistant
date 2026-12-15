@@ -33,8 +33,8 @@ from __future__ import annotations
 from typing import Any
 
 import shiboken6
-from PySide6.QtCore import QEvent, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QRegion
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
 from .board import protocol
@@ -89,13 +89,71 @@ def orb_levels(mic: float | None, voice: float | None) -> tuple[int, int]:
 
 
 class _Column(QWidget):
-    """The bottom-centre column: see-through, laid out bottom up; it never paints and never takes the focus."""
+    """The bottom-centre column: see-through, laid out bottom up; it never paints and never takes the focus. It is 640 x 196
+    px over the board's page, and a widget takes the pointer wherever its box is, painted or not - so unmasked it would
+    swallow every click on the page's lower part (a toast's Undo, a menu's last slots, a collapsed frame at the bottom).
+    Its mask is therefore only what is really there: the ask line, the chips and the caption's band. Everything else of
+    the box lets the pointer through to the page under it."""
+
+    _WATCHED = (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show, QEvent.Type.Hide, QEvent.Type.ShowToParent,
+                QEvent.Type.HideToParent, QEvent.Type.LayoutRequest, QEvent.Type.ChildAdded, QEvent.Type.ChildRemoved)
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.setObjectName("canvasColumn")
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._slots: tuple[QWidget, ...] = ()
+        self._chips: QWidget | None = None          # the chip slot: its row's own children are what show, not the row
+        self._mask_due = False
+        self.installEventFilter(self)
+
+    def hold(self, chips: QWidget, *others: QWidget) -> None:
+        """The slots whose widgets stand in the column (the chip slot first: its row spreads wide and is empty between
+        the chips, so its children count, not the row)."""
+        self._chips = chips
+        self._slots = (chips, *others)
+        self._ask_for_mask()
+
+    def stand_rects(self) -> list[QRect]:
+        """The boxes of what stands in the column now, in its coordinates."""
+        rects: list[QRect] = []
+        for slot in self._slots:
+            for child in slot.children():
+                if not isinstance(child, QWidget) or child.isHidden():
+                    continue
+                parts = [part for part in child.children() if isinstance(part, QWidget) and not part.isHidden()] \
+                    if slot is self._chips else [child]
+                for part in parts:
+                    if part.width() > 0 and part.height() > 0:
+                        rects.append(QRect(part.mapTo(self, QPoint(0, 0)), part.size()))
+        return rects
+
+    def apply_mask(self) -> None:
+        self._mask_due = False
+        for widget in self.findChildren(QWidget):            # (a widget that came since: its changes count too)
+            widget.installEventFilter(self)
+        region = QRegion()
+        for rect in self.stand_rects():
+            region = region.united(QRegion(rect))
+        if region.isEmpty():
+            region = QRegion(QRect(0, 0, 1, 1))              # (an empty mask is no mask: it would take the whole box)
+        if region != self.mask():
+            self.setMask(region)
+
+    def _ask_for_mask(self) -> None:
+        if not self._mask_due:
+            self._mask_due = True
+            QTimer.singleShot(0, self._apply_if_valid)
+
+    def _apply_if_valid(self) -> None:
+        if shiboken6.isValid(self):
+            self.apply_mask()
+
+    def eventFilter(self, watched: Any, event: Any) -> bool:  # noqa: N802 - Qt override
+        if event.type() in self._WATCHED:
+            self._ask_for_mask()
+        return False
 
 
 class _SideHolder(QWidget):
@@ -168,6 +226,7 @@ class CanvasPage(QWidget):
         layout.addWidget(self.caption_slot)
         layout.addSpacing(COLUMN_GAP)
         layout.addWidget(self.ask_slot)
+        self.column.hold(self.chip_slot, self.caption_slot, self.ask_slot)
 
     # ---- what stands on the canvas ---------------------------------------------------------------------------------
 

@@ -531,7 +531,10 @@ class KindCheckerTests(unittest.TestCase):
                                                "briefing",                               # test_board_briefing
                                                "settings",                               # test_settings_ui
                                                "code",                                   # test_board_code, test_coder_frames
-                                               "meeting"})                               # test_board_meeting, test_meeting_frames
+                                               "meeting",                                # test_board_meeting, test_meeting_frames
+                                               "week",                                   # test_week_view (the CALENDAR screen)
+                                           "hackathons",                             # test_hackathons_frame (the Hackathons frame)
+                                           "review"})                                # test_week_review_frame (the weekly review)
         for kind, body in GOOD.items():
             checked = protocol.check_message(message(kind, body))
             self.assertEqual(json.loads(checked.text)["body"], body, kind)

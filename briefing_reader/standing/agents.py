@@ -54,16 +54,19 @@ def rows_property(columns: int) -> dict[str, Any]:
             "description": "New rows for <sheet>, each a list of cells in its columns' order (empty: \"\")."}
 
 
-def sheet_block(name: str, columns: Sequence[Any]) -> str:
+def sheet_block(name: str, columns: Sequence[Any], hints: Mapping[str, str] | None = None) -> str:
     """<sheet name="..."> with its columns' names and types only: an agent never sees a sheet's rows (Jarvis removes
-    duplicates on this PC)."""
+    duplicates on this PC). ``hints``: for a column the preset gained later, a line of what it holds (the Hackathons radar's
+    Summary and Apply: the same run fills them, no extra run)."""
     heads = []
     for column in columns:
         choices = getattr(column, "choices", ()) or ()
         extra = f" ({', '.join(data(choice, 40) for choice in choices)})" if choices else ""
         heads.append(f"{data(column.name, 40)} [{column.type}{extra}]")
     title = data(name, 60).replace('"', "'")
-    return f'<sheet name="{title}">\ncolumns: ' + " | ".join(heads) + "\n</sheet>"
+    notes = "".join(f"\n{data(column.name, 40)}: {data(hints[column.name], 200)}" for column in columns
+                    if hints and column.name in hints)
+    return f'<sheet name="{title}">\ncolumns: ' + " | ".join(heads) + notes + "\n</sheet>"
 
 
 @dataclass(frozen=True)
@@ -100,7 +103,8 @@ def _mail_header(number: int, item: Item) -> str:
 
 def agent_prompt(agent: Agent, items: Sequence[Item], events: Sequence[EventRow], notes: Sequence[str], *,
                  now: datetime, time_zone_name: str, own: Sequence[str],
-                 aliases: Sequence[str], sheet: tuple[str, Sequence[Any]] | None = None) -> tuple[str, ContextIndex]:
+                 aliases: Sequence[str], sheet: tuple[str, Sequence[Any]] | None = None,
+                 hints: Mapping[str, str] | None = None) -> tuple[str, ContextIndex]:
     index = ContextIndex(aliases=frozenset(aliases), own_addresses=frozenset(address.casefold() for address in own),
                          command=agent.words)
     blocks = [f"<now>{now.strftime('%A %Y-%m-%d %H:%M')} (time zone {data(time_zone_name, 60) or 'unknown'})</now>",
@@ -137,7 +141,7 @@ def agent_prompt(agent: Agent, items: Sequence[Item], events: Sequence[EventRow]
         index.add_address(address, SOURCE_OWNER)
     command = FIXED_COMMAND
     if sheet is not None:
-        blocks.append(sheet_block(sheet[0], sheet[1]))
+        blocks.append(sheet_block(sheet[0], sheet[1], hints))
         command = FIXED_COMMAND.replace("The owner's own words", SHEET_COMMAND.strip() + " The owner's own words")
     blocks.append(f"<command>{command}{data(agent.words, 600)}</command>")
     return "\n\n".join(blocks) + "\n", index

@@ -573,7 +573,8 @@ class _Check:
         sheet = self.lands_sheet(agent)
         prompt, index = agents.agent_prompt(agent, items, events, notes, now=self.now,
                                             time_zone_name=self.deps.time_zone_name, own=self.own(), aliases=aliases,
-                                            **({"sheet": sheet} if sheet is not None else {}))
+                                            **({"sheet": sheet, "hints": radar.column_hints(agent.name)}
+                                               if sheet is not None else {}))
         rows_extra = {"schema_extra": {"rows": agents.rows_property(len(sheet[1]))}} if sheet is not None else {}
         outcome = self.run_claude(agent, prompt, kind=KIND_AGENT, model=self.cfg.model,
                                   timeout_s=self.cfg.timeout_seconds,
@@ -645,7 +646,15 @@ class _Check:
         if not found or not found[0]:
             logger.info("Standing: agent %s: its sheet can't be read; no rows this run", agent.id)
             return None
-        return agent.lands_name, found[0]
+        columns = list(found[0])
+        # A sheet an older preset made lacks the columns the preset gained (the Hackathons radar's Summary and Apply): the same
+        # run is offered them after the sheet's own, so no extra run is made (docs_ui.import_runs appends them on Keep).
+        from ..docs.model import MAX_COLUMNS, Column
+
+        for name, type_, choices in radar.grown_columns(agent.name, [column.name for column in columns]):
+            if len(columns) < MAX_COLUMNS:
+                columns.append(Column("", name, type_, choices))
+        return agent.lands_name, columns
 
     def events(self, agent: Agent) -> list[agents.EventRow]:
         rows: list[agents.EventRow] = []

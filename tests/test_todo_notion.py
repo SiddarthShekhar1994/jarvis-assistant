@@ -829,6 +829,15 @@ class FrameTests(unittest.TestCase):
         fits = self.build(row_of(P1, "Essay", due=date(2026, 11, 20), code="C" * 20))["body"]["rows"][0]
         self.assertEqual(fits["meta"], "3D · " + "C" * 20)
 
+    def test_a_bare_number_in_the_course_code_is_never_shown(self) -> None:
+        for number in ("12345", "12-345", "  1234 "):
+            row = self.build(row_of(P1, "Essay", due=date(2026, 11, 20), code=number))["body"]["rows"][0]
+            self.assertEqual(row["meta"], "3D", number)                              # the due words only
+        named = self.build(row_of(P1, "Essay", due=date(2026, 11, 20), code="MATH 101"))["body"]["rows"][0]
+        self.assertEqual(named["meta"], "3D \u00b7 MATH 101")                         # a code with letters still reads as a course
+        undated = self.build(row_of(P2, "Reading", status="In progress", code="12345"))["body"]["rows"][0]
+        self.assertEqual(undated["meta"], "In progress")
+
     def test_done_rows_go_last_and_an_unsaved_one_says_so(self) -> None:
         rows = self.build(row_of(P1, "Ticked", due=date(2026, 11, 18), status="Done", unsaved=True),
                           row_of(P2, "Open", due=date(2026, 11, 25)))["body"]["rows"]

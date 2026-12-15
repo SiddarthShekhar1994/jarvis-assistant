@@ -98,7 +98,7 @@ GROUP_TABLES: dict[str, tuple[str, ...]] = {
     "voice": ("voice", "assistant"), "times": ("schedule", "polling", "display", "ui"),
     "ask": ("ask", "research", "local_model", "hotkey", "actions"), "accounts": ("accounts",), "quiet": ("productivity",),
     "live": ("live", "productivity", "mcp"),
-    SWITCHES_GROUP: ("meetings", "desktop", "agent", "standing", "talk", "autonomy"),
+    SWITCHES_GROUP: ("meetings", "desktop", "agent", "standing", "talk", "autonomy", "review"),
 }
 # Other AI apps reading the board (mcp_server; [mcp] enabled in config.toml only: it widens who reads what Jarvis keeps,
 # so it is never a Change here).
