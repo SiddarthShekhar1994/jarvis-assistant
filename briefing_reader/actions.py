@@ -2732,6 +2732,12 @@ class ActionStore:
             entry = self._entries.get(action_id)
             return dict(entry) if entry is not None else None
 
+    def entries(self) -> dict[str, dict[str, str]]:
+        """A copy of every stored decision, {action id: {status, at, kind, ...}} (read only: the weekly review counts what was
+        carried out; changing the copy changes nothing)."""
+        with self._lock:
+            return {key: dict(entry) for key, entry in self._entries.items()}
+
     def set(self, action_id: str, status: str, *, link: str = "", message: str = "",
             kind: str = "", account: str = "", undo: str = "") -> bool:
         """Remember ``status`` for ``action_id``; True when it was written to the file (False:

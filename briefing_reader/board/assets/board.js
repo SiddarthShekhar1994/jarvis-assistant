@@ -18,6 +18,8 @@
   'use strict';
 
   var MESSAGE_CAP = 32768;                     // bytes of one message's JSON (board.protocol.MESSAGE_CAP) ...
+  var TODOS_MESSAGE_CAP = 262144;              // a to-do frame's JSON may be this long: its "rest" (board.protocol.TODOS_MESSAGE_CAP)
+  var TODO_REST_CAP = 300;                     // the rows of that "rest" (board.protocol.TODO_REST_CAP)
   var PICTURE_CAP = 419840;                    // ... a picture message's one data: URL apart (PICTURE_CAP)
   var PICTURE_PREFIX = 'data:image/jpeg;base64,';
   var BASE64 = /^[A-Za-z0-9+\/]*={0,2}$/;
@@ -36,6 +38,13 @@
   var STATUSES = ['ok', 'failed', 'empty'];
   var CALENDAR_STATES = ['', 'past', 'now', 'next', 'free', 'new', 'struck', 'today'];
   var SPAN_KINDS = ['busy', 'next', 'free'];
+  // The Today strip of the Now group's day frame (the "Next up" plan, part 4): board.protocol.STRIP_*.
+  var STRIP = {labels: ['', 'TOMORROW'], eventStates: ['', 'past', 'now'], blockStates: ['suggest', 'kept', 'waits'],
+               events: 16, blocks: 6, allday: 3, ticks: 16, lanes: 3, keep: 2};
+  var STRIP_KEYS = ['day', 'first', 'last', 'label', 'now_min', 'ticks', 'events', 'allday', 'blocks'];
+  var STRIP_EVENT_KEYS = ['start', 'end', 'title', 'time', 'lane', 'state', 'go'];
+  var STRIP_BLOCK_KEYS = ['ref', 'at', 'start', 'end', 'title', 'time', 'lane', 'state'];
+  var KEEP_HOLD_MS = 4000;                     // a Keep the app did not take is pressable again after this
   var TODO_STATES = ['open', 'waits', 'done'];
   var TODO_KEY = /^[A-Za-z0-9_-]{1,40}$/;      // a to-do row's key (board.protocol.TODO_KEY_CAP)
   var NOTION_KEY = /^nt-[0-9a-f]{32}$/;         // a Notion row's key (board.protocol._NOTION_KEY): exactly this, or no key
@@ -141,10 +150,13 @@
     approvalsKey: 'Ctrl 3', pin: 'Pin', unpin: 'Unpin', openBig: 'Open big', close: 'Close', frameWord: ' frame',
     waits: 'Waits', done: 'Done', tick: 'Mark done', untick: 'Mark not done', pictureOnly: 'Picture only', unread: 'Unread',
     notSaved: 'Not saved', go: 'Go \u2197', later: 'Later', schedule: 'Schedule', backFromLater: 'Back from later',
+    applyBy: 'Apply by ', apply: 'Apply \u2197', details: 'Details \u2197', notForMe: 'Not for me',
     laterWhen: 'Come back when?', scheduleWhen: 'Do this when?', pickTime: 'Pick a time\u2026', pickTitle: 'Pick a time',
     free: 'Free', noFree: 'No free time found in the next days.', calNote: 'Adds a block to your Google Calendar.',
     laterNote: 'The row hides until then. Nothing else changes.', set: 'Set', backBack: 'Back', undo: 'Undo',
     daysWord: 'Day', timesWord: 'Time',
+    allDay: 'All day', suggested: 'Suggested', keep: 'Keep', keepBoth: 'Keep both', onCalendar: 'On your calendar',
+    waitsOk: 'Waits for your OK', stripTomorrow: 'Tomorrow', stripNow: 'Now',
     board: 'Board', frame: ' frame', frames: ' frames', waitsCount: ' waits', all: 'All', pinned: 'Pinned',
     clear: 'Clear', show: 'Show', newAbove: 'New answer above', moreBelow: ' more below', boardCleared: 'Board cleared',
     pinsFull: '6 pins at most · unpin one first', strip: 'Frames on the board', waitsOnYou: ', waits on you',
@@ -163,11 +175,12 @@
   var GLYPHS = {text: 'read-all', calendar: 'calendar', mail_thread: 'mail', mail_list: 'inbox', todos: 'todos',
                 picture: 'image', table: 'table', chart: 'chart', timeline: 'timeline', maths: 'maths',
                 number: 'chart', approvals: 'diamond', agents: 'board', capture: 'calendar', briefing: 'todos',
-                settings: 'settings'};
+                settings: 'settings', hackathons: 'calendar', review: 'calendar'};
   var KIND_WORDS = {text: 'Answer', calendar: 'Calendar', mail_thread: 'Mail', mail_list: 'Mail list',
                     todos: 'To-dos', picture: 'Picture', table: 'Table', chart: 'Chart', timeline: 'Timeline',
                     maths: 'Maths', number: 'Number', approvals: 'Waits for your OK', agents: 'Agents',
-                    capture: 'Capture', briefing: 'Briefing', settings: 'Windows settings'};
+                    capture: 'Capture', briefing: 'Briefing', settings: 'Windows settings', hackathons: 'Hackathons',
+                    review: 'Week in review'};
   // A capture's row states in words (build plan item 3): the non-colour cue of each.
   var CAPTURE_WORDS = {waits: 'Waits', on_calendar: 'On your calendar', decided: 'Decided', past: 'Past',
                        cant_add: "Can't add"};
@@ -209,12 +222,197 @@
     body.appendChild(table);
   };
 
+  // ---- the Today strip (the "Next up" plan, part 4) -------------------------------------------------------------------
+  // The hours from now to 11 PM, drawn from what the app sent: the owner's events solid (a click opens one in Google Calendar
+  // through its Go token), the blocks he asked for solid (dashed while they wait on his OK) and up to two suggested blocks dashed,
+  // each with a Keep, and Keep both when there are two. Overlapping events stack in lanes, one name per block, clipped by the block.
+  // The page never sends a time, a title or a link: Keep names the refs, Go names the token.
+  function stripOk(strip) {
+    if (!exactKeys(strip, STRIP_KEYS) || typeof strip.day !== 'string' || !PICK_DAY.test(strip.day)
+        || !whole(strip.first, 0, DAY_MINUTES) || !whole(strip.last, strip.first + 1, DAY_MINUTES)
+        || STRIP.labels.indexOf(strip.label) < 0 || !whole(strip.now_min, -1, DAY_MINUTES)
+        || (strip.now_min !== -1 && (strip.now_min < strip.first || strip.now_min > strip.last))
+        || !list(strip.ticks, STRIP.ticks) || !list(strip.events, STRIP.events) || !list(strip.allday, STRIP.allday)
+        || !list(strip.blocks, STRIP.blocks)) {
+      return false;
+    }
+    var first = strip.first, last = strip.last;
+    var refs = strip.blocks.map(function (block) { return block.ref; });
+    return strip.ticks.every(function (tick) {
+      return exactKeys(tick, ['at', 'text']) && whole(tick.at, first, last) && words(tick.text, CAPS.tick);
+    }) && strip.events.every(function (event) {
+      return onlyKeys(event, STRIP_EVENT_KEYS) && STRIP_EVENT_KEYS.every(function (key) { return key === 'go' || key in event; })
+        && whole(event.start, first, last) && whole(event.end, event.start, last) && words(event.title, CAPS.title)
+        && words(event.time, CAPS.meta) && whole(event.lane, 0, STRIP.lanes - 1) && STRIP.eventStates.indexOf(event.state) >= 0
+        && (event.go === undefined || (typeof event.go === 'string' && GO_TOKEN.test(event.go)));
+    }) && strip.allday.every(function (title) {
+      return words(title, CAPS.title);
+    }) && strip.blocks.every(function (block) {
+      return exactKeys(block, STRIP_BLOCK_KEYS) && todoKey(block.ref) && typeof block.at === 'string' && MOMENT.test(block.at)
+        && whole(block.start, first, last) && whole(block.end, block.start, last) && words(block.title, CAPS.title)
+        && words(block.time, CAPS.meta) && whole(block.lane, 0, STRIP.lanes - 1) && STRIP.blockStates.indexOf(block.state) >= 0
+        && (block.state !== 'suggest' || block.lane === 0);
+    }) && new Set(refs).size === refs.length && strip.blocks.filter(function (block) {
+      return block.state === 'suggest';
+    }).length <= STRIP.keep;
+  }
+
+  function stripNode(item, span, first, tag, cls, tail) {      // a block on the strip: its name (clipped) and, for a reader, its time
+    var node = tag === 'button' ? make('button', cls) : make('div', cls);
+    if (tag === 'button') {
+      node.type = 'button';
+    }
+    place(node, (item.start - first) / span, (item.end - item.start) / span);
+    node.style.setProperty('--lane', String(item.lane));
+    var tip = make('span', 'cal-tip', item.title + ' \u00b7 ' + item.time);   // the whole name and the time, on hover or focus
+    tip.setAttribute('aria-hidden', 'true');
+    node.append(make('span', 'cal-bt', item.title), make('span', 'cal-sr', ', ' + item.time + tail), tip);
+    return node;
+  }
+
+  function keepPress(frameId, refs, nodes) {   // Keep: the app is asked once; the buttons stay (and keep the keyboard) but do nothing meanwhile
+    if (nodes.some(function (node) { return node.getAttribute('aria-disabled') === 'true'; })) {
+      return;
+    }
+    nodes.forEach(function (node) { node.setAttribute('aria-disabled', 'true'); });
+    post('keep_block', {id: frameId, refs: refs});
+    setTimeout(function () {
+      nodes.forEach(function (node) { node.removeAttribute('aria-disabled'); });
+    }, KEEP_HOLD_MS);
+  }
+
+  function dayStrip(frameId, strip, clock) {
+    var span = strip.last - strip.first;
+    var root = make('div', 'cal-strip');
+    var lanes = 1;
+    strip.events.concat(strip.blocks).forEach(function (item) { lanes = Math.max(lanes, item.lane + 1); });
+    var head = make('div', 'cal-sh');
+    if (strip.label) {
+      head.appendChild(make('span', 'cal-sl t-badge', strip.label === 'TOMORROW' ? WORDS.stripTomorrow : strip.label));
+    }
+    strip.allday.forEach(function (title) {      // an all-day event: a thin label above the hours, never a block
+      var line = make('span', 'cal-ad');
+      line.append(make('i', 'cal-ad-w t-badge', WORDS.allDay), make('span', 'cal-ad-t', title));
+      head.appendChild(line);
+    });
+    if (head.firstChild) {
+      root.appendChild(head);
+    }
+    var hours = make('div', 'cal-st-hours');
+    hours.setAttribute('aria-hidden', 'true');
+    strip.ticks.forEach(function (tick) {
+      var at = (tick.at - strip.first) / span;
+      var label = make('span', at <= 0 ? 'start' : at >= 1 ? 'end' : '', tick.text);
+      place(label, at, 0);
+      hours.appendChild(label);
+    });
+    var plot = make('div', 'cal-plot');
+    plot.style.setProperty('--lanes', String(lanes));
+    plot.appendChild(make('i', 'cal-axis'));
+    strip.ticks.forEach(function (tick) {
+      var mark = make('i', 'cal-sk');
+      mark.setAttribute('aria-hidden', 'true');
+      place(mark, (tick.at - strip.first) / span, 0);
+      plot.appendChild(mark);
+    });
+    if (strip.now_min >= 0) {
+      var past = make('i', 'cal-past');            // the hours already gone, hatched
+      past.setAttribute('aria-hidden', 'true');
+      place(past, 0, (strip.now_min - strip.first) / span);
+      var line = make('i', 'cal-now-mark');
+      line.setAttribute('aria-hidden', 'true');
+      line.appendChild(make('b', '', clock ? WORDS.stripNow + ' ' + clock : WORDS.stripNow));   // "NOW 6:40": the clock is its label
+      place(line, (strip.now_min - strip.first) / span, 0);
+      plot.append(past, line);
+    }
+    strip.events.forEach(function (event) {
+      var node = stripNode(event, span, strip.first, event.go ? 'button' : 'div',
+                           'cal-ev' + (event.state ? ' ' + event.state : '') + (event.go ? ' opens' : ''), '');
+      if (event.go) {
+        node.addEventListener('click', function (press) {
+          press.stopPropagation();
+          post('go_item', {id: frameId, token: event.go});
+        });
+      }
+      plot.appendChild(node);
+    });
+    var wanted = [];
+    strip.blocks.forEach(function (block) {
+      var word = block.state === 'suggest' ? WORDS.suggested : block.state === 'waits' ? WORDS.waitsOk : WORDS.onCalendar;
+      plot.appendChild(stripNode(block, span, strip.first, 'div', 'cal-bk ' + block.state, ', ' + word));
+      if (block.state === 'suggest') {
+        wanted.push(block);
+      }
+    });
+    root.append(hours, plot);
+    if (strip.now_min >= 0 && typeof ResizeObserver === 'function') {
+      new ResizeObserver(function () { fitStrip(root); }).observe(root);     // (drawn once it has a width, and again at each resize)
+    }
+    if (wanted.length) {                         // the suggested blocks, each with its Keep; Keep both for the two
+      var line2 = make('div', 'cal-sug');
+      var buttons = [];
+      line2.appendChild(make('span', 'cal-sug-w t-badge', WORDS.suggested));
+      wanted.forEach(function (block) {
+        todoSeq += 1;
+        var item = make('span', 'cal-sg');
+        var name = make('span', 'cal-sg-t', block.title);
+        name.id = 'cal-sg-t-' + todoSeq;
+        var press = make('button', 'f-act cal-keep', WORDS.keep);
+        press.type = 'button';
+        press.id = 'cal-sg-b-' + todoSeq;
+        press.setAttribute('aria-labelledby', press.id + ' ' + name.id);       // "Keep" + the block's own words, by reference
+        press.addEventListener('click', function (event) {
+          event.stopPropagation();
+          keepPress(frameId, [block.ref], [press]);
+        });
+        buttons.push(press);
+        item.append(name, make('span', 'cal-sg-w', block.time), press);
+        line2.appendChild(item);
+      });
+      if (wanted.length > 1) {
+        var both = make('button', 'f-act cal-keep cal-keep-all', WORDS.keepBoth);
+        both.type = 'button';
+        both.addEventListener('click', function (event) {
+          event.stopPropagation();
+          keepPress(frameId, wanted.map(function (block) { return block.ref; }), buttons.concat([both]));
+        });
+        line2.appendChild(both);
+      }
+      root.appendChild(line2);
+    }
+    return root;
+  }
+
+  function fitStrip(root) {                    // the NOW label has its own place: an hour label it would touch steps aside
+    var label = root.querySelector('.cal-now-mark b');
+    var space = root.getBoundingClientRect();
+    Array.prototype.forEach.call(root.querySelectorAll('.cal-st-hours span'), function (hour) {
+      hour.removeAttribute('data-clash');
+    });
+    if (!label) {
+      return;
+    }
+    label.removeAttribute('data-left');
+    var box = label.getBoundingClientRect();
+    if (box.right > space.right) {             // too near the end of the day: the label goes to the line's left
+      label.setAttribute('data-left', '');
+      box = label.getBoundingClientRect();
+    }
+    Array.prototype.forEach.call(root.querySelectorAll('.cal-st-hours span'), function (hour) {
+      var other = hour.getBoundingClientRect();
+      if (other.right + 6 > box.left && other.left - 6 < box.right) {
+        hour.setAttribute('data-clash', '');
+      }
+    });
+  }
+
   KINDS.calendar = function (body, frame) {
     var data = frame.body;
-    if (!onlyKeys(data, ['first', 'last', 'now_min', 'ticks', 'spans', 'now', 'rows'])
+    if (!onlyKeys(data, ['first', 'last', 'now_min', 'ticks', 'spans', 'now', 'rows', 'strip'])
         || !whole(data.first, 0, DAY_MINUTES) || !whole(data.last, data.first, DAY_MINUTES)
         || !whole(data.now_min, -1, DAY_MINUTES) || !words(data.now, CAPS.pill)
-        || !list(data.ticks, CAPS.ticks) || !list(data.spans, CAPS.spans)) {
+        || !list(data.ticks, CAPS.ticks) || !list(data.spans, CAPS.spans)
+        || (data.strip !== undefined && !stripOk(data.strip))) {
       throw new TypeError('calendar');
     }
     var bar = data.last > data.first;
@@ -233,7 +431,10 @@
       return words(row.time, CAPS.meta) && words(row.title, CAPS.title) && words(row.meta, CAPS.meta)
         && CALENDAR_STATES.indexOf(row.state) >= 0;
     });
-    if (bar) {
+    if (data.strip) {
+      body.appendChild(dayStrip(frame.id, data.strip, data.now));  // the Today strip takes the day bar's place
+    }
+    if (bar && !data.strip) {
       var length = data.last - data.first;
       var strip = make('div', 'cal-bar');
       strip.setAttribute('aria-hidden', 'true');
@@ -259,7 +460,7 @@
     }
     var table = make('div', 'cal-rows');
     var horizon = -1;                          // the now-line goes between the past and what comes next
-    if (data.now) {
+    if (data.now && !data.strip) {             // (the Today strip has its own NOW mark: no second badge over the rows)
       horizon = rows.length;
       for (var index = 0; index < rows.length; index += 1) {
         if (rows[index].state !== 'past') {
@@ -647,15 +848,22 @@
     tdToast = {el: el, timer: setTimeout(hide, TOAST_MS)};
   }
 
-  KINDS.todos = function (body, frame) {
+  KINDS.todos = function (body, frame, big) {     // ``big``: open big - the "rest" of the list is drawn in place of "+N MORE"
     var data = frame.body;
+    var rest = data.rest;                       // (checked below with the rows' own checks; the body's other keys are checked here)
+    if (rest !== undefined) {
+      data = Object.assign({}, data);
+      delete data.rest;
+    }
     if (!onlyKeys(data, ['rows', 'note', 'later', 'pick'])
         || (data.note !== undefined && data.note !== '' && TODO_NOTES.indexOf(data.note) < 0)
         || (data.later !== undefined && !laterOk(data.later)) || (data.pick !== undefined && !pickOk(data.pick))) {
       throw new TypeError('todos');
     }
-    var rows = rowsOf(data, ['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token',
-                             'ref', 'slots', 'back', 'sched', 'sched_wait'], function (row) {
+    var rowKeys = ['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token',
+                             'ref', 'slots', 'back', 'sched', 'sched_wait'];
+    var rowOptional = ['key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token', 'ref', 'slots', 'back', 'sched', 'sched_wait'];
+    var rowOk = function (row) {
       return words(row.text, CAPS.title) && words(row.meta, CAPS.meta) && TODO_STATES.indexOf(row.state) >= 0
         && (row.summary === undefined          // one line under the words: only a row with words has one
             || (words(row.summary, SUMMARY_CAP) && row.summary !== '' && row.text !== ''))
@@ -671,7 +879,20 @@
         && (row.unsaved === undefined      // true only on a done row with a box: its change is kept here, not in Notion yet
             || (row.unsaved === true && row.state === 'done' && typeof row.key === 'string' && row.key !== ''))
         && rowLaterOk(row);
-    }, ['key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token', 'ref', 'slots', 'back', 'sched', 'sched_wait']);
+    };
+    var rows = rowsOf(data, rowKeys, rowOk, rowOptional);
+    if (rest !== undefined) {                   // the rows past the board's own (only open big draws them): the same rows, a "+N MORE" last at most
+      if (!list(rest, TODO_REST_CAP) || rest.length === 0 || !rest.every(function (row, at) {
+        return onlyKeys(row, rowKeys) && rowKeys.every(function (key) { return key in row || rowOptional.indexOf(key) >= 0; })
+          && rowOk(row) && (row.text !== '' || at === rest.length - 1);
+      })) {
+        throw new TypeError('rest');
+      }
+      if (big) {
+        var last = rows.length ? rows[rows.length - 1] : null;
+        rows = (last && last.text === '' ? rows.slice(0, -1) : rows).concat(rest);
+      }
+    }
     var standing = false;                      // a row shows the owner's tick, not the app's state
     var anyGo = rows.some(function (row) { return row.go !== undefined && row.text !== ''; });   // (the rows share a Go column)
     rows.forEach(function (row, index) {
@@ -710,7 +931,7 @@
       } else if (key || state === 'done') {
         box.appendChild(tickMark());
       }
-      if (row.acts && (state === 'open' || state === 'waits')) {
+      if (row.acts && index < CAPS.rows && (state === 'open' || state === 'waits')) {    // (a press names its row's place: the first CAPS.rows only)
         if (!key && state === 'open' && row.acts.indexOf('done') >= 0) {
           line.classList.add('nobox');              // its Done button is its one way to mark it done: no empty box beside it
         }
@@ -1074,14 +1295,395 @@
     body.append(make('div', 'pic-slot'), caption);   // its JPEG comes in its own picture message, into the slot
   };
 
+  // ---- the weekly review (weekly review part 3; the approved mock, work/weekly-review/mock-weekly-review.html) -----------------
+  // One frame, "WEEK IN REVIEW": a strip of the four numbers (time booked with its split by kind, done, slipped, next week - a number the
+  // app could not read says why in a note instead), then two columns - SLIPPED (a row each: the words, "Was Fri", and on hover or focus
+  // Carry to Mon and Schedule, always Go; the NEXT UP rows' classes, popover and toast) and NEXT WEEK (free hours, the suggested blocks,
+  // Keep N blocks and Open next week). A press posts "review" with a key and a ref the app sent, Schedule posts "schedule" with a slot
+  // the app offered or a picker time, Go posts "go_item": the page never has a link, a time to book or a word of a row but the words it
+  // is sent. Nothing here ticks a to-do: the rows have no box.
+  var REVIEW = {stats: ['time', 'done', 'slipped', 'next'], bars: 4, lines: 4, rows: 6, blocks: 5, note: 80, figure: 8, unit: 12};
+  var REVIEW_WORDS = {time: 'Time booked', done: 'Done', slipped: 'Slipped', next: 'Next week', stillOpen: ' still open',
+                      carry: 'Carry to Mon', carryAll: 'Carry all to Mon', keep: 'Keep ', keepBlocks: ' blocks', keepOne: ' block',
+                      kept: 'Kept', openWeek: 'Open next week ↗', later: 'Later', noBlocks: 'No blocks to suggest.',
+                      nothingSlipped: 'Nothing slipped.', more: ' more',
+                      carryNote: 'Carry puts a to-do back on your list for Monday at 9 AM, first in its group. Notion is not changed.'};
+  var REVIEW_ROW_KEYS = ['text', 'meta', 'state', 'ref', 'summary', 'go', 'host', 'slots', 'sched', 'sched_wait', 'later', 'career'];
+
+  function reviewLinesOk(lines, cap) {
+    return list(lines, cap) && lines.every(function (line) {
+      return onlyKeys(line, ['n', 'text']) && 'n' in line && 'text' in line && words(line.n, REVIEW.figure) && words(line.text, CAPS.meta)
+        && line.text !== '';
+    });
+  }
+
+  function reviewStatOk(stat) {
+    var keys = ['key', 'figure', 'unit', 'note', 'bars', 'lines'];
+    return onlyKeys(stat, keys) && keys.every(function (key) { return key in stat; }) && REVIEW.stats.indexOf(stat.key) >= 0
+      && words(stat.figure, REVIEW.figure) && words(stat.unit, REVIEW.unit) && words(stat.note, REVIEW.note)
+      && list(stat.bars, REVIEW.bars) && stat.bars.every(function (bar) {
+        return onlyKeys(bar, ['name', 'text', 'pct']) && words(bar.name, CAPS.meta) && bar.name !== '' && words(bar.text, REVIEW.unit)
+          && whole(bar.pct, 0, 100);
+      }) && reviewLinesOk(stat.lines, REVIEW.lines)
+      && (stat.figure !== '' || (stat.bars.length === 0 && stat.lines.length === 0 && stat.note !== ''));
+  }
+
+  function reviewRowOk(row) {
+    return onlyKeys(row, REVIEW_ROW_KEYS) && ['text', 'meta', 'state', 'ref'].every(function (key) { return key in row; })
+      && words(row.text, CAPS.title) && row.text !== '' && words(row.meta, CAPS.meta) && row.state === 'open' && todoKey(row.ref)
+      && (row.summary === undefined || (words(row.summary, SUMMARY_CAP) && row.summary !== ''))
+      && (row.go === undefined || (typeof row.go === 'string' && GO_TOKEN.test(row.go)))
+      && (row.host === undefined || (words(row.host, BRIEFING.host) && row.host !== '' && row.go !== undefined))
+      && (row.slots === undefined || (list(row.slots, 3) && row.slots.length > 0 && row.slots.every(slotOk)))
+      && (row.sched === undefined || (words(row.sched, CAPS.meta) && row.sched !== ''))
+      && (row.sched_wait === undefined || (row.sched_wait === true && row.sched !== undefined))
+      && (row.later === undefined || (words(row.later, CAPS.meta) && row.later !== '' && row.slots === undefined && row.sched === undefined))
+      && (row.career === undefined || row.career === true);
+  }
+
+  function reviewOk(data) {
+    if (!onlyKeys(data, ['stats', 'slipped', 'next']) || !('stats' in data) || !('slipped' in data) || !('next' in data)) {
+      return false;
+    }
+    var slipped = data.slipped, ahead = data.next;
+    if (!list(data.stats, 4) || data.stats.length !== 4 || !data.stats.every(reviewStatOk)
+        || !data.stats.every(function (stat, at) { return stat.key === REVIEW.stats[at]; })
+        || !onlyKeys(slipped, ['rows', 'more', 'note', 'pick']) || !('rows' in slipped) || !('more' in slipped) || !('note' in slipped)
+        || !list(slipped.rows, REVIEW.rows) || !slipped.rows.every(reviewRowOk) || !whole(slipped.more, 0, 999)
+        || new Set(slipped.rows.map(function (row) { return row.ref; })).size !== slipped.rows.length
+        || !words(slipped.note, REVIEW.note) || (slipped.pick !== undefined && !pickOk(slipped.pick))
+        || !onlyKeys(ahead, ['note', 'lines', 'blocks']) || !('note' in ahead) || !('lines' in ahead) || !('blocks' in ahead)
+        || !words(ahead.note, REVIEW.note) || !reviewLinesOk(ahead.lines, REVIEW.lines) || !list(ahead.blocks, REVIEW.blocks)) {
+      return false;
+    }
+    return ahead.blocks.every(function (block) {
+      return onlyKeys(block, ['ref', 'text', 'when', 'state']) && todoKey(block.ref) && words(block.text, CAPS.title) && block.text !== ''
+        && words(block.when, CAPS.meta) && ['suggest', 'kept', 'waits'].indexOf(block.state) >= 0;
+    }) && new Set(ahead.blocks.map(function (block) { return block.ref; })).size === ahead.blocks.length;
+  }
+
+  function reviewStat(stat) {
+    var box = make('div', 'rv-stat rv-' + stat.key);
+    box.appendChild(make('div', 'rv-label t-badge', REVIEW_WORDS[stat.key]));
+    var fig = make('div', 'rv-fig' + (stat.figure === '' ? ' none' : ''));
+    if (stat.figure !== '') {
+      fig.appendChild(make('span', 'rv-num', stat.figure));
+      if (stat.unit) {
+        fig.appendChild(make('span', 'rv-unit', stat.unit));
+      }
+      box.appendChild(fig);
+    }
+    stat.bars.forEach(function (bar) {
+      var line = make('div', 'rv-bar');
+      var track = make('i', 'rv-track');
+      var fill = make('i', 'rv-fill');
+      fill.style.width = bar.pct + '%';
+      track.appendChild(fill);
+      line.append(make('span', 'rv-bar-name', bar.name), track, make('span', 'rv-bar-val t-badge', bar.text));
+      box.appendChild(line);
+    });
+    stat.lines.forEach(function (line) {
+      var item = make('div', 'rv-line');
+      if (line.n !== '') {
+        item.appendChild(make('b', 'rv-n', line.n));
+      }
+      item.appendChild(make('span', 'rv-line-text', line.text));
+      box.appendChild(item);
+    });
+    if (stat.note) {
+      box.appendChild(make('p', 'rv-note' + (stat.figure === '' ? ' unread' : ''), stat.note));
+    }
+    return box;
+  }
+
+  KINDS.review = function (body, frame) {
+    var data = frame.body;
+    if (!reviewOk(data)) {
+      throw new TypeError('review');
+    }
+    function act(cls, label, press) {          // a button of the frame: only the owner's own click or key (a script's click is dropped)
+      return button('f-act rv-btn ' + cls, '', function (event) {
+        if (event && event.isTrusted === false) {
+          return;
+        }
+        press(event);
+      });
+    }
+    var strip = make('div', 'rv-stats');
+    data.stats.forEach(function (stat) { strip.appendChild(reviewStat(stat)); });
+    var cols = make('div', 'rv-cols');
+    // ---- slipped
+    var slipped = data.slipped;
+    var slip = make('section', 'rv-sec rv-slip');
+    var head = make('div', 'rv-head');
+    var title = make('h3', 'rv-h', REVIEW_WORDS.slipped);
+    head.appendChild(title);
+    if (slipped.rows.length) {
+      head.appendChild(make('span', 'rv-count t-badge', (slipped.rows.length + slipped.more) + REVIEW_WORDS.stillOpen));
+    }
+    var open = slipped.rows.filter(function (row) { return row.later === undefined; });
+    if (open.length > 1) {
+      var all = act('rv-all', '', function () { post('review', {id: frame.id, key: 'carry_all'}); });
+      all.textContent = REVIEW_WORDS.carryAll;
+      head.appendChild(all);
+    }
+    slip.appendChild(head);
+    if (slipped.note) {
+      slip.appendChild(make('p', 'rv-note unread', slipped.note));
+    } else if (!slipped.rows.length) {
+      slip.appendChild(make('p', 'rv-empty', REVIEW_WORDS.nothingSlipped));
+    }
+    slipped.rows.forEach(function (row) {
+      todoSeq += 1;
+      var line = make('div', 'td-row open rv-row has-go' + (row.later !== undefined ? ' carried' : '') + (row.career ? ' career' : ''));
+      var text = make('span', 'td-text');
+      var name = make('span', '', row.text);
+      name.id = 'rv-t-' + todoSeq;
+      text.appendChild(name);
+      if (row.later !== undefined) {
+        text.appendChild(make('em', 'td-back t-badge', REVIEW_WORDS.later));
+      }
+      if (row.summary) {
+        text.appendChild(make('div', 'td-sum', row.summary));
+      }
+      var meta = row.later !== undefined ? row.later + ' ✓' : (row.sched || row.meta);
+      var side = make('span', 'td-meta t-badge' + (row.later !== undefined ? ' sched' : row.sched ? (row.sched_wait ? ' sched wait' : ' sched') : ''),
+                      meta);
+      line.append(text, side);
+      if (row.later === undefined) {
+        var tools = make('span', 'td-tools');
+        var carry = button('f-act td-tool rv-carry', '', function (event) {
+          if (event && event.isTrusted === false) {
+            return;
+          }
+          post('review', {id: frame.id, key: 'carry', ref: row.ref});
+        });
+        carry.textContent = REVIEW_WORDS.carry;
+        carry.id = 'rv-b-carry-' + todoSeq;
+        carry.setAttribute('aria-labelledby', carry.id + ' ' + name.id);
+        tools.appendChild(carry);
+        if (!row.sched) {
+          var sched = button('f-act td-tool rv-sched', '', function () {
+            openTdPop('schedule', sched, frame.id, row, slipped, line);
+          });
+          sched.textContent = WORDS.schedule;
+          sched.id = 'rv-b-sched-' + todoSeq;
+          sched.setAttribute('aria-labelledby', sched.id + ' ' + name.id);
+          sched.setAttribute('aria-haspopup', 'dialog');
+          tools.appendChild(sched);
+        }
+        line.appendChild(tools);
+      }
+      if (row.go) {
+        var go = goButton(frame.id, row.go);
+        go.textContent = WORDS.go;
+        var cell = make('span', 'td-go-cell');
+        cell.appendChild(go);
+        if (row.host) {
+          cell.appendChild(make('span', 'td-host t-badge', row.host));
+        }
+        line.appendChild(cell);
+      } else {
+        line.appendChild(make('i', 'td-go-gap'));
+      }
+      slip.appendChild(line);
+    });
+    if (slipped.more > 0) {
+      slip.appendChild(more('+' + slipped.more + REVIEW_WORDS.more));
+    }
+    if (slipped.rows.length && !slipped.note) {
+      slip.appendChild(make('p', 'rv-note', REVIEW_WORDS.carryNote));
+    }
+    // ---- next week
+    var ahead = data.next;
+    var nxt = make('section', 'rv-sec rv-next');
+    var nhead = make('div', 'rv-head');
+    nhead.appendChild(make('h3', 'rv-h', REVIEW_WORDS.next));
+    var suggest = ahead.blocks.filter(function (block) { return block.state === 'suggest'; });
+    if (suggest.length) {
+      var keep = act('rv-keep', '', function () {
+        post('review', {id: frame.id, key: 'keep', refs: suggest.map(function (block) { return block.ref; })});
+      });
+      keep.textContent = REVIEW_WORDS.keep + suggest.length + (suggest.length === 1 ? REVIEW_WORDS.keepOne : REVIEW_WORDS.keepBlocks);
+      nhead.appendChild(keep);
+    } else if (ahead.blocks.length) {
+      nhead.appendChild(make('span', 'rv-kept t-badge', REVIEW_WORDS.kept + ' ✓'));
+    }
+    var week = act('rv-week', '', function () { post('review', {id: frame.id, key: 'open_week'}); });
+    week.textContent = REVIEW_WORDS.openWeek;
+    nhead.appendChild(week);
+    nxt.appendChild(nhead);
+    if (ahead.note) {
+      nxt.appendChild(make('p', 'rv-note unread', ahead.note));
+    }
+    ahead.lines.forEach(function (line) {
+      var item = make('div', 'rv-line');
+      if (line.n !== '') {
+        item.appendChild(make('b', 'rv-n', line.n));
+      }
+      item.appendChild(make('span', 'rv-line-text', line.text));
+      nxt.appendChild(item);
+    });
+    ahead.blocks.forEach(function (block) {
+      var item = make('div', 'rv-block ' + block.state);
+      item.appendChild(make('span', 'rv-block-text', block.text));
+      item.appendChild(make('span', 'rv-block-when t-badge', block.when + (block.state === 'kept' ? ' ✓' : '')));
+      nxt.appendChild(item);
+    });
+    if (!ahead.note && !ahead.blocks.length) {
+      nxt.appendChild(make('p', 'rv-empty', REVIEW_WORDS.noBlocks));
+    }
+    cols.append(slip, nxt);
+    body.append(strip, cols);
+  };
+
+  // ---- Hackathons (the "Next up" plan, part 6; the mock's view A) ---------------------------------------------------------
+  // A card for each open hackathon the app sent (1 to 4, the soonest apply-by first): its name, its organizer and "Apply by <day>", a
+  // one-line summary when there is one, and four buttons - Apply and Details (each posts "go_item" with its token: the app holds the
+  // links), Later (the NEXT UP rows' popover, the same "later" request about this card's ref) and Not for me (posts "hackathon" with the
+  // ref and the key "skip"; the app sets the row's Status in the owner's sheet and says so in a toast with Undo). The page never has a
+  // link, a place in the sheet or a word of the sheet but the words it is sent.
+  var HACK = {cap: 4, summary: 140};
+  var HACK_KEYS = ['ref', 'name', 'org', 'by', 'summary', 'apply', 'details', 'host'];
+
+  function hackOk(row) {                       // a card's fields: exactly its keys, each checked as board.protocol._hack_row does
+    return onlyKeys(row, HACK_KEYS) && ['ref', 'name', 'org', 'by'].every(function (key) { return key in row; })
+      && todoKey(row.ref) && words(row.name, CAPS.title) && row.name !== '' && words(row.org, CAPS.meta) && words(row.by, CAPS.meta)
+      && (row.summary === undefined || (words(row.summary, HACK.summary) && row.summary !== ''))
+      && (row.apply === undefined || (typeof row.apply === 'string' && GO_TOKEN.test(row.apply)))
+      && (row.details === undefined || (typeof row.details === 'string' && GO_TOKEN.test(row.details) && row.details !== row.apply))
+      && (row.host === undefined || (words(row.host, BRIEFING.host) && row.host !== '' && row.apply !== undefined));
+  }
+
+  KINDS.hackathons = function (body, frame) {
+    var data = frame.body;
+    if (!onlyKeys(data, ['rows', 'later', 'pick']) || !('rows' in data) || !('later' in data) || !('pick' in data)
+        || !list(data.rows, HACK.cap) || data.rows.length === 0 || !data.rows.every(hackOk)
+        || new Set(data.rows.map(function (row) { return row.ref; })).size !== data.rows.length
+        || !laterOk(data.later) || !pickOk(data.pick)) {
+      throw new TypeError('hackathons');
+    }
+    data.rows.forEach(function (row) {
+      todoSeq += 1;
+      var card = make('div', 'hk-card');
+      var name = make('div', 'hk-name', row.name);
+      name.id = 'hk-n-' + todoSeq;
+      var meta = make('div', 'hk-meta t-badge');
+      if (row.org) {
+        meta.appendChild(make('span', 'hk-org', row.org));
+      }
+      if (row.by) {
+        var by = make('span', 'hk-by');
+        by.append(WORDS.applyBy, make('b', '', row.by));
+        meta.appendChild(by);
+      }
+      if (row.host) {
+        meta.appendChild(make('span', 'hk-host', row.host));         // where Apply goes (never one of Jarvis's own sites)
+      }
+      card.appendChild(name);
+      if (meta.firstChild) {
+        card.appendChild(meta);
+      }
+      if (row.summary) {
+        card.appendChild(make('p', 'hk-sum', row.summary));
+      }
+      var acts = make('div', 'hk-acts');
+      function act(cls, label, press) {
+        var node = button('f-act hk-btn ' + cls, '', function (event) {
+          if (event && event.isTrusted === false) {          // only the owner's own click or key: a script's click is dropped
+            return;
+          }
+          press(event);
+        });
+        node.textContent = label;
+        node.id = 'hk-b-' + cls.split(' ')[0] + '-' + todoSeq;
+        node.setAttribute('aria-labelledby', node.id + ' ' + name.id);       // "Apply" + the card's own words, by reference
+        acts.appendChild(node);
+        return node;
+      }
+      if (row.apply) {
+        act('hk-apply', WORDS.apply, function () { post('go_item', {id: frame.id, token: row.apply}); });
+      }
+      if (row.details) {
+        act('hk-details', WORDS.details, function () { post('go_item', {id: frame.id, token: row.details}); });
+      }
+      var later = act('hk-later', WORDS.later, function () { openTdPop('later', later, frame.id, row, data, card); });
+      later.setAttribute('aria-haspopup', 'dialog');
+      act('hk-skip', WORDS.notForMe, function () { post('hackathon', {id: frame.id, ref: row.ref, key: 'skip'}); });
+      card.appendChild(acts);
+      body.appendChild(card);
+    });
+  };
+
   // ---- part 6, Ask's typed frames (DESIGN-SPEC 3.3): each body exactly its keys, every list 1 to its cap, every number
   // finite and in the board's range, never a boolean; words as text and numbers' words made by the app ----------------
 
+  // An answer's table row or timeline node that is an open NEXT UP row (the "Next up" plan, part 7) has a mark: {at, ref?, go?, host?,
+  // slots?, sched?, sched_wait?} - the NEXT UP row's own token, ref and free times, sent by the app; the frame then has "later" and
+  // "pick" too (the NEXT UP frame's words). The marked item gets Go (posts "go_item" with the token) and Later and Schedule (the NEXT
+  // UP rows' popovers and requests, about that ref); the page never has a link and never takes a ref or a time from the item's words.
+  var MARK_KEYS = ['at', 'ref', 'go', 'host', 'slots', 'sched', 'sched_wait'];
+
+  function bodyKeys(data, keys) {              // a typed frame's body: exactly ``keys``, and the optional marks' three
+    return onlyKeys(data, keys.concat(['marks', 'later', 'pick'])) && keys.every(function (key) { return key in data; });
+  }
+
+  function markOk(mark, count) {
+    return onlyKeys(mark, MARK_KEYS) && whole(mark.at, 0, count - 1) && (mark.ref !== undefined || mark.go !== undefined)
+      && (mark.ref === undefined ? mark.slots === undefined && mark.sched === undefined && mark.sched_wait === undefined
+          : todoKey(mark.ref))
+      && (mark.go === undefined || (typeof mark.go === 'string' && GO_TOKEN.test(mark.go)))
+      && (mark.host === undefined || (words(mark.host, BRIEFING.host) && mark.host !== '' && mark.go !== undefined))
+      && (mark.slots === undefined || (list(mark.slots, 3) && mark.slots.length > 0 && mark.slots.every(slotOk)))
+      && (mark.sched === undefined || (words(mark.sched, CAPS.meta) && mark.sched !== ''))
+      && (mark.sched_wait === undefined || (mark.sched_wait === true && mark.sched !== undefined));
+  }
+
+  function marksOk(data, count) {              // no marks (and no popover words), or marks as the app makes them
+    if (data.marks === undefined) {
+      return data.later === undefined && data.pick === undefined;
+    }
+    if (!some(data.marks, count) || !data.marks.every(function (mark) { return markOk(mark, count); })
+        || new Set(data.marks.map(function (mark) { return mark.at; })).size !== data.marks.length) {
+      return false;
+    }
+    var refs = data.marks.filter(function (mark) { return mark.ref !== undefined; }).map(function (mark) { return mark.ref; });
+    if (new Set(refs).size !== refs.length) {
+      return false;
+    }
+    return refs.length > 0 ? (data.later !== undefined && laterOk(data.later) && data.pick !== undefined && pickOk(data.pick))
+                           : (data.later === undefined && data.pick === undefined);
+  }
+
+  function marksAt(data) {                     // the marks by the place of the item they are about
+    var found = {};
+    (data.marks || []).forEach(function (mark) { found[mark.at] = mark; });
+    return found;
+  }
+
+  function markButtons(frameId, mark, data, title) {   // an item's Go, and Later and Schedule (hover and keyboard focus show them)
+    var box = make('span', 'mk-acts' + (mark.go ? '' : ' no-go'));
+    if (mark.ref) {
+      box.appendChild(laterTools(frameId, mark, data, title));
+    }
+    if (mark.go) {
+      var go = goButton(frameId, mark.go);
+      go.textContent = WORDS.go;
+      var cell = make('span', 'td-go-cell');
+      cell.appendChild(go);
+      if (mark.host) {
+        cell.appendChild(make('span', 'td-host t-badge', mark.host));
+      }
+      box.appendChild(cell);
+    }
+    return box;
+  }
+
   // A table: Mono caps headers, tabular cells (a zero in INK_4), the changed row banded with its change bright, the
-  // change's delta line and a source footer. Full width: never paired.
+  // change's delta line and a source footer. Full width: never paired. A row that is a NEXT UP row has its buttons in a last column.
   KINDS.table = function (body, frame) {
     var data = frame.body;
-    if (!exactKeys(data, ['columns', 'rows', 'unit', 'changed', 'change', 'source'])
+    if (!bodyKeys(data, ['columns', 'rows', 'unit', 'changed', 'change', 'source'])
         || !some(data.columns, TABLE.columns) || !some(data.rows, TABLE.rows)
         || !data.columns.every(function (word) { return words(word, TABLE.column); })
         || !data.rows.every(function (row) {
@@ -1089,7 +1691,7 @@
             && row.every(function (cell) { return words(cell, TABLE.cell); });
         })
         || !whole(data.changed, -1, data.rows.length - 1) || !words(data.unit, TABLE.unit)
-        || !words(data.change, TABLE.change) || !words(data.source, TABLE.source)) {
+        || !words(data.change, TABLE.change) || !words(data.source, TABLE.source) || !marksOk(data, data.rows.length)) {
       throw new TypeError('table');
     }
     var table = make('table', 'tb');
@@ -1099,14 +1701,34 @@
       cell.scope = 'col';
       heads.appendChild(cell);
     });
+    var marked = marksAt(data);
+    if (data.marks) {
+      var gap = make('th', 'tb-ax');            // the buttons' column has no heading of its own
+      gap.setAttribute('aria-hidden', 'true');
+      heads.appendChild(gap);
+    }
     var top = make('thead');
     top.appendChild(heads);
     var rows = make('tbody');
     data.rows.forEach(function (row, index) {
-      var line = make('tr', index === data.changed ? 'hot' : '');
+      var line = make('tr', [index === data.changed ? 'hot' : '', marked[index] ? 'mk' : ''].filter(Boolean).join(' '));
+      var first = null;
       row.forEach(function (cell) {
-        line.appendChild(make('td', ZERO.test(cell) ? 'z' : '', cell));
+        var node = make('td', ZERO.test(cell) ? 'z' : '', cell);
+        first = first || node;
+        line.appendChild(node);
       });
+      if (data.marks) {
+        var side = make('td', 'tb-acts');
+        if (marked[index]) {
+          side.appendChild(markButtons(frame.id, marked[index], data, first));
+          if (marked[index].host) {
+            side.classList.add('hosted');
+            line.classList.add('hosted');
+          }
+        }
+        line.appendChild(side);
+      }
       rows.appendChild(line);
     });
     table.append(top, rows);
@@ -1162,47 +1784,98 @@
 
   // A timeline: nodes with their words - DONE a mint check, NEXT a cyan ring, DUE - and a TODAY marker. In a row of
   // its own up to four nodes from a 300 px frame (opened big, any number); otherwise one node per row, TODAY its own
-  // row. Small: pairs.
+  // row. Small: pairs. Nodes that share a time are one slot, their names stacked (never two names in one place); a long name
+  // ends in an ellipsis. A timeline with marks (an item is a NEXT UP row) is always one slot per row, with the item's buttons.
+  function timelineSlots(nodes) {              // consecutive nodes with the same words of time are one slot
+    var slots = [];
+    nodes.forEach(function (node, index) {
+      var last = slots[slots.length - 1];
+      if (last && node.when !== '' && last.when === node.when) {
+        last.nodes.push(node);
+        last.end = index;
+      } else {
+        slots.push({when: node.when, nodes: [node], first: index, end: index});
+      }
+    });
+    return slots;
+  }
+
+  function slotState(slot) {                   // a slot's dot: next first, then due, then done when every name is, else none
+    var states = slot.nodes.map(function (node) { return node.state; });
+    return states.indexOf('next') >= 0 ? 'next' : states.indexOf('due') >= 0 ? 'due'
+      : states.every(function (state) { return state === 'done'; }) ? 'done' : '';
+  }
+
+  function slotNode(slot, index, count, mark, frame, data) {
+    var state = slotState(slot);
+    var item = make('div', 'tl-n' + (index === 0 ? ' first' : '') + (index === count - 1 ? ' last' : '') + (state ? ' ' + state : '')
+                    + (mark ? ' mk' : '') + (mark && mark.host ? ' hosted' : ''));
+    var dot = make('i', 'tl-o');
+    if (state === 'done') {
+      dot.appendChild(glyph('check', 'tl-mark'));
+    }
+    var title = null;
+    item.append(dot, make('span', 'tl-when t-badge', slot.when));
+    if (slot.nodes.length === 1) {
+      var node = slot.nodes[0];
+      title = make('span', 'tl-words', node.words);
+      item.append(title, make('span', 'tl-state t-badge', node.state ? STATE_WORDS[node.state] : ''));
+    } else {
+      var names = make('div', 'tl-names');       // the names at one time, one under the other
+      slot.nodes.forEach(function (node) {
+        var one = make('div', 'tl-nm' + (node.state ? ' ' + node.state : ''));
+        var words_ = make('span', 'tl-words', node.words);
+        title = title || words_;
+        one.append(words_, make('span', 'tl-state t-badge', node.state ? STATE_WORDS[node.state] : ''));
+        names.appendChild(one);
+      });
+      item.appendChild(names);
+    }
+    if (mark) {
+      var side = markButtons(frame.id, mark, data, title);
+      side.classList.add('tl-side');
+      item.appendChild(side);
+    }
+    return item;
+  }
+
   KINDS.timeline = function (body, frame) {
     var data = frame.body;
-    if (!exactKeys(data, ['nodes', 'today']) || !some(data.nodes, TIMELINE.nodes)
+    if (!bodyKeys(data, ['nodes', 'today']) || !some(data.nodes, TIMELINE.nodes)
         || !data.nodes.every(function (node) {
           return exactKeys(node, ['when', 'words', 'state']) && words(node.when, TIMELINE.when)
             && words(node.words, TIMELINE.words) && NODE_STATES.indexOf(node.state) >= 0;
         })
-        || !whole(data.today, -1, data.nodes.length)) {
+        || !whole(data.today, -1, data.nodes.length) || !marksOk(data, data.nodes.length)) {
       throw new TypeError('timeline');
     }
-    var count = data.nodes.length;
-    var line = make('div', 'tline' + (count <= 4 ? ' few' : ''));   // (never "tl": a frame's corner)
+    var marked = marksAt(data);
+    var slots = data.marks ? data.nodes.map(function (node, index) {      // marks: one row for each node
+      return {when: node.when, nodes: [node], first: index, end: index};
+    }) : timelineSlots(data.nodes);
+    var count = slots.length;
+    var line = data.marks ? make('div', 'tlr') : make('div', 'tline' + (count <= 4 ? ' few' : ''));   // (never "tl": a frame's corner)
     line.style.setProperty('--n', String(count));
     var rail = make('i', 'tl-rail');
     rail.setAttribute('aria-hidden', 'true');
     line.appendChild(rail);
+    var before = slots.filter(function (slot) { return slot.end < data.today; }).length;   // TODAY stands before this slot
     var today = null;
     if (data.today >= 0) {
-      line.style.setProperty('--today', todayAt(data.today, count));
+      line.style.setProperty('--today', todayAt(before, count));
       var past = make('i', 'tl-past');
       past.setAttribute('aria-hidden', 'true');
       line.appendChild(past);
-      today = make('div', 'tl-today' + (data.today * 2 > count ? ' right' : ''));
+      today = make('div', 'tl-today' + (before * 2 > count ? ' right' : ''));
       today.appendChild(make('span', 't-badge', WORDS.today));
     }
-    data.nodes.forEach(function (node, index) {
-      if (today && index === data.today) {
+    slots.forEach(function (slot, index) {
+      if (today && index === before) {
         line.appendChild(today);
       }
-      var item = make('div', 'tl-n' + (index === 0 ? ' first' : '') + (index === count - 1 ? ' last' : '')
-                       + (node.state ? ' ' + node.state : ''));
-      var dot = make('i', 'tl-o');
-      if (node.state === 'done') {
-        dot.appendChild(glyph('check', 'tl-mark'));
-      }
-      item.append(dot, make('span', 'tl-when t-badge', node.when), make('span', 'tl-words', node.words),
-                  make('span', 'tl-state t-badge', node.state ? STATE_WORDS[node.state] : ''));
-      line.appendChild(item);
+      line.appendChild(slotNode(slot, index, count, marked[slot.first], frame, data));
     });
-    if (today && data.today === count) {
+    if (today && before === count) {
       line.appendChild(today);
     }
     body.appendChild(line);
@@ -2230,10 +2903,10 @@
     return rec;
   }
 
-  function makeBody(message) {
+  function makeBody(message, big) {            // ``big``: open big's body (a to-do frame then draws its whole list)
     var body = make('div', 'f-body');
     if (message.status === 'ok') {
-      KINDS[message.kind](body, message);
+      KINDS[message.kind](body, message, big);
       return body;
     }
     KINDS[message.kind](make('div'), message);  // the kind's data is checked all the same
@@ -2289,8 +2962,13 @@
 
   function sameDay(old, fresh) {
     var table = old.querySelector('.cal-rows'), next = fresh.querySelector('.cal-rows');
-    if (!table || !next || old.childElementCount !== fresh.childElementCount) {
+    var strip = !!old.querySelector('.cal-strip');
+    if (!table !== !next || (!table && !strip) || strip !== !!fresh.querySelector('.cal-strip')
+        || old.childElementCount !== fresh.childElementCount) {
       return false;
+    }
+    if (!table) {
+      return true;                             // the strip alone (a day with no row): patchDay moves its clock
     }
     var rows = dayRows(table), later = dayRows(next);
     if (rows.length !== later.length || !table.querySelector('.cal-now') !== !next.querySelector('.cal-now')) {
@@ -2307,15 +2985,41 @@
     });
   }
 
-  function alike(a, b) {                       // the same element tree (tags, classes, places, words), compared node by node
+  function alike(a, b, skip) {                 // the same element tree (tags, classes, places, words), compared node by node
+    var left = Array.prototype.filter.call(a.childNodes, function (node) { return !(skip && node.nodeType === 1 && skip(node)); });
+    var right = Array.prototype.filter.call(b.childNodes, function (node) { return !(skip && node.nodeType === 1 && skip(node)); });
     if (a.tagName !== b.tagName || a.className !== b.className || a.getAttribute('style') !== b.getAttribute('style')
-        || a.childNodes.length !== b.childNodes.length) {
+        || left.length !== right.length) {
       return false;
     }
-    return Array.prototype.every.call(a.childNodes, function (node, index) {
-      var other = b.childNodes[index];
-      return node.nodeType === 3 ? other.nodeType === 3 && node.data === other.data : other.nodeType === 1 && alike(node, other);
+    return left.every(function (node, index) {
+      var other = right[index];
+      return node.nodeType === 3 ? other.nodeType === 3 && node.data === other.data
+        : other.nodeType === 1 && alike(node, other, skip);
     });
+  }
+
+  function stripClock(node) {                  // the parts of the Today strip that move with the clock: the hatch and the now mark
+    return node.classList.contains('cal-past') || node.classList.contains('cal-now-mark');
+  }
+
+  function patchStrip(was, now) {              // the strip a minute later: only the clock's parts move; any other change replaces it
+    var buttons = Array.prototype.slice.call(was.querySelectorAll('button'));
+    var held = buttons.indexOf(document.activeElement);
+    if (!alike(was, now, stripClock)) {
+      was.replaceWith(now);
+      if (held >= 0) {                         // the keyboard stays on the same button
+        var again = now.querySelectorAll('button')[held];
+        if (again && again.className === buttons[held].className) {
+          again.focus({preventScroll: true});
+        }
+      }
+      return;
+    }
+    var plot = was.querySelector('.cal-plot'), fresh = now.querySelector('.cal-plot');
+    Array.prototype.slice.call(plot.children).filter(stripClock).forEach(function (node) { node.remove(); });
+    Array.prototype.slice.call(fresh.children).filter(stripClock).forEach(function (node) { plot.appendChild(node); });
+    fitStrip(was);
   }
 
   function patchDay(old, fresh) {
@@ -2323,12 +3027,19 @@
       return false;
     }
     var table = old.querySelector('.cal-rows'), next = fresh.querySelector('.cal-rows');
+    var wasStrip = old.querySelector('.cal-strip'), nowStrip = fresh.querySelector('.cal-strip');
+    if (wasStrip && nowStrip) {
+      patchStrip(wasStrip, nowStrip);
+    }
     ['.cal-bar', '.cal-hours'].forEach(function (selector) {      // the day bar and its hours (the next event, the now tick)
       var was = old.querySelector(selector), now = fresh.querySelector(selector);
       if (was && now && !alike(was, now)) {
         was.replaceWith(now);
       }
     });
+    if (!table) {
+      return true;
+    }
     var rows = dayRows(table), later = dayRows(next);
     rows.forEach(function (row, index) {
       var other = later[index];
@@ -3584,6 +4295,9 @@
     if (message && message.kind === 'meeting') {
       return meetingFrame(message);            // the MEETING screen: the same, a layer of its own
     }
+    if (message && message.kind === 'week') {
+      return weekFrame(message);               // the CALENDAR screen: the same, a layer of its own
+    }
     if (!validFrame(message)) {
       return drop('shape');
     }
@@ -3679,6 +4393,10 @@
     }
     if (meetScreen && meetScreen.id === message.id) {
       removeMeeting();
+      return true;
+    }
+    if (weekScreen && weekScreen.id === message.id) {
+      removeWeek();
       return true;
     }
     var rec = frames.get(message.id);
@@ -4247,7 +4965,7 @@
     var data = rec.data;
     var body;
     try {
-      body = makeBody(data);
+      body = makeBody(data, true);
     } catch (error) {
       return;
     }
@@ -4282,6 +5000,8 @@
     var inside = card.contains(document.activeElement) && document.activeElement !== card;
     var held = boxFocus(card);
     var heldSetting = settingFocus(card);
+    var oldBody = card.querySelector(':scope > .f-body');
+    var scrolled = oldBody ? oldBody.scrollTop : 0;      // the frame again (the app read its list again): the list stays where it was
     card.replaceChildren.apply(card, parts);
     body.addEventListener('scroll', function () { cutCue(body); }, {passive: true});
     if ((held && refocusBox(body, held)) || (heldSetting && refocusSetting(body, heldSetting))) {
@@ -4292,6 +5012,10 @@
     }
     if (card.isConnected) {
       fitBig(card, rec);                       // (a card that grows yet is fitted once it is in the view: grow)
+      if (scrolled > 0) {
+        body.scrollTop = scrolled;             // (never past the new list's end: the browser stops it there)
+        cutCue(body);
+      }
     }
   }
 
@@ -4471,7 +5195,7 @@
   var ORB_STATES = ['idle', 'listening', 'thinking', 'speaking', 'needs', 'waiting'];
   var ORB_FORMS = ['rings', 'badge', 'corner'];
   var CANVAS_TONES = ['holo', 'amber', 'steel'];
-  var CANVAS_BUTTONS = ['history', 'board', 'briefing', 'approvals', 'followups', 'meetings', 'agents', 'documents',
+  var CANVAS_BUTTONS = ['history', 'board', 'briefing', 'calendar', 'approvals', 'followups', 'meetings', 'agents', 'documents',
                         'code', 'meeting', 'live', 'memory', 'settings', 'desktop', 'minimize', 'maximize', 'close', 'mute',
                         'day', 'now', 'mic_settings'];
   var CANVAS_CAPS = {clock: 40, word: 40, hold: 24, rec: 40, wake: 32, approvals: 999, level: 100, mic: 60,
@@ -4492,7 +5216,7 @@
   var CHROME_MS = 60, CHROME_CHECK_MS = 1000, CHROME_HOLES = 40, CHROME_PAD = 2;
   var CANVAS_WORDS = {
     name: 'JARVIS', wordmark: 'J.A.R.V.I.S.', history: 'History', clear: 'Clear view', board: 'Show board',
-    briefing: 'Briefing', approvals: 'Approvals', followups: 'Follow-ups', meetings: 'Meetings', agents: 'Agents',
+    briefing: 'Briefing', calendar: 'Calendar', approvals: 'Approvals', followups: 'Follow-ups', meetings: 'Meetings', agents: 'Agents',
     documents: 'Documents', code: 'Code', meeting: 'Meeting', live: 'Live', memory: 'Memory', settings: 'Settings', desktop: 'Desktop', mute: 'Mute', unmute: 'Unmute',
     undo: 'Undo', stop: 'Stop', level: 'Lvl ', db: ' dB', micIdle: 'Mic idle',
     orb: 'Jarvis', minimize: 'Minimise the window', maximize: 'Maximise or restore the window',
@@ -4507,16 +5231,16 @@
   // Part 3: the top right row is ONE line at every width (it never wraps into the frames, and the frames' area never
   // moves when a button comes or goes). While it would not fit, these fold under More, the least used first; Approvals
   // and the window's own buttons never fold. TOP_ROW is the row's order (More's list keeps it).
-  var TOP_FOLD = ['memory', 'live', 'meetings', 'followups', 'agents', 'meeting', 'code', 'documents', 'history', 'settings', 'briefing',
-                  'desktop',
+  var TOP_FOLD = ['memory', 'live', 'meetings', 'followups', 'agents', 'meeting', 'code', 'documents', 'history', 'settings',
+                  'calendar', 'briefing', 'desktop',
                   'pinned', 'tidy', 'now', 'board', 'clear'];
-  var TOP_ROW = ['history', 'now', 'tidy', 'clear', 'pinned', 'board', 'briefing', 'approvals', 'followups', 'meetings',
+  var TOP_ROW = ['history', 'now', 'tidy', 'clear', 'pinned', 'board', 'briefing', 'calendar', 'approvals', 'followups', 'meetings',
                  'agents', 'documents', 'code', 'meeting', 'live', 'memory', 'settings', 'desktop'];
   var BOARD_TOP = 64;                          // the frames' area starts here, whatever the row holds
   var TL_ROOM = 402, TL_ROOM_NARROW = 312;     // the top left corner's room (from the window's left edge) ...
   var STATE_ROOM = 112, ROW_GAP = 24;          // ... with this for its state word, and this between the corners
   // The screens' buttons, left to right (the mock's order; the others take their place only while they can work).
-  var SCREEN_BUTTONS = ['briefing', 'approvals', 'followups', 'meetings', 'agents', 'documents', 'code', 'meeting', 'live',
+  var SCREEN_BUTTONS = ['briefing', 'calendar', 'approvals', 'followups', 'meetings', 'agents', 'documents', 'code', 'meeting', 'live',
                         'memory', 'settings'];
   var canvas = null;                           // the canvas's elements and state, made at the first orb / canvas message
   var deskOn = false;                          // the board is on the canvas (desk: enter) or away (leave, folded)
@@ -6055,7 +6779,8 @@
     if (!body || data.status !== 'ok') {
       return false;
     }
-    return (rec.kind === 'table' && body.columns.length >= 4) || (rec.kind === 'timeline' && body.nodes.length > 4);
+    return rec.kind === 'review' || (rec.kind === 'table' && body.columns.length >= 4)
+      || (rec.kind === 'timeline' && body.nodes.length > 4);
   }
 
   function frameCols(rec, m) {
@@ -6102,10 +6827,13 @@
     });
   }
 
-  var SHORT_KINDS = {approvals: true, agents: true, todos: true, capture: true, briefing: true, settings: true};   // as tall as their rows
+  var SHORT_KINDS = {approvals: true, agents: true, todos: true, capture: true, briefing: true, settings: true, hackathons: true, review: true};   // as tall as their rows
 
   function frameLines(rec, m, headed, wide) { // the lines a frame takes: a row at least, more for what it holds
     var most = Math.min(m.rows, m.rows >= 4 ? 3 : 2) * m.sub;      // (its group's head over it counted; ``wide``:
+    if (rec.kind === 'review') {               // the weekly review: a strip over two columns, as tall as they are (a screen at most)
+      most = m.rows * m.sub;
+    }
     if (rec.kind === 'picture' && rec.data && rec.data.status === 'ok') {     // its width in columns, else its own)
       return Math.min(m.rows, 2) * m.sub;      // a page picture: two rows, the picture filling them
     }
@@ -6204,12 +6932,18 @@
   }
 
   function restRows(occ, m, members, from, narrow) {   // the group's frames in even rows, from ``from`` on; null: no room
-    var counts = restCounts(members.length, restAcross(m)), cells = new Map(), spots = [], at = 0;
+    // The weekly review (one frame: a strip over two columns) has the first row to itself, the full width, when other frames follow it.
+    var lead = members.filter(function (rec) { return rec.kind === 'review'; }).slice(0, 1);
+    var others = lead.length && members.length > 1 ? members.filter(function (rec) { return rec !== lead[0]; }) : members.slice();
+    var rowsOfFrames = lead.length && members.length > 1 ? [lead] : [];
+    restCounts(others.length, restAcross(m)).forEach(function (count) {
+      rowsOfFrames.push(others.splice(0, count));
+    });
+    var cells = new Map(), spots = [];
     var line = from ? from.cy : 0, last = from;
-    for (var row = 0; row < counts.length; row += 1) {
-      var frames = members.slice(at, at + counts[row]);
-      at += counts[row];
-      var spot = restSpot(occ, m, frames, row > 0 ? '' : (counts.length === 1 ? 'alone' : 'first'), line, last, narrow);
+    for (var row = 0; row < rowsOfFrames.length; row += 1) {
+      var frames = rowsOfFrames[row];
+      var spot = restSpot(occ, m, frames, row > 0 ? '' : (rowsOfFrames.length === 1 ? 'alone' : 'first'), line, last, narrow);
       if (!spot) {
         return null;
       }
@@ -8418,6 +9152,7 @@
     if ((codeScreen && codeScreen.id !== message.id) || meetScreen) {
       return drop('shape');                    // one screen at a time: its id stays (and the MEETING screen's goes first)
     }
+    dropWeek();                                // (the CALENDAR screen gives way to this one)
     var c = makeCanvas();
     var fresh = !codeScreen;
     if (fresh) {
@@ -10018,6 +10753,7 @@
     if ((meetScreen && meetScreen.id !== message.id) || codeScreen) {
       return drop('shape');                    // one screen at a time: its id stays (and the CODE screen's goes first)
     }
+    dropWeek();                                // (the CALENDAR screen gives way to this one)
     var c = makeCanvas();
     var fresh = !meetScreen;
     if (fresh) {
@@ -10143,7 +10879,7 @@
       }
       var picture = (message.type === 'picture' || message.type === 'backdrop') && typeof message.src === 'string'
         ? message.src.length : 0;
-      if (text.length - picture > MESSAGE_CAP) {
+      if (text.length - picture > (message.type === 'frame' && message.kind === 'todos' ? TODOS_MESSAGE_CAP : MESSAGE_CAP)) {
         return drop('size');
       }
       return handle(message) !== false;
@@ -10170,6 +10906,463 @@
     } catch (ignored) {
       finish();
     }
+  }
+
+  // ---- the CALENDAR screen (the "Next up" plan, part 5; the owner-approved week mock) -----------------------------------------
+  // One frame kind, "week", is a whole screen like "code" and "meeting": a layer of its own over the canvas, the board's frames out
+  // of sight meanwhile (week-on). The week from today: seven day columns on 7 AM to 11 PM rows, the owner's events solid (a click
+  // opens one in Google Calendar through its Go token), all-day titles in a band, what is due as small amber chips at the top of
+  // their day (each with its Go), the blocks he already asked for (dashed while they wait on his OK) and Jarvis's suggested blocks
+  // dashed with a Keep each - and Keep all suggested at the top. Overlapping events share lanes (the app says how many, so no two
+  // collide), one name per block, clipped by the block. The page says every label itself and sets every word with textContent; the
+  // page never sends a time, a title or a link: Keep names refs ("week"), Go names a token ("go_item"). Only a real click or key:
+  // a script's click is dropped. The screen's way back is its Close and the CALENDAR button again ("week" close). Motion is the
+  // house's: every duration x --k, nothing endless; motion off: everything at rest, nothing hidden.
+  var WEEK = {days: 7, ticks: 17, events: 14, blocks: 6, chips: 3, allday: 3, lanes: 3, more: 99, keep: 5, name: 8, note: 160,
+              hour: 60};
+  var WEEK_KEYS = ['first', 'last', 'now_min', 'ticks', 'note', 'days'];
+  var WEEK_DAY_KEYS = ['date', 'name', 'num', 'today', 'allday', 'more', 'chips', 'chips_more', 'events', 'blocks'];
+  var WEEK_EVENT_KEYS = ['start', 'end', 'title', 'time', 'lane', 'lanes', 'state', 'go'];
+  var WEEK_BLOCK_KEYS = ['ref', 'at', 'start', 'end', 'title', 'time', 'lane', 'lanes', 'state'];
+  var WEEK_WORDS = {
+    screen: 'Calendar: the week from today', grid: 'The week, hour by hour', event: 'Event', suggests: 'Jarvis suggests', due: 'Due',
+    allDay: 'All day', keep: 'Keep', keepAll: 'Keep all suggested', close: 'Close', now: 'Now', more: ' more',
+    suggested: 'suggested', onCalendar: 'on your calendar', waitsOk: 'waits for your OK', opens: 'opens in Google Calendar',
+    dueGo: 'due, opens where it is done', dueOnly: 'due', hours: 'Hours', moreEvents: ' more events not shown',
+    moreDue: ' more due'
+  };
+  var weekScreen = null;                       // {id, el, p: its parts, data, sig, ...}; null: no CALENDAR screen
+
+  function weekEventOk(event, first, last) {
+    return onlyKeys(event, WEEK_EVENT_KEYS) && WEEK_EVENT_KEYS.every(function (key) { return key === 'go' || key in event; })
+      && whole(event.start, first, last) && whole(event.end, event.start + 1, last) && words(event.title, CAPS.title)
+      && words(event.time, CAPS.meta) && whole(event.lanes, 1, WEEK.lanes) && whole(event.lane, 0, event.lanes - 1)
+      && STRIP.eventStates.indexOf(event.state) >= 0
+      && (event.go === undefined || (typeof event.go === 'string' && GO_TOKEN.test(event.go)));
+  }
+
+  function weekBlockOk(block, first, last, date) {
+    return exactKeys(block, WEEK_BLOCK_KEYS) && todoKey(block.ref) && typeof block.at === 'string' && MOMENT.test(block.at)
+      && block.at.slice(0, 10) === date && whole(block.start, first, last) && whole(block.end, block.start + 1, last)
+      && words(block.title, CAPS.title) && words(block.time, CAPS.meta) && whole(block.lanes, 1, WEEK.lanes)
+      && whole(block.lane, 0, block.lanes - 1) && STRIP.blockStates.indexOf(block.state) >= 0
+      && (block.state !== 'suggest' || (block.lane === 0 && block.lanes === 1))
+      && Number(block.at.slice(11, 13)) * 60 + Number(block.at.slice(14)) === block.start;
+  }
+
+  function checkWeek(d) {                      // exactly what board.protocol._week_body lets through, and the page draws
+    if (!exactKeys(d, WEEK_KEYS) || !whole(d.first, 0, DAY_MINUTES) || !whole(d.last, d.first + 1, DAY_MINUTES)
+        || !whole(d.now_min, -1, DAY_MINUTES) || (d.now_min !== -1 && (d.now_min < d.first || d.now_min > d.last))
+        || !list(d.ticks, WEEK.ticks) || !words(d.note, CAPS.status_text) || !list(d.days, WEEK.days)
+        || d.days.length !== WEEK.days) {
+      return false;
+    }
+    var first = d.first, last = d.last, refs = [], suggested = 0;
+    if (!d.ticks.every(function (tick) {
+      return exactKeys(tick, ['at', 'text']) && whole(tick.at, first, last) && words(tick.text, CAPS.tick);
+    })) {
+      return false;
+    }
+    var fine = d.days.every(function (day, index) {
+      if (!exactKeys(day, WEEK_DAY_KEYS) || typeof day.date !== 'string' || !PICK_DAY.test(day.date)
+          || !words(day.name, WEEK.name) || !whole(day.num, 1, 31) || typeof day.today !== 'boolean'
+          || (day.today && index > 0) || !list(day.allday, WEEK.allday) || !whole(day.more, 0, WEEK.more)
+          || !list(day.chips, WEEK.chips) || !whole(day.chips_more, 0, WEEK.more) || !list(day.events, WEEK.events)
+          || !list(day.blocks, WEEK.blocks)) {
+        return false;
+      }
+      day.blocks.forEach(function (block) {
+        refs.push(block.ref);
+        suggested += block.state === 'suggest' ? 1 : 0;
+      });
+      return day.allday.every(function (title) { return words(title, CAPS.title); })
+        && day.chips.every(function (chip) {
+          return onlyKeys(chip, ['title', 'go']) && 'title' in chip && words(chip.title, CAPS.title)
+            && (chip.go === undefined || (typeof chip.go === 'string' && GO_TOKEN.test(chip.go)));
+        })
+        && day.events.every(function (event) { return weekEventOk(event, first, last); })
+        && day.blocks.every(function (block) { return weekBlockOk(block, first, last, day.date); });
+    });
+    return fine && new Set(refs).size === refs.length && suggested <= WEEK.keep && (d.now_min === -1 || d.days[0].today);
+  }
+
+  KINDS.week = function (body, frame) {        // (the screen is drawn by weekFrame, a layer of its own: a "week" frame is never a
+    if (!checkWeek(frame.body)) {              // card on the board - this only keeps the board's kinds list whole)
+      throw new TypeError('week');
+    }
+  };
+
+  function weekGeom(d) {                       // a minute's place in the rows, in fractions of them
+    var span = d.last - d.first;
+    return function (minute) { return Math.max(0, Math.min(1, (minute - d.first) / span)); };
+  }
+
+  function weekPress(event) {                  // only a real click or key: a script's click is dropped
+    return !!event && event.isTrusted !== false;
+  }
+
+  function weekKeep(ws, refs, nodes) {         // Keep: the app is asked once; the buttons stay (and keep the keyboard) but do nothing meanwhile
+    if (!refs.length || nodes.some(function (node) { return node.getAttribute('aria-disabled') === 'true'; })) {
+      return;
+    }
+    nodes.forEach(function (node) { node.setAttribute('aria-disabled', 'true'); });
+    post('week', {id: ws.id, key: 'keep', refs: refs});
+    setTimeout(function () {
+      nodes.forEach(function (node) { node.removeAttribute('aria-disabled'); });
+    }, KEEP_HOLD_MS);
+  }
+
+  function weekBlock(ws, item, d, at, kind, day) {   // an event or a block on its day's column: its name (clipped) and, tall enough, its time
+    var press = kind === 'suggest' || (kind === 'event' && item.go);
+    var node = make(press ? 'button' : 'div', 'wk-b ' + (kind === 'event' ? 'ev' + (item.state ? ' ' + item.state : '') : kind)
+                    + (kind === 'event' && item.go ? ' opens' : ''));
+    if (press) {
+      node.type = 'button';
+    }
+    node.style.setProperty('--top', (at(item.start) * 100).toFixed(3) + '%');
+    node.style.setProperty('--hgt', ((at(item.end) - at(item.start)) * 100).toFixed(3) + '%');
+    node.style.setProperty('--lane', String(item.lane));
+    node.style.setProperty('--lanes', String(item.lanes));
+    if (item.end - item.start >= WEEK.hour) {
+      node.classList.add('tall');
+    }
+    var word = kind === 'suggest' ? WEEK_WORDS.suggested : kind === 'waits' ? WEEK_WORDS.waitsOk
+      : kind === 'kept' ? WEEK_WORDS.onCalendar : kind === 'event' && item.go ? WEEK_WORDS.opens : '';
+    var tip = make('span', 'wk-tip', item.title + ' · ' + item.time);   // the whole name and the time, on hover or focus
+    tip.setAttribute('aria-hidden', 'true');
+    node.append(make('span', 'wk-bt', item.title), make('span', 'wk-bm', item.time),
+                make('span', 'cal-sr', ', ' + day.name + ' ' + day.num + ', ' + item.time + (word ? ', ' + word : '')), tip);
+    if (kind === 'suggest') {
+      node.appendChild(make('i', 'wk-keep-tag', WEEK_WORDS.keep));
+      node.dataset.fk = 'sg:' + item.ref;
+      node.setAttribute('aria-label', WEEK_WORDS.keep + ': ' + item.title + ', ' + day.name + ' ' + day.num + ', ' + item.time);
+      node.addEventListener('click', function (event) {
+        event.stopPropagation();
+        if (weekPress(event)) {
+          weekKeep(ws, [item.ref], [node, ws.p.keepAll]);
+        }
+      });
+    } else if (kind === 'event' && item.go) {
+      node.dataset.fk = 'ev:' + day.date + ':' + item.start + ':' + item.lane;
+      node.addEventListener('click', function (event) {
+        event.stopPropagation();
+        if (weekPress(event)) {
+          post('go_item', {id: ws.id, token: item.go});
+        }
+      });
+    }
+    return node;
+  }
+
+  function weekChip(ws, chip, day, index) {    // what is due: a small amber chip, its title clipped, with its Go
+    var press = !!chip.go;
+    var node = make(press ? 'button' : 'span', 'wk-chip' + (press ? ' opens' : ''));
+    if (press) {
+      node.type = 'button';
+      node.dataset.fk = 'chip:' + day.date + ':' + index;
+    }
+    var tip = make('span', 'wk-tip', chip.title);
+    tip.setAttribute('aria-hidden', 'true');
+    node.append(make('span', 'wk-ct', chip.title), make('span', 'cal-sr', ', ' + day.name + ' ' + day.num + ', '
+                + (press ? WEEK_WORDS.dueGo : WEEK_WORDS.dueOnly)), tip);
+    if (press) {
+      var arrow = make('i', 'wk-go', '↗');
+      arrow.setAttribute('aria-hidden', 'true');
+      node.appendChild(arrow);
+      node.addEventListener('click', function (event) {
+        event.stopPropagation();
+        if (weekPress(event)) {
+          post('go_item', {id: ws.id, token: chip.go});
+        }
+      });
+    }
+    return node;
+  }
+
+  function makeWeek(id) {
+    var el = make('div', 'cd wk');
+    el.id = 'week';
+    el.setAttribute('role', 'region');
+    el.setAttribute('aria-label', WEEK_WORDS.screen);
+    var p = {};
+    p.panel = make('section', 'cd-fr open wk-panel');
+    var scan = make('div', 'cd-scan');
+    scan.setAttribute('aria-hidden', 'true');
+    p.head = make('div', 'wk-head');
+    p.heading = make('h2', 'wk-title');
+    p.legend = make('p', 'c-mono wk-legend');
+    [['ev', WEEK_WORDS.event], ['sg', WEEK_WORDS.suggests], ['du', WEEK_WORDS.due]].forEach(function (item) {
+      var key = make('span', 'wk-lg');
+      var swatch = make('i', 'wk-sw ' + item[0]);
+      swatch.setAttribute('aria-hidden', 'true');
+      key.append(swatch, document.createTextNode(item[1]));
+      p.legend.appendChild(key);
+    });
+    p.note = make('p', 'wk-note');
+    p.note.setAttribute('aria-live', 'polite');
+    p.keepAll = make('button', 'cd-btn wk-keepall');
+    p.keepAll.type = 'button';
+    p.keepAll.dataset.fk = 'keepall';
+    p.close = make('button', 'cd-btn close wk-close', WEEK_WORDS.close);
+    p.close.type = 'button';
+    p.close.dataset.fk = 'close';
+    var actions = make('div', 'wk-actions');
+    actions.append(p.keepAll, p.close);
+    p.head.append(p.heading, p.legend, p.note, actions);
+    p.scroll = make('div', 'wk-scroll');
+    p.scroll.tabIndex = 0;
+    p.scroll.setAttribute('role', 'group');
+    p.scroll.setAttribute('aria-label', WEEK_WORDS.grid);
+    p.panel.append(scan, p.head, p.scroll);
+    el.appendChild(p.panel);
+    var ws = {id: id, el: el, p: p, data: null, sig: '', open: false};
+    p.keepAll.addEventListener('click', function (event) {
+      event.stopPropagation();
+      var refs = ws.data ? weekSuggested(ws.data) : [];
+      if (weekPress(event) && refs.length) {
+        weekKeep(ws, refs, [p.keepAll].concat(Array.prototype.slice.call(p.scroll.querySelectorAll('.wk-b.suggest'))));
+      }
+    });
+    p.close.addEventListener('click', function (event) {
+      event.stopPropagation();
+      if (weekPress(event)) {
+        post('week', {id: ws.id, key: 'close'});
+      }
+    });
+    return ws;
+  }
+
+  function weekSuggested(d) {                  // the refs of the blocks the screen suggests, in the week's order
+    var refs = [];
+    d.days.forEach(function (day) {
+      day.blocks.forEach(function (block) {
+        if (block.state === 'suggest') {
+          refs.push(block.ref);
+        }
+      });
+    });
+    return refs;
+  }
+
+  function fillWeek(ws, message) {
+    var d = message.body, p = ws.p, at = weekGeom(d);
+    var scrollTop = p.scroll.scrollTop, focusKey = document.activeElement && document.activeElement.dataset
+      ? document.activeElement.dataset.fk : '';
+    ws.data = d;
+    p.heading.textContent = message.title;
+    p.note.textContent = d.note;
+    p.note.hidden = !d.note;
+    var refs = weekSuggested(d);
+    p.keepAll.textContent = WEEK_WORDS.keepAll + (refs.length > 1 ? ' · ' + refs.length : '');
+    p.keepAll.setAttribute('aria-label', WEEK_WORDS.keepAll + (refs.length ? ', ' + refs.length : ''));
+    p.keepAll.hidden = !refs.length;
+    p.scroll.textContent = '';
+    var top = make('div', 'wk-top');
+    var corner = make('div', 'wk-corner');
+    top.appendChild(corner);
+    d.days.forEach(function (day) {
+      var head = make('div', 'wk-dh' + (day.today ? ' today' : ''));
+      head.append(make('span', 'c-mono wk-dn', day.name), make('span', 'wk-dd', String(day.num)));
+      if (day.more) {
+        var more = make('span', 'c-mono wk-more', '+' + day.more);
+        more.appendChild(make('span', 'cal-sr', WEEK_WORDS.moreEvents));
+        head.appendChild(more);
+      }
+      top.appendChild(head);
+    });
+    top.appendChild(make('div', 'c-mono wk-bl', WEEK_WORDS.due));
+    d.days.forEach(function (day) {
+      var band = make('div', 'wk-band');
+      day.allday.forEach(function (title) {
+        var line = make('span', 'wk-ad');
+        line.append(make('i', 'c-mono wk-adw', WEEK_WORDS.allDay), make('span', 'wk-adt', title));
+        band.appendChild(line);
+      });
+      day.chips.forEach(function (chip, index) { band.appendChild(weekChip(ws, chip, day, index)); });
+      if (day.chips_more) {
+        band.appendChild(make('span', 'c-mono wk-chips-more', '+' + day.chips_more + WEEK_WORDS.moreDue));
+      }
+      top.appendChild(band);
+    });
+    var body = make('div', 'wk-body');
+    var axis = make('div', 'wk-axis');
+    axis.setAttribute('aria-hidden', 'true');
+    d.ticks.forEach(function (tick) {
+      var label = make('span', 'c-mono', tick.text);
+      label.style.setProperty('--top', (at(tick.at) * 100).toFixed(3) + '%');
+      axis.appendChild(label);
+    });
+    body.appendChild(axis);
+    d.days.forEach(function (day) {
+      var col = make('div', 'wk-col' + (day.today ? ' today' : ''));
+      day.events.forEach(function (event) { col.appendChild(weekBlock(ws, event, d, at, 'event', day)); });
+      day.blocks.forEach(function (block) { col.appendChild(weekBlock(ws, block, d, at, block.state, day)); });
+      if (day.today && d.now_min >= 0) {
+        var line = make('i', 'wk-now');
+        line.setAttribute('aria-hidden', 'true');
+        line.style.setProperty('--top', (at(d.now_min) * 100).toFixed(3) + '%');
+        col.appendChild(line);
+      }
+      body.appendChild(col);
+    });
+    p.scroll.append(top, body);
+    if (!ws.open) {                            // the first time: the hours that matter - from an hour or two before now
+      ws.open = true;
+      var fraction = d.now_min >= 0 ? Math.max(0, at(d.now_min) - 0.12) : 0;
+      scrollTop = Math.round(body.getBoundingClientRect().height * fraction);
+    }
+    p.scroll.scrollTop = scrollTop;
+    if (focusKey) {                            // the keyboard stays where it was (the screen is drawn again after a Keep or a read)
+      var back = Array.prototype.filter.call(ws.el.querySelectorAll('[data-fk]'), function (node) {
+        return node.dataset.fk === focusKey;
+      })[0] || p.close;
+      back.focus({preventScroll: true});
+    }
+  }
+
+  function orbWeek(snap) {                     // the orb in its corner while the screen shows
+    if (!weekScreen || !canvas || !ORB) {
+      return;
+    }
+    var places = orbPlaces();
+    setCodeOrb(places.corner.s, {x: places.corner.x, y: places.corner.y}, snap);
+  }
+
+  function weekButton(on) {                    // the CALENDAR button of the top row lights while the screen is up
+    var c = canvas;
+    if (!c || !c.buttons || !c.buttons.calendar) {
+      return;
+    }
+    c.buttons.calendar.classList.toggle('on', on);
+    c.buttons.calendar.setAttribute('aria-pressed', on ? 'true' : 'false');
+    fitTopRow();
+  }
+
+  function weekFrame(message) {                // a "week" frame: this screen (made at the first one), in place after
+    if (!onlyKeys(message, FRAME_FIELDS) || typeof message.id !== 'string' || !ID.test(message.id)
+        || !words(message.title, CAPS.title) || !words(message.meta, CAPS.meta)
+        || !words(message.status_text, CAPS.status_text) || !words(message.status_meta, CAPS.status_meta)
+        || !words(message.waits, CAPS.waits) || STATUSES.indexOf(message.status) < 0
+        || typeof message.changed !== 'boolean' || typeof message.pinned !== 'boolean'
+        || typeof message.closed !== 'boolean' || message.group !== undefined || message.fact !== undefined
+        || (message.retry !== undefined && message.retry !== false) || !checkWeek(message.body)) {
+      return drop('shape');
+    }
+    if ((weekScreen && weekScreen.id !== message.id) || codeScreen || meetScreen) {
+      post('week', {id: message.id, key: 'close'});      // one screen at a time: the CODE and MEETING screens come first
+      return drop('shape');
+    }
+    var c = makeCanvas();
+    var sig = JSON.stringify(message);
+    if (weekScreen && weekScreen.sig === sig) {
+      return true;                             // nothing changed: the screen is not drawn again
+    }
+    var fresh = !weekScreen;
+    if (fresh) {
+      weekScreen = makeWeek(message.id);
+      c.el.appendChild(weekScreen.el);
+      document.documentElement.classList.add('week-on');
+    }
+    weekScreen.sig = sig;
+    fillWeek(weekScreen, message);
+    if (fresh) {
+      weekScreen.el.classList.add('entering');
+      var ws = weekScreen;
+      setTimeout(function () { if (weekScreen === ws) { ws.el.classList.remove('entering'); } }, 600 * K + 60);
+      weekButton(true);
+    }
+    orbWeek(fresh);
+    return true;
+  }
+
+  function dropWeek() {                        // another screen takes the page: the CALENDAR screen goes and the app is told
+    if (weekScreen) {
+      var gone = weekScreen.id;
+      removeWeek();
+      post('week', {id: gone, key: 'close'});
+    }
+  }
+
+  function removeWeek() {                      // the app took the screen away: the board and the orb as they were
+    var ws = weekScreen;
+    if (!ws) {
+      return;
+    }
+    weekScreen = null;
+    ws.el.remove();
+    document.documentElement.classList.remove('week-on');
+    weekButton(false);
+    setCodeOrb(1);
+    schedulePack('full');
+  }
+
+  function weekLook() {                        // the screen as it is now, in numbers and words (the probes' own word on it)
+    var ws = weekScreen;
+    if (!ws || !ws.data) {
+      return null;
+    }
+    var p = ws.p, d = ws.data;
+    var box = function (node) {
+      var r = node.getBoundingClientRect();
+      return [Math.round(r.left * 10) / 10, Math.round(r.top * 10) / 10, Math.round(r.width * 10) / 10,
+              Math.round(r.height * 10) / 10];
+    };
+    var shown = function (node) { return !node.hidden && node.getClientRects().length > 0; };
+    var cols = Array.prototype.slice.call(p.scroll.querySelectorAll('.wk-col'));
+    var heads = Array.prototype.slice.call(p.scroll.querySelectorAll('.wk-dh'));
+    var bands = Array.prototype.slice.call(p.scroll.querySelectorAll('.wk-band'));
+    var view = p.scroll.getBoundingClientRect();
+    var texts = [];                            // every name the screen draws, as the box of the part of it that shows
+    Array.prototype.forEach.call(ws.el.querySelectorAll('.wk-bt, .wk-ct, .wk-adt, .wk-title, .wk-dn, .wk-dd, .wk-more, .wk-keep-tag'), function (node) {
+      if (!shown(node)) {
+        return;
+      }
+      var r = node.getBoundingClientRect(), owner = node.closest('.wk-b, .wk-chip, .wk-ad') || node;
+      var o = owner.getBoundingClientRect();
+      var l = Math.max(r.left, o.left), t = Math.max(r.top, o.top, view.top), rr = Math.min(r.right, o.right),
+        b = Math.min(r.bottom, o.bottom, view.bottom);
+      var sticky = !!node.closest('.wk-top, .wk-head');
+      if (!sticky && (t >= view.bottom || b <= view.top)) {
+        return;
+      }
+      texts.push({cls: node.className, text: node.textContent, box: [Math.round(l * 10) / 10, Math.round(t * 10) / 10,
+                  Math.round((rr - l) * 10) / 10, Math.round((b - t) * 10) / 10], clipped: node.scrollWidth > node.clientWidth});
+    });
+    return {
+      id: ws.id, root: ws.el.className, title: p.heading.textContent, note: p.note.hidden ? '' : p.note.textContent,
+      keep_all: {hidden: p.keepAll.hidden, text: p.keepAll.textContent, label: p.keepAll.getAttribute('aria-label'),
+                 disabled: p.keepAll.getAttribute('aria-disabled') === 'true', box: box(p.keepAll)},
+      close: {text: p.close.textContent, box: box(p.close)}, panel: box(p.panel), scroll: box(p.scroll),
+      scrolled: p.scroll.scrollTop, scroll_height: p.scroll.scrollHeight, client_height: p.scroll.clientHeight,
+      ticks: Array.prototype.map.call(ws.el.querySelectorAll('.wk-axis span'), function (n) { return n.textContent; }),
+      days: d.days.map(function (day, index) {
+        var col = cols[index], head = heads[index], band = bands[index];
+        return {
+          date: day.date, today: head.classList.contains('today'), name: head.querySelector('.wk-dn').textContent,
+          num: head.querySelector('.wk-dd').textContent, more: head.querySelector('.wk-more') ? head.querySelector('.wk-more').textContent : '',
+          head: box(head), col: box(col), band: box(band),
+          allday: Array.prototype.map.call(band.querySelectorAll('.wk-adt'), function (n) { return n.textContent; }),
+          chips: Array.prototype.map.call(band.querySelectorAll('.wk-chip'), function (n) {
+            return {text: n.querySelector('.wk-ct').textContent, go: n.tagName === 'BUTTON', box: box(n), fk: n.dataset.fk || ''};
+          }),
+          chips_more: band.querySelector('.wk-chips-more') ? band.querySelector('.wk-chips-more').textContent : '',
+          blocks: Array.prototype.map.call(col.querySelectorAll('.wk-b'), function (n) {
+            return {cls: n.className, tag: n.tagName, text: n.querySelector('.wk-bt').textContent,
+                    time: n.querySelector('.wk-bm').textContent, box: box(n), fk: n.dataset.fk || '',
+                    time_shown: getComputedStyle(n.querySelector('.wk-bm')).display !== 'none',
+                    keep_tag: !!n.querySelector('.wk-keep-tag')};
+          }),
+          now: col.querySelector('.wk-now') ? box(col.querySelector('.wk-now')) : null
+        };
+      }),
+      texts: texts,
+      focusables: Array.prototype.filter.call(ws.el.querySelectorAll('button, [tabindex]'), function (n) {
+        return !n.hidden && n.getClientRects().length > 0 && n.tabIndex >= 0;
+      }).map(function (n) { return n.dataset.fk || (n === p.scroll ? 'scroll' : n.textContent); }),
+      orb: [Math.round(orbPlaces().rest.x), Math.round(orbPlaces().rest.y)],
+      buttons: canvas && canvas.buttons.calendar ? {on: canvas.buttons.calendar.classList.contains('on'),
+                                                    pressed: canvas.buttons.calendar.getAttribute('aria-pressed')} : null
+    };
   }
 
   function connect() {
@@ -10209,6 +11402,7 @@
       placeCanvas();                           // the canvas: the orb's place and size, the board's top
       placeCode();                             // the CODE screen: its ring and beams follow the orb
       orbMeeting(true);                        // the MEETING screen: the orb to its place at once, then its ring and beams
+      orbWeek(true);                           // the CALENDAR screen: the orb in its corner
       placeMeeting();
       revealMeeting();
       var settling = document.hidden || performance.now() - lay.shownAt < SHOWN_QUIET_MS;
@@ -10248,6 +11442,9 @@
       },
       meeting: function () {                   // the MEETING screen as it is now, in numbers and words (null: not showing)
         return meetingLook();
+      },
+      week: function () {                      // the CALENDAR screen as it is now, in numbers and words (null: not showing)
+        return weekLook();
       }
     }),
     writable: false, configurable: false, enumerable: false

@@ -249,7 +249,7 @@ class SayScheduleTests(SayCase):
         self.done(card)
         self.assertEqual([call[0] for call in self.writes(self.personal)], ["create"])
         self.assertIn(card.id, self.c._undos)
-        self.assertEqual(self.next_up.plan().mark("nt-" + PAGE), ("✓ Today 8 PM", False))            # the row's mark, as the board's
+        self.assertEqual(self.next_up.plan().mark("nt-" + PAGE), ("✓ 8 PM", False))            # the row's mark, as the board's
         self.assertEqual(self.notion_calls(), before)                                       # Notion is never written
         self.assertFalse(any(item.kind == actions.TODO for item in self.c._actions))
 

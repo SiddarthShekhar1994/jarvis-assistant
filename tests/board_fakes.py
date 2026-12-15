@@ -111,7 +111,11 @@ class StandInBoard(view.BoardView):
 
         try:
             checked = protocol.check_request(kind, json.dumps(payload), self.known_ids(), self.retryable_ids(),
-                                             self._meeting_ids if kind == "meeting" else None)   # noqa: SLF001
+                                             self._meeting_ids if kind == "meeting" else None,   # noqa: SLF001
+                                             self._next_rows if kind in ("later", "schedule") else None,   # noqa: SLF001
+                                             self._strip_refs if kind == "keep_block" else None,   # noqa: SLF001
+                                             self._week_refs if kind == "week" else None,   # noqa: SLF001
+                                             self._hack_refs if kind in ("later", "hackathon") else None)   # noqa: SLF001
         except protocol.Refused:
             return False
         self._on_request(checked)

@@ -128,8 +128,8 @@ from . import (alive, approvals_view, batch, brief_view, briefing_view, context_
                standing_view, states_view, transcript_view, voice_approve, voice_fx)
 from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, career_daily, career_done,
                desk_view, digest,
-               go_links, next_up_ui, overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan,
-               trust)
+               go_links, hackathons, next_up_ui, overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan,
+               trust, week_ledger, weekly_review_ui)
 from . import dock as dock_mod
 from .standing import inbox as inbox_run
 from . import holo, home, hud, window_chrome
@@ -1614,6 +1614,7 @@ class ReadingView(QWidget):
         self._board_held = False                  # part 5c: a Clear's Bring back is offered: the desk stays for it
         self._frame_lit = False                   # part 5c: a frame is lit (every ring's core glow halves)
         self._board_big = False                   # part 5c: a frame is open big (the view spans both columns)
+        self._week_on = False                     # the CALENDAR screen (a layer over the whole canvas) is up
         self._chrome_dim = 1.0                    # part 5c: the Dock and the header's strength (open big: 0.2)
         self._chrome_effects: list[Any] = []
         self._chrome_anim: Any = None
@@ -2942,8 +2943,17 @@ class ReadingView(QWidget):
         """A frame is open big (part 5c): the board's view covers the conversation, so F6 skips it. On the canvas the
         offer's or the error's tile hides meanwhile: it never covers the big frame (canvas part 5B)."""
         self._board_big = bool(big)
+        self._sync_side_cover()
+
+    def set_week_on(self, on: bool) -> None:
+        """The CALENDAR screen is up or gone (week_ui): it fills the frames' area, so the offer's or the error's tile - a native
+        widget, which a page cannot draw under - hides meanwhile, as it does for a frame open big."""
+        self._week_on = bool(on)
+        self._sync_side_cover()
+
+    def _sync_side_cover(self) -> None:
         if self._canvas_page is not None:
-            self._canvas_page.set_side_covered(self._board_big and self._canvas)
+            self._canvas_page.set_side_covered(self._canvas and (self._board_big or self._week_on))
 
     def board_big(self) -> bool:
         return self._board_big
@@ -6948,6 +6958,9 @@ class AppController(QObject):
             action_store = ActionStore(config.data_dir / ACTIONS_FILE)
         self._store = action_store
         self._todo_done = todo_done.TodoDoneStore(Path(config.data_dir) / todo_done.TODO_DONE_FILE)   # ticked deadlines
+        self.week_ledger = week_ledger.WeekLedger(config.data_dir)   # ticks and Schedule blocks for the weekly review (week_ledger.py)
+        self.weekly_review_shown: Any = None       # the weekly_review.Review the Now group's "Week in review" frame draws (None: no frame)
+        self.weekly_review_events: Any = None      # next week's calendar events for that frame's Schedule times (None: none offered)
         # The Notion to-do database ([todo] notion_database; todo_notion): its last good read, the ticks not sent yet. None
         # while the setting is empty: nothing of it exists then and the list is the page's and the calendar's.
         self._tn_db = str(getattr(getattr(config, "todo", None), "notion_database", "") or "")
@@ -7028,6 +7041,7 @@ class AppController(QObject):
         self._ca_pending = False                  # a scan of the cards for ones to carry out is queued
         self._ca_inflight: dict[str, str] = {}     # card id -> the autonomy kind Jarvis is carrying it out under
         self._ca_auto = ""                         # the card _ca_go is approving itself right now (its LIVE step says so)
+        self._board_cards: set[str] = set()        # calendar cards a board press asked for (NEXT UP's Schedule, a Keep): no switch to LIVE
         self._calendars: dict[str, Any]
         self._senders: dict[str, Any]
         self._google_accounts: dict[str, Any] = {}   # build_accounts' (no factories): shared by Ask's readers
@@ -7061,7 +7075,7 @@ class AppController(QObject):
         self.ask: Any = self._create_ask(ask_factory)   # ask_ui.AskController, or None while [ask] is off
         self.instant: Any = self._create_instant()      # [instant]: Jarvis's own answers and timers, or None
         if self.ask is not None:
-            self.ask.set_next_up_gate(self._next_up_say)   # "do the survey tonight at 8", "postpone it to tomorrow" (next_up_say)
+            self.ask.set_next_up_gate(self._words_gate)   # "weekly review" (review_say), then "do the survey tonight at 8" (next_up_say)
         self._create_memory()                           # the productivity bundle's memory (needs Ask)
         self.productivity: Any = self._create_productivity()   # the bundle's day read and offers (needs Ask)
         self.meetings: Any = self._create_meetings()    # [meetings]: the meeting recorder, or None while it is off
@@ -7081,9 +7095,16 @@ class AppController(QObject):
         self.standing: Any = self._create_standing()    # [standing]: the Agents screen and its cards, or None
         self.capture: Any = self._create_capture()      # build plan item 3: drops, pastes and the CAPTURE cards
         self.docs: Any = self._create_docs()            # build plan item 5: [docs] documents and datasheets, or None
+        self.hackathons: Any = hackathons.Hackathons(self)   # the Hackathons frame's data and its Not for me (hackathons.py)
         self.settings_ui: Any = self._create_settings()   # Windows settings by recipe: the card in Now (settings_ui)
         self.coder_ui: Any = self._create_coder()       # "Jarvis codes for you": the CODE screen's wiring (coder_ui)
         self.meeting_live: Any = self._create_meeting_live()   # [meetings] live: the MEETING screen's call (meeting_live_ui)
+        self.week_ui: Any = self._create_week()         # the CALENDAR screen: the week from today (week_ui), or None
+        # The weekly review (weekly_review_ui.py): on the 30-second tick the Sunday frame comes up (and goes at Monday 04:00);
+        # "weekly review" typed or said asks for it (review_say, the Ask gate below).
+        self.weekly_review: Any = weekly_review_ui.WeeklyReviewController(
+            self, marks=weekly_review_ui.Marks(Path(config.data_dir) / weekly_review_ui.MARKS_FILE), inline=PROD_INLINE, parent=self)
+        self._digest_timer.timeout.connect(self._weekly_review_tick)
         self.window.reading.set_find_actions(self.productivity is not None)   # offers' links in the Find list
         # Jarvis's own voice: silent unless injected; start() builds the real one ([assistant] speak).
         self._voice_injected = voice_factory is not None
@@ -10036,7 +10057,8 @@ class AppController(QObject):
         self._hints.pop(action.id, None)
         self._result_notes.pop(action.id, None)
         task = self._live_action_task(action)
-        self._live_auto_open(_live.TASK_ACTION, task.id)
+        if action.id not in self._board_cards:      # (a block the owner asked for on the board stays on the board: the toast says it)
+            self._live_auto_open(_live.TASK_ACTION, task.id)
         self._jobs[action.id] = _STAGE_WORKING
         self._running[action.id] = (action, True)
         logger.info("Approved action %s (%s, %s): carrying it out now", action.id, action.kind,
@@ -10265,6 +10287,8 @@ class AppController(QObject):
         self._jobs.pop(action_id, None)
         if getattr(self, "instant", None) is not None:
             self.instant.forget_calendar()               # round 2: an Undo may have changed a calendar
+        if getattr(self, "week_ui", None) is not None:
+            self.week_ui.forget_calendar()               # the CALENDAR screen reads its week again (its cache is old now)
         offer = self._undos.get(action_id)
         action = offer.action if offer is not None else self._shown(action_id)
         status = getattr(outcome, "status", "")
@@ -10275,6 +10299,7 @@ class AppController(QObject):
             own = done is not None and not done.undone and not done.failed    # Jarvis did it by itself
             self._undos.pop(action_id, None)
             self._carried.pop(action_id, None)
+            self.next_up.on_card_undone(action_id)           # a Schedule block undone is not one the weekly review counts
             self._hints[action_id] = UNDONE_NOTES.get(action.kind, "Undone.")
             self._activity(hud.TAG_STOP, f"Undone: {_action_phrase(action)}",
                            f"{kind_label(action).upper()} {DOT} {UNDO_GONE_SUB.get(action.kind, 'undone')}")
@@ -10398,14 +10423,17 @@ class AppController(QObject):
             if target is None:                         # not a page of its last read (or the cache), or as it is asked
                 return False
             logger.info("A Notion to-do was %s on the board", "ticked" if done else "un-ticked")
+            self._ledger_tick(key, "notion", getattr(self._tn.row(page_id), "title", ""), bool(done))
             self._tn_request(query=False)
             return True
         if key.startswith(DEADLINE_KEY_PREFIX):
             now = self._now()
-            if key not in {deadline_key(item.title, item.due, now) for item in self._merged_deadlines}:
+            titles = {deadline_key(item.title, item.due, now): item.title for item in self._merged_deadlines}
+            if key not in titles:
                 return False
             logger.info("A deadline was %s on the board", "ticked" if done else "un-ticked")
             self._todo_done.set(key, bool(done))
+            self._ledger_tick(key, "deadline", titles[key], bool(done))
             return True
         action = self._current(key)
         if action is None or action.kind != TODO or key in self._jobs or key in self._undos:
@@ -10417,12 +10445,54 @@ class AppController(QObject):
         if not changed:
             return False
         logger.info("Action %s %s on the board", key, "ticked" if done else "un-ticked")
+        self._ledger_tick(key, "card", _activity_title(action), bool(done))
         self._hints.pop(key, None)
         self._show_card_state(key)
         if done:
             self._activity(hud.TAG_DONE, f"Done: {_activity_title(action)}", kind_label(action).upper())
         self._refresh_actions_ui()
         return True
+
+    def _ledger_tick(self, key: str, kind: str, title: str, done: bool) -> None:
+        """The weekly review's tick ledger (week_ledger.py): a tick is kept, an un-tick removes it; never raises. A tick Notion
+        refuses later stays here (nothing calls this for the revert)."""
+        if done:
+            week_ledger.note(self.week_ledger, "tick", key, kind, title)
+        else:
+            week_ledger.note(self.week_ledger, "untick", key)
+
+    def show_weekly_review(self, review: Any, events: Any = None) -> None:
+        """Hold ``review`` (weekly_review.Review) so the Now group draws its "Week in review" frame, which is brought up at once (and
+        comes back if the owner had closed the one before). ``events``: next week's calendar events (gcal.EventBrief), for the free
+        times of a slipped row's Schedule; None: none offered (Pick a time still is). Part 4 builds the review and decides when; the
+        frame only draws what is held. Never raises."""
+        self.weekly_review_shown = review
+        self.weekly_review_events = list(events) if events is not None else None
+        if review is not None:
+            logger.info("Weekly review: a review is shown (%d slipped)", len(getattr(review, "slipped", ()) or ()))
+        self._tell_now_group("review_changed")
+
+    def close_weekly_review(self, refresh: bool = True) -> None:
+        """The owner closed the "Week in review" frame (or part 4 puts it away): nothing is held and the ledger notes that this week's
+        review was closed, so it is not shown again for that week. ``refresh``: the Now group is told (False from the group's own sync, which
+        has taken the frame away already). Never raises."""
+        review, self.weekly_review_shown, self.weekly_review_events = self.weekly_review_shown, None, None
+        if review is None:
+            return
+        if not getattr(review, "partial", False):       # (a "week so far" is not the week's review: the Sunday one still comes)
+            week_ledger.note(self.week_ledger, "close_review", review.week_start)
+        logger.info("Weekly review: closed")
+        if refresh:
+            self._tell_now_group("refresh")
+
+    def _tell_now_group(self, method: str) -> None:
+        try:
+            desk = getattr(getattr(self, "look", None), "desk", None)
+            now = getattr(getattr(desk, "canvas", None), "now", None)
+            if now is not None:
+                getattr(now, method)()
+        except Exception as exc:  # noqa: BLE001 - the Now group's next sync draws it
+            logger.debug("Weekly review: the Now group was not told (%s)", type(exc).__name__)
 
     def deny_action(self, action_id: str) -> None:
         if self._decision_click_too_soon() or self._locked_out(action_id):
@@ -10918,6 +10988,8 @@ class AppController(QObject):
         writes_running = running[1] if running is not None else bool(action is not None and action.carried)
         if getattr(self, "instant", None) is not None and not getattr(action, "sends_mail", False):
             self.instant.forget_calendar()               # round 2: a card changed a calendar: read it again next time
+        if getattr(self, "week_ui", None) is not None and not getattr(action, "sends_mail", False):
+            self.week_ui.forget_calendar()               # the CALENDAR screen: its week is read again from Google
         if writes_running and action is not None and not _adds_event(action):
             self._carried_result(action, result, error, status)
         else:   # the worker saved the result itself (writes_running)
@@ -10955,6 +11027,47 @@ class AppController(QObject):
         elif ok and action is not None:
             self._tr_note(action, "approve")         # the owner's click went through
         self._ca_schedule()          # the next card that may go by itself goes now (one at a time)
+
+    def _words_gate(self, text: str, spoken: bool) -> bool:
+        """The Ask bar's first words gate: "weekly review" (review_say), then Later / Schedule of a NEXT UP row (next_up_say). The two
+        read different words, so the order only saves time. False: an ordinary Ask."""
+        return self._review_say(text, spoken) or self._next_up_say(text, spoken)
+
+    def _review_say(self, text: str, spoken: bool) -> bool:
+        """"weekly review", "how was my week", "review last week" (review_say): the review is made now on any day and put on the board
+        (weekly_review_ui.ask); its one line, "Week so far: ..." while the week is not over, goes to the conversation, the bar and (when
+        replies are spoken) the voice. No planner run, no Claude. False: the words are an ordinary Ask. Never logged: the words."""
+        from . import review_say
+
+        controller = getattr(self, "weekly_review", None)
+        found = review_say.parse(text)
+        if found is None or controller is None or self.state == STATE_QUITTING:
+            return False
+
+        def answer(review: Any, line: str) -> None:
+            reply = line if review is not None and line else review_say.FAILED_LINE
+            self._jarvis(reply)
+            if self.ask is not None:
+                self.ask.show_note(reply, hud_text=reply)
+            if self.config.assistant.speak_replies:
+                self._say(KIND_RESULT, reply)
+
+        self._you(text)
+        if not controller.ask(answer, last=found.last):
+            answer(None, "")
+        return True
+
+    def _say_review(self, text: str, key: str) -> bool:
+        """The weekly review's one spoken line (weekly_review_ui): a chat line too, so it is in the conversation."""
+        self._jarvis(text, tone=hud.TONE_IDLE, context=False)
+        return self._say(KIND_NOTICE, text, key=key)
+
+    def _weekly_review_tick(self) -> None:
+        """Every DIGEST_TICK_MS: the weekly review's own check (weekly_review_ui.tick); never raises."""
+        controller = getattr(self, "weekly_review", None)
+        if controller is None or self.state != STATE_READING or self._shut_down:
+            return
+        controller.tick()
 
     def _next_up_say(self, text: str, spoken: bool) -> bool:
         """Typed or said Later / Schedule of a NEXT UP row, or its "undo" (ask_ui's next-up gate; next_up_ui.NextUp.say): the one
@@ -19553,6 +19666,14 @@ class AppController(QObject):
         meetings.live = controller
         return controller
 
+    def _create_week(self) -> Any:
+        """week_ui.WeekController while the calendar is on (the canvas's CALENDAR button and its screen); None otherwise."""
+        if not self.config.calendar.enabled:
+            return None
+        from . import week_ui
+
+        return week_ui.WeekController(self, parent=self)
+
     def on_meeting(self, frame_id: str, key: str, card: str, why: str = "") -> bool:
         """A press on the MEETING screen (desk_ui, after the page's "meeting" request and its checks): the owner's own
         click, taken only when it can be now (meeting_live_ui.MeetingLiveUi.on_meeting); True when it was. ``why``: the
@@ -20231,6 +20352,10 @@ class AppController(QObject):
             self.coder_ui.shutdown()      # a coding job that runs is stopped (its files stay as they are)
         if getattr(self, "meeting_live", None) is not None:
             self.meeting_live.shutdown()  # a live call's transcript is saved, its Claude Code let go
+        if getattr(self, "week_ui", None) is not None:
+            self.week_ui.shutdown()       # the CALENDAR screen is not sent again
+        if getattr(self, "weekly_review", None) is not None:
+            self.weekly_review.shutdown()   # the weekly review is not made or said any more
         if getattr(self, "task_feed", None) is not None:
             self.task_feed.shutdown()  # the task's panel and cards: before the HUD's windows go
         if getattr(self, "desktop", None) is not None:

@@ -1173,10 +1173,11 @@ class DocsController(QObject):
             if not sheet.columns:
                 taken.append(run.id)
                 continue
+            grown = self._grown_columns(sheet, getattr(job, "name", "") or run.job_name)
             typed: list[dict[str, Any]] = []
             for raw in run.rows[:20]:
                 cells: dict[str, Any] = {}
-                for column, text in zip(sheet.columns, raw):
+                for column, text in zip([*sheet.columns, *grown], raw):
                     if not str(text).strip():
                         continue                                   # a blank cell: empty, never a checkbox's "no"
                     value, reason = model.parse_value(column, text)
@@ -1199,6 +1200,7 @@ class DocsController(QObject):
             if not items:
                 taken.append(run.id)                               # nothing new in it
                 continue
+            self._propose_grown(sheet, grown, items, **source)
             sheet.pending, let_go = proposals.add_pending(sheet.pending, items, model.MAX_PENDING_ROWS)
             if not self.store.save_sheet(item_id, sheet, version=None):
                 self._let_go[item_id] = self._let_go.get(item_id, 0) + let_go
@@ -1218,6 +1220,85 @@ class DocsController(QObject):
             for item_id, ids in fresh.items():
                 self.auto_keep(item_id, ids)
         return len(taken)
+
+    def _grown_columns(self, sheet: Any, agent_name: Any) -> list[model.Column]:
+        """The columns the agent's preset gained after this sheet was made (radar.GROWN: the Hackathons radar's Summary and Apply)
+        that the sheet lacks, as columns of their own (ids of their own, or those of the pending column change that already
+        proposes them): a run's rows are typed with them too. [] for any other agent, a sheet that has them, or a sheet with no
+        room for them (20 columns). Nothing is written here."""
+        from .standing import radar
+
+        wanted = radar.grown_columns(agent_name, [column.name for column in sheet.columns])
+        if not wanted or len(sheet.columns) + len(wanted) > model.MAX_COLUMNS:
+            return []
+        waiting = proposals.needs_columns(sheet)
+        known = {model.fold(column.name): column for column in proposals._columns_of(waiting or {})}  # noqa: SLF001
+        made: list[model.Column] = []
+        for name, type_, choices in wanted:
+            column = known.get(model.fold(name))
+            if column is None:
+                column, _why = model.check_column(name, type_, choices, taken=tuple(c.name for c in sheet.columns))
+            if column is not None:
+                made.append(column)
+        return made
+
+    def _propose_grown(self, sheet: Any, grown: list[model.Column], items: list[dict[str, Any]], *, source: str, run: str,
+                       made: str) -> None:
+        """When ``items`` (a run's proposed rows and cells) use ``grown`` columns the sheet does not have yet and no pending
+        column change proposes them, put that change first: it appends the columns at the right end (proposals.apply_sheet never
+        reorders, renames or removes one) and is kept first by any Keep."""
+        if not grown:
+            return
+        ids = {column.id for column in grown}
+        used = any(ids & set(item.get("cells") or {}) or item.get("column") in ids for item in items)
+        waiting = proposals.needs_columns(sheet)
+        present = {column.id for column in proposals._columns_of(waiting or {})}  # noqa: SLF001
+        if not used or ids <= present:
+            return
+        item = proposals.sheet_columns([column for column in grown if column.id not in present], source=source, run=run,
+                                       made=made)
+        item["by"] = str(items[0].get("by") or "")
+        items.insert(0, item)
+
+    # ---- one cell, on the owner's click from the board (the Hackathons frame's "Not for me") -----------------------------
+
+    def set_cell(self, item_id: str, row_id: str, column_id: str, value: Any) -> tuple[bool, Any]:
+        """One cell of a kept row of a sheet, set the way the owner's own typing in the sheet is saved (what he typed is saved
+        first, the sheet is read again, the cell is changed, the sheet is saved, the list and the sheet's frame are drawn again;
+        what waits for Keep stays as it was). ``value`` is checked by the column's own type (a choice must be one of its choices);
+        None clears the cell. (True, the cell's value before) when it was set, (False, None) when it could not be (the sheet is
+        gone or read-only, the row or column is gone, the value does not fit, or it could not be saved). Only the owner's click
+        calls this: nothing proposed by an agent or by Ask goes through it."""
+        info = self.store.info(item_id)
+        if info is None or info.trashed or info.kind != model.KIND_SHEET or self.store.read_only:
+            return False, None
+        self.flush()
+        sheet = self.store.read_sheet(item_id)
+        if sheet is None or sheet.read_only:
+            return False, None
+        row, column = sheet.row(row_id), sheet.column(column_id)
+        if row is None or column is None:
+            return False, None
+        checked = None
+        if value is not None:
+            checked, reason = model.parse_value(column, value)
+            if reason or checked is None:
+                return False, None
+        was = row.cells.get(column_id)
+        if checked is None:
+            row.cells.pop(column_id, None)
+        else:
+            row.cells[column_id] = checked
+        reason = self.store.save_sheet(item_id, sheet)
+        if reason:
+            logger.info("Docs: %s not saved (%s)", item_id, reason)
+            return False, None
+        logger.info("Docs: a cell of %s was set on the owner's click", item_id)
+        self.refresh_list()
+        if self._current == item_id:
+            self.show_item(item_id, keep_mode=True, focus=False)
+        self._show_frame(item_id, refresh=True)
+        return True, was
 
     # ---- links ------------------------------------------------------------------------------------------------
 

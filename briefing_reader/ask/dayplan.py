@@ -166,13 +166,17 @@ def plan_window(now: datetime, part: str, settings: Any, zone: str, *, evening_f
 # Free time
 # --------------------------------------------------------------------------
 
-def _other_guest(brief: EventBrief, own: Collection[str]) -> bool:
+def other_guest(brief: EventBrief, own: Collection[str]) -> bool:
+    """The event has a guest besides the owner (``own``: his own addresses)."""
     owned = {str(address).casefold() for address in own}
     for guest in brief.guests:
         address = (guest.email or "").strip()
         if address and address.casefold() not in owned and not any(same_mailbox(address, mine) for mine in own):
             return True
     return False
+
+
+_other_guest = other_guest      # (the old private name)
 
 
 def busy_event(brief: EventBrief) -> bool:
@@ -202,7 +206,7 @@ def _busy(events: Mapping[str, Sequence[EventBrief]], zone: str,
             span = event_span(brief, zone)
             if span is None or span[1] <= span[0]:
                 continue
-            found.append((span[0], span[1], brief, _other_guest(brief, own)))
+            found.append((span[0], span[1], brief, other_guest(brief, own)))
     found.sort(key=lambda item: (item[0], item[1]))
     return found
 
