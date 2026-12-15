@@ -199,6 +199,13 @@ class InputTests(unittest.TestCase):
         got = decide("Get-Date", description="what time is it", timeout=5000, run_in_background=False)
         self.assertTrue(got.is_card)
 
+    def test_a_timeout_above_an_hour_is_a_bad_input(self) -> None:
+        for timeout in (3_600_001, 3_600_000.5, 10 ** 400, 1e308, float("inf")):
+            got = policy.decide(TOOL, {"command": "Get-Date", "timeout": timeout}, make_job())
+            self.assertEqual((got.kind, got.is_card), ("refused_input", False), repr(timeout)[:20])
+        for timeout in (1, 5000, 600_000, 3_600_000, 3_600_000.0):
+            self.assertTrue(decide("Get-Date", timeout=timeout).is_card, repr(timeout))
+
     def test_parse_problems_are_unreadable(self) -> None:
         for command, reason in (("x" * 5000, "too_long"), ("Get-Date\x00", "nul"), ("\x07Get-Date", "control")):
             got = decide(command)

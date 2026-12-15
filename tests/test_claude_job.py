@@ -135,6 +135,29 @@ class SlotTests(JobCase):
             mini.start()
 
 
+class AnswerTests(JobCase):
+    """A click is a card id and a button word, both text: anything else is False, never a TypeError (a list or a dict is not
+    hashable, so it used to blow up the lookup of the button)."""
+
+    ODD = (None, 1, 0.5, True, b"allow", ("allow",), ["allow"], {"allow": 1}, {"allow"}, [], {})
+
+    def test_an_id_or_a_button_that_is_not_text_is_false_for_a_coding_job(self) -> None:
+        job = self.coder(RecordingRunner())
+        for odd in self.ODD:
+            with self.subTest(repr(odd)):
+                self.assertFalse(job.answer("j1-1", odd))
+                self.assertFalse(job.answer(odd, "allow"))
+                self.assertFalse(job.answer(odd, odd))
+
+    def test_an_id_or_a_button_that_is_not_text_is_false_for_any_other_kind(self) -> None:
+        job = self.mini()
+        for odd in self.ODD:
+            with self.subTest(repr(odd)):
+                self.assertFalse(job.answer("m1-1", odd))
+                self.assertFalse(job.answer(odd, "allow"))
+        self.assertFalse(job.answer("m1-1", "allow"))                          # and plain text with no card is False too
+
+
 class CoderPinTests(JobCase):
     """What the coder starts Claude Code with, whole. Change any of it on purpose and change this with it."""
 
