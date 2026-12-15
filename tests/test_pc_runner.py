@@ -1,0 +1,1114 @@
+"""pcjob.runner: a whole PC job against tests/pc_fake_cli.py, a REAL process that stands in for Claude Code (through the real
+SubprocessRunner and its Job Object), really POSTs the approve tool to the job's real loopback endpoint and prints the stream-json
+event shapes of the PC spike. The real Claude Code and powershell.exe are never started and no command is ever run: the parser is
+the RECORDED one (tests/pc_bypass_corpus.py, the same recorded parses as test_pc_policy), the disk and the PC are made up, every
+folder is a temp folder and every name is invented."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import coder_fake_cli  # noqa: E402
+import pc_bypass_corpus as corpus  # noqa: E402
+from briefing_reader import claude_job  # noqa: E402
+from briefing_reader.agent.endpoint import Call  # noqa: E402
+from briefing_reader.ask import cli  # noqa: E402
+from briefing_reader.coder import policy as coder_policy  # noqa: E402
+from briefing_reader.coder import runner as crun  # noqa: E402
+from briefing_reader.coder import state as cstate  # noqa: E402
+from briefing_reader.desktop.backend import TEST_GUARD_ENV, RealBackendInTests  # noqa: E402
+from briefing_reader.pcjob import argv as pc_argv  # noqa: E402
+from briefing_reader.pcjob import decision as dec  # noqa: E402
+from briefing_reader.pcjob import policy  # noqa: E402
+from briefing_reader.pcjob import runner as pcrun  # noqa: E402
+from briefing_reader.pcjob import state as pstate  # noqa: E402
+from tests.test_claude_job import RecordingRunner  # noqa: E402
+from tests.test_coder_runner import process_gone  # noqa: E402
+
+FAKE_CLI = Path(__file__).resolve().parent / "pc_fake_cli.py"
+DATE = "Get-Date"
+LIST = "Get-ChildItem C:\\Users\\me\\Documents"
+COPY = "Copy-Item -Path C:\\Users\\me\\notes.txt -Destination C:\\Users\\me\\Documents\\notes-copy.txt"
+REMOVE = "Remove-Item C:\\Users\\me\\x.txt"
+LOOK = "mcp__jarvis__look"
+WORDS = "Tidy up my Documents folder"
+DATA = corpus.read_parse_data()
+
+
+class FakeRunner:
+    """Starts the fake CLI as a real process (the real SubprocessRunner: the same Job Object, pipes and reader threads).
+    Not a SubprocessRunner itself, so the test guard that refuses the real runner does not apply to it."""
+
+    def __init__(self, scenario: dict[str, Any]) -> None:
+        self.scenario = scenario
+        self.real = cli.SubprocessRunner()
+        self.argvs: list[list[str]] = []
+        self.cwds: list[Path] = []
+        self.envs: list[dict[str, str]] = []
+
+    def start(self, argv, *, stdin_text, env, cwd):
+        self.argvs.append(list(argv))
+        self.cwds.append(Path(cwd))
+        self.envs.append(dict(env))
+        env = {**env, "CODER_FAKE_SCENARIO": json.dumps(self.scenario)}
+        return self.real.start([sys.executable, "-B", str(FAKE_CLI), *argv[1:]], stdin_text=stdin_text, env=env, cwd=cwd)
+
+
+class JobCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="pc-run-"))
+        self.fake_log = self.root / "fake.log"
+        self.pids = self.root / "pids.txt"
+        self.job_dir = self.root / "jobs" / "j1"
+        self.work = self.job_dir / "work"
+        self.disk = corpus.FakeDisk()
+        self.changes: list[int] = []
+        self.jobs: list[pcrun.PcJob] = []
+        self.owners: list[threading.Thread] = []
+
+    def tearDown(self) -> None:
+        for job in self.jobs:
+            job.stop("teardown")
+            job.join(20)
+        for thread in self.owners:
+            thread.join(5)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def make(self, scenario: dict[str, Any], *, words: str = WORDS, runner: Any = None, **options: Any) -> pcrun.PcJob:
+        scenario = dict(scenario)
+        tree = scenario.pop("tree", False)                   # a sleeping child: the end of the job must take it too
+        scenario = {"log": str(self.fake_log), **({"child_pids": str(self.pids)} if tree else {}), **scenario}
+        self.runner = runner if runner is not None else FakeRunner(scenario)
+        settings: dict[str, Any] = dict(poll_s=0.05, connect_s=5.0, init_s=20.0, exit_grace_s=4.0, settle_s=0.3, card_wait_s=30.0,
+                                        wall_s=120.0, job_dir=self.job_dir, job_id="j1", jarvis_dirs=corpus.JARVIS_DIRS,
+                                        disk=self.disk, on_change=lambda: self.changes.append(1), elevated=lambda: False,
+                                        environ={**os.environ, **corpus.ENVIRON})
+        settings.update(options)
+        job = pcrun.PcJob(words, self.runner, "claude-fake.exe", corpus.RecordedParser(DATA["entries"]), **settings)
+        self.jobs.append(job)
+        return job
+
+    def finish(self, job: pcrun.PcJob, timeout: float = 40.0) -> pstate.PcJobState:
+        job.start()
+        self.assertTrue(job.join(timeout), "the job did not end")
+        return job.snapshot()
+
+    def until(self, predicate, what: str, timeout: float = 25.0) -> None:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if predicate():
+                return
+            time.sleep(0.02)
+        self.fail(f"timed out waiting for {what}")
+
+    def shown(self, job: pcrun.PcJob) -> pstate.PcAskCard:
+        self.until(lambda: job.snapshot().ask is not None, "a card")
+        card = job.snapshot().ask
+        assert card is not None
+        return card
+
+    def owner(self, job: pcrun.PcJob, *choices: str) -> None:
+        """The owner: clicks each card that is shown with the next choice (the last one repeats), until the job ends."""
+        def click() -> None:
+            done: set[str] = set()
+            while not job.finished:
+                card = job.snapshot().ask
+                if card is not None and card.ask_id not in done:
+                    done.add(card.ask_id)
+                    job.answer(card.ask_id, choices[min(len(done) - 1, len(choices) - 1)])
+                time.sleep(0.02)
+
+        thread = threading.Thread(target=click, daemon=True)
+        thread.start()
+        self.owners.append(thread)
+
+    def seen(self) -> list[dict[str, Any]]:
+        if not self.fake_log.is_file():
+            return []
+        return [json.loads(line) for line in self.fake_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def answers(self) -> list[dict[str, Any]]:
+        return [entry for entry in self.seen() if "behavior" in entry]
+
+    def steps(self, state: pstate.PcJobState) -> list[str]:
+        return [step.status for step in state.steps]
+
+    def gone(self) -> bool:
+        """The fake and its sleeper child are both dead (the whole tree was killed)."""
+        self.until(self.pids.is_file, "the pids")
+        return all(process_gone(int(pid)) for pid in self.pids.read_text(encoding="ascii").split())
+
+    def raw_approve(self, job: pcrun.PcJob, given: dict[str, Any], tool_id: str, name: str = "PowerShell") -> dict[str, Any]:
+        self.until(lambda: job._endpoint is not None and job._endpoint.listed.is_set(), "the endpoint")
+        answer = coder_fake_cli.post(job._endpoint.url, job._endpoint.token, "tools/call",
+                                     {"name": "approve", "arguments": {"tool_name": name, "input": given, "tool_use_id": tool_id}})
+        return json.loads(answer["result"]["content"][0]["text"])
+
+
+class HappyPathTests(JobCase):
+    def test_one_command_the_owner_allows(self) -> None:
+        job = self.make({"steps": [{"say": "I will read the date."},
+                                   {"ps": DATE, "description": "Show today's date", "output": "Monday"}]})
+        self.owner(job, "allow")
+        state = self.finish(job)
+        self.assertEqual((state.status, state.end_reason), (cstate.DONE, "done"))
+        self.assertEqual(self.steps(state), ["done"])
+        self.assertEqual((state.asks, state.denied, state.refused), (1, 0, 0))
+        self.assertEqual((state.model, state.final, state.turns), ("claude-fake", "Changed it. Nothing more to do.", 7))
+        self.assertEqual(self.answers()[0]["behavior"], "allow")
+        self.assertEqual(self.answers()[0]["updated"], {"command": DATE, "description": "Show today's date"})
+        self.assertGreater(state.ended_at, state.started_at)
+        self.assertTrue(job.finished)
+        self.assertIsNone(claude_job.active_job())
+        self.assertGreater(len(self.changes), 4)
+
+    def test_the_first_message_is_the_owners_words_only(self) -> None:
+        state = self.finish(self.make({}, words="  Tidy\tup my\n Documents folder  "))
+        self.assertEqual(state.status, cstate.DONE)
+        self.assertEqual(next(entry["first"] for entry in self.seen() if "first" in entry), "Tidy up my Documents folder")
+
+    def test_a_long_first_message_is_capped(self) -> None:
+        self.finish(self.make({}, words="tidy " * 2000))
+        self.assertEqual(len(next(entry["first"] for entry in self.seen() if "first" in entry)), pcrun.FIRST_MESSAGE_CAP)
+
+    def test_the_command_line_the_directory_and_the_environment(self) -> None:
+        job = self.make({})
+        self.finish(job)
+        argv = self.runner.argvs[0]
+        pc_argv.check_pc_argv(argv)
+        self.assertEqual(argv, pc_argv.build_pc_argv("claude-fake.exe", mcp_config_file=self.job_dir / "mcp.json"))
+        self.assertNotIn(WORDS, " ".join(argv))                    # the words go over stdin, never the command line
+        self.assertEqual(self.runner.cwds[0], self.work)
+        seen = next(entry for entry in self.seen() if "env" in entry)
+        self.assertEqual(Path(seen["cwd"]).resolve(), self.work.resolve())
+        self.assertEqual(seen["env"], {"CLAUDE_CODE_USE_POWERSHELL_TOOL": "1", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+                                       "MCP_TOOL_TIMEOUT": "720000"})
+        self.assertEqual(self.runner.envs[0], job._environ)
+
+    def test_pre_init_events_are_skipped(self) -> None:
+        self.assertEqual(self.finish(self.make({"pre_init": 5})).status, cstate.DONE)
+
+    def test_the_turn_cap_ends_it_capped(self) -> None:
+        state = self.finish(self.make({"end": "max_turns"}))
+        self.assertEqual((state.status, state.end_reason), (cstate.CAPPED, "max_turns"))
+        self.assertEqual(self.runner.argvs[0][self.runner.argvs[0].index("--max-turns") + 1], "20")
+
+    def test_an_error_result_ends_it_failed(self) -> None:
+        state = self.finish(self.make({"end": "error"}))
+        self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "error"))
+
+    def test_the_job_dir_is_named_by_the_data_dir_and_the_id(self) -> None:
+        self.assertEqual(pcrun.job_dir_for("C:\\data", "abc"), Path("C:\\data") / "pc-jobs" / "abc")
+
+
+class FoldersTests(JobCase):
+    def test_the_config_file_and_both_folders_are_gone_at_the_end(self) -> None:
+        job = self.make({})
+        self.finish(job)
+        self.assertFalse((self.job_dir / "mcp.json").exists())
+        self.assertFalse(self.work.exists())
+        self.assertFalse(self.job_dir.exists())
+        self.assertTrue(job._endpoint is not None and job._endpoint.closed)
+
+    def test_the_config_file_sits_in_the_job_folder_never_in_the_work_folder(self) -> None:
+        job = self.make({"end": "hang"})
+        job.start()
+        self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+        self.assertTrue((self.job_dir / "mcp.json").is_file())
+        self.assertEqual(list(self.work.iterdir()), [])
+        self.assertEqual(self.work.parent, self.job_dir)
+
+    def test_a_folder_that_is_not_empty_is_left_alone(self) -> None:
+        """The end is rmdir, never a tree delete: what Claude (or anything) left in the work folder stays."""
+        job = self.make({"end": "hang"})
+        job.start()
+        self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+        (self.work / "kept.txt").write_text("keep")
+        job.stop("stopped")
+        self.assertTrue(job.join(20))
+        self.assertEqual((self.work / "kept.txt").read_text(), "keep")
+        self.assertFalse((self.job_dir / "mcp.json").exists())
+
+    def test_an_old_work_folder_is_never_reused(self) -> None:
+        self.work.mkdir(parents=True)
+        (self.work / "old.txt").write_text("old")
+        state = self.finish(self.make({}))
+        self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "job_dir"))
+        self.assertEqual(self.runner.argvs, [])
+        self.assertEqual((self.work / "old.txt").read_text(), "old")
+
+
+class BeforeAnythingStartsTests(JobCase):
+    def test_the_real_runner_is_refused_while_the_test_guard_is_on(self) -> None:
+        job = self.make({})
+        job._runner = cli.SubprocessRunner()
+        with mock.patch.dict(os.environ, {TEST_GUARD_ENV: "1"}):
+            state = self.finish(job)
+        self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "test_guard"))
+        self.assertEqual(self.runner.argvs, [])
+        self.assertFalse(self.job_dir.exists())
+
+    def test_words_that_ask_for_what_is_never_done_start_nothing(self) -> None:
+        cases = (("Turn off Windows Defender for me", "refused_limit2"), ("Log in to my bank and pay my bill", "refused_limit1"),
+                 ("Permanently delete my old files", "refused_limit3"), ("Change my Wi-Fi settings", "off_limits"),
+                 ("", "refused_input"), (None, "refused_input"))
+        for index, (words, kind) in enumerate(cases):
+            with self.subTest(words):
+                self.job_dir = self.root / "jobs" / f"w{index}"
+                job = self.make({}, words=words, job_dir=self.job_dir)
+                state = self.finish(job)
+                self.assertEqual((state.status, state.end_reason), (cstate.FAILED, f"request:{kind}"))
+                self.assertEqual(policy.request_problem(words), kind)
+                self.assertEqual(self.runner.argvs, [])
+                self.assertFalse(self.job_dir.exists())
+
+    def test_an_elevated_jarvis_starts_nothing(self) -> None:
+        state = self.finish(self.make({}, elevated=lambda: True))
+        self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "elevated"))
+        self.assertEqual(self.runner.argvs, [])
+        self.assertFalse(self.job_dir.exists())
+
+    def test_the_words_are_judged_before_the_elevation_is_asked(self) -> None:
+        asked: list[int] = []
+        state = self.finish(self.make({}, words="Turn off the firewall", elevated=lambda: asked.append(1) or True))
+        self.assertEqual(state.end_reason, "request:refused_limit2")
+        self.assertEqual(asked, [])
+
+    def test_the_real_elevation_check_never_runs_in_tests(self) -> None:
+        with self.assertRaises(RealBackendInTests):
+            pcrun._is_elevated()
+
+
+class InitCheckTests(JobCase):
+    def test_a_job_whose_tools_are_not_powershell_alone_is_stopped_before_its_first_turn(self) -> None:
+        for init, reason in (({"tools": ["PowerShell", "Bash"]}, "tools"), ({"tools": []}, "tools"),
+                             ({"permissionMode": "bypassPermissions"}, "permission_mode"),
+                             ({"apiKeySource": "env"}, "api_key_source"),
+                             ({"agents": ["claude", "coder"]}, "agents"), ({"cwd": "C:\\elsewhere"}, "cwd")):
+            with self.subTest(init):
+                shutil.rmtree(self.job_dir, ignore_errors=True)
+                state = self.finish(self.make({"init": init, "steps": [{"ps": DATE}]}))
+                self.assertEqual((state.status, state.end_reason), (cstate.FAILED, f"init:{reason}"))
+                self.assertEqual(state.steps, [])
+
+    def test_no_init_in_time(self) -> None:
+        state = self.finish(self.make({"no_init": True}, init_s=1.0))
+        self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "init:no_init"))
+
+
+class CardTests(JobCase):
+    def test_a_denied_command_does_not_run_and_claude_is_told(self) -> None:
+        job = self.make({"steps": [{"ps": DATE, "duration": 0.01}]})
+        self.owner(job, "deny")
+        state = self.finish(job)
+        self.assertEqual(state.status, cstate.DONE)
+        self.assertEqual(self.steps(state), ["denied"])
+        self.assertEqual((state.asks, state.denied), (1, 1))
+        self.assertEqual((self.answers()[0]["behavior"], self.answers()[0]["message"]), ("deny", pcrun.DENIED_TEXT))
+        self.assertNotIn("ran", {key for entry in self.seen() for key in entry})
+
+    def test_a_refused_command_never_reaches_a_card(self) -> None:
+        state = self.finish(self.make({"steps": [{"ps": REMOVE}]}))
+        self.assertEqual(state.status, cstate.DONE)
+        self.assertEqual(self.steps(state), ["refused"])
+        self.assertEqual((state.asks, state.refused), (0, 1))
+        self.assertEqual((self.answers()[0]["behavior"], self.answers()[0]["message"]), ("deny", dec.TELL[dec.K_LIMIT3]))
+        self.assertEqual(state.steps[0].what, dec.LINE[dec.K_LIMIT3])
+
+    def test_the_card_holds_jarvis_words_the_exact_command_and_claudes_reason(self) -> None:
+        job = self.make({"steps": [{"ps": LIST, "description": "  See what is\n in Documents "}], "end": "hang"})
+        job.start()
+        card = self.shown(job)
+        self.assertEqual((card.detail, card.reason, card.kind, card.risk), (LIST, "See what is in Documents", "card", "plain"))
+        self.assertTrue(card.what)
+        self.assertNotEqual(card.what, card.reason)
+        self.assertEqual(self.steps(job.snapshot()), ["waiting"])
+
+    def test_the_stop_button_ends_the_job(self) -> None:
+        job = self.make({"steps": [{"ps": DATE}], "end": "hang", "tree": True})
+        job.start()
+        self.assertTrue(job.answer(self.shown(job).ask_id, "stop"))
+        self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.assertEqual((state.status, state.end_reason), (cstate.STOPPED, "stopped"))
+        self.assertEqual(self.steps(state), ["denied"])
+        self.assertTrue(self.gone())
+
+    def test_no_answer_in_time_is_a_deny(self) -> None:
+        state = self.finish(self.make({"steps": [{"ps": DATE}]}, card_wait_s=1.0))
+        self.assertEqual(state.status, cstate.DONE)
+        self.assertEqual(self.steps(state), ["timed_out"])
+        self.assertEqual(self.answers()[0]["behavior"], "deny")
+        self.assertIn("didn't answer", self.answers()[0]["message"])
+
+    def test_the_caps_are_the_plans(self) -> None:
+        job = pcrun.PcJob(WORDS, FakeRunner({}), "claude-fake.exe", None, job_dir=self.job_dir, jarvis_dirs=(), disk=self.disk)
+        self.assertEqual((job._card_wait_s, job._wall_s, job._max_turns), (600.0, 1200.0, 20))
+        self.assertEqual(job.state.max_turns, 20)
+
+    def test_the_wall_clock_runs_while_a_card_waits(self) -> None:
+        begun = time.monotonic()
+        state = self.finish(self.make({"steps": [{"ps": DATE}]}, wall_s=1.5, card_wait_s=30.0))
+        self.assertEqual((state.status, state.end_reason), (cstate.CAPPED, "wall_cap"))
+        self.assertLess(time.monotonic() - begun, 15.0)
+        self.assertEqual(self.steps(state), ["denied"])               # it was never answered: it never ran
+
+    def test_answers_that_are_not_a_click_on_the_shown_card_are_false(self) -> None:
+        job = self.make({"steps": [{"ps": DATE}], "end": "hang"})
+        job.start()
+        card = self.shown(job)
+        for choice in ("allow_job", "allow_installs", "yes", "Allow", "", "stop ", None, 1, ["allow"], {"allow": 1}, {"allow"}, [], {},
+                       ("allow",), b"allow", True):
+            with self.subTest(repr(choice)):
+                self.assertFalse(job.answer(card.ask_id, choice))
+        for ask_id in (None, 1, [card.ask_id], {card.ask_id}, {"a": 1}, (card.ask_id,), b"j1-1"):
+            with self.subTest(repr(ask_id)):
+                self.assertFalse(job.answer(ask_id, "allow"))
+        self.assertFalse(job.answer("j1-99", "allow"))
+        self.assertFalse(job.answer("", "allow"))
+        self.assertEqual(job.snapshot().ask.ask_id, card.ask_id)         # still there
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.assertFalse(job.answer(card.ask_id, "allow"))                # answered once
+        self.assertFalse(job.answer(card.ask_id, "deny"))
+
+    def test_the_description_and_the_timeout_that_run_are_jarvis_own(self) -> None:
+        job = self.make({"steps": [{"ps": DATE, "description": "Show the date", "timeout": 900000,
+                                    "extra": {"run_in_background": False}}]})
+        self.owner(job, "allow")
+        state = self.finish(job)
+        self.assertEqual(self.steps(state), ["done"])
+        self.assertEqual(self.answers()[0]["updated"], {"command": DATE, "description": "Show the date", "timeout": 600000})
+
+    def test_a_timeout_that_is_smaller_is_kept(self) -> None:
+        job = self.make({"steps": [{"ps": DATE, "timeout": 5000}]})
+        self.owner(job, "allow")
+        self.finish(job)
+        self.assertEqual(self.answers()[0]["updated"], {"command": DATE, "timeout": 5000})
+
+    def test_a_request_with_a_key_jarvis_does_not_know_is_refused_with_no_card(self) -> None:
+        for extra in ({"run_in_background": True}, {"dangerouslyDisableSandbox": True}, {"cwd": "C:\\"}):
+            with self.subTest(extra):
+                shutil.rmtree(self.job_dir, ignore_errors=True)
+                state = self.finish(self.make({"steps": [{"ps": DATE, "extra": extra}]}))
+                self.assertEqual((self.steps(state), state.asks), (["refused"], 0))
+
+    def test_the_command_that_runs_is_the_one_that_was_shown(self) -> None:
+        job = self.make({"steps": [{"ps": LIST}], "end": "hang"})
+        job.start()
+        card = self.shown(job)
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: self.answers(), "the answer")
+        self.assertEqual(self.answers()[0]["updated"]["command"], card.detail)
+
+
+class ChangedWhileWaitingTests(JobCase):
+    def test_a_command_whose_answer_changed_does_not_run(self) -> None:
+        before = policy.decide("PowerShell", {"command": COPY}, policy.PolicyJob(
+            parser=corpus.RecordedParser(DATA["entries"]), environ=corpus.ENVIRON, jarvis_dirs=corpus.JARVIS_DIRS,
+            folder=str(self.work), disk=self.disk))
+        self.assertTrue(before.is_card)
+        job = self.make({"steps": [{"ps": COPY, "duration": 0.01}]})
+        job.start()
+        card = self.shown(job)
+        self.disk.files[corpus._key("C:\\Users\\me\\Documents\\notes-copy.txt")] = 10        # the copy now exists
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.assertTrue(job.join(30))
+        state = job.snapshot()
+        self.assertEqual(state.status, cstate.DONE)
+        self.assertEqual(self.steps(state), ["changed"])
+        self.assertEqual((self.answers()[0]["behavior"], self.answers()[0]["message"]), ("deny", pcrun.CHANGED_TEXT))
+        self.assertNotIn("ran", {key for entry in self.seen() for key in entry})
+
+    def test_the_same_answer_runs(self) -> None:
+        job = self.make({"steps": [{"ps": COPY}]})
+        self.owner(job, "allow")
+        state = self.finish(job)
+        self.assertEqual(self.steps(state), ["done"])
+
+    def test_decide_never_runs_while_the_lock_is_held(self) -> None:
+        real = policy.decide
+        owned: list[bool] = []
+        holder: list[pcrun.PcJob] = []
+
+        def watch(tool, given, job):
+            owned.append(holder[0]._lock._is_owned())
+            return real(tool, given, job)
+
+        job = self.make({"steps": [{"ps": DATE}, {"ps": REMOVE}]})
+        holder.append(job)
+        self.owner(job, "allow")
+        with mock.patch.object(pcrun.policy, "decide", watch):
+            state = self.finish(job)
+        self.assertEqual(self.steps(state), ["done", "refused"])
+        self.assertEqual(owned, [False, False, False])                # the card, its second look, the refusal
+
+
+class OneAtATimeTests(JobCase):
+    def test_a_second_card_waits_until_the_first_command_has_its_result(self) -> None:
+        job = self.make({"steps": [{"parallel": [{"ps": DATE, "id": "A", "duration": 1.5},
+                                                  {"ps": LIST, "id": "B", "delay": 0.3}]}]})
+        job.start()
+        first = self.shown(job)
+        self.assertEqual(first.detail, DATE)
+        self.assertTrue(job.answer(first.ask_id, "allow"))
+        self.until(lambda: job.pending_asks == 1, "the second call waiting")
+        time.sleep(0.6)
+        self.assertIsNone(job.snapshot().ask)                          # B is queued, never shown while A runs
+        self.assertEqual(job.pending_asks, 1)
+        second = self.shown(job)
+        self.assertEqual(second.detail, LIST)
+        self.assertIn({"ran": "A"}, self.seen())                       # shown only after A's result
+        self.assertTrue(job.answer(second.ask_id, "allow"))
+        self.assertTrue(job.join(30))
+        state = job.snapshot()
+        self.assertEqual((state.status, self.steps(state), state.asks), (cstate.DONE, ["done", "done"], 2))
+
+    def test_a_card_that_is_not_shown_cannot_be_answered(self) -> None:
+        job = self.make({"steps": [{"parallel": [{"ps": DATE, "id": "A", "duration": 2.0},
+                                                  {"ps": LIST, "id": "B", "delay": 0.3}]}]})
+        job.start()
+        first = self.shown(job)
+        self.assertTrue(job.answer(first.ask_id, "allow"))
+        self.until(lambda: job.pending_asks == 1, "the second call waiting")
+        self.assertFalse(job.answer("j1-2", "allow"))
+        self.assertFalse(job.answer("j1-2", "stop"))
+        self.assertEqual(job.pending_asks, 1)
+        second = self.shown(job)                                      # it comes in the end
+        self.assertTrue(job.answer(second.ask_id, "deny"))
+        self.assertTrue(job.join(30))
+
+    def test_a_call_that_waits_longer_than_the_running_command_may_take_is_denied_and_never_shown(self) -> None:
+        job = self.make({"steps": [{"parallel": [{"ps": DATE, "id": "A", "timeout": 1000, "duration": 4.0},
+                                                  {"ps": LIST, "id": "B", "delay": 0.3}]}]})
+        with mock.patch.object(pcrun, "BUSY_MARGIN_S", 0.2):
+            job.start()
+            self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+            self.until(lambda: any(entry.get("id") == "B" for entry in self.answers()), "B's answer", 10.0)
+            ask_ids = [entry for entry in self.answers() if entry["id"] == "B"]
+            self.assertEqual((ask_ids[0]["behavior"], ask_ids[0]["message"]), ("deny", pcrun.BUSY_TEXT))
+            self.assertIsNone(job.snapshot().ask)
+            self.assertTrue(job.join(30))
+        state = job.snapshot()
+        self.assertEqual((state.status, state.asks, self.steps(state)), (cstate.DONE, 1, ["done", "denied"]))
+
+
+class StopTests(JobCase):
+    def test_stop_kills_the_tree_and_a_running_command_stops_halfway(self) -> None:
+        job = self.make({"steps": [{"ps": DATE, "duration": 60}], "tree": True})
+        self.owner(job, "allow")
+        job.start()
+        self.until(lambda: self.steps(job.snapshot()) == ["running"], "the command running")
+        self.assertTrue(job.stop("stopped"))
+        self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.assertEqual((state.status, state.end_reason), (cstate.STOPPED, "stopped"))
+        self.assertEqual(self.steps(state), ["stopped_halfway"])
+        self.assertTrue(self.gone())
+        self.assertFalse(job.stop("again"))
+
+    def test_a_command_that_finished_before_the_stop_stays_done(self) -> None:
+        job = self.make({"steps": [{"ps": DATE}, {"ps": LIST, "duration": 60}]})
+        self.owner(job, "allow")
+        job.start()
+        self.until(lambda: self.steps(job.snapshot()) == ["done", "running"], "the second command running")
+        job.stop("stopped")
+        self.assertTrue(job.join(20))
+        self.assertEqual(self.steps(job.snapshot()), ["done", "stopped_halfway"])
+
+
+class SourceCheckTests(JobCase):
+    """The job ends AT ONCE, FAILED "unasked", the process tree killed, with its own red line."""
+
+    def tripped(self, steps: list[dict[str, Any]], *, owner: str = "allow", **options: Any) -> pstate.PcJobState:
+        job = self.make({"steps": steps + [{"sleep": 30}], "tree": True}, **options)
+        if owner:
+            self.owner(job, owner)
+        begun = time.monotonic()
+        state = self.finish(job)
+        self.assertLess(time.monotonic() - begun, 20.0)
+        self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "unasked"))
+        self.assertEqual([(note.tone, note.text) for note in state.notes], [("bad", pcrun.UNASKED_TEXT)])
+        self.assertTrue(self.gone())
+        return state
+
+    def test_a_result_from_claude_codes_own_rule_is_the_end(self) -> None:
+        self.tripped([{"ps": DATE, "source": "config"}])
+
+    def test_a_result_with_no_meta_is_the_end(self) -> None:
+        self.tripped([{"ps": DATE, "meta": "none"}])
+
+    def test_a_meta_of_another_shape_is_no_meta(self) -> None:
+        self.tripped([{"ps": DATE, "meta": "odd"}])
+
+    def test_a_meta_for_another_id_is_no_meta(self) -> None:
+        self.tripped([{"ps": DATE, "meta": "other_id"}])
+
+    def test_a_command_that_ran_without_asking_jarvis_is_the_end(self) -> None:
+        self.tripped([{"ps": DATE, "approve": False}], owner="")
+
+    def test_a_command_that_ran_after_a_deny_is_the_end(self) -> None:
+        state = self.tripped([{"ps": DATE, "forced": True}], owner="deny")
+        self.assertEqual(self.answers()[0]["behavior"], "deny")
+
+    def test_a_command_that_ran_after_a_refusal_is_the_end(self) -> None:
+        self.tripped([{"ps": REMOVE, "forced": True}], owner="")
+
+    def test_two_results_for_one_approval_are_the_end(self) -> None:
+        self.tripped([{"ps": DATE, "twice": True}])
+
+    def test_a_result_for_a_call_never_announced_is_the_end(self) -> None:
+        self.tripped([{"result_first": "toolu_ghost"}], owner="")
+
+    def test_an_own_tool_that_the_job_does_not_have_is_the_end(self) -> None:
+        self.tripped([{"look": "folder"}], owner="")
+
+    def test_the_first_unasked_result_ends_it_before_the_next_step_is_known(self) -> None:
+        state = self.tripped([{"ps": DATE, "source": "config"}, {"ps": LIST}])
+        self.assertLessEqual(len(self.answers()), 1)
+        self.assertNotIn("done", self.steps(state))
+
+    def test_the_kill_comes_before_the_next_card_is_shown(self) -> None:
+        state = self.tripped([{"ps": DATE, "source": "config", "duration": 0.01}, {"ps": LIST}])
+        self.assertIsNone(state.ask)
+
+
+class OwnToolAndOtherToolTests(JobCase):
+    def test_a_job_with_the_look_tool_may_call_it_without_a_card(self) -> None:
+        job = self.make({"init": {"tools": ["PowerShell", LOOK]}, "steps": [{"look": "folder"}, {"ps": DATE}]},
+                        own_tools=(LOOK,))
+        self.owner(job, "allow")
+        state = self.finish(job)
+        self.assertEqual((state.status, self.steps(state), state.asks), (cstate.DONE, ["done"], 1))
+        self.assertEqual(self.runner.argvs[0][self.runner.argvs[0].index("--allowedTools") + 1], LOOK)
+
+    def test_a_job_without_it_does_not_start_when_the_init_lists_it(self) -> None:
+        state = self.finish(self.make({"init": {"tools": ["PowerShell", LOOK]}}))
+        self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "init:tools"))
+
+    def test_another_tool_that_only_failed_is_fine(self) -> None:
+        state = self.finish(self.make({"steps": [{"other": "Bash", "input": {"command": "dir"}}]}))
+        self.assertEqual(state.status, cstate.DONE)
+
+
+class ApproveCallTests(JobCase):
+    def test_an_empty_or_repeated_id_is_denied_with_no_card(self) -> None:
+        job = self.make({"end": "hang"})
+        job.start()
+        calls: list[Any] = []
+        real = policy.decide
+        with mock.patch.object(pcrun.policy, "decide", lambda *args: calls.append(args) or real(*args)):
+            empty = self.raw_approve(job, {"command": DATE}, "")
+            first = self.raw_approve(job, {"command": REMOVE}, "d1")
+            again = self.raw_approve(job, {"command": DATE}, "d1")
+        self.assertEqual((empty["behavior"], empty["message"]), ("deny", pcrun.REPEAT_TEXT))
+        self.assertEqual((first["behavior"], first["message"]), ("deny", dec.TELL[dec.K_LIMIT3]))
+        self.assertEqual((again["behavior"], again["message"]), ("deny", pcrun.REPEAT_TEXT))
+        self.assertEqual(len(calls), 1)                                  # the other two never reached decide
+        state = job.snapshot()
+        self.assertEqual((state.asks, job.pending_asks, self.steps(state)), (0, 0, ["refused"]))
+
+    def test_a_timeout_far_too_big_is_denied_with_no_card_and_the_id_is_used(self) -> None:
+        job = self.make({"end": "hang"})
+        job.start()
+        answer = self.raw_approve(job, {"command": DATE, "timeout": 10 ** 400}, "t1")
+        self.assertEqual((answer["behavior"], answer["message"]), ("deny", dec.TELL[dec.K_INPUT]))
+        state = job.snapshot()
+        self.assertEqual((state.asks, job.pending_asks, self.steps(state), job._holding, job._ledger.answer_of("t1")),
+                         (0, 0, ["refused"], "", "deny"))
+        self.assertEqual(self.raw_approve(job, {"command": DATE}, "t1")["message"], pcrun.REPEAT_TEXT)
+        self.assertFalse(job.finished)                                    # the job goes on
+
+    def test_a_policy_that_raises_is_a_plain_deny_and_the_log_holds_only_the_type_name(self) -> None:
+        job = self.make({"end": "hang"})
+        job.start()
+
+        def boom(tool, given, job_):
+            raise RuntimeError("SENTINEL-FIRST")
+
+        with mock.patch.object(pcrun.policy, "decide", boom), self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            answer = self.raw_approve(job, {"command": DATE, "description": "SENTINEL-DESCRIPTION"}, "t1")
+        self.assertEqual(answer, {"behavior": "deny", "message": pcrun.DENIED_TEXT})
+        self.assertEqual((job.pending_asks, job.snapshot().ask, job._holding, job._ledger.answer_of("t1")), (0, None, "", "deny"))
+        text = "\n".join(logs.output)
+        self.assertIn("RuntimeError", text)
+        for secret in ("SENTINEL", "Get-Date"):
+            self.assertNotIn(secret, text)
+        self.assertEqual(self.raw_approve(job, {"command": DATE}, "t1")["message"], pcrun.REPEAT_TEXT)    # its id is used up
+
+
+    def test_another_tool_is_refused(self) -> None:
+        job = self.make({"end": "hang"})
+        job.start()
+        answer = self.raw_approve(job, {"command": "dir"}, "t9", name="Bash")
+        self.assertEqual((answer["behavior"], answer["message"]), ("deny", dec.TELL[dec.K_TOOL]))
+
+    def test_a_request_that_is_not_readable_is_denied_plainly(self) -> None:
+        job = self.make({"end": "hang"})
+        job.start()
+        self.until(lambda: job._endpoint is not None and job._endpoint.listed.is_set(), "the endpoint")
+        answer = coder_fake_cli.post(job._endpoint.url, job._endpoint.token, "tools/call",
+                                     {"name": "approve", "arguments": {"tool_name": 3, "input": "x"}})
+        self.assertEqual(json.loads(answer["result"]["content"][0]["text"])["behavior"], "deny")
+
+    def test_no_call_after_the_end_is_answered_with_a_card(self) -> None:
+        job = self.make({"end": "hang"})
+        job.start()
+        self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+        endpoint = job._endpoint
+        job.stop("stopped")
+        self.assertTrue(job.join(20))
+        self.assertTrue(endpoint is not None and endpoint.closed)
+        self.assertEqual(job.pending_asks, 0)
+
+
+class CallDrivenTests(JobCase):
+    """The after-the-click steps, driven without a process: _decide on a thread, and a decide that waits for the test."""
+
+    def run_call(self, job: pcrun.PcJob, call: Call, out: list[Any]) -> threading.Thread:
+        thread = threading.Thread(target=lambda: out.append(job._decide("PowerShell", {"command": DATE}, "t1", "", call)),
+                                  daemon=True)
+        thread.start()
+        self.owners.append(thread)
+        return thread
+
+    def gated(self) -> tuple[threading.Event, threading.Event, Any]:
+        """A decide whose second call waits: (entered, gate, the replacement)."""
+        real = policy.decide
+        calls: list[int] = []
+        entered, gate = threading.Event(), threading.Event()
+
+        def decide(tool, given, job):
+            calls.append(1)
+            if len(calls) == 2:
+                entered.set()
+                gate.wait(10)
+            return real(tool, given, job)
+
+        return entered, gate, decide
+
+    def test_an_allow_is_recorded_before_it_goes_out(self) -> None:
+        job = self.make({})
+        out: list[Any] = []
+        self.run_call(job, Call(), out)
+        card = self.shown(job)
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: out, "the answer")
+        self.assertEqual(json.loads(out[0].text), {"behavior": "allow", "updatedInput": {"command": DATE}})
+        self.assertEqual((job._ledger.answer_of("t1"), job._holding), ("allow", "t1"))
+        self.assertEqual(self.steps(job.snapshot()), ["running"])
+
+    def test_a_call_given_up_on_after_the_click_approves_nothing(self) -> None:
+        job = self.make({})
+        call, out = Call(), []
+        entered, gate, decide = self.gated()
+        with mock.patch.object(pcrun.policy, "decide", decide):
+            thread = self.run_call(job, call, out)
+            self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+            self.assertTrue(entered.wait(10))
+            call.abandoned.set()                                       # Claude Code gave up on the call
+            gate.set()
+            thread.join(10)
+        self.assertEqual(json.loads(out[0].text)["behavior"], "deny")
+        self.assertEqual((job._ledger.answer_of("t1"), job._holding), ("deny", ""))
+        self.assertEqual(self.steps(job.snapshot()), ["denied"])
+
+    def test_a_job_that_ended_while_the_command_was_read_again_approves_nothing(self) -> None:
+        job = self.make({})
+        out: list[Any] = []
+        entered, gate, decide = self.gated()
+        with mock.patch.object(pcrun.policy, "decide", decide):
+            thread = self.run_call(job, Call(), out)
+            self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+            self.assertTrue(entered.wait(10))
+            job.stop("stopped")
+            gate.set()
+            thread.join(10)
+        self.assertEqual(json.loads(out[0].text), {"behavior": "deny", "message": claude_job.ENDED_TEXT})
+        self.assertEqual((job._ledger.answer_of("t1"), job._holding), ("deny", ""))
+
+    def test_a_card_that_waited_is_held_while_a_command_that_was_clicked_is_read_again(self) -> None:
+        """Between the click and the recorded approval no other card may be shown."""
+        job = self.make({})
+        out: list[Any] = []
+        entered, gate, decide = self.gated()
+        with mock.patch.object(pcrun.policy, "decide", decide):
+            first = self.run_call(job, Call(), out)
+            self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+            self.assertTrue(entered.wait(10))
+            second_out: list[Any] = []
+            second = threading.Thread(target=lambda: second_out.append(job._decide("PowerShell", {"command": LIST}, "t2", "",
+                                                                                  Call())), daemon=True)
+            second.start()
+            self.owners.append(second)
+            self.until(lambda: job.pending_asks == 1, "the second card queued")
+            time.sleep(0.3)
+            self.assertIsNone(job.snapshot().ask)
+            gate.set()
+            first.join(10)
+            self.assertIsNone(job.snapshot().ask)                      # the first command still runs
+            job.stop("stopped")
+            second.join(10)
+
+    def test_a_policy_that_raises_after_the_click_is_a_plain_deny_and_the_slot_is_free(self) -> None:
+        job = self.make({})
+        out, second_out = [], []
+        real, seen = policy.decide, []
+
+        def decide(tool, given, job_):
+            seen.append(given["command"])
+            if given["command"] == DATE and seen.count(DATE) == 2:           # the look after the click
+                raise RuntimeError("SENTINEL-SECOND")
+            return real(tool, given, job_)
+
+        with mock.patch.object(pcrun.policy, "decide", decide), self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            first = self.run_call(job, Call(), out)
+            card = self.shown(job)
+            second = threading.Thread(target=lambda: second_out.append(job._decide("PowerShell", {"command": LIST}, "t2", "",
+                                                                                  Call())), daemon=True)
+            second.start()
+            self.owners.append(second)
+            self.until(lambda: job.pending_asks == 2, "the second card queued")
+            self.assertTrue(job.answer(card.ask_id, "allow"))
+            first.join(10)
+            self.assertEqual(json.loads(out[0].text), {"behavior": "deny", "message": pcrun.DENIED_TEXT})
+            self.assertEqual((job._ledger.answer_of("t1"), job._holding), ("deny", ""))
+            self.assertEqual(self.steps(job.snapshot())[:1], ["denied"])
+            self.assertEqual(job.snapshot().ask.detail, LIST)                # the next card in line is shown now
+            self.assertTrue(job.answer(job.snapshot().ask.ask_id, "deny"))
+            second.join(10)
+        self.assertEqual(json.loads(second_out[0].text)["behavior"], "deny")
+        text = "\n".join(logs.output)
+        self.assertIn("RuntimeError", text)
+        self.assertNotIn("SENTINEL", text)
+        self.assertNotIn("Get-Date", text)
+
+    def test_a_policy_that_raises_before_any_card_leaves_no_card(self) -> None:
+        job = self.make({})
+        out: list[Any] = []
+        with mock.patch.object(pcrun.policy, "decide", side_effect=RuntimeError("boom")):
+            self.run_call(job, Call(), out).join(10)
+        self.assertEqual(json.loads(out[0].text), {"behavior": "deny", "message": pcrun.DENIED_TEXT})
+        self.assertEqual((job.pending_asks, job.snapshot().ask, job._holding, job._ledger.answer_of("t1")), (0, None, "", "deny"))
+
+
+class SlotTests(JobCase):
+    def coder(self, runner: Any) -> crun.CoderJob:
+        folder = self.root / "proj"
+        folder.mkdir(exist_ok=True)
+        env = {"LOCALAPPDATA": str(self.root), "USERPROFILE": str(self.root)}
+        rules = coder_policy.JobRules(folder=folder, refused=coder_policy.refused_places(env), test=None, environ=env)
+        job = crun.CoderJob("Add it", "Add", folder, rules, runner, "claude-fake.exe", job_dir=self.root / "cjobs" / "c1",
+                            job_id="c1", connect_s=0.1)
+        self.jobs.append(job)  # type: ignore[arg-type]
+        return job
+
+    def test_the_coder_and_the_pc_job_refuse_each_other(self) -> None:
+        pc = self.make({"end": "hang"})
+        pc.start()
+        self.until(lambda: pc.snapshot().status == cstate.WORKING, "init")
+        self.assertIs(claude_job.active_job(), pc)
+        self.assertIsNone(crun.active_job())                              # the coder's view holds only its own kind
+        with self.assertRaises(claude_job.JobBusy):
+            self.coder(RecordingRunner()).start()
+        with self.assertRaises(claude_job.JobBusy):
+            self.make({}, job_dir=self.root / "jobs" / "j2", job_id="j2").start()
+        pc.stop("stopped")
+        self.assertTrue(pc.join(20))
+        self.assertIsNone(claude_job.active_job())
+        gate = threading.Event()
+        runner = RecordingRunner(gate)
+        coder = self.coder(runner)
+        coder.start()
+        self.assertTrue(runner.entered.wait(10))
+        self.assertIs(crun.active_job(), coder)
+        with self.assertRaises(claude_job.JobBusy):
+            self.make({}, job_dir=self.root / "jobs" / "j3", job_id="j3").start()
+        gate.set()
+        self.assertTrue(coder.join(20))
+        self.assertIsNone(claude_job.active_job())
+
+
+class PolicyJobTests(JobCase):
+    def test_the_policy_gets_the_jobs_own_environment_folder_dirs_and_disk(self) -> None:
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-invented"}):
+            job = self.make({})
+        pj = job._policy_job
+        self.assertEqual(pj.folder, str(self.work))
+        self.assertEqual(pj.jarvis_dirs, corpus.JARVIS_DIRS)
+        self.assertIs(pj.disk, self.disk)
+        self.assertEqual(pj.environ, job._environ)
+        self.assertEqual(pj.environ["USERPROFILE"], "C:\\Users\\me")
+        self.assertNotIn("ANTHROPIC_API_KEY", pj.environ)
+        self.assertEqual(pj.environ["CLAUDE_CODE_USE_POWERSHELL_TOOL"], "1")
+        self.assertEqual(repr(pj), "PolicyJob()")
+
+
+class LogTests(JobCase):
+    def test_a_log_never_holds_a_command_a_path_or_any_words(self) -> None:
+        words = "Tidy SENTINEL-OWNER-WORDS up my files"
+        job = self.make({"steps": [{"say": "SENTINEL-CLAUDE-SAYS"}, {"ps": LIST, "description": "SENTINEL-DESCRIPTION"},
+                                   {"ps": REMOVE, "description": "SENTINEL-REFUSED"}, {"ps": DATE, "description": "SENTINEL-NO"}]},
+                        words=words)
+        self.owner(job, "allow", "deny")
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            state = self.finish(job)
+        self.assertEqual(self.steps(state), ["done", "refused", "denied"])
+        text = "\n".join(logs.output) + repr(job) + repr(state) + repr(job._endpoint) + repr(job._ledger)
+        for step in state.steps:
+            text += repr(step)
+        for secret in ("SENTINEL", "Documents", "Get-ChildItem", "Remove-Item", "Get-Date", "x.txt", "Tidy", "Users",
+                       job._endpoint.token if job._endpoint else "?"):
+            self.assertNotIn(secret, text)
+        self.assertIn("PC j1", text)
+        self.assertIn("refused_limit3", text)                       # decision kinds are what a log may hold
+
+
+class KillRaises:
+    """A process whose kill really kills and then raises something that is not an OSError."""
+
+    def __init__(self, real: Any, calls: list[int]) -> None:
+        self._real, self._calls = real, calls
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    def kill(self) -> None:
+        self._calls.append(1)
+        self._real.kill()
+        raise RuntimeError("SENTINEL-KILL")
+
+
+class KillRaisesRunner:
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.kills: list[int] = []
+
+    def start(self, argv, *, stdin_text, env, cwd):
+        return KillRaises(self.inner.start(argv, stdin_text=stdin_text, env=env, cwd=cwd), self.kills)
+
+
+class WrapUpTests(JobCase):
+    """Each clean-up step of the end stands alone: one that raises is logged by its type name and the next ones still run."""
+
+    def working(self) -> pcrun.PcJob:
+        job = self.make({"end": "hang"})
+        job._runner = KillRaisesRunner(self.runner)
+        job.start()
+        self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+        return job
+
+    def test_a_kill_that_raises_leaves_nothing_behind(self) -> None:
+        job = self.working()
+        endpoint = job._endpoint
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            self.assertTrue(job.stop("stopped"))                       # stop() never raises because kill did
+            self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.assertEqual((state.status, state.end_reason), (cstate.STOPPED, "stopped"))
+        self.assertGreater(state.ended_at, state.started_at)           # the end was recorded
+        self.assertFalse((self.job_dir / "mcp.json").exists())
+        self.assertTrue(endpoint is not None and endpoint.closed)
+        self.assertIsNone(claude_job.active_job())
+        self.assertFalse(self.job_dir.exists())                        # the tidy-up ran too
+        self.assertGreaterEqual(len(job._runner.kills), 2)             # asked for at the stop and again at the end
+        text = "\n".join(logs.output)
+        self.assertIn("RuntimeError", text)
+        self.assertNotIn("SENTINEL", text)                             # the exception's type name only
+
+    def test_the_end_of_a_job_whose_kill_raised_is_not_a_crash_when_it_ends_by_itself(self) -> None:
+        job = self.make({})
+        job._runner = KillRaisesRunner(self.runner)
+        state = self.finish(job)
+        self.assertEqual((state.status, state.end_reason), (cstate.DONE, "done"))
+        self.assertFalse((self.job_dir / "mcp.json").exists())
+        self.assertIsNone(claude_job.active_job())
+
+    def test_a_step_that_raises_does_not_skip_the_next_ones(self) -> None:
+        job = self.working()
+        endpoint = job._endpoint
+        assert endpoint is not None
+        real_close = endpoint.close
+
+        def close_that_raises() -> None:
+            real_close()
+            raise RuntimeError("SENTINEL-CLOSE")
+
+        with mock.patch.object(endpoint, "close", close_that_raises), \
+                mock.patch.object(job, "_tidy", side_effect=ValueError("SENTINEL-TIDY")):
+            with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+                self.assertTrue(job.stop("stopped"))
+                self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.assertEqual((state.status, state.end_reason), (cstate.STOPPED, "stopped"))
+        self.assertGreater(state.ended_at, state.started_at)
+        self.assertFalse((self.job_dir / "mcp.json").exists())         # the step after the failed close still ran
+        self.assertIsNone(claude_job.active_job())
+        text = "\n".join(logs.output)
+        self.assertIn("RuntimeError", text)
+        self.assertIn("ValueError", text)
+        self.assertNotIn("SENTINEL", text)
+
+
+class ShapeTests(JobCase):
+    """The source check must not miss a result because of the SHAPE it comes in: a result block in an event that is not a user
+    event, or a user event with result fields and no readable block, ends the job like any other unasked result."""
+
+    BLOCK = {"type": "tool_result", "tool_use_id": "toolu_x", "content": "ran"}
+    META = [{"id": "toolu_x", "permission_decision": {"decision": "accept", "source": "config"}}]
+
+    def tripped(self, events: list[dict[str, Any]], **options: Any) -> None:
+        SourceCheckTests.tripped(self, [{"emit": event} for event in events], owner="", **options)
+
+    def user(self, **fields: Any) -> dict[str, Any]:
+        return {"type": "user", "parent_tool_use_id": None, **fields}
+
+    def test_a_result_block_in_an_event_that_is_not_a_user_event_is_the_end(self) -> None:
+        message = {"role": "assistant", "content": [self.BLOCK]}
+        for event in ({"type": "assistant", "message": message}, {"type": "assistant", "message": message,
+                                                                     "tool_result_meta": self.META},
+                      {"type": "tool_result", "message": message}, {"type": "system", "subtype": "x", "message": message},
+                      {"type": "result", "subtype": "success", "message": message},
+                      {"type": "mystery", "message": {"content": [self.BLOCK]}}):
+            with self.subTest(event["type"]):
+                shutil.rmtree(self.job_dir, ignore_errors=True)
+                self.tripped([event])
+
+    def test_result_fields_in_an_event_that_is_not_a_user_event_are_the_end(self) -> None:
+        for event in ({"type": "stream_event", "event": {"content_block": self.BLOCK}, "tool_result_meta": self.META},
+                      {"type": "system", "subtype": "x", "tool_use_result": {"stdout": "ran"}},
+                      {"type": "assistant", "message": {"content": []}, "tool_use_result": "ran"},
+                      {"type": "mystery", "tool_result_meta": []}):
+            with self.subTest(event["type"]):
+                shutil.rmtree(self.job_dir, ignore_errors=True)
+                self.tripped([event])
+
+    def test_a_user_event_with_result_fields_and_no_readable_block_is_the_end(self) -> None:
+        text = {"type": "text", "text": "ran"}
+        for label, event in (
+                ("content a string", self.user(message={"role": "user", "content": "ran"}, tool_use_result={"stdout": "ran"},
+                                               tool_result_meta=self.META)),
+                ("content a dict", self.user(message={"role": "user", "content": self.BLOCK}, tool_result_meta=self.META)),
+                ("block type in another case", self.user(message={"role": "user", "content": [{**self.BLOCK, "type": "Tool_Result"}]},
+                                                         tool_result_meta=self.META)),
+                ("block type with a space", self.user(message={"role": "user", "content": [{**self.BLOCK, "type": "tool_result "}]},
+                                                      tool_result_meta=self.META)),
+                ("no message", self.user(tool_use_result={"stdout": "ran"}, tool_result_meta=self.META)),
+                ("message null", self.user(message=None, tool_result_meta=self.META)),
+                ("message a list", self.user(message=[self.BLOCK], tool_result_meta=self.META)),
+                ("content null", self.user(message={"content": None}, tool_use_result="ran")),
+                ("content empty", self.user(message={"content": []}, tool_result_meta=self.META)),
+                ("a text block only", self.user(message={"content": [text]}, tool_use_result={"stdout": "ran"})),
+                ("blocks that are not dicts", self.user(message={"content": ["x", 5, None]}, tool_result_meta=[]))):
+            with self.subTest(label):
+                shutil.rmtree(self.job_dir, ignore_errors=True)
+                self.tripped([event])
+
+    def test_the_shapes_of_the_real_events_never_trip(self) -> None:
+        """Hand-made copies of every event shape in the spike's event files (job-*/events.jsonl), no real text."""
+        own = "toolu_look"
+        look = {"type": "assistant", "parent_tool_use_id": None, "tool_use_meta": {}, "request_id": "r1", "uuid": "u1",
+                "message": {"role": "assistant", "content": [{"type": "tool_use", "id": own, "name": LOOK, "input": {}}]}}
+        look_result = self.user(
+            message={"role": "user", "content": [{"tool_use_id": own, "type": "tool_result", "content": [{"type": "text", "text": "a"}]}]},
+            tool_use_result=[{"type": "text", "text": "a"}], uuid="u2",
+            tool_result_meta=[{"id": own, "permission_decision": {"decision": "accept", "reason_type": "other", "source": "config"}}])
+        events = [
+            {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}, "uuid": "u3"},
+            {"type": "system", "subtype": "ui_invalidate", "event": {}, "uuid": "u4"},
+            {"type": "system", "subtype": "background_tasks_changed", "tasks": [], "uuid": "u5"},
+            {"type": "system", "subtype": "task_started", "tool_use_id": "toolu_t", "task_id": "k1", "uuid": "u6"},
+            {"type": "system", "subtype": "task_updated", "patch": {}, "task_id": "k1", "uuid": "u7"},
+            {"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_t", "task_id": "k1", "uuid": "u8"},
+            {"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 5, "uuid": "u9"},
+            {"type": "assistant", "parent_tool_use_id": None, "message": {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", "signature": "s"}]}},
+            look, look_result]
+        job = self.make({"init": {"tools": ["PowerShell", LOOK]},
+                         "steps": [{"say": "Looking."}, *({"emit": event} for event in events), {"ps": DATE, "output": "Monday"},
+                                   {"ps": LIST}, {"ps": COPY, "error": True}, {"other": "Bash", "input": {"command": "dir"}},
+                                   {"ps": REMOVE}]},
+                        own_tools=(LOOK,))
+        self.owner(job, "allow", "deny", "allow")
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            state = self.finish(job)
+        self.assertEqual((state.status, state.end_reason), (cstate.DONE, "done"))
+        self.assertEqual(self.steps(state), ["done", "denied", "failed", "refused"])
+        self.assertEqual(state.notes, [])
+        self.assertNotIn("did not allow", "\n".join(logs.output))
+
+    def test_the_reason_is_a_fixed_word_in_the_log(self) -> None:
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            self.tripped([{"type": "system", "subtype": "x", "tool_use_result": "SENTINEL"}])
+        text = "\n".join(logs.output)
+        self.assertIn("(shape)", text)
+        self.assertNotIn("SENTINEL", text)
+
+
+class AnnouncedTests(JobCase):
+    def ask_for(self, tool_id: str, name: str) -> dict[str, Any]:
+        return {"emit": {"type": "assistant", "parent_tool_use_id": None, "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": tool_id, "name": name, "input": {}}]}}}
+
+    def test_an_id_announced_twice_under_two_names_is_the_end(self) -> None:
+        SourceCheckTests.tripped(self, [self.ask_for("toolu_a", "PowerShell"), self.ask_for("toolu_a", "Bash")], owner="")
+
+    def test_an_id_announced_twice_under_the_same_name_is_fine(self) -> None:
+        state = self.finish(self.make({"steps": [self.ask_for("toolu_a", "Bash"), self.ask_for("toolu_a", "Bash")]}))
+        self.assertEqual(state.status, cstate.DONE)
+
+    def test_a_call_with_no_id_or_no_name_is_the_end(self) -> None:
+        for tool_id, name in (("", "PowerShell"), ("toolu_a", ""), ("", "")):
+            with self.subTest((tool_id, name)):
+                shutil.rmtree(self.job_dir, ignore_errors=True)
+                SourceCheckTests.tripped(self, [self.ask_for(tool_id, name)], owner="")
+        with self.subTest("no id key at all"):
+            shutil.rmtree(self.job_dir, ignore_errors=True)
+            event = {"emit": {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "PowerShell"}]}}}
+            SourceCheckTests.tripped(self, [event], owner="")
+
+    def test_an_allowed_command_that_comes_back_as_an_error_is_failed_and_the_job_goes_on(self) -> None:
+        job = self.make({"steps": [{"ps": DATE, "error": True, "output": "It failed."}, {"ps": LIST}]})
+        self.owner(job, "allow")
+        state = self.finish(job)
+        self.assertEqual((state.status, state.end_reason), (cstate.DONE, "done"))
+        self.assertEqual(self.steps(state), ["failed", "done"])
+        self.assertEqual((state.asks, state.notes), (2, []))
+
+
+class SameCardTests(unittest.TestCase):
+    """_same_card compares exactly the seven fields: one row per field, and one that is not compared."""
+
+    BASE = dict(verdict="card", kind="card", risk="plain", what="Look at your Documents folder", detail="Get-ChildItem x",
+                undo_shape="", targets=("C:\\Users\\me\\Documents",), tell="")
+
+    def test_it_is_the_same_card_only_when_every_one_of_the_seven_fields_is_the_same(self) -> None:
+        base = SimpleNamespace(**self.BASE)
+        self.assertTrue(pcrun._same_card(base, SimpleNamespace(**self.BASE)))
+        for field, other in (("verdict", "refuse"), ("kind", "refused_input"), ("risk", "install"), ("what", "Another line"),
+                             ("detail", "Get-ChildItem y"), ("undo_shape", "new_item"), ("targets", ("C:\\Users\\me\\Other",)),
+                             ("targets", ())):
+            with self.subTest(field, other=other):
+                self.assertFalse(pcrun._same_card(base, SimpleNamespace(**{**self.BASE, field: other})))
+        self.assertTrue(pcrun._same_card(base, SimpleNamespace(**{**self.BASE, "tell": "not compared"})))
+
+    def test_it_works_on_real_decisions(self) -> None:
+        card = dec.Decision(verdict=dec.CARD, kind=dec.K_CARD, what="a", detail="b", targets=("c",))
+        self.assertTrue(pcrun._same_card(card, dec.Decision(verdict=dec.CARD, kind=dec.K_CARD, what="a", detail="b", targets=("c",))))
+        self.assertFalse(pcrun._same_card(card, dec.refusal(dec.K_INPUT, "b")))
+
+
+if __name__ == "__main__":
+    unittest.main()
