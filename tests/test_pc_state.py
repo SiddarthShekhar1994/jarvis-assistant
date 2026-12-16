@@ -132,6 +132,13 @@ class NoContentsTests(unittest.TestCase):
         copied.steps[0].status = ps.S_DONE
         self.assertEqual(state.steps[0].status, ps.S_WAITING)
 
+    def test_the_tripwire_words_are_kept_with_the_state_and_copied(self) -> None:
+        state = new()
+        self.assertEqual(state.tripped, ())
+        state.tripped = ("firewall_public_off", "uac_off")
+        self.assertEqual(copy.deepcopy(state).tripped, ("firewall_public_off", "uac_off"))
+        self.assertEqual(repr(state), "PcJobState(j1, starting, 0 steps)")             # the words are not in the repr
+
     def test_notes_are_capped(self) -> None:
         state = new()
         for index in range(ps.NOTE_CAP + 3):
