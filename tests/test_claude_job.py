@@ -135,6 +135,19 @@ class SlotTests(JobCase):
             mini.start()
 
 
+class OwnToolsTests(JobCase):
+    """A kind with no tools of its own offers the approve tool and nothing else (the coding job and a second kind alike)."""
+
+    def test_the_base_knows_the_approve_tool_only_and_answers_no_other(self) -> None:
+        for job in (self.coder(RecordingRunner()), self.mini()):
+            self.assertTrue(job._known("approve"))
+            for name in ("look", "mcp__jarvis__approve", "", None, 3, ["approve"]):
+                self.assertFalse(job._known(name), repr(name))
+            answer = job._tool("look", {}, mock.Mock())
+            self.assertTrue(answer.is_error)
+            self.assertEqual([tool["name"] for tool in job._listing()], ["approve"])
+
+
 class AnswerTests(JobCase):
     """A click is a card id and a button word, both text: anything else is False, never a TypeError (a list or a dict is not
     hashable, so it used to blow up the lookup of the button)."""

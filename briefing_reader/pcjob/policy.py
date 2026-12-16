@@ -866,6 +866,28 @@ class _Check:
             return self._reg(text, None, write=False, allow_wildcard=True, scan=scan).key
         return self._fs(text, write=False, literal=literal).full
 
+    def read_one(self, text: str, *, content: bool) -> "Judged":
+        """One typed path or key, judged as ``Get-Content`` (``content``) or ``Get-ChildItem`` / ``Get-ItemProperty`` judge it: the
+        same limits on its text and on where it points, the same content guard, the same place rules. On top of that a pattern
+        is never accepted (the look tool reads exactly what it names). Raises ``Refused``."""
+        found = [limits.text_limit(text, changes=False), self._atom_place_limit(text, False)]
+        lowest = min((each for each in found if each), default=0)
+        if lowest:
+            raise Refused(dec.LIMIT_KINDS[lowest])
+        if paths.looks_registry(text):
+            if content:
+                raise NotAllowed()                             # a file's text is not a registry key's
+            reg = self._reg(text, None, write=False, allow_wildcard=True)
+            if reg.wildcard:
+                raise NotAllowed()
+            return Judged(reg=reg)
+        if content:
+            self._content_guard(text)
+        fs = self._fs(text, write=False)
+        if fs.wildcard:
+            raise NotAllowed()
+        return Judged(fs=fs)
+
     @staticmethod
     def _register(effects: _Effects, what: str, *, undo: str = "", targets: Iterable[str] = (), change: bool = True,
                   risk: str = dec.RISK_PLAIN) -> None:
@@ -1535,6 +1557,30 @@ def decide(tool: Any, given: Any, job: Any) -> Decision:
         return refusal(refused.kind, command, not_allowed=refused.not_allowed)
     except Exception:                                          # a bug here must never become a card
         return refusal(K_UNREADABLE, command)
+
+
+@dataclass(frozen=True)
+class Judged:
+    """What ``judge_read`` found: ``refused`` is the decision kind the read is refused with ("" when it is not), else the path
+    (``fs``) or the registry key (``reg``) it names, resolved the way Windows reads it."""
+
+    refused: str = ""
+    fs: Fs | None = None
+    reg: paths.Reg | None = None
+
+
+def judge_read(job: Any, text: Any, *, content: bool = False) -> Judged:
+    """The policy's own judgement of ONE path or key that a reading command is given, for the look tool: what ``decide`` refuses for
+    ``Get-Content <path>`` (``content``), ``Get-ChildItem <path>`` or ``Get-ItemProperty <key>`` is refused here, judged on the
+    path as typed and on where it really leads (the job's disk). Never raises: anything unexpected is a refusal."""
+    if not isinstance(text, str):
+        return Judged(refused=K_INPUT)
+    try:
+        return _Check(job, "").read_one(text, content=content)
+    except Refused as refused:
+        return Judged(refused=refused.kind)
+    except Exception:                                          # a bug here must never become a read
+        return Judged(refused=K_UNREADABLE)
 
 
 # ---- the owner's own words, before a job starts ---------------------------------------------------------------------
