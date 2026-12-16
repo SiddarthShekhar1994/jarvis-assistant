@@ -7847,7 +7847,7 @@ briefing_reader/window_chrome.py  the canvas window's Windows behaviour: snap, W
 briefing_reader/coder_ui.py    "Jarvis codes for you": the picker, the job's CODE screen, the cards only a click answers, the voice words, the pull request's confirm card
 briefing_reader/coder/        the coder's parts: argv, policy, git (checkpoint and Undo), state, runner, frames, finder (the project search), speech, pr (Open a PR)
 briefing_reader/claude_job.py  the base of Jarvis's Claude Code jobs (no Qt): the one-job slot for every kind, the process, endpoint and clocks, the approve tool and its card queue; the coder's job is its first kind
-briefing_reader/pcjob/        PC access (no Qt, nothing in the app uses it yet): the PowerShell reader and the rules every command meets (parse, policy, limits, paths), the PC job's command line (argv), its state, the source check's bookkeeping (ledger) and the job itself (runner)
+briefing_reader/pcjob/        PC access (no Qt, nothing in the app uses it yet): the PowerShell reader and the rules every command meets (parse, policy, limits, paths), the PC job's command line (argv), its state, the source check's bookkeeping (ledger), the security reader and tripwire's states (security: reads whether the antivirus, firewall and UAC are on, only ever reads) and the job itself (runner)
 briefing_reader/desk_cue.py   the lit frame and its cue line while Jarvis speaks
 briefing_reader/desk_big.py   open big
 briefing_reader/second_screen.py  the second-screen display, when it hides, and the broker of "the other screen"
