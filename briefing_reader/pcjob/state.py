@@ -7,7 +7,8 @@ CAPPED. A step has its own: waiting (a card is on its way or shown), running (th
 (it ran and reported an error), denied (the owner said no, or "one command at a time"), timed_out (no answer in time), refused
 (a hard limit or a rule; no card), changed (the files changed while the card waited, so nothing ran), stopped_halfway (the job was
 stopped while it ran: the command was killed with the job and may have done only part of its work). ``tripped`` holds the
-security tripwire's fixed words (pcjob/security.py) when the antivirus, the firewall or UAC got weaker.
+security tripwire's fixed words (pcjob/security.py) when the antivirus, the firewall or UAC got weaker. The look tool (look.py) leaves
+a count and the latest kind only ("Looked at 4 things"), never what was looked at.
 """
 
 from __future__ import annotations
@@ -83,6 +84,8 @@ class PcJobState:
     asks: int = 0
     denied: int = 0
     refused: int = 0
+    looks: int = 0                            # looks the look tool answered
+    last_look: str = ""                       # the kind of the latest one (a fixed word: look.KINDS)
     end_reason: str = ""
     tripped: tuple[str, ...] = ()             # the fixed words (security.WORDS) for what got weaker when the tripwire stopped it
     started_at: float = 0.0
@@ -101,6 +104,16 @@ class PcJobState:
         self.notes.append(PcNote(_cut(text, LINE_CAP), tone))
         if len(self.notes) > NOTE_CAP:
             del self.notes[: len(self.notes) - NOTE_CAP]
+
+    def looked(self, kind: str) -> None:
+        """One look was answered: the count and its kind, never what it was about."""
+        self.looks += 1
+        self.last_look = kind if kind.isidentifier() else ""
+
+    @property
+    def look_line(self) -> str:
+        """The line for the frame ("Looked at 4 things"); empty when nothing was looked at."""
+        return f"Looked at {self.looks} thing{'s' if self.looks != 1 else ''}" if self.looks else ""
 
     # ---- events -----------------------------------------------------------------------------------------------------
 

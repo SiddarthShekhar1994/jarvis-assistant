@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import coder_fake_cli  # noqa: E402
 import pc_bypass_corpus as corpus  # noqa: E402
+from pc_look_fakes import FakeLook, entry, key_of  # noqa: E402
 from briefing_reader import claude_job  # noqa: E402
 from briefing_reader.agent.endpoint import Call  # noqa: E402
 from briefing_reader.ask import cli  # noqa: E402
@@ -33,6 +34,7 @@ from briefing_reader.coder import state as cstate  # noqa: E402
 from briefing_reader.desktop.backend import TEST_GUARD_ENV, RealBackendInTests  # noqa: E402
 from briefing_reader.pcjob import argv as pc_argv  # noqa: E402
 from briefing_reader.pcjob import decision as dec  # noqa: E402
+from briefing_reader.pcjob import look as plook  # noqa: E402
 from briefing_reader.pcjob import policy  # noqa: E402
 from briefing_reader.pcjob import runner as pcrun  # noqa: E402
 from briefing_reader.pcjob import security as sec  # noqa: E402
@@ -1747,6 +1749,298 @@ class TripwireFixTests(JobCase):
         self.assertTrue(owned)                                                        # it was killed...
         self.assertNotIn(True, owned)                                                 # ...never with the lock held
         self.assertTrue(self.gone())
+
+
+DOCS = "C:\\Users\\me\\Documents"
+
+
+class LookJobTests(JobCase):
+    """The look tool inside a PC job (BRIEF pc-5): listed, pre-allowed, expected, answered with no card and no wait, never under the
+    job's lock, bounded, and its result never touches the one-command slot."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.reader = FakeLook()
+        self.reader.add_folder(DOCS, entry("a.txt"), entry("b.txt"))
+        self.reader.files[key_of("C:\\Users\\me\\notes.txt")] = b"hello"
+
+    def tearDown(self) -> None:
+        self.reader.gate.set()
+        super().tearDown()
+
+    def make_with(self, scenario: dict[str, Any], **options: Any) -> pcrun.PcJob:
+        scenario = {"init": {"tools": ["PowerShell", LOOK]}, **scenario}
+        return self.make(scenario, look_reader=self.reader, **options)
+
+    def rpc(self, job: pcrun.PcJob, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        self.until(lambda: job._endpoint is not None and job._endpoint.listed.is_set(), "the endpoint")
+        return coder_fake_cli.post(job._endpoint.url, job._endpoint.token, method, params)
+
+    def look(self, job: pcrun.PcJob, **given: Any) -> str:
+        return self.rpc(job, "tools/call", {"name": "look", "arguments": given})["result"]["content"][0]["text"]
+
+    def started(self, scenario: dict[str, Any] | None = None, **options: Any) -> pcrun.PcJob:
+        job = self.make_with({"end": "hang", **(scenario or {})}, **options)
+        job.start()
+        self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+        return job
+
+    # ---- the tool is the job's own ----------------------------------------------------------------------------------------
+
+    def test_the_endpoint_lists_it_the_command_line_pre_allows_it_and_the_init_expects_it(self) -> None:
+        job = self.started()
+        tools = self.rpc(job, "tools/list", {})["result"]["tools"]
+        self.assertEqual([tool["name"] for tool in tools], ["approve", "look"])
+        self.assertEqual(tools[1]["inputSchema"]["properties"]["kind"]["enum"], list(plook.KINDS))
+        argv = self.runner.argvs[0]
+        self.assertEqual(argv, pc_argv.build_pc_argv("claude-fake.exe", mcp_config_file=self.job_dir / "mcp.json", own_tools=(LOOK,)))
+        self.assertEqual(argv[argv.index("--allowedTools") + 1], LOOK)
+        self.assertEqual(job._own, (LOOK,))
+        self.assertIn("PowerShell", argv)
+
+    def test_a_job_that_does_not_list_the_look_tool_in_its_init_does_not_start(self) -> None:
+        state = self.finish(self.make({"init": {"tools": ["PowerShell"]}}, look_reader=self.reader))
+        self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "init:tools"))
+
+    def test_a_job_with_no_reader_has_no_look_tool(self) -> None:
+        job = self.make({"end": "hang"})
+        job.start()
+        self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+        self.assertEqual([tool["name"] for tool in self.rpc(job, "tools/list", {})["result"]["tools"]], ["approve"])
+        answer = self.rpc(job, "tools/call", {"name": "look", "arguments": {"kind": "services"}})
+        self.assertIn("error", answer)
+        self.assertEqual(self.reader.calls, [])
+        self.assertNotIn("--allowedTools", self.runner.argvs[0])
+
+    def test_a_look_is_not_a_tool_the_approve_path_knows_and_approve_is_not_a_look(self) -> None:
+        job = self.started()
+        answer = self.rpc(job, "tools/call", {"name": "nope", "arguments": {}})
+        self.assertIn("error", answer)
+        self.assertEqual(job._known("approve"), True)
+        self.assertEqual((job._known("look"), job._known("mcp__jarvis__look"), job._known(None)), (True, False, False))
+
+    # ---- no card, no wait --------------------------------------------------------------------------------------------------
+
+    def test_a_look_in_a_real_run_has_no_card_and_leaves_a_count_and_the_kind(self) -> None:
+        job = self.make_with({"steps": [{"look": "folder", "path": DOCS, "call": True}, {"look": "services", "call": True}]})
+        state = self.finish(job)
+        self.assertEqual((state.status, state.end_reason, state.asks, state.denied), (cstate.DONE, "done", 0, 0))
+        self.assertEqual((state.looks, state.last_look, state.look_line), (2, "services", "Looked at 2 things"))
+        first = json.loads(next(entry_["text"] for entry_ in self.seen() if entry_.get("look") == "folder"))
+        self.assertEqual([row["name"] for row in first["data"]["entries"]], ["a.txt", "b.txt"])
+        self.assertEqual(state.steps, [])                              # a look is no step and no card
+        self.assertNotIn("a.txt", repr(state))
+
+    def test_a_look_while_a_card_waits_neither_waits_for_it_nor_changes_it(self) -> None:
+        job = self.make_with({"steps": [{"parallel": [{"ps": DATE}, {"look": "folder", "path": DOCS, "call": True, "delay": 0.2}]}]})
+        job.start()
+        card = self.shown(job)
+        self.until(lambda: any(entry_.get("look") == "folder" for entry_ in self.seen()), "the look's answer")
+        shown = job.snapshot().ask
+        self.assertIsNotNone(shown)
+        self.assertEqual(shown.ask_id, card.ask_id)                      # the same card, still waiting
+        self.assertEqual(job.snapshot().looks, 1)
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.assertTrue(job.join(40))
+        state = job.snapshot()
+        self.assertEqual((state.status, state.asks, self.steps(state)), (cstate.DONE, 1, ["done"]))
+
+    def test_a_look_while_a_command_runs_leaves_the_slot_alone(self) -> None:
+        job = self.make_with({"end": "hang", "steps": [{"ps": DATE, "duration": 6}]})
+        job.start()
+        card = self.shown(job)
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: job._holding != "", "the slot")
+        held = job._holding
+        text = self.look(job, kind="folder", path=DOCS)
+        self.assertIn('"data"', text)
+        self.assertEqual((job._holding, job._settling), (held, ""))
+        self.assertEqual(self.steps(job.snapshot()), ["running"])
+
+    def test_an_own_tools_result_never_touches_the_slot_but_a_commands_does(self) -> None:
+        job = self.make_with({})
+        job._ledger.used("toolu_ps", "PowerShell")
+        job._ledger.used("toolu_look", LOOK)
+        for holding, settling in (("toolu_ps", ""), ("", ""), ("toolu_ps", "toolu_other")):
+            job._holding, job._settling = holding, settling
+            with job._lock:
+                job._resulted("toolu_look", False)
+            self.assertEqual((job._holding, job._settling), (holding, settling), (holding, settling))
+        job._holding, job._settling = "toolu_ps", ""                     # the control: the held command's own result is what settles
+        with job._lock:
+            job._resulted("toolu_ps", False)
+        self.assertEqual((job._holding, job._settling), ("toolu_ps", "toolu_ps"))
+
+    def test_a_look_result_in_the_stream_while_a_command_runs_leaves_it_running(self) -> None:
+        job = self.make_with({"end": "hang", "steps": [{"parallel": [{"ps": DATE, "duration": 8},
+                                                                      {"look": "services", "call": True, "delay": 1.0}]}]})
+        job.start()
+        card = self.shown(job)
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: job._holding != "", "the slot")
+        self.until(lambda: any(entry_.get("look") == "services" for entry_ in self.seen()), "the look's result")
+        self.assertNotEqual(job._holding, "")                              # the command still holds the slot
+        self.assertEqual(job._settling, "")
+        self.assertEqual(self.steps(job.snapshot()), ["running"])
+        self.assertEqual(job.snapshot().looks, 1)
+
+    def test_a_look_reads_the_security_through_a_reader_of_its_own(self) -> None:
+        job = self.make_with({})
+        own = job._looker._security
+        self.assertIsInstance(own, sec.BoundedReader)
+        self.assertIsNot(own, job._check)
+        with own._turn:                                                    # a look is in the middle of its read
+            done: list[Any] = []
+            thread = threading.Thread(target=lambda: done.append(job._check.read()), daemon=True)
+            thread.start()
+            thread.join(3)
+            self.assertFalse(thread.is_alive())                            # the tripwire's read did not wait for it
+        self.assertEqual(len(done), 1)
+
+    def test_the_look_never_holds_the_jobs_lock_while_it_reads(self) -> None:
+        job = self.started()
+
+        def lock_is_free() -> bool:
+            got = job._lock.acquire(blocking=False)
+            if got:
+                job._lock.release()
+            return got
+
+        self.reader.watch = lock_is_free
+        for kind in ("services", "processes", "power_plan"):
+            self.look(job, kind=kind)
+        self.look(job, kind="folder", path=DOCS)
+        self.assertEqual(len(self.reader.inside), 4)
+        self.assertEqual(self.reader.inside, [True] * 4)
+
+    def test_a_read_that_hangs_holds_nothing_and_answers_that_it_took_too_long(self) -> None:
+        job = self.started()
+        job._looker._limit_s = 0.3
+        self.reader.hang.set()
+        text = self.look(job, kind="services")
+        self.assertEqual(text, plook.TOO_LONG_TEXT)
+        self.assertTrue(job._lock.acquire(timeout=2))
+        job._lock.release()
+        self.assertEqual(job.snapshot().status, cstate.WORKING)           # the job goes on
+        self.assertEqual(job.snapshot().looks, 0)                         # nothing was looked at
+
+    def test_a_stop_during_a_look_ends_the_job_at_once(self) -> None:
+        job = self.started()
+        self.reader.hang.set()
+        outcome: list[Any] = []
+
+        def ask() -> None:
+            try:
+                outcome.append(self.look(job, kind="services"))
+            except Exception as exc:  # noqa: BLE001 - the connection goes with the job
+                outcome.append(type(exc).__name__)
+
+        thread = threading.Thread(target=ask, daemon=True)
+        thread.start()
+        self.until(lambda: self.reader.count("services") == 1, "the read")
+        begun = time.monotonic()
+        job.stop("stopped")
+        self.assertTrue(job.join(20))
+        self.assertLess(time.monotonic() - begun, 15.0)
+        state = job.snapshot()
+        self.assertEqual((state.status, state.end_reason), (cstate.STOPPED, "stopped"))
+        self.assertFalse(self.reader.gate.is_set())                        # the read was still stuck: the job did not wait for it
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+
+    def test_a_look_after_the_end_is_told_so(self) -> None:
+        job = self.started()
+        job.stop("stopped")
+        self.assertTrue(job.join(20))
+        answer = job._tool("look", {"kind": "services"}, mock.Mock(abandoned=threading.Event()))
+        self.assertEqual(answer.text, plook.ENDED_TEXT)
+        self.assertEqual(self.reader.calls, [])
+
+    def test_the_stop_flag_given_to_a_look_turns_true_with_the_end_and_with_a_dropped_connection(self) -> None:
+        job = self.started()
+        seen: list[Any] = []
+        real = job._looker.answer_full
+
+        def wrap(args: Any, stopped: Any = None) -> Any:
+            seen.append(stopped)
+            return real(args, stopped)
+
+        job._looker.answer_full = wrap
+        self.look(job, kind="power_plan")
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(seen[0]())
+        abandoned = threading.Event()
+        job._tool("look", {"kind": "power_plan"}, mock.Mock(abandoned=abandoned))
+        self.assertFalse(seen[1]())
+        abandoned.set()
+        self.assertTrue(seen[1]())                                          # the caller went away: stop reading
+        job.stop("stopped")
+        self.assertTrue(job.join(20))
+        self.assertTrue(seen[0]())                                          # the job ended: stop reading
+
+    # ---- what is kept and what is logged -----------------------------------------------------------------------------------
+
+    def test_only_a_look_that_gave_something_is_counted(self) -> None:
+        job = self.started()
+        self.look(job, kind="services")
+        self.look(job, kind="registry", path="HKCU\\Environment")      # refused
+        self.look(job, kind="nope")                                        # not a look
+        self.reader.files[key_of("C:\\Users\\me\\Documents\\seed.txt")] = b"x"
+        self.disk.files[corpus._key("C:\\Users\\me\\Documents\\seed.txt")] = 1
+        self.assertEqual(self.look(job, kind="file_head", path="C:\\Users\\me\\Documents\\seed.txt"), plook.NEEDS_OK_TEXT)   # "needs the OK"
+        self.look(job, kind="power_plan")
+        state = job.snapshot()
+        self.assertEqual((state.looks, state.last_look, state.look_line), (2, "power_plan", "Looked at 2 things"))
+        self.assertEqual(pstate.PcJobState("x", "t").look_line, "")
+        one = pstate.PcJobState("x", "t")
+        one.looked("folder")
+        self.assertEqual(one.look_line, "Looked at 1 thing")
+        one.looked("not a word; with \\ junk")
+        self.assertEqual(one.last_look, "")
+
+    def test_a_log_holds_the_kind_and_a_count_never_a_path_a_key_a_name_or_a_text(self) -> None:
+        self.reader.add_folder(DOCS, entry("SENTINEL-FILE-NAME.txt"), entry("b.txt"))
+        self.reader.files[key_of("C:\\Users\\me\\notes.txt")] = b"SENTINEL-FILE-TEXT"
+        self.reader.keys[("HKCU", ("software", "sentinelkey"))] = plook.RegKey((plook.RegValue("SentinelValue", "string", "SENTINEL-VALUE"),),
+                                                                              ("SentinelSub",))
+        job = self.started()
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            self.look(job, kind="folder", path=DOCS)
+            self.look(job, kind="file_head", path="C:\\Users\\me\\notes.txt")
+            self.look(job, kind="registry", path="HKCU\\Software\\SentinelKey")
+            self.look(job, kind="registry", path="HKCU\\Environment")
+            self.look(job, kind="services")
+        text = "\n".join(logs.output) + repr(job) + repr(job._looker) + repr(job.snapshot())
+        for secret in ("SENTINEL", "Sentinel", "Documents", "notes.txt", "Users", "Environment", "Spooler", "HKCU", "hello"):
+            self.assertNotIn(secret, text)
+        self.assertIn("PC j1: look folder (2 entries, ok)", text)
+        self.assertIn("PC j1: look file_head (1 entries, ok)", text)
+        self.assertIn("PC j1: look registry (0 entries, refused_limit1)", text)
+        self.assertIn("PC j1: look services (2 entries, ok)", text)
+
+    def test_security_state_through_the_job_changes_nothing_in_the_tripwires_baseline(self) -> None:
+        job = self.started()
+        self.until(lambda: job._baseline is not None, "the baseline")
+        baseline = job._baseline
+        reads = self.security.reads
+        data = json.loads(self.look(job, kind="security_state"))["data"]
+        self.assertEqual((data["antivirus"], data["realtime"], data["uac_prompt"]), ("on", "on", "secure_desktop"))
+        self.assertIs(job._baseline, baseline)
+        self.security.flip(realtime=sec.OFF)                                # weaker: the look says so, and only says so
+        data = json.loads(self.look(job, kind="security_state"))["data"]
+        self.assertEqual(data["realtime"], "off")
+        self.assertIs(job._baseline, baseline)
+        self.assertGreater(self.security.reads, reads)
+
+    def test_the_jobs_environment_folder_dirs_and_disk_are_the_looks(self) -> None:
+        job = self.make_with({})
+        policy_job, disk = job._looker._judged_job()                         # the policy's view of the PC, made for each look
+        self.assertEqual(policy_job.folder, str(self.work))
+        self.assertEqual(policy_job.jarvis_dirs, tuple(corpus.JARVIS_DIRS))
+        self.assertIs(disk._disk, self.disk)                                  # (over the job's own disk, which it asks once a path)
+        self.assertIs(policy_job.disk, disk)
+        self.assertEqual(dict(policy_job.environ), dict(job._environ))
+        self.assertIsNone(policy_job.parser)                                 # no PowerShell parser: the shared rules are Python
 
 
 def with_parts_off(state: sec.SecurityState, *names: str) -> sec.SecurityState:

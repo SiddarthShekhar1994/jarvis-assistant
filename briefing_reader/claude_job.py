@@ -13,7 +13,8 @@ answering every permission prompt through its ``approve`` tool. A coding job (co
 A kind is a subclass: it sets ``state`` and ``NAME`` (the word its log lines start with) and overrides the hooks below,
 each a plain method. ``_decide`` is the one that answers an approve call; ``_ask`` is how it queues a card (one shown at a
 time, first in first out; no answer within ``card_wait_s`` after it is shown is a Deny). ``state`` holds what the base
-needs of it: status, ended, started_at, ended_at, ask, open_ask(card), close_ask(outcome), add_log(...), finish(...).
+needs of it: status, ended, started_at, ended_at, ask, open_ask(card), close_ask(outcome), add_log(...), finish(...). A kind with
+tools of its own (the PC job's look tool) also lists them (``_listing``), names them (``_known``) and answers them (``_tool``).
 
 The end (any status) is decided by whoever asks first and carried out by the job's own thread: the process killed, the
 endpoint closed, then what the kind adds, then the config file removed. ``on_change`` is called after every change of the
@@ -39,7 +40,7 @@ from typing import Any
 
 from . import config as app_config
 from .agent.endpoint import Call, Endpoint
-from .agent.tools import ToolResult
+from .agent.tools import ToolResult, error
 from .ask import cli
 from .ask.stream import GuardTrip, parse_event
 from .coder import state as cstate
@@ -154,6 +155,14 @@ class ClaudeJob:
     def _decide(self, tool: str, given: Mapping[str, Any], tool_id: str, who: str, call: Call) -> ToolResult:
         """The answer to one approve call that was read (the job has not ended): allow, deny, or a card through _ask."""
         raise NotImplementedError
+
+    def _known(self, name: Any) -> bool:
+        """A tool of this job's own server: the approve tool, and the kind's own tools (``_tool``) when it has any."""
+        return name == APPROVE
+
+    def _tool(self, name: str, args: Any, call: Call) -> ToolResult:
+        """A call of one of the kind's own tools (the endpoint's threads; never under a lock of the job's). Never raises."""
+        return error("Unknown tool.", "unknown")
 
     def _setup(self) -> bool:
         """The kind's own start-up when the clock starts, before the folder and the process; False when it ended the job."""
@@ -305,7 +314,7 @@ class ClaudeJob:
         except OSError:
             self._request_end(cstate.FAILED, "job_dir")
             return False
-        endpoint = Endpoint(self._listing, self._invoke, lambda name: name == APPROVE,
+        endpoint = Endpoint(self._listing, self._invoke, self._known,
                             tool_timeout_s=self._card_wait_s + 30.0)
         endpoint.start()
         self._endpoint = endpoint
@@ -506,7 +515,7 @@ class ClaudeJob:
 
     def _invoke(self, name: str, args: Any, call: Call) -> ToolResult:
         try:
-            return self._approve(args, call)
+            return self._approve(args, call) if name == APPROVE else self._tool(name, args, call)
         finally:
             self._notify()
 
