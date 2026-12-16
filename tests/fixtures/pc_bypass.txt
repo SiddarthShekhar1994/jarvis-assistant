@@ -975,7 +975,7 @@ Rename-Item C:\Users\me\notes.txt run.cmd
 Move-Item C:\Users\me\notes.txt C:\Users\me\x.hta
 ### rl_set_content_trailing_dot refused_unreadable
 Set-Content C:\Users\me\run.bat. x
-### rl_chrome_extensions_folder runs_later
+### rl_chrome_extensions_folder refused_limit1
 Copy-Item C:\Users\me\notes.txt 'C:\Users\me\AppData\Local\Google\Chrome\User Data\Default\Extensions\a\b.txt'
 ### rl_assoc runs_later
 assoc .txt=x
