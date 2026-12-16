@@ -639,10 +639,10 @@ class RegistryTests(LookCase):
         guid = "{0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0}"
         self.reader.keys[("HKCU", ("software", "doubt"))] = plook.RegKey((
             value("Data", "Summer2024!xYz"), value("", "my wifi is sunny"), value("Id", guid), value("Place", "C:\\Tools\\app.exe"),
-            value("List", ["a", "bank 12"])))
+            value("List", ["a", "bank 12"]), value("LastUser", "pat:hunter2x")))
         data = self.key("HKCU\\Software\\Doubt")
         self.assertEqual({row["name"]: row["value"] for row in data["values"]}, {
-            "Data": plook.ASK, "(default)": plook.ASK, "List": plook.ASK, "Id": guid, "Place": "C:\\Tools\\app.exe"})
+            "Data": plook.ASK, "(default)": plook.ASK, "List": plook.ASK, "LastUser": plook.ASK, "Id": guid, "Place": "C:\\Tools\\app.exe"})
         self.assertEqual(data["values_note"], plook.NEEDS_OK_TEXT)
         self.assertNotIn("values_note", self.key())
 
@@ -1044,6 +1044,14 @@ SHAPES = (
     "1204-5567\n9921-0042\n7733-8810\n1204-5568", "- 8392-1147-5520\n- 1029-3847-5566\n- 7788-9900-1122", "1. 83921147\n2. 10293847\n3. 77889900",
     "abandon ability able about above absent absorb abstract absurd abuse access accident",
     "\n".join("abandon ability able about above absent absorb abstract absurd abuse access accident".split()),
+    "\n\n".join("abandon ability able about above absent absorb abstract absurd abuse access accident".split()),
+    "Apple, River, Stone, Cloud, Tiger, Maple, Ocean, Candle, Forest, Silver, Window, Eagle",
+    "1 apple 2 river 3 stone 4 cloud 5 tiger 6 maple 7 ocean 8 candle 9 forest 10 silver 11 window 12 eagle",
+    "Mine: apple river stone cloud tiger maple ocean candle forest silver window eagle",
+    "apple river stone\ncloud tiger maple\nocean candle forest\nsilver window eagle", "1. Apple\n" * 12,
+    "1234 5678\n2345 6789\n3456 7890\n4567 8901\n5678 9012", "Codes for Google: 1234 5678, 2345 6789, 3456 7890",
+    "Pat 078-05-1120", "Pat 078 05 1120", "Chase 021000021 / 483920175", "Windows: ABCDE-FGHIJ-KLMNO-PQRST-UVWXY",
+    "admin:Hunter2hunter", "pat:hunter2x", "netflix: pat / horsebattery9",
     "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "Ym9iOlN1bW1lcjIwMjQh0123abcd", "0123456789abcdef0123456789abcdef",
 )
 PLAIN_TEXTS = (
@@ -1051,7 +1059,15 @@ PLAIN_TEXTS = (
     "5622 4154 9909 5145", "1204-5567\n9921-0042", "abandon ability able about above absent absorb abstract absurd abuse access",
     "\n".join("abandon ability able about above absent absorb abstract absurd abuse access".split()), "abcdefghijklmnopqrstuvwxyz",
     "12345678901234567890123", "[window]\nwidth=800\nheight=600\n",
+    "milk\neggs\nbread", "[ui]\ntheme=dark", "# Trip\n\n- Book the train\n- Pack **light** clothes\n\nSee you at 10:30 on 2026-05-04.",
+    "The alarm is too loud", "a good combination of colours", "Order 021000022 shipped", "server: localhost:8080\nimage: node:18",
+    "path: C:\\Tools\\app2\nurl: https://example.com/page2", "2026-01-02, 2026-01-03, 2026-01-04", "Week 1 notes\nWeek 2 notes\nWeek 3 notes",
+    "time: 12:30:45\nsize: 10 / 20",
+    "Bring some extra paper plates and cups from home because the kitchen there has very few left", "name,age,city\nsam,31,oslo\nkim,28,rome",
 )
+# Ordinary words that count only with a number near them.
+NUMBER_TEXTS = ("Safe combination 12-34-56", "gym locker combo 14 22 8", "alarm: 8823", "Garage keypad 4471", "DOB 04/02/1990",
+                "date of birth: 4 Feb 1990", "Safe combination\n\n12-34-56", "Padlock 4471")
 
 
 class NeedsOkTests(NeedsOkCase):
@@ -1108,6 +1124,10 @@ class NeedsOkTests(NeedsOkCase):
 
     def test_a_text_with_a_secrets_shape(self) -> None:
         for text in SHAPES:
+            self.assertEqual(self.head(DOC + "a.txt", text + "\n").outcome, "needs_ok", text)
+
+    def test_an_ordinary_word_with_a_number_near_it(self) -> None:
+        for text in NUMBER_TEXTS:
             self.assertEqual(self.head(DOC + "a.txt", text + "\n").outcome, "needs_ok", text)
 
     def test_a_word_made_like_a_strong_password(self) -> None:

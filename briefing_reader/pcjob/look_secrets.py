@@ -58,6 +58,9 @@ _NAME_WORDS = frozenset({
 _NAME_PHRASES = frozenset({("sign", "in"), ("sign", "ins"), ("tax", "info"), ("master", "key"), ("do", "not", "share"), ("log", "in")})
 # Names of registry values that hide their data on top of that (the same words, and these).
 _VALUE_WORDS = frozenset({"hash", "salt", "recovery", "blob", "dpapi", "key", "keys", "networkkey"})
+# Ordinary words that name a secret only with a number near them (three digits or more on the same line or the next): "alarm: 8823".
+_NUMBER_WORDS = frozenset({"combination", "combo", "keypad", "alarm", "locker", "padlock", "safe", "garage", "dob", "birthdate", "birthday"})
+_NUMBER_PHRASES = frozenset({("date", "of", "birth"), ("birth", "date")})
 # "password" and kin in other scripts (checked in the text itself, before look-alike letters are read as Latin ones).
 _OTHER = ("\u5bc6\u7801", "\u5bc6\u78bc", "\u043f\u0430\u0440\u043e\u043b", "\u30d1\u30b9\u30ef\u30fc\u30c9", "\uc554\ud638",
           "\ube44\ubc00\ubc88\ud638", "\u0643\u0644\u0645\u0629 \u0627\u0644\u0645\u0631\u0648\u0631", "\u05e1\u05d9\u05e1\u05de\u05d4",
@@ -176,7 +179,19 @@ _CARD_RE = re.compile(r"(?<![0-9])(?:\d[ -]?){12,18}\d(?![0-9])")
 _IBAN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?: ?[A-Za-z0-9]{3,4}){3,8}(?![A-Za-z0-9])")
 _BULLET_RE = re.compile(r"^\s*(?:[-*•+>]|\d{1,3}[.)])\s+")
 _CODE_RE = re.compile(r"[A-Za-z0-9]{2,}(?:[-_][A-Za-z0-9]{2,})*")
-_PLAIN_WORD_RE = re.compile(r"[a-z]{3,10}")
+_PLAIN_WORD_RE = re.compile(r"[A-Za-z]{3,10}")
+_PLACE_RE = re.compile(r"\(?\d{1,2}[.):]?")                   # the number of a word in a numbered list: "1 apple 2 river"
+# Words sentences are full of and the lists seed phrases are made from do not hold: one of them ends a run of plain words.
+_PROSE = frozenset({"the", "and", "for", "with", "from", "are", "was", "were", "not", "but", "your", "has", "its", "which", "their", "our",
+                    "been", "these", "those", "them", "his", "her", "she"})
+_GRID = (1, 2, 3, 4, 6)                                    # how many words a line of a written-down seed phrase has
+_SSN_RE = re.compile(r"(?<![\w-])\d{3}([- ])\d{2}\1\d{4}(?![\w-])")
+_PRODUCT_KEY_RE = re.compile(r"(?<![A-Za-z0-9-])(?:[A-Za-z0-9]{5}-){4}[A-Za-z0-9]{5}(?![A-Za-z0-9-])")
+_NINE_RE = re.compile(r"(?<![\w.-])\d{9}(?![\w-])")
+# A login with no label. "admin:Hunter2hunter" (no space after the colon, which is not how config files write a value; letters and
+# digits, not an address) and "netflix: pat / horsebattery9".
+_PAIR_RE = re.compile(r"(?<![^\s\"',;|])[A-Za-z][\w.@+-]*:(?=[^\s:/\\]*[A-Za-z]{3})(?=[^\s:/\\]*\d)[^\s:/\\.,;|\"']{6,40}(?![^\s,;|\"'])")
+_SLASH_RE = re.compile(r":\s*[\w.@+-]+\s+/\s+(?=\S*[A-Za-z])(?=\S*\d)\S{6,40}")
 _LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_\-]{20,}")
 # One word with a small letter, a capital, a digit and a sign people put in passwords ("Summer2024!").
 _STRONG_RE = re.compile(r"(?<![^\s,;|\"'(=:])(?=\S*[a-z])(?=\S*[A-Z])(?=\S*[0-9])(?=\S*[!@#$%^&*?~])[A-Za-z0-9!@#$%^&*?~._+\-]{8,40}(?![^\s,;|\"')])")
@@ -219,26 +234,74 @@ def _iban(text: str) -> bool:
 
 def _code_like(line: str) -> bool:
     token = _BULLET_RE.sub("", line).strip()
+    groups = token.split(" ")
+    if len(groups) > 1:                                        # "1234 5678": groups of one length
+        token = "-".join(groups) if len({len(group) for group in groups}) == 1 and 3 <= len(groups[0]) <= 6 else ""
     return 6 <= len(token) <= 40 and _CODE_RE.fullmatch(token) is not None and any(char.isdigit() for char in token)
 
 
+def _code_row(line: str) -> bool:
+    """Three or more codes of one shape on a line, after a label or not: "Codes: 1234 5678, 2345 6789, 3456 7890"."""
+    items = [item.strip() for item in re.split(r"[,;|]", line.rpartition(":")[2])]
+    shapes = [tuple(len(group) for group in re.split(r"[-_ ]", item)) if _code_like(item) else () for item in items]
+    return any(shapes.count(shape) >= _CODE_RUN for shape in set(shapes) if shape and shape != (4, 2, 2))      # (a row of dates is not)
+
+
 def _plain_words(line: str) -> list[str]:
-    return [word for word in re.split(r"[\s,;]+", _BULLET_RE.sub("", line).strip()) if word]
+    """The words of a line, without the commas between them and the numbers that only count them."""
+    return [word for word in re.split(r"[\s,;]+", _BULLET_RE.sub("", line).strip()) if word and not _PLACE_RE.fullmatch(word)]
+
+
+def _word_run(words: list[str]) -> bool:
+    """Twelve plain words in a row. A word that sentences are full of and seed phrases never hold ("the", "with") ends a run."""
+    run = 0
+    for word in words:
+        run = run + 1 if _PLAIN_WORD_RE.fullmatch(word) and word.casefold() not in _PROSE else 0
+        if run >= _WORD_RUN:
+            return True
+    return False
 
 
 def _lists(text: str) -> bool:
-    codes = words = 0
+    codes = words = width = 0
     for line in text.split("\n"):
         stripped = line.strip()
-        codes = codes + 1 if stripped and _code_like(stripped) else 0
-        if codes >= _CODE_RUN:
+        if not stripped:
+            continue                                          # an empty line does not end a list
+        codes = codes + 1 if _code_like(stripped) else 0
+        if codes >= _CODE_RUN or _code_row(stripped):
             return True
         many = _plain_words(stripped)
-        if len(many) >= _WORD_RUN and all(_PLAIN_WORD_RE.fullmatch(word) for word in many):
-            return True                                       # twelve plain words alone on a line
-        words = words + 1 if len(many) == 1 and _PLAIN_WORD_RE.fullmatch(many[0]) else 0
+        if _word_run(many):
+            return True                                       # twelve plain words in a row on a line
+        plain = len(many) in _GRID and all(_PLAIN_WORD_RE.fullmatch(word) for word in many)
+        words = (words if len(many) == width else 0) + len(many) if plain else 0
+        width = len(many)
         if words >= _WORD_RUN:
-            return True                                       # one plain word to a line, twelve of them
+            return True                                       # twelve of them in lines of one, two, three, four or six
+    return False
+
+
+def _routing(text: str) -> bool:
+    """A US bank routing number: nine digits that pass its checksum and start as one does."""
+    for match in _NINE_RE.finditer(text):
+        digits = [int(char) for char in match.group(0)]
+        start = digits[0] * 10 + digits[1]
+        if any(digits) and (start <= 12 or 21 <= start <= 32 or 61 <= start <= 72 or start == 80) and (
+                sum(digit * weight for digit, weight in zip(digits, (3, 7, 1) * 3)) % 10 == 0):
+            return True
+    return False
+
+
+def _number_word(text: str) -> bool:
+    """A word that names a secret only with a number near it ("alarm: 8823", "Safe combination" and "12-34-56" on the next line)."""
+    lines = [line for line in fold(text).split("\n") if line.strip()]
+    for at, line in enumerate(lines):
+        tokens = _TOKEN_RE.findall(line)
+        said = any(form in _NUMBER_WORDS for token in tokens for form in _forms(token)) or any(
+            tuple(tokens[spot:spot + len(phrase)]) == phrase for phrase in _NUMBER_PHRASES for spot in range(len(tokens)))
+        if said and any(sum(char.isdigit() for char in near) >= 3 for near in lines[at:at + 2]):
+            return True
     return False
 
 
@@ -250,10 +313,12 @@ def _mixed_token(text: str) -> bool:
 def secret_shape(text: str) -> bool:
     """The text has a shape that is a secret whatever it is called (a card number that passes Luhn, an IBAN, three or more lines of
     one code each, twelve or more plain words on one line or one to a line, one token of 20 or more characters of letters and
-    digits, one word that is made like a strong password)."""
+    digits, one word that is made like a strong password, a social security number, a US routing number, a 5x5 product key, a
+    "name:password" pair)."""
     try:
         plain = unicodedata.normalize("NFKC", text[:MAX_TEXT])
-        return _card(plain) or _iban(plain) or _lists(plain) or _mixed_token(plain) or _STRONG_RE.search(plain) is not None
+        return _card(plain) or _iban(plain) or _lists(plain) or _mixed_token(plain) or _routing(plain) or any(
+            shape.search(plain) for shape in (_STRONG_RE, _SSN_RE, _PRODUCT_KEY_RE, _PAIR_RE, _SLASH_RE))
     except Exception:  # noqa: BLE001 - in doubt, it is doubtful
         return True
 
@@ -261,7 +326,7 @@ def secret_shape(text: str) -> bool:
 def doubtful_text(text: str) -> bool:
     """A text (already cleaned) that says a secret word, carries a password with no label, or has a secret's shape."""
     try:
-        if _other_scripts(text) or _COMMAND_RE.search(unicodedata.normalize("NFKC", text[:MAX_TEXT])):
+        if _other_scripts(text) or _number_word(text) or _COMMAND_RE.search(unicodedata.normalize("NFKC", text[:MAX_TEXT])):
             return True
         return any(_says(tokens) for tokens in _readings(text)) or secret_shape(text)
     except Exception:  # noqa: BLE001 - in doubt, it is doubtful
