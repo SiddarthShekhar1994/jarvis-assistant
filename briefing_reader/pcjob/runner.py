@@ -2,7 +2,7 @@
 and every command goes through ``policy.decide``: refused, or a card the owner clicks. A ClaudeJob (briefing_reader/claude_job.py):
 the one-job slot (shared with the coding job), the process, the endpoint, the clocks and the card queue are the base's.
 
-    PcJob(words, runner, exe, parser, *, job_dir, jarvis_dirs, disk, on_change=..., ...)
+    PcJob(words, runner, exe, parser, *, job_dir, jarvis_dirs, disk, security, on_change=..., ...)
         start()                     the job's thread; raises JobBusy while any Claude job runs
         answer(ask_id, choice)      the owner's click on the card that is SHOWN: "allow", "deny" or "stop". The only way a card is
                                     answered; any other word, or a card that is not shown, is False. No "allow for this job"
@@ -26,6 +26,17 @@ FAILED "unasked"). ``_decide`` never raises: whatever goes wrong in it is a plai
 the job ended was killed with it: its step ends "stopped halfway", never "done".
 
 Caps: 20 turns (Claude Code's own), 20 minutes of wall time with the card waits INCLUDED, a card 10 minutes, then Deny.
+
+The tripwire (security.py): ``security`` (a reader with ``read() -> SecurityState``) is required: no default skips it. The state when
+the job starts is the baseline; when anything in it is unknown then (after a second read ~0.5 s later), the job does not start
+(FAILED "security_unknown"). It is compared with the baseline (every field and every part of it) right before an allow goes out
+(weaker: nothing runs), as soon as an allowed command's result arrives and before the next card is shown, every 5 s from the job's
+clock while it runs, and once more at the very end however the job ended (after the process was killed). The baseline only goes up:
+after a look that trips nothing it becomes the stronger of the two, part by part. Weaker kills the process tree and ends the job
+FAILED "tripwire" (also when it had ended some other way already), with ``state.tripped`` holding the fixed words and one red line;
+a "lower" or "off" trips at once, but when all that got weaker is "unknown" (a read that was slow, failed or hung) the security is
+read once more ~0.5 s later and only that second answer counts. Reading never happens under the job's lock, and nothing is killed
+under it either. A check that itself breaks is a trip, and never skips the clean-up. Jarvis puts nothing back.
 Logs: the job's id, decision kinds, counts, durations and fixed reason words only; never a command, a path or any words.
 """
 
@@ -48,6 +59,7 @@ from ..desktop.backend import RealBackendInTests, real_backend_blocked
 from . import argv as pc_argv
 from . import decision as dec
 from . import policy
+from . import security as sec
 from . import state as pstate
 from .ledger import ALLOW, DENY, POWERSHELL, Ledger
 from .paths import Disk
@@ -62,6 +74,9 @@ TIMEOUT_CAP_MS = 600_000               # the most a command may run (ms), whatev
 DEFAULT_TIMEOUT_MS = 120_000           # what a command with no timeout of its own is given time for (Claude Code's default)
 BUSY_MARGIN_S = 30.0                   # a running command's result may come this long after its timeout
 UNASKED_TEXT = "Claude Code ran a step Jarvis never approved. The job was stopped."
+WATCH_S = 5.0                          # the security check runs this often while the job does
+SECOND_LOOK_S = 0.5                    # an "unknown" is looked at once more this much later; only the second answer counts
+UNREADABLE_TEXT = "Jarvis couldn't read whether the antivirus, the firewall and UAC are on, so the job did not start."
 
 DENIED_TEXT = "The owner said no. Don't try that again another way."
 BUSY_TEXT = "One command at a time: the one before this is still running. Wait for its result, then ask again."
@@ -116,7 +131,7 @@ class PcJob(ClaudeJob):
     NAME = "PC"
 
     def __init__(self, words: str, runner: Any, exe: Path | str, parser: Any, *, job_dir: Path | str,
-                 jarvis_dirs: tuple[str, ...], disk: Disk, job_id: str = "", model: str = pc_argv.DEFAULT_MODEL,
+                 jarvis_dirs: tuple[str, ...], disk: Disk, security: Any, job_id: str = "", model: str = pc_argv.DEFAULT_MODEL,
                  own_tools: tuple[str, ...] = (), max_turns: int = pc_argv.DEFAULT_MAX_TURNS, wall_s: float = WALL_S,
                  card_wait_s: float = float(pc_argv.CARD_WAIT_S), connect_s: float = 8.0, init_s: float = 60.0,
                  poll_s: float = 0.5, exit_grace_s: float = 5.0, settle_s: float = 1.0,
@@ -135,6 +150,10 @@ class PcJob(ClaudeJob):
                                             folder=str(self._work), disk=disk)
         self._elevated = elevated if elevated is not None else _is_elevated
         self._ledger = Ledger(self._own)
+        self._check = sec.BoundedReader(security)         # the reader, bounded: it never raises and never takes long
+        self._baseline: sec.SecurityState | None = None   # the state when the job started
+        self._last_read = 0.0
+        self._settling = ""                               # the allowed command whose result came and is being checked
         self._holding = ""                               # the tool_use id of an allowed command with no result yet
         self._hold_until = 0.0
         self.state = pstate.PcJobState(job_id=self.job_id, title="PC job", model=model, max_turns=self._max_turns)
@@ -163,7 +182,8 @@ class PcJob(ClaudeJob):
         pc_argv.check_pc_init(event, self._work, self._own)
 
     def _setup(self) -> bool:
-        """The owner's words must not ask for what is never done; Jarvis itself must not be elevated."""
+        """The owner's words must not ask for what is never done; Jarvis itself must not be elevated; the antivirus, the firewall
+        and UAC must be readable (that reading is the baseline the tripwire compares with)."""
         problem = policy.request_problem(self._words)
         if problem:
             logger.info("PC %s: not started (%s)", self.job_id, problem)
@@ -173,6 +193,19 @@ class PcJob(ClaudeJob):
             logger.info("PC %s: not started (elevated)", self.job_id)
             self._request_end(cstate.FAILED, "elevated")
             return False
+        baseline = self._check.read()                    # (the job thread; no lock)
+        if baseline.unreadable:
+            if not self._pause(SECOND_LOOK_S):
+                return False                             # stopped meanwhile: the job is over, and no second read
+            baseline = self._check.read()
+        if baseline.unreadable:
+            logger.info("PC %s: not started (security_unknown)", self.job_id)
+            with self._lock:
+                self.state.add_note(UNREADABLE_TEXT, "bad")
+            self._request_end(cstate.FAILED, "security_unknown")
+            return False
+        self._baseline = baseline
+        self._last_read = self._clock()
         return True
 
     def _make_folders(self) -> None:
@@ -189,8 +222,10 @@ class PcJob(ClaudeJob):
         return now - self._started
 
     def _tick(self) -> bool:
-        """The base's clocks, and the calls that waited too long for a running command."""
+        """The base's clocks, the calls that waited too long for a running command, and the security check every WATCH_S."""
         self._expire_held()
+        if self._watch():
+            return True
         return super()._tick()
 
     def _accept(self, head: _Pending, choice: str, outcome: str) -> bool:
@@ -240,11 +275,60 @@ class PcJob(ClaudeJob):
                 return
             self._resulted(tool_id, block.get("is_error") is True)
 
+    def _after_feed(self) -> None:
+        """The result of an allowed command is in: the security is read (no lock) before the next card may be shown."""
+        with self._lock:
+            tool_id, self._settling = self._settling, ""
+        if not tool_id:
+            return
+        words = self._look()
+        if words:
+            self._tripwire(words)                        # the slot stays taken, and the job is ending: no card is shown
+            return
+        with self._lock:
+            self._release(tool_id)
+
     def _carry_out(self, status: str, restore: str) -> None:
         """What was running died with the process: it stopped halfway. What was waiting never ran."""
         with self._lock:
             self.state.end_steps()
             self._holding = ""
+            self._settling = ""
+
+    def _wrap_up(self) -> None:
+        """The process tree is killed first; then one last look at the security however the job ended; if it is weaker (or the
+        tripwire had gone off), the end is FAILED "tripwire" whatever it was. The look stands alone: whatever goes wrong in it, the
+        clean-up that follows still runs."""
+        process = self._process
+        if process is not None:
+            self._alone("kill", process.kill)
+        try:
+            self._last_look()
+        except Exception as exc:  # noqa: BLE001 - the clean-up must run; a look that broke is a trip
+            logger.warning("PC %s: the last security look failed (%s)", self.job_id, type(exc).__name__)
+            self._broke()
+        super()._wrap_up()
+
+    def _last_look(self) -> None:
+        if self._baseline is not None and not self.state.tripped:
+            words = self._weaker(ending=True)
+            if words:
+                self._note_tripped(words)
+        if self.state.tripped:
+            self._end_as_tripwire()
+
+    def _broke(self) -> None:
+        """The check itself broke at the end: the end is FAILED "tripwire" all the same."""
+        try:
+            self._note_tripped((sec.CHECK_FAILED,))
+        except Exception:  # noqa: BLE001
+            pass
+        self._end_as_tripwire()
+
+    def _end_as_tripwire(self) -> None:
+        with self._lock:
+            if self._end is None or self._end[1] != "tripwire":
+                self._end = (cstate.FAILED, "tripwire", "")
 
     def _tidy(self, restore: str) -> None:
         """The two folders go, only while empty (never a tree delete)."""
@@ -267,10 +351,12 @@ class PcJob(ClaudeJob):
         self._request_end(cstate.FAILED, "unasked")
 
     def _resulted(self, tool_id: str, errored: bool) -> None:
-        """A result Jarvis let happen: its step is done (or failed), and the next card may be shown."""
+        """A result Jarvis let happen: its step is done (or failed). The slot of an allowed command stays taken until the
+        security has been read (``_after_feed``, outside the lock); then the next card may be shown."""
         if self._ledger.name_of(tool_id) == POWERSHELL and self._ledger.answer_of(tool_id) == ALLOW:
             self.state.set_step(tool_id, pstate.S_FAILED if errored else pstate.S_DONE, (pstate.S_RUNNING,))
-        self._release(tool_id)
+        if self._holding == tool_id:
+            self._settling = tool_id
 
     def _release(self, tool_id: str) -> None:
         """The command with this id no longer holds the slot: the next card in line is shown."""
@@ -278,6 +364,71 @@ class PcJob(ClaudeJob):
             self._holding = ""
             if self._queue and self.state.ask is None and self._end is None:
                 self._show(self._queue[0])
+
+    # ---- the tripwire -----------------------------------------------------------------------------------------------
+
+    def _look(self) -> tuple[str, ...]:
+        """_weaker, except that a check that breaks is a trip (the word CHECK_FAILED): nothing unchecked goes on."""
+        try:
+            return self._weaker()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("PC %s: the security check failed (%s)", self.job_id, type(exc).__name__)
+            return (sec.CHECK_FAILED,)
+
+    def _pause(self, seconds: float, ending: bool = False) -> bool:
+        """Waits for the second look; False when the job was ended meanwhile (a stop ends it at once). While the job is ending
+        there is nothing to wake up for. Never called with the lock held."""
+        if ending:
+            time.sleep(seconds)
+            return True
+        with self._cond:
+            return not self._cond.wait_for(lambda: self._end is not None, seconds)
+
+    def _weaker(self, ending: bool = False) -> tuple[str, ...]:
+        """What got weaker since the job started, read now (never call this with the lock held). When all that got weaker is
+        "unknown" the security is read once more a moment later and only that answer counts (a stop during the wait skips it).
+        A look that finds nothing weaker lifts the baseline to the stronger of the two, part by part."""
+        baseline = self._baseline
+        if baseline is None:
+            return ()
+        now = self._check.read()
+        self._last_read = self._clock()
+        words = sec.weaker(baseline, now)
+        if words and all(word.endswith("_unknown") for word in words):
+            logger.info("PC %s: the security could not be read; looking again", self.job_id)
+            if not self._pause(SECOND_LOOK_S, ending):
+                return ()
+            now = self._check.read()
+            self._last_read = self._clock()
+            words = sec.weaker(baseline, now)
+        if not words:
+            with self._lock:
+                self._baseline = sec.stronger(self._baseline, now)
+        return words
+
+    def _watch(self) -> bool:
+        """The check every WATCH_S. True when it ended the job."""
+        if self._baseline is None or self._end is not None or self._clock() - self._last_read < WATCH_S:
+            return False
+        words = self._look()
+        if words:
+            self._tripwire(words)
+            return True
+        return False
+
+    def _note_tripped(self, words: tuple[str, ...]) -> None:
+        """The words and the one red line (once)."""
+        with self._lock:
+            if self.state.tripped:
+                return
+            self.state.tripped = words
+            self.state.add_note(sec.line(words), "bad")
+        logger.warning("PC %s: the security got weaker (%s)", self.job_id, " ".join(words))
+
+    def _tripwire(self, words: tuple[str, ...]) -> None:
+        """The job ends at once: the process tree is killed."""
+        self._note_tripped(words)
+        self._request_end(cstate.FAILED, "tripwire")
 
     def _expire_held(self) -> None:
         """A card that waited for a running command past its timeout plus a margin never shows: it is denied."""
@@ -351,6 +502,16 @@ class PcJob(ClaudeJob):
         """After the click: decide again on the same text; then, unless the job has ended or the call was given up on, record the
         approval, and only then answer."""
         again = policy.decide(tool, given, self._policy_job)         # never under the lock
+        words = self._look() if self._end is None else ()            # the last look before the allow goes out (no lock)
+        with self._lock:
+            if self._end is not None:
+                return self._turn_away(held, pstate.S_DENIED, ENDED_TEXT)
+            if words:                                                # nothing runs: the step ends denied, the slot stays taken
+                self._ledger.answered(held.tool_id, DENY)            # (the job is ending: no other card is shown)
+                self.state.set_step(held.tool_id, pstate.S_DENIED)
+        if words:
+            self._tripwire(words)                                    # the kill happens outside the lock
+            return _deny(ENDED_TEXT)
         with self._lock:
             if self._end is not None:
                 return self._turn_away(held, pstate.S_DENIED, ENDED_TEXT)
