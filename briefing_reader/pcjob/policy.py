@@ -1583,6 +1583,44 @@ def judge_read(job: Any, text: Any, *, content: bool = False) -> Judged:
         return Judged(refused=K_UNREADABLE)
 
 
+ITEM_FILE, ITEM_FOLDER, ITEM_MOVED_FOLDER = "file", "folder", "moved_folder"
+
+
+def judge_write(job: Any, text: Any, name: str | None = None, *, item: str = ITEM_FILE) -> Judged:
+    """The policy's own judgement of ONE place a change is to be put back (the undo of pcjob.undo, which reads its places from a
+    journal file that may have been changed): what ``decide`` refuses for a command that WRITES there is refused here, by the
+    same code - the limits on its text and on where it really leads, a drive that is not a plain local disk, Jarvis's own
+    places, places where code runs later, places that need admin rights. ``text`` is a full file path or a registry key, ``name``
+    a registry value's name. ``item`` says what a path is: a file (a type that runs is refused), a folder somebody made, or a
+    folder that is moved (the protected and top folders are refused). Never raises: anything unexpected is a refusal."""
+    if not isinstance(text, str) or not (name is None or isinstance(name, str)) or item not in (
+            ITEM_FILE, ITEM_FOLDER, ITEM_MOVED_FOLDER):
+        return Judged(refused=K_INPUT)
+    try:
+        check = _Check(job, "")
+        found = [limits.text_limit(text, changes=True), check._atom_place_limit(text, True)]
+        if name:
+            found.append(limits.text_limit(name, changes=True))
+        lowest = min((each for each in found if each), default=0)
+        if lowest:
+            raise Refused(dec.LIMIT_KINDS[lowest])
+        if paths.looks_registry(text):
+            return Judged(reg=check._reg(text, name, write=True))
+        if name is not None:
+            raise Refused(K_UNREADABLE)                        # a value name belongs to a registry key
+        fs = check._fs(text, write=True, full=True)
+        if item == ITEM_FILE:
+            check._type_blocked(fs.leaf)
+        elif item == ITEM_MOVED_FOLDER:
+            check._folder_source(fs)
+            check._top_folder(fs)
+        return Judged(fs=fs)
+    except Refused as refused:
+        return Judged(refused=refused.kind)
+    except Exception:                                          # a bug here must never become a write
+        return Judged(refused=K_UNREADABLE)
+
+
 # ---- the owner's own words, before a job starts ---------------------------------------------------------------------
 
 _REQUEST_LIMIT1 = tuple(tuple(each.split()) for each in (
