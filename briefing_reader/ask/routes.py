@@ -29,8 +29,12 @@ when Jarvis is on the HUD, on the BRIEFING screen otherwise. Anything with more 
 folder", "brief me on my next meeting" (PREP), "show my downloads", "summarise the briefing".
 
 FOLLOWUPS: "follow-ups", "my follow-ups", "show me my follow-ups", "any follow-ups?", "what's waiting
-on me?", "what am I waiting on / for?", "who owes me (a reply / an answer)?": the app answers from its
-follow-up list at once (no planner run, nothing read).
+on me?", "what am I waiting on / for?", "who owes me (a reply / an answer)?", "who am I (still) waiting on (a reply
+from)?", "who hasn't replied (to me)?", "who haven't I replied to?", "who do I owe a reply (to)?", "what replies am I
+waiting for?", "anyone I need to get back to?", "what follow-ups do I have?": the app answers from its follow-up list
+at once (no planner run, nothing read). After the question only a time phrase ("... from the last 3 weeks", "since
+Monday", "this week", "today") and "check my sent emails" filler may follow (followup_window gives the days); any
+other words ("draft a follow-up email to Ana", "send a follow-up to Sam", "follow-ups with Ana") stay a normal Ask.
 
 DESKTOP (Jarvis on your desktop, only while [desktop] is enabled: RouteFlags.desktop): clear desktop
 verbs only (desktop.routes.desktop_request) - "open|launch|start <something>" that is not Jarvis's own
@@ -158,9 +162,43 @@ _CODE_VERB_RE = _pattern(r"(?P<task>(?:" + "|".join(VERBS_CODE) + r")\b\s*\S.*?\
                          + r"(?:\s+(?:please|now))*(?:\s*[,;:.]\s*\S.*)?)")
 _CODE_NAME_RE = re.compile(r"\b" + _CODE_WHERE, re.IGNORECASE)
 _RUN_RE = _pattern(r"run\s+(?:my\s+|the\s+)?(?P<name>\S.*?)(?:\s+now)?")
-_FOLLOWUPS_RE = _pattern(r"(?:show\s+(?:me\s+)?)?(?:my\s+)?follow[- ]?ups?\??|any\s+follow[- ]?ups\??"
-                         r"|what(?:'s|\s+is)\s+waiting\s+on\s+me\??|what\s+am\s+i\s+waiting\s+(?:on|for)\??"
-                         r"|who\s+owes\s+me(?:\s+(?:a\s+reply|an\s+answer))?\??")
+_REPLY = r"(?:repl(?:y|ies)|responses?|answers?)"
+_NEVER = r"(?:n't|nt|\s+not)"
+_FOLLOWUP_CORES = (
+    r"(?:show\s+(?:me\s+)?)?(?:my\s+)?follow[- ]?ups?\??",
+    r"any\s+follow[- ]?ups\??",
+    r"what\s+follow[- ]?ups\s+do\s+i\s+have\??",
+    r"do\s+i\s+have\s+any\s+follow[- ]?ups\??",
+    r"what(?:'s|\s+is)\s+waiting\s+on\s+me\??",
+    r"what\s+am\s+i\s+waiting\s+(?:on|for)\??",
+    # "who am I (still) waiting on (a reply from)", "who am I waiting on for a reply"
+    r"who\s+am\s+i\s+(?:still\s+)?waiting\s+(?:on|for)(?:\s+(?:(?:a|an|for\s+a|for\s+an|for)\s+)?" + _REPLY
+    + r"(?:\s+from)?)?\??",
+    # "who hasn't replied (to me)", "who haven't replied to me"
+    r"who\s+(?:has|have)" + _NEVER + r"\s+(?:replied|responded|answered|got(?:ten)?\s+back)(?:\s+to\s+me)?\??",
+    r"who\s+(?:haven't|havent|have\s+not)\s+i\s+(?:replied|responded|answered)\s+to\??",
+    # "who do I owe a reply (to)", "who do I still owe an answer"
+    r"who\s+do\s+i\s+(?:still\s+)?owe\s+(?:a\s+|an\s+)?" + _REPLY + r"(?:\s+to)?\??",
+    r"what\s+" + _REPLY + r"\s+(?:am\s+i|do\s+i)\s+(?:still\s+)?(?:waiting\s+(?:on|for)|owe)\??",
+    r"who\s+(?:still\s+)?owes\s+me(?:\s+(?:a\s+|an\s+)?" + _REPLY + r")?\??",
+    # "anyone I need to get back to", "anyone I still need to reply to", "anyone waiting on me"
+    r"(?:is\s+there\s+)?anyone\s+(?:i\s+(?:still\s+)?(?:need|have|ought)\s+to\s+(?:get\s+back|reply|respond|answer)"
+    r"(?:\s+to)?|waiting\s+on\s+me|i'?m\s+waiting\s+on)\??",
+)
+# The core, then (when anything follows) only a time phrase and "check my sent emails" filler: see _followups_tail_ok.
+_FOLLOWUPS_RE = _pattern(r"(?:" + "|".join(_FOLLOWUP_CORES) + r")(?P<tail>(?:[\s,.;:?!]+\S.*)?)")
+
+
+def _followups_tail_ok(tail: str) -> bool:
+    """What follows a follow-up question may only be a time phrase ("from the last 3 weeks") with filler words, or
+    "please" / "now": "my follow-ups with Ana" and "follow-up email to Ana" are not the list (they stay Asks)."""
+    from ..followup_window import only_filler, split_window
+
+    words = (tail or "").strip(" \t,.;:?!")
+    if not words:
+        return True
+    days, rest = split_window(words)
+    return only_filler(rest) if days is not None else only_filler(words, polite_only=True)
 
 
 def _plan_part(what: str) -> str:
@@ -178,6 +216,7 @@ def route(text: str, flags: RouteFlags) -> Route:
     text = " ".join(str(text or "").split())
     if not text:
         return NO_ROUTE
+    followups_match = _FOLLOWUPS_RE.fullmatch(text.replace("\u2019", "'")) if flags.followups else None
     match = _CAPTURE_RE.fullmatch(text)
     if match:
         return Route(ROUTE_CAPTURE, match.group("words").strip())
@@ -207,7 +246,7 @@ def route(text: str, flags: RouteFlags) -> Route:
         if match:
             target = (match.group("target") or match.group("target2") or "").strip()
             return Route(ROUTE_PREP, target.rstrip(".!?").strip())
-    if flags.followups and _FOLLOWUPS_RE.fullmatch(text):
+    if followups_match and _followups_tail_ok(followups_match.group("tail")):
         return Route(ROUTE_FOLLOWUPS)
     if flags.briefing and _BRIEFING_RE.fullmatch(text):
         return Route(ROUTE_BRIEFING)

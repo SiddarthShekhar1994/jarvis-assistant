@@ -1364,17 +1364,19 @@ def _threads(count: int) -> str:
 
 
 def followups_text(waiting: int, owed: int, at: datetime | None, address: str = "sir", *, partial: bool = False,
-                   hour24: bool = False) -> str:
+                   hour24: bool = False, window_days: int | None = None) -> str:
     """A typed "follow-ups" with a list (R45): "3 threads wait on your answer and 1 on someone else's
     (checked 10:41 AM)." / "Nothing waits on you or on anyone else, sir (checked 10:41 AM)."; a
-    partial scan adds "(partial - Gmail asked me to slow down)"."""
+    partial scan adds "(partial - Gmail asked me to slow down)". ``window_days``: the question's own time
+    window ("last 3 weeks"), said as "(last 21 days)"."""
     checked = clock_text(at, hour24) if at is not None else "just now"
     if waiting or owed:
         verb = "waits" if waiting == 1 else "wait"
         text = f"{_threads(waiting)} {verb} on your answer and {owed} on someone else's (checked {checked})"
     else:
         text = with_address(FOLLOWUPS_NONE_TEXT.replace("{at}", checked), address)
-    return text + (FOLLOWUPS_PARTIAL if partial else "") + "."
+    window = f" (last {window_days} day{'' if window_days == 1 else 's'})" if window_days else ""
+    return text + window + (FOLLOWUPS_PARTIAL if partial else "") + "."
 
 
 def followups_scanning_text(address: str = "sir") -> str:

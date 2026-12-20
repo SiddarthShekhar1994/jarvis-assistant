@@ -217,6 +217,42 @@ class FollowupsRouteTests(unittest.TestCase):
                 self.assertNotEqual(route(text, self.FLAGS).kind, ROUTE_FOLLOWUPS)
         self.assertEqual(route("any follow-ups?", ALL_ON).kind, ROUTE_NONE)    # the flag off: a normal Ask
 
+    def test_the_owners_own_ways_of_asking(self) -> None:
+        for text in ("who am I waiting on?", "who am I still waiting on", "Who am I still waiting on a reply from?",
+                     "who am I waiting on for a reply", "who am I waiting for a response from",
+                     "who hasn't replied", "who hasn't replied to me?", "who hasn\u2019t replied to me",
+                     "who haven't replied to me", "who hasnt answered", "who has not responded to me",
+                     "who haven't I replied to?", "who have not I replied to", "who do I owe a reply",
+                     "who do I owe a reply to?", "who do I still owe an answer", "what replies am I waiting for?",
+                     "what responses am I waiting on", "what replies do I owe?", "who still owes me a reply?",
+                     "who still owes me", "anyone I need to get back to?", "is there anyone I need to get back to",
+                     "anyone I still need to reply to", "anyone waiting on me?", "my follow-ups", "my follow ups",
+                     "what follow-ups do I have?", "what follow ups do I have", "do I have any follow-ups?",
+                     "Jarvis, who am I waiting on"):
+            with self.subTest(text=text):
+                self.assertEqual(route(text, self.FLAGS).kind, ROUTE_FOLLOWUPS)
+
+    def test_a_time_phrase_after_the_question_still_routes(self) -> None:
+        for text in ("who am I still waiting on a reply from? check my sent emails from the last 3 weeks",
+                     "who am I waiting on, last 3 weeks", "my follow-ups from last week", "any follow-ups since Monday?",
+                     "who hasn't replied to me this week", "what follow-ups do I have today",
+                     "who am I waiting on in the past 10 days please", "any follow-ups, now", "my follow-ups please"):
+            with self.subTest(text=text):
+                self.assertEqual(route(text, self.FLAGS).kind, ROUTE_FOLLOWUPS)
+
+    def test_drafting_and_sending_a_follow_up_stay_with_the_planner(self) -> None:
+        for text in ("draft a short follow-up email to Ana about the lab budget",
+                     "draft a follow-up email to Dr. Park",
+                     "send a follow-up to Sam", "write a follow up to the recruiter",
+                     "write a follow-up to the recruiter from last week", "email Ana a follow-up",
+                     "my follow-ups with Ana", "any follow-ups from Ben", "follow-up email to Ana",
+                     "who am I waiting on to approve the budget", "who hasn't replied about the budget?",
+                     "who do I owe a reply to about the lab", "what replies am I waiting for from Ana",
+                     "my follow-ups and email Ana", "who am I waiting on, then draft a nudge to Ana last week",
+                     "anyone I need to get back to about rent"):
+            with self.subTest(text=text):
+                self.assertNotEqual(route(text, self.FLAGS).kind, ROUTE_FOLLOWUPS)
+
 
 
 class CaptureRouteTests(unittest.TestCase):

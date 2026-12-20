@@ -15922,9 +15922,9 @@ class AppController(QObject):
             reading.set_followups_waiting(0)
             return
         reading.set_followups_available(True)
-        view = controller.followups()
+        view = controller.followups(windowed=True)     # a typed question's time window, while it holds
         settings = self.config.productivity
-        reading.set_followups_waiting(0 if view.off else len(view.waiting))
+        reading.set_followups_waiting(0 if view.off else len(controller.followups().waiting))   # the badge: today's list
         if view.off:
             panel.set_followups(hud.FollowupsInfo(meta=FOLLOWUPS_OFF_META, notes=(
                 (FOLLOWUPS_OFF_LINE, FOLLOWUPS_ON_LINK, FOLLOWUPS_ON),), shown=int(settings.followups_shown)))
@@ -16521,7 +16521,11 @@ class AppController(QObject):
         link = ("", "")
         if controller is None:
             return
-        view = controller.followups()
+        from .followup_window import window_days
+
+        days = window_days(text, self._now())       # "last 3 weeks", "since Monday": in code, never the model
+        controller.set_window(days)                 # None: today's default; longer than scan_days starts a wider scan
+        view = controller.followups(windowed=True)
         unconfirmed = [alias for alias, problem in view.notes if problem == "unconfirmed"]
         unreadable = [alias for alias, problem in view.notes if alias and problem in _FU_SIGN_IN_PROBLEMS]
         scanned = any(report.scanned for report in view.reports)
@@ -16545,7 +16549,7 @@ class AppController(QObject):
         else:
             partial = any(report.partial and report.problem == "rate_limit" for report in view.reports)
             answer = followups_text(len(view.waiting), len(view.owed), self._offer_wall(view.scanned_at), address,
-                                    partial=partial, hour24=self.config.display.hour24)
+                                    partial=partial, hour24=self.config.display.hour24, window_days=days)
             if view.waiting or view.owed:
                 link = (FOLLOWUPS_SHOW_LINK, FOLLOWUPS_SHOW)
         self._jarvis(answer, tone=hud.TONE_DONE, link=link)
