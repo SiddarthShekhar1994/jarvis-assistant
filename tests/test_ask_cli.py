@@ -487,8 +487,8 @@ class ResearchCliTests(unittest.TestCase):
     # allow_search=True pair changed (the two without a search are as before).
     SCHEMA_GOLDEN = {(False, False): (3228, "40a08eb32e109bd935d10e565df416c6316e3bb670fe4368602b7cd4f455115a"),
                      (False, True): (3915, "d2fc66810ea1d382c7d236cb97aab0d33bd34d6741787535ee8fde5639d9ab27"),
-                     (True, False): (4489, "4a6a74ee878b0c81b1c0cf9ae6b6373e798b9721d205dbf50c2af629a09214cb"),
-                     (True, True): (5176, "e628321bb4afd96424d170c95cdb9fbe29e348eae71d15a4a3e94f3865cd9e69")}
+                     (True, False): (4506, "3af5572b5194499b66b114c3e92fb6373a903677a1990dcc2e0d983c5e524dc1"),
+                     (True, True): (5193, "09f0dce8ba76fde03032918392fc77faae71ce957f0a5d9899ed27303b06f21e")}
 
     def test_say_is_told_of_the_web_only_when_the_web_is_there(self) -> None:
         for allow_search in (False, True):

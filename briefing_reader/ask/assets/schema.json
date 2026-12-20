@@ -30,7 +30,7 @@
         "query": {"type": "string", "maxLength": 200},
         "why": {"type": "string", "maxLength": 200}
       },
-      "description": "Only when the request is about an email that is not in the context and <accounts> says read_mail=yes for that account: a narrow Gmail search. Jarvis reads the newest matching threads (up to 25, as a short digest when there are more than 3) and asks you once more. For two or three different searches use gmail_searches instead. Leave lines empty when you use it."
+      "description": "Only when the request is about an email that is not in the context and <accounts> says read_mail=yes for that account: a narrow Gmail search. Jarvis reads matching threads (up to 25; the first 3 in full, the others as a short digest) and asks you once more. For two or three different searches use gmail_searches instead. Leave lines empty when you use it."
     },
     "gmail_searches": {
       "type": "array",
@@ -45,7 +45,7 @@
           "why": {"type": "string", "maxLength": 200}
         }
       },
-      "description": "Only when the request is about emails that are not in the context and <accounts> says read_mail=yes for the account: up to 3 narrow Gmail searches (for different words, senders or accounts). Jarvis adds the dates the owner named, merges the matches (up to 25 threads in all, newest first) and asks you once more. Leave lines empty when you use it."
+      "description": "Only when the request is about emails that are not in the context and <accounts> says read_mail=yes for the account: up to 3 narrow Gmail searches (for different words, senders or accounts). Jarvis adds the dates the owner named, merges the matches (up to 25 threads in all, people's mail before automatic mail) and asks you once more. Leave lines empty when you use it."
     },
     "web_research": {
       "type": "object",

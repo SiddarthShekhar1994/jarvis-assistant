@@ -709,6 +709,7 @@ READ_RETRIES = 2              # reads are safe to retry
 MAX_SEARCH_THREADS = 3
 SEARCH_PAGE = 100             # ids of one search page (Gmail's own cap; ids only)
 SEARCH_COUNT_MAX = 100        # search_counted lists at most this many ids to count the matches
+SEARCH_COUNT_PAGES = 12       # ... in at most this many pages (a page may hold fewer ids than asked for)
 SEARCH_LIST_FIELDS = "threads(id),nextPageToken"
 # The follow-up list's header scan (the productivity bundle): the labels it lists, the categories the
 # inbox leaves out (Updates stay: a known correspondent's mail there is listed), the only headers it
@@ -818,13 +819,16 @@ class GmailReader:
     def search_counted(self, query: str, *, count_to: int = SEARCH_COUNT_MAX) -> tuple[list[str], bool]:
         """(the ids of up to ``count_to`` (at most SEARCH_COUNT_MAX) threads matching ``query`` (already checked by
         ask.mail.check_query), newest first, never spam or trash; whether Gmail had more). Follows nextPageToken: ids
-        only (the field mask), read-only; one id more than ``count_to`` is asked for, to know there are more."""
+        only (the field mask), read-only. "More" is Gmail's own word for it, a nextPageToken left over: a short page
+        says nothing (Gmail may return fewer ids than asked and still have more), so the pages are followed until
+        there is no token, ``count_to`` + 1 ids are in hand, or SEARCH_COUNT_PAGES pages were asked (a token left
+        then is "more" too)."""
         count_to = max(1, min(int(count_to), SEARCH_COUNT_MAX))
         found: list[str] = []
         token = ""
         with self._lock:
             service = self._get_service()
-            for _page in range(-(-(count_to + 1) // SEARCH_PAGE) + 1):
+            for _page in range(SEARCH_COUNT_PAGES):
                 kwargs: dict[str, Any] = {"userId": "me", "q": query, "includeSpamTrash": False,
                                           "maxResults": min(SEARCH_PAGE, count_to + 1 - len(found)),
                                           "fields": SEARCH_LIST_FIELDS}
@@ -839,7 +843,7 @@ class GmailReader:
                 token = answer.get("nextPageToken") if isinstance(answer.get("nextPageToken"), str) else ""
                 if not token or len(found) > count_to:
                     break
-        more = len(found) > count_to
+        more = len(found) > count_to or bool(token)
         logger.info("%s: a search found %d thread(s)%s", self.log_name, min(len(found), count_to),
                     " or more" if more else "")
         return found[:count_to], more

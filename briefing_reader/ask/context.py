@@ -20,11 +20,12 @@ line breaks too except inside quoted email text (indented, one line per line), a
 capped: titles 120 characters, names 60, at most 10 guests an event ("+N more"), at most 200 events
 (the next 7 days first), the briefing 8 KB, everything but the mail 40 KB, the mail's text 16 KB
 (ask.mail.trim_threads) and its whole block, headers included, 24 KB (older messages, then whole
-threads, left out until it fits); a search that read more than 3 threads (up to 25) is a digest instead
-(ask.mail.digest_threads: each thread's headers and its newest message cut to 800 characters; ``mail_digest``)
-whose whole block may be 40 KB (the oldest threads left out until it fits), and ``mail_note`` is a line
+threads, left out until it fits); a search that read more than 3 threads (up to 25) keeps the first 3 in full text
+and gives the others as a digest (ask.mail.select_threads: each digest thread's headers, who wrote its earlier messages
+and its newest message cut to 800 characters; ``mail_digest``), whose whole block may be 40 KB (the digest threads
+left out first, last first, then the full ones trimmed: fit_mail's ``protect``), and ``mail_note`` is a line
 at the top of <mail> that says how many of the matching threads Jarvis read ("Jarvis read 25 of 41 matching
-threads (newest first)"); <files> (only when the owner named a file by its full path: ask.files,
+threads"); <files> (only when the owner named a file by its full path: ask.files,
 at most 30 KB): the stdin is never over MAX_STDIN_CHARS. Within the 40 KB the
 calendar rows give way first; when the owner's words leave no room even without them, the
 conversation's oldest exchanges, then the oldest notes given. An email header shows
@@ -63,6 +64,7 @@ from ..gcal import EventBrief
 from ..memory import pick_notes
 from ..recipients import same_mailbox
 from .mail import MAX_DIGEST_BLOCK_CHARS as MAIL_DIGEST_BLOCK_CHARS
+from .mail import MAX_THREADS as MAX_FULL_THREADS
 from .mail import (MailMessage, MailPerson, MailThread, SearchGrounding, address_words, is_security_sender,
                    search_words, sensitive_thread)
 
@@ -457,6 +459,9 @@ def thread_text(thread: MailThread, *, redact: bool = False) -> str:
     older = f" | {thread.left_out} older message(s) not shown" if thread.left_out else ""
     lines = [f"thread | acct={data(thread.account, 24)} | thread={data(thread.thread_id, 64)} | "
              f"subject={data(thread.subject, 200)}{older}"]
+    earlier = _people_text(getattr(thread, "earlier_senders", ()))
+    if earlier:   # a digest: who wrote the messages it does not show
+        lines.append(f"earlier senders in this thread: {earlier}")
     for message in thread.messages:
         lines.append(_message_header(message))
         if redact:
@@ -601,6 +606,8 @@ def index_thread(index: ContextIndex, thread: MailThread) -> None:
             ids.add(f"<{message.message_id}>")
         for person in message.people():
             index.add_address(person.email, SOURCE_MAIL)
+    for person in getattr(thread, "earlier_senders", ()):   # a digest's other senders: header people too
+        index.add_address(person.email, SOURCE_MAIL)
 
 
 def _sender_words(message: MailMessage) -> str:
@@ -747,6 +754,8 @@ def _contacts(ctx: AskContext, events: Sequence[tuple[str, EventBrief]],
         for message in thread.messages:
             for person in message.people():
                 add(person.name, person.email)
+        for person in getattr(thread, "earlier_senders", ()):   # a digest's other senders
+            add(person.name, person.email)
     return list(seen.values())
 
 
@@ -772,12 +781,16 @@ def _now_block(ctx: AskContext) -> str:
 
 
 def fit_mail(threads: Sequence[MailThread], *, redact: bool = False, cap: int = MAX_MAIL_BLOCK_CHARS,
-             note: str = "") -> tuple[MailThread, ...]:
+             note: str = "", protect: int = 0) -> tuple[MailThread, ...]:
     """``threads`` with older messages (then the last threads) left out until the <mail> block,
     headers (and ``note``) included, is at most ``cap`` characters. Each thread keeps its newest
-    message while it can."""
+    message while it can. With ``protect`` (a digest's full-text threads: the first ones) every thread after the
+    first ``protect`` goes first, the last one first, before any of them is trimmed."""
     kept = list(threads)
     while kept and len(_mail_block(kept, redact=redact, note=note)) > cap:
+        if len(kept) > protect > 0:
+            kept.pop()
+            continue
         largest = max(range(len(kept)), key=lambda number: (len(kept[number].messages), -number))
         thread = kept[largest]
         if len(thread.messages) > 1:
@@ -785,6 +798,11 @@ def fit_mail(threads: Sequence[MailThread], *, redact: bool = False, cap: int = 
         else:
             kept.pop()
     return tuple(kept)
+
+
+def mail_protect(ctx: AskContext) -> int:
+    """How many of ``ctx``'s first mail threads fit_mail trims last: a digest's full-text ones (ask.mail.MAX_THREADS)."""
+    return MAX_FULL_THREADS if ctx.mail_digest else 0
 
 
 def mail_cap(ctx: AskContext) -> int:
@@ -799,7 +817,7 @@ def build_prompt(ctx: AskContext, *, redact_mail: bool = False) -> tuple[str, Co
     (the calendar rows give way first; when the owner's words leave no room even without them, the
     conversation's oldest exchanges, then the oldest notes given) and the text is never over
     MAX_STDIN_CHARS."""
-    ctx = replace(ctx, mail=fit_mail(ctx.mail, cap=mail_cap(ctx), note=ctx.mail_note))
+    ctx = replace(ctx, mail=fit_mail(ctx.mail, cap=mail_cap(ctx), note=ctx.mail_note, protect=mail_protect(ctx)))
     head = [f"<now>\n{_now_block(ctx)}\n</now>", f"<owner>{data(ctx.owner, OWNER_CAP)}</owner>",
             f"<accounts>\n{_accounts_block(ctx)}\n</accounts>"]
     briefing_text, shown_pending = _briefing_block(ctx.briefing)

@@ -29,24 +29,24 @@ PLAIN = {"say": "It's at two.", "question": "", "lines": []}
 # "frames" (tests/test_ask_frames.py holds their words and fields), and part 6's fixes (2026-11-16), which tell the
 # model a table's cells are text, a figure too ("3,400"): in the FRAMES section and in the rows' description, so a
 # numeric cell no longer costs a schema retry. Off, not a word of the agent reaches them.
-OFF_FILES = {cli.PROMPT_FILE: "7c8d7ebf9830e7dfe303e6b43ee9f6a1ee0a27b79cabf60a4b0870cd4ddc6281",   # + found-in-email addresses, <followups>, the cap words (2026-12-20)
+OFF_FILES = {cli.PROMPT_FILE: "d7004c21d46a2cbcb4a91399af4b1b396e030dcae37a743c619a63c1635ebeea",   # + found-in-email addresses, <followups>, the cap words, the mail-reach review fixes (2026-12-20)
              cli.DESKTOP_PROMPT_FILE: "3cc727e597d2b098cb5307b67397183309bc933189e83eeb36fba819c5f111ca",
-             cli.SCHEMA_FILE: "5d65f666e67e0b1c33339c86ee3b49ec1485f23091c7d8ab0d0dbedc0b4eb4af",
+             cli.SCHEMA_FILE: "b0dec17cef7df0a8becb9a331557d536c9bc9360aa4a576dbcc13f73804b2e96",
              cli.DESKTOP_SCHEMA_FILE: "a7f840a4251b93d04fb0b5f2c6e9131c52e43c6528421b3e098c71caa8890b84"}
 # schema_text() and mode_schema_text("desktop") off: (length, sha256) - part 6's "topic" and "frames" in the first (and
 # its fixes' rows description).
 OFF_SCHEMAS = {(False, False): (3228, "40a08eb32e109bd935d10e565df416c6316e3bb670fe4368602b7cd4f455115a"),
                (False, True): (3915, "d2fc66810ea1d382c7d236cb97aab0d33bd34d6741787535ee8fde5639d9ab27"),
-               (True, False): (4489, "4a6a74ee878b0c81b1c0cf9ae6b6373e798b9721d205dbf50c2af629a09214cb"),
-               (True, True): (5176, "e628321bb4afd96424d170c95cdb9fbe29e348eae71d15a4a3e94f3865cd9e69")}
+               (True, False): (4506, "3af5572b5194499b66b114c3e92fb6373a903677a1990dcc2e0d983c5e524dc1"),
+               (True, True): (5193, "09f0dce8ba76fde03032918392fc77faae71ce957f0a5d9899ed27303b06f21e")}
 OFF_DESKTOP_SCHEMA = (2276, "6d485a1f2ab170678b9283be41e7fe69edc75d6bb6e168c70029fc4d63d1070c")
 # On: only here do they change (the planner's: part 6's and its fixes' too).
 ON_SCHEMAS = {(False, False): (3695, "719fee874b5e4b3c43d0298f0925c924679b8adcad221d3b2f6b4e1218ba29f0"),
               (False, True): (4382, "820b7c037133510b83e4aab62f142e39d3f938c9b6b3d040c277f1af976cc6ff"),
-              (True, False): (4956, "4ab7ec002c1dd152e114be6afafced2ec1fbb551f0d4edbb5f08e273eb971376"),
-              (True, True): (5643, "ba3d34dffa5682984524923fbf95ca72f4773c5149a881942b1b1ccd9558cd80")}
+              (True, False): (4973, "40cedae403009ef178d809f1d120afb0163250a18bf527504da115086ca8b41b"),
+              (True, True): (5660, "8d006692652896b79826c7b26c68f16f6dc53653df1acbfe940ffd07a08802d4")}
 ON_DESKTOP_SCHEMA = (2743, "f9e3f8f1e7462fc1e8cd2efbed0944bbc138c22f340690c2fc6cab51c289c682")
-ON_PROMPTS = {cli.PROMPT_FILE_AGENT: "3c2b3e4e2a6893f5d42b95c7c066c6b32d6d98748cce7fad0ecec38487d390aa",   # + the same (2026-12-20)
+ON_PROMPTS = {cli.PROMPT_FILE_AGENT: "c3345df02eb25c68219b1a50591bdb2b02199783a20dca41857d15957f648716",   # + the same (2026-12-20)
               cli.DESKTOP_PROMPT_FILE_AGENT: "750f1739982c3542471bd0e6109c687b9c2c14b115c313799183d8943dae8bcc"}
 
 

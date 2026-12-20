@@ -904,6 +904,26 @@ class ReaderTests(SenderTestCase):
         self.assertEqual(len(self.read_service.calls), 1)
         self.assertEqual(self.flow_results, [])
 
+    def test_search_counted_says_more_from_the_token_never_from_a_short_page(self) -> None:
+        reader = self.ready_reader()
+
+        def page(first: int, count: int, token: str = "") -> dict[str, Any]:
+            answer: dict[str, Any] = {"threads": [{"id": f"18c0ffee{n:08d}"} for n in range(first, first + count)]}
+            if token:
+                answer["nextPageToken"] = token
+            return answer
+
+        # Gmail may answer with short pages and still have more: the pages are followed while a token comes back.
+        self.read_service.outcomes = [page(5 * n, 5, f"p{n + 2}") for n in range(30)]
+        ids, more = reader.search_counted("subject:budget", count_to=100)
+        self.assertEqual((len(ids), more), (gmail.SEARCH_COUNT_PAGES * 5, True))   # the page limit hit with a token left
+        self.assertEqual(len(self.read_service.calls), gmail.SEARCH_COUNT_PAGES)
+        self.read_service.calls.clear()
+        self.read_service.outcomes = [page(0, 5, "p2"), page(5, 3)]               # a short last page with no token: all there is
+        ids, more = reader.search_counted("subject:budget", count_to=100)
+        self.assertEqual((len(ids), more), (8, False))
+        self.assertEqual(self.flow_results, [])
+
     def test_available_follows_the_sign_in(self) -> None:
         self.assertEqual(self.reader().available()[0], PROBLEM_SIGNED_OUT)
         self.write_token(scopes=SCOPES, asked=SCOPES)   # signed in before "gmail_read" was added
