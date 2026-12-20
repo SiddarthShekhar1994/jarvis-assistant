@@ -8,7 +8,9 @@
                              (usage credits: isUsingOverage, overageInUse, rateLimitType
                              "overage", or the plan "rejected" with overage allowed) or the plan's
                              own limit ("rejected")
-    read_result(event, init) the result event -> Plan, or AskFailure(kind)
+    read_result(event, init) the result event -> Plan, or AskFailure(kind); a first run may ask for mail
+                             as one "gmail_search" and / or a "gmail_searches" list (at most
+                             ask.mail.MAX_SEARCHES, none twice: Plan.searches, Plan.search the first)
     run_cli(..., read, init_check, event_check)   one CLI run end to end: system events of another
                              subtype before the init are skipped (PRE_INIT_SYSTEM_MAX); no init within 20 s, any
                              guard trip (GuardTrip) or stop (RunStop) from the two checks, a
@@ -60,6 +62,7 @@ from typing import Any
 from .. import live
 from ..board import ask_frames
 from .cli import LINE_CAP_BYTES, OutputTooLong, Process, Runner, holds_stdin, stream_message
+from .mail import MAX_SEARCHES
 
 logger = logging.getLogger(__name__)
 
@@ -247,6 +250,9 @@ class Plan:
     frames: Any = field(default=None, repr=False, compare=False)
     # Documents (build plan item 5): doc_job's (kind "doc" | "sheet", the name as written; acted on only when offered).
     doc: tuple[str, str] = field(default=(), repr=False)
+    # Every mail search the run asked for (gmail_search and / or gmail_searches, at most MAX_SEARCHES, none twice):
+    # ``search`` is the first of them.
+    searches: tuple[MailSearch, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -547,17 +553,28 @@ def _plan_from(data: Any, *, allow_search: bool, allow_web: bool = False, fallba
         return None
     if not all(isinstance(line, str) and len(line) <= LINE_CAP for line in lines):
         return None
-    search = None
-    wanted = data.get("gmail_search")
-    if wanted is not None and allow_search:
-        if not isinstance(wanted, dict):
+    searches: list[MailSearch] = []
+    if allow_search:
+        wanted_all = [data.get("gmail_search")] if data.get("gmail_search") is not None else []
+        many = data.get("gmail_searches")
+        if many is not None:
+            if not isinstance(many, list):
+                return None
+            wanted_all += many
+        for wanted in wanted_all:
+            if not isinstance(wanted, dict):
+                return None
+            account, query, why = wanted.get("account"), wanted.get("query"), wanted.get("why", "")
+            if not isinstance(account, str) or not isinstance(query, str) or not isinstance(why, str):
+                return None
+            if len(account) > ACCOUNT_CAP or len(query) > QUERY_CAP or len(why) > WHY_CAP:
+                return None
+            asked = MailSearch(account.strip().casefold(), query.strip(), _one_line(why))
+            if all((asked.account, asked.query) != (found.account, found.query) for found in searches):
+                searches.append(asked)
+        if len(searches) > MAX_SEARCHES:
             return None
-        account, query, why = wanted.get("account"), wanted.get("query"), wanted.get("why", "")
-        if not isinstance(account, str) or not isinstance(query, str) or not isinstance(why, str):
-            return None
-        if len(account) > ACCOUNT_CAP or len(query) > QUERY_CAP or len(why) > WHY_CAP:
-            return None
-        search = MailSearch(account.strip().casefold(), query.strip(), _one_line(why))
+    search = searches[0] if searches else None
     web = None
     if allow_web and data.get("web_research") is not None:
         web = _web_request(data.get("web_research"))
@@ -583,7 +600,7 @@ def _plan_from(data: Any, *, allow_search: bool, allow_web: bool = False, fallba
         doc = (wanted["kind"], " ".join(str(wanted.get("name") or "").split())[:60])
     # Part 6: the topic and the typed frames, checked strictly; a frame that fails is dropped, never the plan.
     return Plan(say, question, kept, search, fallback, web, remember, agent, standing, ask_frames.check_answer(data),
-                doc=doc)
+                doc=doc, searches=tuple(searches))
 
 
 def _fallback_plan(text: str, *, allow_search: bool, allow_web: bool = False,

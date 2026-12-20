@@ -19,7 +19,11 @@ line breaks too except inside quoted email text (indented, one line per line), a
 capped: titles 120 characters, names 60, at most 10 guests an event ("+N more"), at most 200 events
 (the next 7 days first), the briefing 8 KB, everything but the mail 40 KB, the mail's text 16 KB
 (ask.mail.trim_threads) and its whole block, headers included, 24 KB (older messages, then whole
-threads, left out until it fits), <files> (only when the owner named a file by its full path: ask.files,
+threads, left out until it fits); a search that read more than 3 threads (up to 25) is a digest instead
+(ask.mail.digest_threads: each thread's headers and its newest message cut to 800 characters; ``mail_digest``)
+whose whole block may be 40 KB (the oldest threads left out until it fits), and ``mail_note`` is a line
+at the top of <mail> that says how many of the matching threads Jarvis read ("Jarvis read 25 of 41 matching
+threads (newest first)"); <files> (only when the owner named a file by its full path: ask.files,
 at most 30 KB): the stdin is never over MAX_STDIN_CHARS. Within the 40 KB the
 calendar rows give way first; when the owner's words leave no room even without them, the
 conversation's oldest exchanges, then the oldest notes given. An email header shows
@@ -53,12 +57,16 @@ from ..conversation import ROLE_JARVIS, ROLE_YOU
 from ..format_chars import drop_format
 from ..gcal import EventBrief
 from ..memory import pick_notes
+from .mail import MAX_DIGEST_BLOCK_CHARS as MAIL_DIGEST_BLOCK_CHARS
 from .mail import MailMessage, MailPerson, MailThread, SearchGrounding, address_words, search_words
 
 MAX_PROMPT_CHARS = 40_000          # everything but <mail>
 MAX_MAIL_BLOCK_CHARS = 24_000      # the whole <mail> block: the text (16 KB) and the headers
+MAX_DIGEST_BLOCK_CHARS = MAIL_DIGEST_BLOCK_CHARS   # the whole <mail> block of a digest (ask.mail)
 MAX_FILES_BLOCK_CHARS = 30_000     # the <files> block (ask.files.MAX_BLOCK_CHARS)
-MAX_STDIN_CHARS = MAX_PROMPT_CHARS + MAX_MAIL_BLOCK_CHARS + MAX_FILES_BLOCK_CHARS + 200
+MAX_MAIL_NOTE_CHARS = 300          # the line that says how many matching threads were read
+MAX_STDIN_CHARS = (MAX_PROMPT_CHARS + max(MAX_MAIL_BLOCK_CHARS, MAX_DIGEST_BLOCK_CHARS) + MAX_FILES_BLOCK_CHARS
+                   + MAX_MAIL_NOTE_CHARS + 200)
 MAX_BRIEFING_CHARS = 8_000
 MAX_EVENTS = 200
 CALENDAR_WORDS = 72                # the calendar block's own words: its tags, "no events", the left-out line
@@ -143,6 +151,10 @@ class AskContext:
     conversation: tuple[Any, ...] = ()
     # Files the owner named by their full path, read on this PC (ask.files.NamedFile), in the order said.
     files: tuple[Any, ...] = ()
+    # A search that read more than 3 threads: they are a digest (ask.mail.digest_threads: fit_mail's cap is then
+    # MAX_DIGEST_BLOCK_CHARS), and ``mail_note`` says how many of the matching threads were read (a line of <mail>).
+    mail_digest: bool = False
+    mail_note: str = ""
 
 
 # --------------------------------------------------------------------------
@@ -497,8 +509,9 @@ def conversation_block(exchanges: Sequence[Sequence[Any]], *, zone: Any = None, 
     return "\n".join(["<conversation>", *rows, CONVERSATION_NOTE, "</conversation>"])
 
 
-def _mail_block(threads: Sequence[MailThread], *, redact: bool) -> str:
-    return "\n".join([MAIL_NOTE] + [thread_text(thread, redact=redact) for thread in threads])
+def _mail_block(threads: Sequence[MailThread], *, redact: bool, note: str = "") -> str:
+    return "\n".join([MAIL_NOTE] + ([data(note, MAX_MAIL_NOTE_CHARS)] if note else [])
+                     + [thread_text(thread, redact=redact) for thread in threads])
 
 
 def _people_text(people: Iterable[MailPerson]) -> str:
@@ -660,13 +673,13 @@ def _now_block(ctx: AskContext) -> str:
     return now_line(ctx.now, ctx.time_zone)
 
 
-def fit_mail(threads: Sequence[MailThread], *, redact: bool = False,
-             cap: int = MAX_MAIL_BLOCK_CHARS) -> tuple[MailThread, ...]:
+def fit_mail(threads: Sequence[MailThread], *, redact: bool = False, cap: int = MAX_MAIL_BLOCK_CHARS,
+             note: str = "") -> tuple[MailThread, ...]:
     """``threads`` with older messages (then the last threads) left out until the <mail> block,
-    headers included, is at most ``cap`` characters. Each thread keeps its newest message while
-    it can."""
+    headers (and ``note``) included, is at most ``cap`` characters. Each thread keeps its newest
+    message while it can."""
     kept = list(threads)
-    while kept and len(_mail_block(kept, redact=redact)) > cap:
+    while kept and len(_mail_block(kept, redact=redact, note=note)) > cap:
         largest = max(range(len(kept)), key=lambda number: (len(kept[number].messages), -number))
         thread = kept[largest]
         if len(thread.messages) > 1:
@@ -676,6 +689,11 @@ def fit_mail(threads: Sequence[MailThread], *, redact: bool = False,
     return tuple(kept)
 
 
+def mail_cap(ctx: AskContext) -> int:
+    """The most characters ``ctx``'s <mail> block may have: a digest's, else the full text's."""
+    return MAX_DIGEST_BLOCK_CHARS if ctx.mail_digest else MAX_MAIL_BLOCK_CHARS
+
+
 def build_prompt(ctx: AskContext, *, redact_mail: bool = False) -> tuple[str, ContextIndex]:
     """The planner's stdin text for ``ctx`` and the ContextIndex of what it supplied. With
     ``redact_mail`` (the dry run) each email's text, each note and each turn of the conversation is
@@ -683,7 +701,7 @@ def build_prompt(ctx: AskContext, *, redact_mail: bool = False) -> tuple[str, Co
     (the calendar rows give way first; when the owner's words leave no room even without them, the
     conversation's oldest exchanges, then the oldest notes given) and the text is never over
     MAX_STDIN_CHARS."""
-    ctx = replace(ctx, mail=fit_mail(ctx.mail))
+    ctx = replace(ctx, mail=fit_mail(ctx.mail, cap=mail_cap(ctx), note=ctx.mail_note))
     head = [f"<now>\n{_now_block(ctx)}\n</now>", f"<owner>{data(ctx.owner, OWNER_CAP)}</owner>",
             f"<accounts>\n{_accounts_block(ctx)}\n</accounts>"]
     briefing_text, shown_pending = _briefing_block(ctx.briefing)
@@ -736,7 +754,7 @@ def build_prompt(ctx: AskContext, *, redact_mail: bool = False) -> tuple[str, Co
     blocks = head + ["<calendar>\n" + "\n".join(calendar_lines) + "\n</calendar>"] + tail_of(
         _contacts(ctx, shown, pending))
     if ctx.mail:
-        blocks.append(f"<mail>\n{_mail_block(ctx.mail, redact=redact_mail)}\n</mail>")
+        blocks.append(f"<mail>\n{_mail_block(ctx.mail, redact=redact_mail, note=ctx.mail_note)}\n</mail>")
     if ctx.files:
         from .files import files_block
 

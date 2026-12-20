@@ -29,24 +29,24 @@ PLAIN = {"say": "It's at two.", "question": "", "lines": []}
 # "frames" (tests/test_ask_frames.py holds their words and fields), and part 6's fixes (2026-11-16), which tell the
 # model a table's cells are text, a figure too ("3,400"): in the FRAMES section and in the rows' description, so a
 # numeric cell no longer costs a schema retry. Off, not a word of the agent reaches them.
-OFF_FILES = {cli.PROMPT_FILE: "46381a03ecea343161660dc20c2a0abbaa3e3420fca153354378c0e759e86f93",   # one list for the owner's tasks (2026-12-11)
+OFF_FILES = {cli.PROMPT_FILE: "18ee313f256d1db5b8cd9a759f6572452ec016ff989ec2009295dd37b5e5524a",   # mail reach: gmail_searches, dates, "read N of M" (2026-12-20)
              cli.DESKTOP_PROMPT_FILE: "3cc727e597d2b098cb5307b67397183309bc933189e83eeb36fba819c5f111ca",
-             cli.SCHEMA_FILE: "6a4ceb66202d0e53ef9f3d437623f691dea9b8a5ea515084ecc9959c5309f811",
+             cli.SCHEMA_FILE: "5d65f666e67e0b1c33339c86ee3b49ec1485f23091c7d8ab0d0dbedc0b4eb4af",
              cli.DESKTOP_SCHEMA_FILE: "a7f840a4251b93d04fb0b5f2c6e9131c52e43c6528421b3e098c71caa8890b84"}
 # schema_text() and mode_schema_text("desktop") off: (length, sha256) - part 6's "topic" and "frames" in the first (and
 # its fixes' rows description).
 OFF_SCHEMAS = {(False, False): (3228, "40a08eb32e109bd935d10e565df416c6316e3bb670fe4368602b7cd4f455115a"),
                (False, True): (3915, "d2fc66810ea1d382c7d236cb97aab0d33bd34d6741787535ee8fde5639d9ab27"),
-               (True, False): (3724, "6304a0faffb5a40faa5af0198f690790fe71da2d2d473c7f0acac41e24b6dc68"),
-               (True, True): (4411, "42f238354a989eaadc8b06d3a3eebb01e5832cae4778b91187f45953cdf37642")}
+               (True, False): (4489, "4a6a74ee878b0c81b1c0cf9ae6b6373e798b9721d205dbf50c2af629a09214cb"),
+               (True, True): (5176, "e628321bb4afd96424d170c95cdb9fbe29e348eae71d15a4a3e94f3865cd9e69")}
 OFF_DESKTOP_SCHEMA = (2276, "6d485a1f2ab170678b9283be41e7fe69edc75d6bb6e168c70029fc4d63d1070c")
 # On: only here do they change (the planner's: part 6's and its fixes' too).
 ON_SCHEMAS = {(False, False): (3695, "719fee874b5e4b3c43d0298f0925c924679b8adcad221d3b2f6b4e1218ba29f0"),
               (False, True): (4382, "820b7c037133510b83e4aab62f142e39d3f938c9b6b3d040c277f1af976cc6ff"),
-              (True, False): (4191, "97261e145609f975bc2e911a8f63e5cce0f4545bbaa4526cbd119a84ddee0c50"),
-              (True, True): (4878, "92be9be5c32948474c436be1019deb016e8be936ee7dc62618e835cbbe1e1813")}
+              (True, False): (4956, "4ab7ec002c1dd152e114be6afafced2ec1fbb551f0d4edbb5f08e273eb971376"),
+              (True, True): (5643, "ba3d34dffa5682984524923fbf95ca72f4773c5149a881942b1b1ccd9558cd80")}
 ON_DESKTOP_SCHEMA = (2743, "f9e3f8f1e7462fc1e8cd2efbed0944bbc138c22f340690c2fc6cab51c289c682")
-ON_PROMPTS = {cli.PROMPT_FILE_AGENT: "039f607a8b1c1ba110cbf29f4c0cf8b26b5e79525c6d52ce2cd417b025494e75",   # one list for the owner's tasks (2026-12-11)
+ON_PROMPTS = {cli.PROMPT_FILE_AGENT: "34e8c577779d4322a74501f680b57febd74aad43bf21cffec958b75856eb51d7",   # mail reach (2026-12-20)
               cli.DESKTOP_PROMPT_FILE_AGENT: "750f1739982c3542471bd0e6109c687b9c2c14b115c313799183d8943dae8bcc"}
 
 

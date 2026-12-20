@@ -483,10 +483,12 @@ class ResearchCliTests(unittest.TestCase):
     # look's part 6 (2026-11-15): the optional "topic" and "frames" after the other properties (tests/test_ask_frames.py);
     # and part 6's fixes (2026-11-16): the rows' description says a cell is words or a figure written as text
     # ("3,400"); the memory build adds "remember" only when asked, so these change only when schema.json is meant to.
+    # The mail-reach fix (2026-12-20): gmail_search's words (up to 25 threads) and the new gmail_searches list, so only the
+    # allow_search=True pair changed (the two without a search are as before).
     SCHEMA_GOLDEN = {(False, False): (3228, "40a08eb32e109bd935d10e565df416c6316e3bb670fe4368602b7cd4f455115a"),
                      (False, True): (3915, "d2fc66810ea1d382c7d236cb97aab0d33bd34d6741787535ee8fde5639d9ab27"),
-                     (True, False): (3724, "6304a0faffb5a40faa5af0198f690790fe71da2d2d473c7f0acac41e24b6dc68"),
-                     (True, True): (4411, "42f238354a989eaadc8b06d3a3eebb01e5832cae4778b91187f45953cdf37642")}
+                     (True, False): (4489, "4a6a74ee878b0c81b1c0cf9ae6b6373e798b9721d205dbf50c2af629a09214cb"),
+                     (True, True): (5176, "e628321bb4afd96424d170c95cdb9fbe29e348eae71d15a4a3e94f3865cd9e69")}
 
     def test_say_is_told_of_the_web_only_when_the_web_is_there(self) -> None:
         for allow_search in (False, True):
