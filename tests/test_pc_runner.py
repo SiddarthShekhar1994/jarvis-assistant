@@ -7,7 +7,9 @@ folder is a temp folder and every name is invented."""
 from __future__ import annotations
 
 import dataclasses
+import errno
 import json
+import logging
 import os
 import shutil
 import sys
@@ -24,21 +26,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import coder_fake_cli  # noqa: E402
 import pc_bypass_corpus as corpus  # noqa: E402
+from desktop_fakes import FakeDesktopBackend, FakeRecycleBin  # noqa: E402
 from pc_look_fakes import FakeLook, entry, key_of  # noqa: E402
+from pc_undo_fakes import FakeRegistry, PretendFiles  # noqa: E402
 from briefing_reader import claude_job  # noqa: E402
 from briefing_reader.agent.endpoint import Call  # noqa: E402
 from briefing_reader.ask import cli  # noqa: E402
 from briefing_reader.coder import policy as coder_policy  # noqa: E402
 from briefing_reader.coder import runner as crun  # noqa: E402
 from briefing_reader.coder import state as cstate  # noqa: E402
+from briefing_reader.desktop import recycle  # noqa: E402
 from briefing_reader.desktop.backend import TEST_GUARD_ENV, RealBackendInTests  # noqa: E402
 from briefing_reader.pcjob import argv as pc_argv  # noqa: E402
 from briefing_reader.pcjob import decision as dec  # noqa: E402
+from briefing_reader.pcjob import journal as pjournal  # noqa: E402
 from briefing_reader.pcjob import look as plook  # noqa: E402
 from briefing_reader.pcjob import policy  # noqa: E402
+from briefing_reader.pcjob import recycle_tool as rtool  # noqa: E402
 from briefing_reader.pcjob import runner as pcrun  # noqa: E402
 from briefing_reader.pcjob import security as sec  # noqa: E402
 from briefing_reader.pcjob import state as pstate  # noqa: E402
+from briefing_reader.pcjob import undo as pundo  # noqa: E402
 from tests.test_claude_job import RecordingRunner  # noqa: E402
 from tests.test_pc_security import Table as WindowsTable  # noqa: E402
 from tests.test_coder_runner import process_gone  # noqa: E402
@@ -2041,6 +2049,1267 @@ class LookJobTests(JobCase):
         self.assertIs(policy_job.disk, disk)
         self.assertEqual(dict(policy_job.environ), dict(job._environ))
         self.assertIsNone(policy_job.parser)                                 # no PowerShell parser: the shared rules are Python
+
+
+# ==========================================================================================================================
+# Undo in the runner, and the recycle tool (BRIEF pc-6 items 3 and 4, built in pc-7)
+# ==========================================================================================================================
+
+ME = "C:\\Users\\me"
+NOTES = ME + "\\notes.txt"
+NEWFILE = ME + "\\newfile.txt"
+ROWS = {row.id: row for row in corpus.read_bypass()}
+WRITE = ROWS["ok_set_content_existing"].command           # Set-Content -Path C:\Users\me\notes.txt -Value 'hello'  (a file that is there)
+MAKE = ROWS["ok_set_content_new"].command                 # Set-Content C:\Users\me\newfile.txt 'hello'              (a file that is not)
+DARK = ROWS["ok_set_registry_dark"].command
+DARK_PARTS = ("Software", "Microsoft", "Windows", "CurrentVersion", "Themes", "Personalize")
+RECYCLE = rtool.TOOL
+
+
+class UndoJobCase(JobCase):
+    """A PC job with a journal in a temporary folder and a made-up PC for Undo (the same pretend disk, registry and Recycle Bin the
+    undo tests use); the commands never run - a test does what the command would have done."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.fake = FakeDesktopBackend(self.root / "disk")
+        for folder in (ME, DOCS, DOCS + "\\Stuff", ME + "\\Backup", ME + "\\Downloads"):
+            self.fake.make_dir(folder)
+        self.fake.make_file(NOTES, b"old")
+        self.registry = FakeRegistry()
+        self.files = PretendFiles(self.fake)
+        self.bin = FakeRecycleBin(self.fake)
+        self.journal_root = self.root / "journal"
+        self.addCleanup(self.files.gate.set)
+        self.addCleanup(self.registry.gate.set)
+
+    def make(self, scenario: dict[str, Any], *, words: str = WORDS, runner: Any = None, **options: Any) -> pcrun.PcJob:
+        options.setdefault("journal_folder", self.journal_root)
+        options.setdefault("seams", pundo.Seams(self.files, self.registry, self.bin))
+        if options["journal_folder"] is not None:
+            scenario = {"init": {"tools": ["PowerShell", RECYCLE]}, **scenario}
+        return super().make(scenario, words=words, runner=runner, **options)
+
+    def journal(self) -> pjournal.PcJournal:
+        return pjournal.PcJournal(self.journal_root, "j1")
+
+    def lines(self) -> list[dict[str, Any]]:
+        path = self.journal().path
+        return [json.loads(line) for line in path.read_text("ascii").splitlines() if line.strip()] if path.exists() else []
+
+    def litter(self) -> list[str]:
+        folder = self.journal_root / "pc"
+        return sorted(each.name for each in folder.iterdir()) if folder.exists() else []
+
+    def state_of(self, seq: int) -> str:
+        return self.journal().items()[seq].state
+
+    def read(self, path: str) -> bytes:
+        return Path(self.fake.real(path)).read_bytes()
+
+    def there(self, path: str) -> bool:
+        return os.path.lexists(self.fake.real(path))
+
+    def running(self, job: pcrun.PcJob, *statuses: str) -> None:
+        self.until(lambda: self.steps(job.snapshot()) == list(statuses), f"the steps {statuses}")
+
+    def things(self, count: int = 2) -> tuple[str, ...]:
+        paths = tuple(f"{DOCS}\\gone{number}.txt" for number in range(1, count + 1))
+        for number, path in enumerate(paths, 1):
+            self.fake.make_file(path, f"content {number}".encode())
+        return paths
+
+    def run_two(self) -> pcrun.PcJob:
+        """Two commands, each really done by the test while the fake CLI waits to give their result; then the job ends."""
+        job = self.make({"steps": [{"ps": WRITE, "duration": 1.0}, {"ps": MAKE, "duration": 1.0}]})
+        self.owner(job, "allow")
+        job.start()
+        self.running(job, "running")
+        self.fake.make_file(NOTES, b"hello")
+        self.running(job, "done", "running")
+        self.fake.make_file(NEWFILE, b"hello")
+        self.assertTrue(job.join(40))
+        return job
+
+
+class UndoLineTests(UndoJobCase):
+    def test_a_card_carries_jarvis_own_undo_line_or_says_it_cannot_be_undone(self) -> None:
+        job = self.make({"end": "hang", "steps": [{"ps": WRITE}]})
+        job.start()
+        card = self.shown(job)
+        self.assertEqual(card.undo_line, "Undo: puts the file back as it was (3 bytes).")
+        self.assertEqual(job.snapshot().steps[0].undo_line, card.undo_line)
+        self.assertEqual((self.lines(), self.litter()), ([], []))               # reading is not saving: nothing is written yet
+        self.assertEqual(card.undo_shape, dec.U_FILE_WRITE)
+
+    def test_a_command_with_no_undo_says_so(self) -> None:
+        job = self.make({"end": "hang", "steps": [{"ps": LIST}]})
+        job.start()
+        card = self.shown(job)
+        self.assertEqual((card.undo_shape, card.undo_line), ("", pundo.CANT))
+        self.assertEqual(job.snapshot().steps[0].undo_line, pundo.CANT)
+
+    def test_a_job_with_no_journal_says_it_cannot_be_undone_and_runs_as_before(self) -> None:
+        job = self.make({"steps": [{"ps": WRITE}]}, journal_folder=None)
+        self.owner(job, "allow")
+        state = self.finish(job)
+        self.assertEqual(self.steps(state), ["done"])
+        self.assertEqual((state.steps[0].undo_line, state.steps[0].undo_state), (pundo.CANT, ""))
+        self.assertFalse(self.journal_root.exists())
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.REFUSED, pcrun.UNDO_OFF))
+        self.assertEqual(job.undo_job(), pundo.JobUndo(((0, pundo.Outcome(pundo.REFUSED, pcrun.UNDO_OFF)),), -1))
+        self.assertNotIn(RECYCLE, job._own)
+
+    def test_what_cannot_be_saved_is_said_on_the_card(self) -> None:
+        os.link(self.fake.real(NOTES), self.fake.real(ME + "\\other-name.txt"))      # a hard link: never put back
+        job = self.make({"end": "hang", "steps": [{"ps": WRITE}]})
+        job.start()
+        self.assertEqual(self.shown(job).undo_line, pundo.CANT)
+
+    def test_a_registry_command_says_what_it_puts_back(self) -> None:
+        self.registry.put(DARK_PARTS, "AppsUseLightTheme", "dword", 1)
+        job = self.make({"end": "hang", "steps": [{"ps": DARK}]})
+        job.start()
+        self.assertEqual(self.shown(job).undo_line, "Undo: puts it back to 1.")
+
+
+class ClickOrderTests(UndoJobCase):
+    """After the click: policy again, the security look, the before-state again, the journal's "doing", and only then the allow."""
+
+    def test_the_order_is_policy_security_before_state_journal_allow(self) -> None:
+        events: list[str] = []
+        job = self.make({"end": "hang", "steps": [{"ps": WRITE}]})
+        assert job._undo is not None
+        real_decide, real_allow, real_prepare, real_begin = policy.decide, pcrun._allow, job._undo.prepare, job._undo.begin
+        self.security.events = events
+        job._undo.prepare = lambda decision: (events.append("prepare"), real_prepare(decision))[1]       # type: ignore[method-assign]
+        job._undo.begin = lambda *args: (events.append("begin"), real_begin(*args))[1]                   # type: ignore[method-assign]
+        seen: list[Any] = []
+
+        def allow(given: Any) -> Any:
+            seen.append((self.state_of(1), self.read(NOTES)))              # what is on disk at the moment the allow goes out
+            events.append("allow")
+            return real_allow(given)
+
+        with mock.patch.object(pcrun.policy, "decide", lambda tool, given, job_: (events.append("decide"), real_decide(tool, given, job_))[1]), \
+                mock.patch.object(pcrun, "_allow", allow):
+            job.start()
+            card = self.shown(job)
+            events.clear()
+            self.assertTrue(job.answer(card.ask_id, "allow"))
+            self.until(lambda: "allow" in events, "the allow")
+        self.assertEqual(events[:5], ["decide", "read", "prepare", "begin", "allow"])        # (then the look after the result)
+        self.assertEqual(seen, [("doing", b"old")])                        # the "doing" line is saved, the command has not run
+        self.assertEqual(self.journal().read_kept(1), b"old")
+
+    def test_a_policy_that_says_something_else_writes_nothing(self) -> None:
+        job = self.make({"end": "hang", "steps": [{"ps": WRITE}]})
+        job.start()
+        card = self.shown(job)
+        self.disk.files.pop(corpus._key(NOTES))                            # the policy's own view: the file is gone, so it would be a new one
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: self.steps(job.snapshot()) == ["changed"], "changed")
+        self.assertEqual(self.answers()[0]["message"], pcrun.CHANGED_TEXT)
+        self.assertEqual((self.lines(), self.litter()), ([], []))
+        self.assertNotIn("ran", {key for entry in self.seen() for key in entry})
+
+    def test_a_security_that_got_weaker_writes_nothing(self) -> None:
+        job = self.make({"end": "hang", "steps": [{"ps": WRITE}]})
+        job.start()
+        card = self.shown(job)
+        self.security.flip(realtime=sec.OFF)
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.assertTrue(job.join(30))
+        state = job.snapshot()
+        self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "tripwire"))
+        self.assertEqual(self.steps(state), ["denied"])
+        self.assertEqual((self.lines(), self.litter()), ([], []))
+
+    def test_a_before_state_that_changed_while_the_card_waited_is_changed_and_nothing_runs(self) -> None:
+        job = self.make({"end": "hang", "steps": [{"ps": WRITE}]})
+        job.start()
+        card = self.shown(job)
+        self.fake.make_file(NOTES, b"somebody else changed it meanwhile")
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: self.steps(job.snapshot()) == ["changed"], "changed")
+        self.assertEqual((self.answers()[0]["behavior"], self.answers()[0]["message"]), ("deny", pcrun.CHANGED_TEXT))
+        self.assertNotIn("ran", {key for entry in self.seen() for key in entry})
+        self.assertEqual((self.lines(), self.litter()), ([], []))
+        self.assertEqual(job._holding, "")                                  # the slot is free
+        self.assertEqual(self.read(NOTES), b"somebody else changed it meanwhile")
+
+    def test_a_registry_value_that_changed_while_the_card_waited_is_changed(self) -> None:
+        self.registry.put(DARK_PARTS, "AppsUseLightTheme", "dword", 1)
+        job = self.make({"end": "hang", "steps": [{"ps": DARK}]})
+        job.start()
+        card = self.shown(job)
+        self.registry.put(DARK_PARTS, "AppsUseLightTheme", "dword", 0)
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: self.steps(job.snapshot()) == ["changed"], "changed")
+        self.assertEqual((self.lines(), self.registry.count("write_value")), ([], 0))
+
+    def test_a_file_that_appeared_while_the_card_waited_is_changed_too(self) -> None:
+        job = self.make({"end": "hang", "steps": [{"ps": MAKE}]})
+        job.start()
+        card = self.shown(job)
+        self.assertEqual(card.undo_shape, dec.U_NEW_ITEM)
+        self.fake.make_file(NEWFILE, b"the owner made it meanwhile")        # the policy's disk does not know: its card is the same
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: self.steps(job.snapshot()) == ["changed"], "changed")
+        self.assertEqual(self.lines(), [])
+
+    def test_a_journal_that_cannot_be_written_runs_nothing(self) -> None:
+        job = self.make({"end": "hang", "steps": [{"ps": WRITE}]})
+        job.start()
+        card = self.shown(job)
+        with mock.patch("os.fsync", side_effect=OSError(errno.ENOSPC, "full")):          # no room: the kept bytes cannot be saved
+            self.assertTrue(job.answer(card.ask_id, "allow"))
+            self.until(lambda: self.steps(job.snapshot()) == ["denied"], "denied")
+        self.assertEqual((self.answers()[0]["behavior"], self.answers()[0]["message"]), ("deny", pcrun.JOURNAL_TEXT))
+        self.assertNotIn("ran", {key for entry in self.seen() for key in entry})
+        self.assertEqual((self.lines(), self.litter(), job._holding), ([], [], ""))
+
+    def test_a_doing_line_that_cannot_be_appended_runs_nothing(self) -> None:
+        job = self.make({"end": "hang", "steps": [{"ps": WRITE}]})
+        assert job._undo is not None
+        real = job._undo.ctx.journal.append
+
+        def append(record: pjournal.PcRecord) -> pjournal.PcRecord:
+            if record.state == pjournal.DOING:
+                raise pjournal.JournalError(28, "full")
+            return real(record)
+
+        job._undo.ctx.journal.append = append                              # type: ignore[method-assign]
+        job.start()
+        card = self.shown(job)
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: self.steps(job.snapshot()) == ["denied"], "denied")
+        self.assertEqual(self.answers()[0]["message"], pcrun.JOURNAL_TEXT)
+        self.assertNotIn("ran", {key for entry in self.seen() for key in entry})
+
+    def test_a_job_that_ends_after_the_doing_line_closes_it_as_not_run(self) -> None:
+        job = self.make({"end": "hang", "steps": [{"ps": WRITE}]})
+        assert job._undo is not None
+        real_begin = job._undo.begin
+
+        def begin(seq: int, before: Any) -> Any:
+            record = real_begin(seq, before)
+            job.stop("stopped")                                            # the job ends right after the line is saved
+            return record
+
+        job._undo.begin = begin                                            # type: ignore[method-assign]
+        job.start()
+        self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+        self.assertTrue(job.join(30))
+        self.until(lambda: self.journal().items()[1].state == "failed", "the line closed")
+        self.assertEqual(self.steps(job.snapshot()), ["denied"])
+        self.assertEqual(self.journal().items()[1].last.reason, "not_run")
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.UNDONE, pundo.R_NOTHING))        # nothing ran: nothing to put back
+        self.assertEqual(self.read(NOTES), b"old")
+
+    def test_a_call_given_up_on_after_the_doing_line_closes_it_as_not_run(self) -> None:
+        job = self.make({})
+        assert job._undo is not None
+        call, out = Call(), []
+        real_begin = job._undo.begin
+
+        def begin(seq: int, before: Any) -> Any:
+            record = real_begin(seq, before)
+            call.abandoned.set()                                           # Claude Code gave up on the call
+            return record
+
+        job._undo.begin = begin                                            # type: ignore[method-assign]
+        thread = threading.Thread(target=lambda: out.append(job._decide("PowerShell", {"command": WRITE}, "t1", "", call)), daemon=True)
+        thread.start()
+        self.owners.append(thread)
+        self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+        thread.join(10)
+        self.assertEqual(json.loads(out[0].text)["behavior"], "deny")
+        self.assertEqual((self.journal().items()[1].state, job._holding, self.steps(job.snapshot())), ("failed", "", ["denied"]))
+
+    def test_a_begin_that_raises_runs_nothing(self) -> None:
+        job = self.make({})
+        assert job._undo is not None
+        real_begin = job._undo.begin
+
+        def begin(seq: int, before: Any) -> Any:
+            real_begin(seq, before)
+            raise RuntimeError("SENTINEL-AFTER-BEGIN")
+
+        job._undo.begin = begin                                            # type: ignore[method-assign]
+        out: list[Any] = []
+        thread = threading.Thread(target=lambda: out.append(job._decide("PowerShell", {"command": WRITE}, "t1", "", Call())), daemon=True)
+        thread.start()
+        self.owners.append(thread)
+        self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+        thread.join(10)
+        self.assertEqual(json.loads(out[0].text), {"behavior": "deny", "message": pcrun.JOURNAL_TEXT})
+        self.assertEqual((job._holding, self.steps(job.snapshot())), ("", ["denied"]))
+
+
+class JournalLifeTests(UndoJobCase):
+    def test_each_command_is_saved_before_and_closed_after_with_what_it_left(self) -> None:
+        job = self.run_two()
+        state = job.snapshot()
+        self.assertEqual((state.status, self.steps(state)), (cstate.DONE, ["done", "done"]))
+        items = self.journal().items()
+        self.assertEqual({seq: item.state for seq, item in items.items()}, {1: "done", 2: "done"})
+        self.assertEqual(items[1].doing.data["sha"], pundo.sha(b"old"))
+        self.assertEqual(items[1].done.data["sha"], pundo.sha(b"hello"))
+        self.assertEqual(items[2].done.data["there"], True)
+        self.assertEqual([step.undo_state for step in state.steps], ["", ""])
+
+    def test_an_error_result_closes_the_line_as_failed(self) -> None:
+        job = self.make({"steps": [{"ps": WRITE, "duration": 0.5, "error": True}]})
+        self.owner(job, "allow")
+        state = self.finish(job)
+        self.assertEqual(self.steps(state), ["failed"])
+        self.assertEqual(self.state_of(1), "failed")
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.UNDONE, pundo.R_NOTHING))        # it did not change anything
+
+    def test_the_next_card_is_not_shown_before_the_line_is_closed(self) -> None:
+        job = self.make({"steps": [{"parallel": [{"ps": WRITE, "id": "A", "duration": 0.5}, {"ps": MAKE, "id": "B", "delay": 0.2}]}]})
+        assert job._undo is not None
+        real_end = job._undo.end
+        seen: list[Any] = []
+
+        def end(seq: int, before: Any, ok: bool, after: Any = None, reason: str = "") -> Any:
+            seen.append((seq, job.snapshot().ask))                         # the second card is queued, not shown yet
+            return real_end(seq, before, ok, after, reason)
+
+        job._undo.end = end                                                # type: ignore[method-assign]
+        self.owner(job, "allow")
+        self.assertEqual(self.finish(job).status, cstate.DONE)
+        self.assertEqual(seen[0], (1, None))
+
+    def test_a_job_that_ends_mid_command_leaves_doing_and_says_one_step_may_be_half_done(self) -> None:
+        job = self.make({"steps": [{"ps": WRITE, "duration": 60}]})
+        self.owner(job, "allow")
+        job.start()
+        self.running(job, "running")
+        self.fake.make_file(NOTES, b"half of it")
+        job.stop("stopped")
+        self.assertTrue(job.join(30))
+        state = job.snapshot()
+        self.assertEqual(self.steps(state), ["stopped_halfway"])
+        self.assertEqual([(note.tone, note.text) for note in state.notes], [("bad", pcrun.HALF_DONE_TEXT)])
+        self.assertEqual(self.state_of(1), "doing")                          # no "done": the end state says it may be half done
+        asked = job.undo(1)                                                  # a "doing" with no end is offered, asking the owner
+        self.assertEqual((asked.kind, asked.now, asked.back), (pundo.ASK, "a file of 10 bytes", "the old file (3 bytes)"))
+        self.assertEqual(job.snapshot().steps[0].undo_state, "asks")
+        self.assertEqual(self.read(NOTES), b"half of it")
+        self.assertEqual(job.undo(1, asked.token), pundo.Outcome(pundo.UNDONE))
+        self.assertEqual((self.read(NOTES), job.snapshot().steps[0].undo_state), (b"old", "undone"))
+
+    def test_a_step_that_never_ran_leaves_no_note_and_no_line(self) -> None:
+        job = self.make({"steps": [{"ps": WRITE}]})
+        self.owner(job, "deny")
+        state = self.finish(job)
+        self.assertEqual((self.steps(state), state.notes, self.lines()), (["denied"], [], []))
+
+
+class UndoAfterTheEndTests(UndoJobCase):
+    def test_undo_before_the_end_is_refused_with_a_fixed_word(self) -> None:
+        job = self.make({"steps": [{"ps": WRITE, "duration": 60}]})
+        self.owner(job, "allow")
+        job.start()
+        self.running(job, "running")
+        self.fake.make_file(NOTES, b"changing")
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.REFUSED, pcrun.UNDO_WAIT))
+        self.assertEqual(job.undo(1, "token"), pundo.Outcome(pundo.REFUSED, pcrun.UNDO_WAIT))
+        self.assertEqual(job.undo_job(), pundo.JobUndo(((0, pundo.Outcome(pundo.REFUSED, pcrun.UNDO_WAIT)),), -1))
+        self.assertEqual((self.read(NOTES), job.snapshot().steps[0].undo_state), (b"changing", ""))
+        self.assertEqual(self.state_of(1), "doing")                          # nothing was recorded either
+        job.stop("stopped")
+        self.assertTrue(job.join(30))
+
+    def test_undo_after_the_end_puts_one_step_back_and_the_snapshot_says_so(self) -> None:
+        job = self.run_two()
+        self.assertEqual(job.undo(2), pundo.Outcome(pundo.UNDONE))
+        self.assertFalse(self.there(NEWFILE))
+        self.assertEqual(self.bin.recycled, [NEWFILE])
+        steps = job.snapshot().steps
+        self.assertEqual([(step.n, step.undo_state, step.undo_reason) for step in steps], [(1, "", ""), (2, "undone", "")])
+        self.assertEqual(job.undo(2), pundo.Outcome(pundo.REFUSED, "not_undoable"))      # once
+        self.assertEqual((job.snapshot().steps[1].undo_state, job.snapshot().steps[1].undo_reason), ("undone", ""))     # (it stays undone)
+
+    def test_a_step_that_changed_since_asks_and_the_owners_yes_is_the_token(self) -> None:
+        job = self.run_two()
+        self.fake.make_file(NOTES, b"the owner edited it afterwards")
+        asked = job.undo(1)
+        self.assertEqual(asked.kind, pundo.ASK)
+        self.assertEqual(job.snapshot().steps[0].undo_state, "asks")
+        self.assertEqual(self.read(NOTES), b"the owner edited it afterwards")
+        self.assertEqual(job.undo(1, "not the token").kind, pundo.ASK)
+        self.assertEqual(job.undo(1, None).kind, pundo.ASK)
+        self.assertEqual(job.undo(1, asked.token), pundo.Outcome(pundo.UNDONE))
+        self.assertEqual((self.read(NOTES), job.snapshot().steps[0].undo_state), (b"old", "undone"))
+
+    def test_undo_job_goes_newest_first_and_each_step_says_what_came_of_it(self) -> None:
+        job = self.run_two()
+        result = job.undo_job()
+        self.assertEqual((result.complete, [(seq, outcome.kind) for seq, outcome in result.results]), (True, [(2, "undone"), (1, "undone")]))
+        self.assertEqual([step.undo_state for step in job.snapshot().steps], ["undone", "undone"])
+        self.assertEqual((self.read(NOTES), self.there(NEWFILE)), (b"old", False))
+
+    def test_undo_job_stops_at_a_step_that_asks_and_goes_on_with_the_token(self) -> None:
+        job = self.run_two()
+        self.fake.make_file(NOTES, b"edited")
+        result = job.undo_job()
+        self.assertEqual((result.stopped, [(seq, outcome.kind) for seq, outcome in result.results]), (1, [(2, "undone"), (1, "ask")]))
+        self.assertEqual([step.undo_state for step in job.snapshot().steps], ["asks", "undone"])
+        again = job.undo_job({1: result.results[-1][1].token})
+        self.assertEqual((again.complete, self.read(NOTES)), (True, b"old"))
+
+    def test_it_never_raises(self) -> None:
+        job = self.run_two()
+        assert job._undo is not None
+        for step in ("1", None, 1.5, [1], True, 99, -1, 0):
+            with self.subTest(step=step):
+                self.assertEqual(job.undo(step).kind, pundo.REFUSED)               # type: ignore[arg-type]
+        self.assertEqual(job.undo_job("junk").complete, True)                      # type: ignore[arg-type]
+        with mock.patch.object(job._undo, "undo", side_effect=RuntimeError("boom")):
+            self.assertEqual(job.undo(1), pundo.Outcome(pundo.REFUSED, pundo.R_FAILED))
+        with mock.patch.object(job._undo, "undo_job", side_effect=RuntimeError("boom")):
+            self.assertEqual(job.undo_job().stopped, -1)
+
+    def test_a_new_job_on_the_same_journal_undoes_after_a_restart(self) -> None:
+        job = self.run_two()
+        self.assertTrue(job.finished)
+        restarted = self.make({}, job_dir=self.root / "jobs" / "after-restart")      # never started: only its journal and its id
+        self.assertEqual(restarted.job_id, "j1")
+        result = restarted.undo_job()
+        self.assertEqual((result.complete, [(seq, outcome.kind) for seq, outcome in result.results]), (True, [(2, "undone"), (1, "undone")]))
+        self.assertEqual((self.read(NOTES), self.there(NEWFILE)), (b"old", False))
+        self.assertEqual(restarted.undo(1), pundo.Outcome(pundo.REFUSED, "not_undoable"))
+
+    def test_a_plain_undo_on_the_same_journal_does_it_too(self) -> None:
+        self.run_two()
+        plain = pundo.PcUndo(self.journal(), policy.PolicyJob(parser=None, environ=corpus.ENVIRON, jarvis_dirs=corpus.JARVIS_DIRS,
+                                                                folder=corpus.JOB_FOLDER, disk=corpus.FakeDisk()),    # type: ignore[arg-type]
+                             self.files, self.registry, self.bin)
+        self.assertEqual(plain.undo_job().complete, True)
+        self.assertEqual((self.read(NOTES), self.there(NEWFILE)), (b"old", False))
+
+    def test_a_registry_step_is_put_back_after_the_end_too(self) -> None:
+        self.registry.put(DARK_PARTS, "AppsUseLightTheme", "dword", 1)
+        job = self.make({"steps": [{"ps": DARK, "duration": 1.0}]})
+        self.owner(job, "allow")
+        job.start()
+        self.running(job, "running")
+        self.registry.put(DARK_PARTS, "AppsUseLightTheme", "dword", 0)
+        self.assertTrue(job.join(30))
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.UNDONE))
+        self.assertEqual(self.registry.get(DARK_PARTS, "AppsUseLightTheme"), pundo.RegData("dword", 1))
+
+    def test_the_log_of_an_undo_holds_shapes_and_states_never_a_path(self) -> None:
+        job = self.run_two()
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            logging.getLogger("briefing_reader").info("start")
+            job.undo_job()
+        text = "\n".join(logs.output) + repr(job) + repr(job.snapshot())
+        for word in ("notes.txt", "newfile", "Users", "hello"):
+            self.assertNotIn(word, text)
+        self.assertIn("PC undo: write_file undone", text)
+
+
+class RecycleToolCase(UndoJobCase):
+    def call(self, job: pcrun.PcJob, paths: Any, out: list[Any], call: Call | None = None) -> threading.Thread:
+        thread = threading.Thread(target=lambda: out.append(job._tool("recycle", {"paths": paths}, call or Call())), daemon=True)
+        thread.start()
+        self.owners.append(thread)
+        return thread
+
+    def no_bin_call(self) -> bool:
+        return not any(method == "recycle_item" for method, _path in self.bin.calls)
+
+
+class RecycleCardTests(RecycleToolCase):
+    def test_the_card_names_every_path_and_nothing_is_moved_before_the_click(self) -> None:
+        paths = self.things(3)
+        job = self.make({})
+        out: list[Any] = []
+        self.call(job, list(paths), out)
+        card = self.shown(job)
+        self.assertEqual(card.detail.split("\n"), list(paths))
+        self.assertEqual((card.undo_shape, card.reason, card.risk), (dec.U_RECYCLE, "", "plain"))
+        self.assertEqual(card.what, "Moves 3 items to the Recycle Bin (nothing is deleted for good)")
+        self.assertEqual(card.undo_line, "Undo: takes all 3 back out of the Recycle Bin.")
+        self.assertEqual(job.snapshot().steps[0].undo_line, card.undo_line)
+        self.assertEqual(self.steps(job.snapshot()), ["waiting"])
+        self.assertTrue(self.no_bin_call())
+        self.assertEqual(self.lines(), [])
+        self.assertTrue(all(self.there(path) for path in paths))
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: out, "the answer")
+        self.assertEqual(out[0].text, rtool.moved_text(3))
+        self.assertEqual(self.bin.recycled, list(paths))
+        self.assertEqual((self.steps(job.snapshot()), job._holding), (["done"], ""))
+        self.assertEqual(self.state_of(1), "done")
+
+    def test_twenty_paths_are_one_card_one_click_and_twenty_one_are_no_card(self) -> None:
+        paths = self.things(20)
+        job = self.make({})
+        out: list[Any] = []
+        self.call(job, list(paths), out)
+        card = self.shown(job)
+        self.assertEqual(len(card.detail.split("\n")), 20)
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: out, "the answer")
+        self.assertEqual((out[0].text, len(self.bin.recycled), job.snapshot().asks), (rtool.moved_text(20), 20, 1))
+        again = self.make({}, job_dir=self.root / "jobs" / "j2", job_id="j2")
+        more = [*paths, DOCS + "\\one-more.txt"]
+        self.fake.make_file(DOCS + "\\one-more.txt", b"x")
+        self.assertEqual(again._tool("recycle", {"paths": more}, Call()).text, rtool.BAD_INPUT_TEXT)
+        self.assertEqual((again.pending_asks, again.snapshot().ask, again.snapshot().steps), (0, None, []))
+
+    def test_a_call_that_is_not_exactly_a_list_of_paths_is_refused_plainly(self) -> None:
+        job = self.make({})
+        (path,) = self.things(1)
+        for args in (None, [], "text", {}, {"paths": []}, {"paths": path}, {"paths": [path], "also": 1}, {"paths": [5]}, {"paths": [""]},
+                     {"paths": ["  "]}, {"paths": [path, path]}, {"paths": [path, path.upper()]}, {"paths": ["x" * 1025]}, {"path": [path]},
+                     {"paths": [path, None]}):
+            with self.subTest(args=args):
+                self.assertEqual(job._tool("recycle", args, Call()).text, rtool.BAD_INPUT_TEXT)
+        self.assertEqual((job.pending_asks, job.snapshot().steps, self.bin.calls), (0, [], []))
+
+    def test_one_bad_path_refuses_the_whole_call_with_a_fixed_sentence_and_no_card(self) -> None:
+        (good,) = self.things(1)
+        self.fake.make_file("C:\\Windows\\x.txt", b"x")
+        self.fake.make_file(ME + "\\AppData\\Roaming\\Claude\\a.txt", b"x")
+        for bad in ("C:\\Windows\\x.txt", ME + "\\AppData\\Roaming\\Claude\\a.txt", DOCS + "\\not-there.txt", "relative.txt", DOCS, ME,
+                    "HKCU\\Software\\Test"):
+            with self.subTest(bad=bad):
+                job = self.make({}, job_dir=self.root / "jobs" / "x", job_id="x1")
+                self.assertEqual(job._tool("recycle", {"paths": [good, bad]}, Call()).text, rtool.REFUSED_TEXT)
+                self.assertEqual((job.pending_asks, job.snapshot().steps, self.bin.recycled), (0, [], []))
+                self.assertTrue(self.there(good) and self.no_bin_call())
+        self.assertNotIn(good, rtool.REFUSED_TEXT)                             # a fixed sentence: never a path in it
+
+    def test_a_bin_that_cannot_take_it_refuses_the_call(self) -> None:
+        paths = self.things(2)
+        self.bin.states["C:\\"] = recycle.BinState(False)
+        job = self.make({})
+        self.assertEqual(job._tool("recycle", {"paths": list(paths)}, Call()).text, rtool.REFUSED_TEXT)
+        self.assertEqual(job.pending_asks, 0)
+
+    def test_a_file_swapped_for_a_link_while_the_card_waits_moves_nothing(self) -> None:
+        paths = self.things(2)
+        job = self.make({})
+        out: list[Any] = []
+        self.call(job, list(paths), out)
+        card = self.shown(job)
+        os.unlink(self.fake.real(paths[1]))
+        self.fake.junction(paths[1], DOCS + "\\Stuff")                          # the same name now leads into another folder
+        self.addCleanup(lambda: os.path.isjunction(self.fake.real(paths[1])) and os.rmdir(self.fake.real(paths[1])))
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: out, "the answer")
+        self.assertEqual(out[0].text, pcrun.CHANGED_TEXT)
+        self.assertEqual((self.steps(job.snapshot()), self.bin.recycled, self.lines(), job._holding), (["changed"], [], [], ""))
+        self.assertTrue(self.no_bin_call() and self.there(paths[0]))
+
+    def test_a_file_changed_while_the_card_waits_moves_nothing(self) -> None:
+        paths = self.things(2)
+        job = self.make({})
+        out: list[Any] = []
+        self.call(job, list(paths), out)
+        card = self.shown(job)
+        self.fake.make_file(paths[0], b"changed, and longer than before")
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: out, "the answer")
+        self.assertEqual((out[0].text, self.steps(job.snapshot()), self.bin.recycled, self.lines()), (pcrun.CHANGED_TEXT, ["changed"], [], []))
+
+    def test_the_identity_taken_with_the_card_is_the_one_the_bin_checks(self) -> None:
+        """A stranger put in the old file's place after the doing line: the bin, given the card's identity, will not take it."""
+        paths = self.things(2)
+        job = self.make({})
+        assert job._undo is not None
+        real_begin = job._undo.begin
+
+        def begin(seq: int, before: Any) -> Any:
+            record = real_begin(seq, before)
+            os.unlink(self.fake.real(paths[0]))
+            self.fake.make_file(paths[0], b"a stranger, after the last look")
+            return record
+
+        job._undo.begin = begin                                                 # type: ignore[method-assign]
+        out: list[Any] = []
+        self.call(job, list(paths), out)
+        self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+        self.until(lambda: out, "the answer")
+        self.assertEqual(out[0].text, rtool.stopped_text(0, 2, "changed"))
+        self.assertEqual((self.read(paths[0]), self.bin.recycled, self.steps(job.snapshot())), (b"a stranger, after the last look", [], ["failed"]))
+        item = self.journal().items()[1]
+        self.assertEqual((item.state, item.last.reason), ("failed", "changed"))
+        self.assertEqual(job._holding, "")
+
+    def test_undo_restores_what_the_tool_moved(self) -> None:
+        paths = self.things(2)
+        self.fake.make_file(DOCS + "\\Stuff\\inner.txt", b"inner")
+        job = self.make({})
+        out: list[Any] = []
+        self.call(job, [*paths, DOCS + "\\Stuff"], out)
+        self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+        self.until(lambda: out, "the answer")
+        self.assertFalse(any(self.there(path) for path in (*paths, DOCS + "\\Stuff")))
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.UNDONE))               # (never started: only the journal)
+        self.assertEqual([self.read(path) for path in paths], [b"content 1", b"content 2"])
+        self.assertEqual(self.read(DOCS + "\\Stuff\\inner.txt"), b"inner")
+        self.assertEqual(job.snapshot().steps[0].undo_state, "undone")
+
+
+class RecycleAnswerTests(RecycleToolCase):
+    def test_a_deny_moves_nothing_and_says_the_commands_words(self) -> None:
+        paths = self.things(2)
+        job = self.make({})
+        out: list[Any] = []
+        self.call(job, list(paths), out)
+        self.assertTrue(job.answer(self.shown(job).ask_id, "deny"))
+        self.until(lambda: out, "the answer")
+        self.assertEqual((out[0].text, self.steps(job.snapshot()), self.bin.recycled, self.lines()), (pcrun.DENIED_TEXT, ["denied"], [], []))
+        self.assertEqual((job.snapshot().denied, job._holding), (1, ""))
+
+    def test_no_answer_in_time_is_a_deny(self) -> None:
+        paths = self.things(2)
+        job = self.make({}, card_wait_s=0.6)
+        out: list[Any] = []
+        self.call(job, list(paths), out)
+        self.until(lambda: out, "the answer", 10.0)
+        self.assertIn("didn't answer", out[0].text)
+        self.assertEqual((self.steps(job.snapshot()), self.bin.recycled, self.lines()), (["timed_out"], [], []))
+        self.assertTrue(all(self.there(path) for path in paths))
+
+    def test_a_call_given_up_on_never_shows_a_card_that_moves_anything(self) -> None:
+        paths = self.things(1)
+        job = self.make({})
+        call, out = Call(), []
+        self.call(job, list(paths), out, call)
+        card = self.shown(job)
+        call.abandoned.set()
+        self.until(lambda: out, "the answer")
+        self.assertEqual(self.steps(job.snapshot()), ["timed_out"])
+        self.assertEqual((self.bin.recycled, job.answer(card.ask_id, "allow")), ([], False))
+
+    def test_the_stop_button_ends_the_job_and_moves_nothing(self) -> None:
+        paths = self.things(1)
+        job = self.make({"end": "hang", "steps": [{"recycle": list(paths)}]})
+        job.start()
+        card = self.shown(job)
+        self.assertTrue(job.answer(card.ask_id, "stop"))
+        self.assertTrue(job.join(30))
+        self.assertEqual((job.snapshot().status, self.bin.recycled, self.lines()), (cstate.STOPPED, [], []))
+
+    def test_a_job_that_has_ended_answers_with_the_fixed_words(self) -> None:
+        (path,) = self.things(1)
+        job = self.make({"end": "hang"})
+        job.start()
+        self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+        job.stop("stopped")
+        self.assertTrue(job.join(30))
+        self.assertEqual(job._tool("recycle", {"paths": [path]}, Call()).text, rtool.ENDED_TEXT)
+        self.assertEqual((self.bin.calls, self.there(path)), ([], True))
+
+    def test_a_journal_that_cannot_be_written_moves_nothing(self) -> None:
+        paths = self.things(2)
+        job = self.make({})
+        out: list[Any] = []
+        self.call(job, list(paths), out)
+        card = self.shown(job)
+        with mock.patch("os.fsync", side_effect=OSError(errno.ENOSPC, "full")):
+            self.assertTrue(job.answer(card.ask_id, "allow"))
+            self.until(lambda: out, "the answer")
+        self.assertEqual((out[0].text, self.steps(job.snapshot()), self.bin.recycled, self.lines()), (rtool.JOURNAL_TEXT, ["denied"], [], []))
+        self.assertTrue(self.no_bin_call() and job._holding == "")
+
+    def test_a_tool_that_goes_wrong_is_a_refusal_and_never_raises(self) -> None:
+        paths = self.things(2)
+        job = self.make({})
+        assert job._undo is not None
+        with mock.patch.object(job._undo, "prepare", side_effect=RuntimeError("SENTINEL-PREPARE")), \
+                self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            self.assertEqual(job._tool("recycle", {"paths": list(paths)}, Call()).text, pcrun.FAILED_TEXT)
+        self.assertIn("RuntimeError", "\n".join(logs.output))
+        self.assertNotIn("SENTINEL", "\n".join(logs.output))
+        self.assertEqual((job.pending_asks, self.bin.calls), (0, []))
+
+
+class RecycleOneAtATimeTests(RecycleToolCase):
+    def test_a_recycle_card_waits_until_the_command_before_it_has_its_result(self) -> None:
+        paths = self.things(1)
+        job = self.make({"steps": [{"parallel": [{"ps": DATE, "id": "A", "duration": 1.5}, {"recycle": list(paths), "id": "B", "delay": 0.3}]}]})
+        job.start()
+        first = self.shown(job)
+        self.assertEqual(first.detail, DATE)
+        self.assertTrue(job.answer(first.ask_id, "allow"))
+        self.until(lambda: job.pending_asks == 1, "the recycle call waiting")
+        time.sleep(0.6)
+        self.assertIsNone(job.snapshot().ask)                                   # queued, never shown while A runs
+        self.assertEqual(self.bin.recycled, [])
+        second = self.shown(job)                                                # it comes in the end
+        self.assertEqual((second.undo_shape, second.detail), (dec.U_RECYCLE, paths[0]))
+        self.assertTrue(job.answer(second.ask_id, "allow"))
+        self.assertTrue(job.join(30))
+        state = job.snapshot()
+        self.assertEqual((state.status, self.steps(state), state.asks, self.bin.recycled), (cstate.DONE, ["done", "done"], 2, list(paths)))
+
+    def test_a_command_waits_while_the_recycle_is_asked_and_until_it_is_done(self) -> None:
+        paths = self.things(1)
+        job = self.make({"steps": [{"parallel": [{"recycle": list(paths), "id": "R"}, {"ps": DATE, "id": "A", "delay": 0.4}]}]})
+        job.start()
+        first = self.shown(job)
+        self.assertEqual(first.undo_shape, dec.U_RECYCLE)
+        self.until(lambda: job.pending_asks == 2, "both waiting")
+        self.assertEqual(job.snapshot().ask.ask_id, first.ask_id)               # the command's card is not shown over it
+        self.assertFalse(job.answer("j1-2", "allow"))                           # (and cannot be answered)
+        self.assertTrue(job.answer(first.ask_id, "allow"))
+        second = self.shown(job)
+        self.assertEqual(second.detail, DATE)
+        self.assertEqual(self.bin.recycled, list(paths))                        # it came after the recycle was over
+        self.assertTrue(job.answer(second.ask_id, "allow"))
+        self.assertTrue(job.join(30))
+        self.assertEqual(self.steps(job.snapshot()), ["done", "done"])
+
+    def test_a_command_card_waits_while_a_slow_move_is_still_inside_its_own_limit(self) -> None:
+        """The slot a move holds lasts its limit plus the margin (the command's own rule): a card behind it is not dropped as busy."""
+        paths = self.things(1)
+        release, inside = threading.Event(), threading.Event()
+        real = self.bin.recycle
+
+        def slow(path: str, identity: Any = None) -> Any:
+            inside.set()
+            release.wait(20)
+            return real(path, identity)
+
+        self.bin.recycle = slow                                                 # type: ignore[method-assign]
+        self.addCleanup(release.set)
+        with mock.patch.object(pcrun, "BUSY_MARGIN_S", 0.2):
+            job = self.make({"steps": [{"parallel": [{"recycle": list(paths), "id": "R"}, {"ps": DATE, "id": "A", "delay": 0.3}]}]},
+                            undo_limit_s=3.0)
+            job.start()
+            card = self.shown(job)
+            self.assertTrue(job.answer(card.ask_id, "allow"))
+            self.assertTrue(inside.wait(10))
+            self.until(lambda: job.pending_asks == 1, "the command waiting behind the move")
+            time.sleep(1.0)                                                     # inside 3.0 + 0.2: the card is neither shown nor dropped
+            self.assertEqual((job.pending_asks, job.snapshot().ask, self.steps(job.snapshot())), (1, None, ["running", "waiting"]))
+            release.set()
+            second = self.shown(job)
+            self.assertEqual(second.detail, DATE)
+            self.assertTrue(job.answer(second.ask_id, "allow"))
+            self.assertTrue(job.join(30))
+        self.assertEqual(self.steps(job.snapshot()), ["done", "done"])
+
+    def test_two_recycle_calls_at_once_are_two_cards_one_after_the_other(self) -> None:
+        one, two = self.things(2)
+        job = self.make({})
+        outs: list[list[Any]] = [[], []]
+        self.call(job, [one], outs[0])
+        self.until(lambda: job.pending_asks == 1, "the first")
+        self.call(job, [two], outs[1])
+        self.until(lambda: job.pending_asks == 2, "the second")
+        first = job.snapshot().ask
+        self.assertEqual(first.detail, one)
+        self.assertTrue(job.answer(first.ask_id, "allow"))
+        self.until(lambda: outs[0], "the first answer")
+        self.assertEqual(self.bin.recycled, [one])
+        second = self.shown(job)
+        self.assertEqual(second.detail, two)
+        self.assertTrue(job.answer(second.ask_id, "deny"))
+        self.until(lambda: outs[1], "the second answer")
+        self.assertEqual((self.bin.recycled, self.steps(job.snapshot())), ([one], ["done", "denied"]))
+
+
+class RecycleProcessTests(RecycleToolCase):
+    def test_the_endpoint_lists_it_the_command_line_pre_allows_it_and_the_init_expects_it(self) -> None:
+        job = self.make({"end": "hang"})
+        job.start()
+        self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+        answer = coder_fake_cli.post(job._endpoint.url, job._endpoint.token, "tools/list", {})
+        tools = answer["result"]["tools"]
+        self.assertEqual([tool["name"] for tool in tools], ["approve", "recycle"])
+        self.assertEqual(tools[1]["inputSchema"]["properties"]["paths"]["maxItems"], 20)
+        argv = self.runner.argvs[0]
+        self.assertEqual(argv, pc_argv.build_pc_argv("claude-fake.exe", mcp_config_file=self.job_dir / "mcp.json", own_tools=(RECYCLE,)))
+        self.assertEqual(argv[argv.index("--allowedTools") + 1], RECYCLE)
+        self.assertEqual(job._own, (RECYCLE,))
+        self.assertEqual((job._known("recycle"), job._known("mcp__jarvis__recycle")), (True, False))
+
+    def test_with_the_look_tool_both_are_listed_and_allowed(self) -> None:
+        job = self.make({"end": "hang", "init": {"tools": ["PowerShell", LOOK, RECYCLE]}}, look_reader=FakeLook())
+        self.assertEqual(job._own, (LOOK, RECYCLE))
+        self.assertEqual([tool["name"] for tool in job._listing()], ["approve", "look", "recycle"])
+
+    def test_a_job_with_no_journal_has_no_recycle_tool(self) -> None:
+        job = self.make({"end": "hang"}, journal_folder=None)
+        job.start()
+        self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+        listed = coder_fake_cli.post(job._endpoint.url, job._endpoint.token, "tools/list", {})["result"]["tools"]
+        self.assertEqual([tool["name"] for tool in listed], ["approve"])
+        self.assertIn("error", coder_fake_cli.post(job._endpoint.url, job._endpoint.token, "tools/call",
+                                                   {"name": "recycle", "arguments": {"paths": [NOTES]}}))
+        self.assertNotIn("--allowedTools", self.runner.argvs[0])
+        self.assertEqual((self.there(NOTES), self.bin.calls), (True, []))
+
+    def test_a_job_that_does_not_list_it_in_its_init_does_not_start(self) -> None:
+        job = self.make({"init": {"tools": ["PowerShell"]}})
+        job.start()
+        self.assertTrue(job.join(30))
+        self.assertEqual((job.snapshot().status, job.snapshot().end_reason), (cstate.FAILED, "init:tools"))
+
+    def test_a_whole_run_through_claude_codes_stream(self) -> None:
+        paths = self.things(2)
+        job = self.make({"steps": [{"say": "I will tidy up."}, {"recycle": list(paths)}]})
+        self.owner(job, "allow")
+        state = self.finish(job)
+        self.assertEqual((state.status, state.end_reason, state.asks, self.steps(state)), (cstate.DONE, "done", 1, ["done"]))
+        self.assertEqual(state.steps[0].undo_shape, dec.U_RECYCLE)
+        self.assertEqual(next(entry["text"] for entry in self.seen() if "recycle" in entry), rtool.moved_text(2))
+        self.assertEqual(self.bin.recycled, list(paths))
+        self.assertEqual(self.state_of(1), "done")
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.UNDONE))
+        self.assertTrue(all(self.there(path) for path in paths))
+        self.assertEqual(job.snapshot().steps[0].undo_state, "undone")
+
+    def test_a_security_that_got_weaker_while_the_card_waited_moves_nothing(self) -> None:
+        paths = self.things(2)
+        job = self.make({"end": "hang", "steps": [{"recycle": list(paths)}]})
+        job.start()
+        card = self.shown(job)
+        self.security.flip(realtime=sec.OFF)
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.assertTrue(job.join(30))
+        state = job.snapshot()
+        self.assertEqual((state.status, state.end_reason, self.steps(state)), (cstate.FAILED, "tripwire", ["denied"]))
+        self.assertEqual((self.bin.recycled, self.lines()), ([], []))
+        self.assertTrue(self.no_bin_call())
+
+    def test_the_security_is_looked_at_after_the_move_before_the_next_card(self) -> None:
+        (path,) = self.things(1)
+        job = self.make({"steps": [{"recycle": [path]}]})
+        self.owner(job, "allow")
+        self.finish(job)
+        self.assertGreaterEqual(self.security.reads, 4)                         # the start, the click, after the move, the end
+
+    def test_a_log_holds_counts_and_words_never_a_path(self) -> None:
+        self.fake.make_file(DOCS + "\\SENTINEL-NAME.txt", b"SENTINEL-CONTENT")
+        job = self.make({})
+        out: list[Any] = []
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            self.call(job, [DOCS + "\\SENTINEL-NAME.txt"], out)
+            self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+            self.until(lambda: out, "the answer")
+            missing: list[Any] = []
+            self.call(job, [DOCS + "\\SENTINEL-MISSING.txt"], missing)
+            self.until(lambda: missing, "the refusal")
+        text = "\n".join(logs.output) + repr(job) + repr(job.snapshot())
+        for word in ("SENTINEL", "Documents", "Users"):
+            self.assertNotIn(word, text)
+        self.assertIn("recycle card (1 path(s))", text)
+        self.assertIn("recycle 1 of 1 moved (ok)", text)
+        self.assertIn("recycle refused (1 path(s))", text)
+
+
+# ==========================================================================================================================
+# FIX pc-7: the attack run and the review (parallel calls, Stop, a slow bin call, the card's promise, ...)
+# ==========================================================================================================================
+
+class ParallelCallsTests(RecycleToolCase):
+    """B3: calls that come at the same time wait for a bounded place; none loses its undo or is refused for want of one."""
+
+    def test_six_parallel_commands_each_get_their_undo_and_their_journal_line(self) -> None:
+        self.files.on_call = lambda method, path: time.sleep(0.03)                 # a disk that takes its time
+        job = self.make({})
+        for number in range(6):
+            thread = threading.Thread(target=lambda n=number: job._decide("PowerShell", {"command": WRITE}, f"t{n}", "", Call()), daemon=True)
+            thread.start()
+            self.owners.append(thread)
+        self.until(lambda: len(job.snapshot().steps) == 6, "six steps", 40)
+        lines = [step.undo_line for step in job.snapshot().steps]
+        self.assertEqual([each for each in lines if each == pundo.CANT], [])
+        self.assertEqual(set(lines), {"Undo: puts the file back as it was (3 bytes)."})
+
+    def test_six_parallel_recycle_calls_none_is_refused_for_want_of_a_place(self) -> None:
+        self.files.on_call = lambda method, path: time.sleep(0.03)
+        job = self.make({})
+        paths = [DOCS + f"\\par{number}.txt" for number in range(6)]
+        for path in paths:
+            self.fake.make_file(path, b"x")
+        outs: list[list[Any]] = [[] for _ in paths]
+        for path, out in zip(paths, outs):
+            self.call(job, [path], out)
+        seen: set[str] = set()
+        end = time.monotonic() + 40
+        while time.monotonic() < end and not all(outs):
+            card = job.snapshot().ask
+            if card is not None and card.ask_id not in seen:
+                seen.add(card.ask_id)
+                job.answer(card.ask_id, "allow")
+            time.sleep(0.01)
+        self.assertEqual([out[0].text if out else None for out in outs], [rtool.moved_text(1)] * 6)
+        self.assertEqual(sorted(self.bin.recycled), sorted(paths))
+
+
+class StuckMoveCase(RecycleToolCase):
+    def stuck_bin(self, first: str | None = None) -> tuple[threading.Event, threading.Event]:
+        """The bin's call for ``first`` (every path when None) waits for the gate before it goes on; ``inside`` says it is in it."""
+        gate, inside = threading.Event(), threading.Event()
+        real = self.bin.recycle
+
+        def slow(path: str, identity: Any = None) -> Any:
+            if first is None or path == first:
+                inside.set()
+                gate.wait(20)
+            return real(path, identity)
+
+        self.bin.recycle = slow                                                  # type: ignore[method-assign]
+        self.addCleanup(gate.set)
+        return gate, inside
+
+    def start_move(self, count: int = 5, **options: Any) -> tuple[tuple[str, ...], threading.Event, pcrun.PcJob, list[Any]]:
+        """A started job whose recycle of ``count`` files is clicked and is now inside the bin's call for the first one."""
+        paths = self.things(count)
+        gate, inside = self.stuck_bin(paths[0])
+        job = self.make({"end": "hang"}, **options)
+        job.start()
+        self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+        out: list[Any] = []
+        self.call(job, list(paths), out)
+        self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+        self.assertTrue(inside.wait(10))
+        return paths, gate, job, out
+
+    def over(self, job: pcrun.PcJob) -> None:
+        self.until(lambda: job._moving is None and not job._closing(), "the worker to be over")
+
+
+class StopMidBatchTests(StuckMoveCase):
+    """B4 + B5 + L7: Stop ends a batch after the path in hand; an Undo waits for the worker; the job's end leaves "doing"."""
+
+    def test_stop_ends_the_batch_after_the_path_in_hand(self) -> None:
+        paths, gate, job, out = self.start_move(5)
+        job.stop("stopped")
+        self.assertTrue(job.join(20))
+        gate.set()
+        self.until(lambda: out, "the late answer")
+        self.assertEqual(out[0].text, rtool.stopped_text(1, 5, pundo.R_STOPPED))
+        self.assertEqual(self.bin.recycled, [paths[0]])                         # the one in hand went; the other four did not
+        self.assertTrue(all(self.there(path) for path in paths[1:]))
+        self.over(job)
+        item = self.journal().items()[1]
+        self.assertEqual((item.state, item.last.reason, item.last.data["gone"]), ("failed", "stopped", 1))
+
+    def test_no_undo_while_the_stopped_jobs_worker_is_still_in_the_bin(self) -> None:
+        paths, gate, job, out = self.start_move(3)
+        job.stop("stopped")
+        self.assertTrue(job.join(20))
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.REFUSED, pcrun.UNDO_WAIT))
+        self.assertEqual(job.undo_job(), pundo.JobUndo(((0, pundo.Outcome(pundo.REFUSED, pcrun.UNDO_WAIT)),), -1))
+        self.assertEqual((job.snapshot().steps[0].undo_state, self.state_of(1)), ("", "doing"))        # nothing recorded
+        gate.set()
+        self.over(job)
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.UNDONE))              # and when it is over, it can be done
+        self.assertTrue(all(self.there(path) for path in paths))
+        self.assertEqual(job.snapshot().steps[0].undo_state, "undone")
+
+    def test_a_job_that_ends_mid_move_leaves_doing_and_says_it_may_be_half_done(self) -> None:
+        paths, gate, job, out = self.start_move(2)
+        job.stop("stopped")
+        self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.assertEqual(self.steps(state), ["stopped_halfway"])
+        self.assertEqual([(note.tone, note.text) for note in state.notes], [("bad", pcrun.HALF_DONE_TEXT)])
+        self.assertEqual(self.state_of(1), "doing")
+        gate.set()
+        self.over(job)
+        self.assertEqual(self.state_of(1), "failed")                            # the worker's real end closes the line
+
+    def test_a_stop_test_is_looked_at_before_every_path(self) -> None:
+        paths = self.things(4)
+        job = self.make({})
+        assert job._undo is not None
+        before = job._undo.prepare(rtool.draft(paths))
+        assert before is not None
+        job._undo.begin(1, before)
+        calls = []
+        self.assertEqual(job._undo.recycle(before, lambda: calls.append(1) or len(calls) > 2), (2, pundo.R_STOPPED))
+        self.assertEqual(self.bin.recycled, list(paths[:2]))
+
+
+class SlowBinCallTests(StuckMoveCase):
+    """B6 + L7: a bin call slower than the limit: Claude is told, the slot stays taken, the late call is void."""
+
+    def test_the_limit_keeps_the_slot_and_the_late_call_moves_nothing(self) -> None:
+        paths = self.things(1)
+        gate, inside = self.stuck_bin()
+        job = self.make({"steps": [{"parallel": [{"recycle": list(paths), "id": "R"}, {"ps": DATE, "id": "A", "delay": 0.3}]}]},
+                        undo_limit_s=0.6)
+        job.start()
+        self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+        self.assertTrue(inside.wait(10))
+        self.until(lambda: self.steps(job.snapshot())[:1] == ["failed"], "the limit", 10)
+        self.until(lambda: any("recycle" in entry for entry in self.seen()), "Claude's answer")
+        self.assertEqual(next(entry["text"] for entry in self.seen() if "recycle" in entry), rtool.still_moving_text(0, 1))
+        time.sleep(0.5)
+        self.assertEqual((job.pending_asks, job.snapshot().ask), (1, None))      # the slot is kept: the command's card is not shown
+        self.assertEqual((self.state_of(1), job._moving is not None), ("doing", True))
+        gate.set()                                                              # the stuck call wakes up
+        self.until(lambda: self.state_of(1) == "failed", "the closing line")
+        self.assertEqual((self.bin.recycled, self.there(paths[0])), ([], True))  # its identity was void: it refused
+        self.assertEqual(self.journal().items()[1].last.reason, pundo.R_TOO_LONG)
+        second = self.shown(job)                                                # only now does the next card come
+        self.assertEqual(second.detail, DATE)
+        self.assertTrue(job.answer(second.ask_id, "allow"))
+        self.assertTrue(job.join(30))
+        self.assertEqual(self.steps(job.snapshot()), ["failed", "done"])
+
+    def test_a_batch_that_takes_longer_than_the_limit_says_how_far_it_got(self) -> None:
+        """The runner-level time-out of the whole batch (R_TOO_LONG): the first paths went, the stuck one is void when it wakes."""
+        paths = self.things(3)
+        gate, inside = self.stuck_bin(paths[1])
+        job = self.make({}, undo_limit_s=0.6)
+        out: list[Any] = []
+        self.call(job, list(paths), out)
+        self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+        self.assertTrue(inside.wait(10))
+        self.until(lambda: out, "the answer at the limit", 10)
+        self.assertEqual(out[0].text, rtool.still_moving_text(1, 3))
+        self.assertEqual((self.steps(job.snapshot()), self.bin.recycled), (["failed"], [paths[0]]))
+        gate.set()
+        self.over(job)
+        self.assertEqual(self.bin.recycled, [paths[0]])                         # nothing after the limit
+        self.assertTrue(self.there(paths[1]) and self.there(paths[2]))
+        item = self.journal().items()[1]
+        self.assertEqual((item.state, item.last.reason, item.last.data["gone"]), ("failed", pundo.R_TOO_LONG, 1))
+
+
+class CardPromiseTests(RecycleToolCase):
+    """B1 + M3 + B2: what the card promises is what the click will do."""
+
+    def stuff(self) -> str:
+        return DOCS + "\\Stuff"
+
+    def test_a_folder_the_bin_walk_refuses_refuses_the_whole_call_at_the_card(self) -> None:
+        a, b = self.things(2)
+        job = self.make({})
+        out: list[Any] = []
+        self.call(job, [a, self.stuff(), b], out)                               # the control: the same batch, nothing odd in it
+        self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+        self.until(lambda: out, "the answer")
+        self.assertEqual(out[0].text, rtool.moved_text(3))
+        for marker, is_dir in ((".git", True), ("node_modules", True), (".env", False), (".ssh", True)):
+            with self.subTest(marker=marker):
+                a, b = self.things(2)
+                self.fake.make_dir(self.stuff())
+                (self.fake.make_dir if is_dir else self.fake.make_file)(self.stuff() + "\\" + marker)
+                again = self.make({}, job_dir=self.root / "jobs" / f"m{marker[1:3]}", job_id=f"m{marker[1:3]}")
+                self.assertEqual(again._tool("recycle", {"paths": [a, self.stuff(), b]}, Call()).text, rtool.REFUSED_TEXT)
+                self.assertEqual((again.pending_asks, again.snapshot().steps), (0, []))
+                self.assertTrue(self.there(a) and self.there(b))
+                shutil.rmtree(self.fake.real(self.stuff()), ignore_errors=True)
+
+    def test_a_folder_holding_a_link_is_refused_at_the_card_too(self) -> None:
+        a, b = self.things(2)
+        self.fake.make_dir(DOCS + "\\Backup")
+        self.fake.junction(DOCS + "\\Stuff\\lnk", DOCS + "\\Backup")
+        self.addCleanup(lambda: os.path.isjunction(self.fake.real(DOCS + "\\Stuff\\lnk")) and os.rmdir(self.fake.real(DOCS + "\\Stuff\\lnk")))
+        job = self.make({})
+        self.assertEqual(job._tool("recycle", {"paths": [a, self.stuff(), b]}, Call()).text, rtool.REFUSED_TEXT)
+        self.assertEqual((job.pending_asks, self.bin.recycled), (0, []))
+
+    def test_the_bins_room_is_checked_for_the_whole_batch_not_one_item_at_a_time(self) -> None:
+        paths = self.things(2)                                                   # 9 bytes each
+        self.bin.states["C:\\"] = recycle.BinState(True, 12, 0, 0)               # room for one of them, not for both
+        job = self.make({})
+        assert job._undo is not None
+        self.assertIsNotNone(job._undo.prepare(rtool.draft((paths[0],))))       # each alone fits ...
+        self.assertEqual(job._tool("recycle", {"paths": list(paths)}, Call()).text, rtool.REFUSED_TEXT)      # ... both do not
+        self.assertEqual((job.pending_asks, self.bin.recycled), (0, []))
+
+    def test_a_file_added_deep_inside_a_folder_while_the_card_waits_is_changed(self) -> None:
+        self.fake.make_dir(DOCS + "\\Stuff\\x")
+        self.fake.make_file(DOCS + "\\Stuff\\x\\deep.txt", b"deep")
+        job = self.make({})
+        out: list[Any] = []
+        self.call(job, [self.stuff()], out)
+        card = self.shown(job)
+        self.fake.make_file(DOCS + "\\Stuff\\x\\THESIS-new.docx", b"T" * 1000)  # two levels down, after the card
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: out, "the answer")
+        self.assertEqual((out[0].text, self.bin.recycled, self.steps(job.snapshot()), self.lines()), (pcrun.CHANGED_TEXT, [], ["changed"], []))
+
+    def test_a_file_changed_deep_inside_a_folder_while_the_card_waits_is_changed(self) -> None:
+        self.fake.make_dir(DOCS + "\\Stuff\\x")
+        self.fake.make_file(DOCS + "\\Stuff\\x\\deep.txt", b"deep")
+        job = self.make({})
+        out: list[Any] = []
+        self.call(job, [self.stuff()], out)
+        card = self.shown(job)
+        self.fake.make_file(DOCS + "\\Stuff\\x\\deep.txt", b"deeper than before")
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.until(lambda: out, "the answer")
+        self.assertEqual((out[0].text, self.bin.recycled), (pcrun.CHANGED_TEXT, []))
+
+
+class GoneForGoodTests(RecycleToolCase):
+    """B8: when the shell deletes instead of recycling, Claude and the step say so."""
+
+    def test_the_answer_and_the_step_say_an_item_may_be_gone_for_good(self) -> None:
+        paths = self.things(2)
+        self.bin.nuke = True                                                     # the shell finishes the delete with no new bin item
+        job = self.make({})
+        out: list[Any] = []
+        self.call(job, list(paths), out)
+        self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+        self.until(lambda: out, "the answer")
+        self.assertEqual(out[0].text, rtool.stopped_text(0, 2, "not_recycled"))
+        self.assertIn("gone for good", out[0].text)
+        self.assertNotIn(paths[0], out[0].text)
+        self.assertEqual(self.steps(job.snapshot()), ["failed"])
+        self.over_when_done(job)
+        self.assertEqual(self.journal().items()[1].last.reason, "not_recycled")
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.REFUSED, pundo.R_GONE))      # and Undo says it plainly, too
+        self.assertEqual(job.snapshot().steps[0].undo_reason, pundo.R_GONE)
+
+    def over_when_done(self, job: pcrun.PcJob) -> None:
+        self.until(lambda: job._moving is None and not job._closing(), "the closing line")
+
+    def test_the_fixed_words_never_hold_a_path(self) -> None:
+        for text in (rtool.stopped_text(1, 3, "not_recycled"), rtool.stopped_text(1, 3, "holds_code"), rtool.still_moving_text(1, 3),
+                     rtool.stopped_text(0, 2, "C:\\x\\y")):
+            self.assertNotIn("\\", text)
+        self.assertIn("(other)", rtool.stopped_text(0, 2, "C:\\x\\y"))
+
+
+class SlowSettleTests(UndoJobCase):
+    """B7: a closing line that waits on a hung disk does not delay the security watch."""
+
+    def test_a_settle_stuck_on_the_disk_does_not_delay_the_tripwire(self) -> None:
+        with mock.patch.object(pcrun, "WATCH_S", 0.3):
+            job = self.make({"steps": [{"ps": WRITE, "duration": 1.0}]}, undo_limit_s=3.0)
+            self.owner(job, "allow")
+            job.start()
+            self.running(job, "running")
+            self.fake.make_file(NOTES, b"hello")
+            time.sleep(0.5)
+            self.files.hang.set()                                                # the result comes; the closing read is stuck
+            time.sleep(0.9)
+            began = time.monotonic()
+            self.security.flip(realtime=sec.OFF)
+            self.until(lambda: job.snapshot().tripped or job.finished, "the tripwire", 8)
+            self.assertLess(time.monotonic() - began, 1.5)
+            self.files.gate.set()
+            self.assertTrue(job.join(30))
+        self.assertEqual(job.snapshot().end_reason, "tripwire")
+        self.until(lambda: self.journal().items()[1].state in ("done", "failed"), "the closing line")
+
+    def test_the_next_card_waits_for_the_closing_line_even_when_it_is_slow(self) -> None:
+        job = self.make({"steps": [{"parallel": [{"ps": WRITE, "id": "A", "duration": 0.8}, {"ps": MAKE, "id": "B", "delay": 0.2}]}]},
+                        undo_limit_s=4.0)
+        job.start()
+        self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+        self.running(job, "running", "waiting")
+        self.fake.make_file(NOTES, b"hello")
+        self.files.hang.set()                                                    # the closing read of the first command is stuck
+        time.sleep(1.8)
+        self.assertIsNone(job.snapshot().ask)                                    # still not shown: its line is not closed yet
+        self.files.gate.set()
+        second = self.shown(job)
+        self.assertEqual(second.detail, MAKE)
+        self.assertEqual(self.state_of(1), "done")
+        self.assertTrue(job.answer(second.ask_id, "allow"))
+        self.assertTrue(job.join(30))
+
+
+class UndoStateTests(UndoJobCase):
+    """M2, L3, L4."""
+
+    def test_an_undone_step_stays_undone_when_asked_again(self) -> None:
+        job = self.run_two()
+        self.assertEqual(job.undo(2), pundo.Outcome(pundo.UNDONE))
+        self.assertEqual(job.undo(2), pundo.Outcome(pundo.REFUSED, "not_undoable"))
+        self.assertEqual(job.undo_job().complete, True)
+        step = job.snapshot().steps[1]
+        self.assertEqual((step.undo_state, step.undo_reason), ("undone", ""))
+
+    def test_a_busy_refusal_changes_no_state(self) -> None:
+        job = self.run_two()
+        self.fake.make_file(NOTES, b"edited")
+        self.assertEqual(job.undo(1).kind, pundo.ASK)
+        self.assertEqual(job.snapshot().steps[0].undo_state, "asks")
+        with mock.patch.object(job._undo, "undo", return_value=pundo.Outcome(pundo.REFUSED, pundo.R_BUSY)):
+            self.assertEqual(job.undo(1), pundo.Outcome(pundo.REFUSED, pundo.R_BUSY))
+        self.assertEqual((job.snapshot().steps[0].undo_state, job.snapshot().steps[0].undo_reason), ("asks", ""))
+
+    def test_a_job_whose_real_seams_cannot_be_made_goes_on_without_undo(self) -> None:
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            job = self.make({"init": {"tools": ["PowerShell"]}, "steps": [{"ps": WRITE}]}, seams=None)    # (blocked while the tests run)
+        self.assertIn("Undo is off (RealBackendInTests)", "\n".join(logs.output))
+        self.assertIsNone(job._undo)
+        self.assertNotIn(RECYCLE, job._own)
+        self.owner(job, "allow")
+        state = self.finish(job)
+        self.assertEqual(self.steps(state), ["done"])
+        self.assertEqual(state.steps[0].undo_line, pundo.CANT)
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.REFUSED, pcrun.UNDO_OFF))
+        self.assertEqual((self.lines(), self.litter()), ([], []))
+
+    def test_no_undo_while_a_closing_line_is_still_being_written(self) -> None:
+        job = self.make({"steps": [{"ps": WRITE, "duration": 0.6}]}, undo_limit_s=4.0)
+        self.owner(job, "allow")
+        job.start()
+        self.running(job, "running")
+        self.fake.make_file(NOTES, b"hello")
+        self.files.hang.set()                                                    # the closing read of the command is stuck
+        self.assertTrue(job.join(30))                                            # the end waits only a moment for it
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.REFUSED, pcrun.UNDO_WAIT))
+        self.assertEqual((self.state_of(1), job.snapshot().steps[0].undo_state), ("doing", ""))
+        self.files.gate.set()
+        self.until(lambda: not job._closing(), "the closing line")
+        self.assertEqual(self.state_of(1), "done")
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.UNDONE))
+        self.assertEqual(self.read(NOTES), b"old")
+
+    def test_a_job_that_was_asked_for_an_undo_starts_no_more(self) -> None:
+        job = self.make({})
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.REFUSED, pundo.R_NO_STEP))     # (a job that was never started has no steps)
+        with self.assertRaises(RuntimeError):
+            job.start()
+        self.assertIsNone(job._thread)
+        self.assertEqual(job.undo_job().complete, True)
+
+    def test_an_undo_that_was_refused_does_not_stop_the_job_from_starting(self) -> None:
+        job = self.make({"steps": [{"ps": WRITE, "duration": 0.5}]})
+        self.owner(job, "allow")
+        job.start()
+        self.running(job, "running")
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.REFUSED, pcrun.UNDO_WAIT))
+        self.assertTrue(job.join(30))
+        self.assertEqual(self.steps(job.snapshot()), ["done"])
+
+
+class LateFailureTests(RecycleToolCase):
+    """L1: a recycle that breaks after the move began is a failed step with its real line, never "not run"."""
+
+    def test_a_move_that_moves_one_and_then_raises_closes_the_line_as_failed_with_what_moved(self) -> None:
+        paths = self.things(2)
+        job = self.make({})
+        assert job._undo is not None
+
+        def moves_one_then_breaks(before: Any, stop: Any = None, move: Any = None) -> Any:
+            self.bin.recycle(paths[0], None)
+            raise RuntimeError("boom")
+
+        out: list[Any] = []
+        with mock.patch.object(job._undo, "recycle", moves_one_then_breaks):
+            self.call(job, list(paths), out)
+            self.assertTrue(job.answer(self.shown(job).ask_id, "allow"))
+            self.until(lambda: out, "the answer")
+        self.assertEqual(out[0].text, pcrun.FAILED_TEXT)
+        self.assertEqual((self.steps(job.snapshot()), job._holding, job._moving), (["failed"], "", None))
+        item = self.journal().items()[1]
+        self.assertEqual((item.state, item.last.reason, item.last.data["gone"]), ("failed", pundo.R_FAILED, 1))
+        self.assertEqual(job.undo(1), pundo.Outcome(pundo.UNDONE))               # what moved can be put back
+        self.assertTrue(all(self.there(path) for path in paths))
 
 
 def with_parts_off(state: sec.SecurityState, *names: str) -> sec.SecurityState:

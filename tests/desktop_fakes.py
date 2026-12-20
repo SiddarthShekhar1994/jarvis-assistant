@@ -856,6 +856,9 @@ class FakeRecycleBin:
     def check(self, path: str, *, size: int) -> str:
         return self.logic().check(path, size=size)
 
+    def look(self, path: str) -> str:
+        return self.logic().look(path)
+
     def recycle(self, path: str, identity: Any = None) -> None:
         if self.error is not None:
             raise self.error

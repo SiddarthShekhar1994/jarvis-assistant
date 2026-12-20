@@ -140,6 +140,25 @@ class NoContentsTests(unittest.TestCase):
         self.assertNotIn("SENTINEL", text)
         self.assertNotIn("secret", text)
 
+    def test_the_undo_words_are_kept_with_the_step_and_never_shown_in_a_repr(self) -> None:
+        state = new()
+        step = state.add_step("a", "b", "plain", "file_write", ps.S_WAITING, "t1", SENTINEL)
+        card = ps.PcAskCard("j1-1", "a", "b", "plain", "file_write", undo_line=SENTINEL)
+        self.assertEqual((step.undo_line, step.undo_state, step.undo_reason, card.undo_line), (SENTINEL, "", "", SENTINEL))
+        self.assertEqual(ps.PcAskCard("j1-1", "a", "b", "plain", "").undo_line, "")
+        state.set_undo(1, ps.U_ASKS)
+        self.assertEqual(state.steps[0].undo_state, "asks")
+        state.set_undo(1, ps.U_REFUSED, "not_undoable")
+        self.assertEqual((state.steps[0].undo_state, state.steps[0].undo_reason), ("refused", "not_undoable"))
+        state.set_undo(1, "bogus", "x")                                      # not a state: nothing changes
+        state.set_undo(9, ps.U_UNDONE)                                       # not a step: nothing changes
+        self.assertEqual((state.steps[0].undo_state, len(state.steps)), ("refused", 1))
+        state.set_undo(1, ps.U_UNDONE, "C:\\a path\\x")                      # a reason is a word: a path is dropped
+        self.assertEqual((state.steps[0].undo_state, state.steps[0].undo_reason), ("undone", ""))
+        self.assertEqual(copy.deepcopy(state).steps[0].undo_state, "undone")
+        text = " ".join(repr(each) for each in (state, step, card))
+        self.assertNotIn("SENTINEL", text)
+
     def test_a_snapshot_is_a_copy(self) -> None:
         state = new()
         state.add_step("x", "y", "plain", "", ps.S_WAITING, "t1")

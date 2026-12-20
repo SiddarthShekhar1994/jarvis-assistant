@@ -73,7 +73,7 @@ _TEXT_CAP = 1100                             # a path is at most 1024 characters
 _REASON_CAP = 60
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,23}")
 _LABEL = "PC journal"
-SHAPES = (dec.U_REGISTRY_SET, dec.U_REGISTRY_REMOVE, dec.U_FILE_WRITE, dec.U_NEW_ITEM, dec.U_MOVE, dec.U_COPY)
+SHAPES = (dec.U_REGISTRY_SET, dec.U_REGISTRY_REMOVE, dec.U_FILE_WRITE, dec.U_NEW_ITEM, dec.U_MOVE, dec.U_COPY, dec.U_RECYCLE)
 
 
 @dataclass(frozen=True)

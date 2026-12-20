@@ -31,7 +31,7 @@ from typing import Any
 
 from ..desktop.backend import RealBackendInTests, real_backend_blocked
 from . import look_win as lw
-from .undo import Facts, FileRefused, RegData, RegistryRefused, TimedOut, cancelled
+from .undo import Facts, FileRefused, RegData, RegistryRefused, Seams, TimedOut, cancelled
 
 _TEMP_SUFFIX = ".jarvis-tmp"
 _SHARE_NO_DELETE = 0x3                         # FILE_SHARE_READ | FILE_SHARE_WRITE: nobody can rename or delete what is held
@@ -351,3 +351,15 @@ class WinRegistry:
         finally:
             for key in reversed(opened):
                 key.Close()
+
+
+# ---- all of it ------------------------------------------------------------------------------------------------------------
+
+def real_seams() -> Seams:
+    """The app's seams: the real disk, the real registry and the real Recycle Bin (desktop.recycle over the real desktop backend).
+    RealBackendInTests while the tests run: a test passes its own pretend ones."""
+    from ..desktop.backend import Win32Backend
+    from ..desktop.recycle import RecycleBin, Win32RecycleBin
+
+    files, registry = WinFiles(), WinRegistry()
+    return Seams(files, registry, RecycleBin(Win32Backend(), Win32RecycleBin()))

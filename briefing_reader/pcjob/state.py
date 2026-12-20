@@ -9,6 +9,10 @@ CAPPED. A step has its own: waiting (a card is on its way or shown), running (th
 stopped while it ran: the command was killed with the job and may have done only part of its work). ``tripped`` holds the
 security tripwire's fixed words (pcjob/security.py) when the antivirus, the firewall or UAC got weaker. The look tool (look.py) leaves
 a count and the latest kind only ("Looked at 4 things"), never what was looked at.
+
+A step also carries Jarvis's own undo line (``undo_line``: "Undo: puts it back to 1." or "Can't be undone.", shown on its card) and,
+once the job has ended and the owner asked for an Undo of it, ``undo_state``: undone, asks (the owner's word is needed: the caller
+holds the question) or refused, with a fixed reason word in ``undo_reason``. Never a path or a value.
 """
 
 from __future__ import annotations
@@ -22,6 +26,9 @@ from ..coder.state import (CAPPED, DONE, ENDED, FAILED, STARTING, STOPPED, WAITI
 S_WAITING, S_RUNNING, S_DONE, S_FAILED, S_DENIED, S_TIMED_OUT, S_REFUSED, S_CHANGED, S_STOPPED = (
     "waiting", "running", "done", "failed", "denied", "timed_out", "refused", "changed", "stopped_halfway")
 STEP_STATUSES = (S_WAITING, S_RUNNING, S_DONE, S_FAILED, S_DENIED, S_TIMED_OUT, S_REFUSED, S_CHANGED, S_STOPPED)
+
+U_UNDONE, U_ASKS, U_REFUSED = "undone", "asks", "refused"        # a step's undo_state ("" until an Undo of it was asked for)
+UNDO_STATES = ("", U_UNDONE, U_ASKS, U_REFUSED)
 
 STEP_CAP = 100
 NOTE_CAP = 20
@@ -39,6 +46,9 @@ class PcStep:
     undo_shape: str
     status: str
     tool_id: str = field(default="", repr=False)
+    undo_line: str = field(default="", repr=False)    # Jarvis's own words for what an Undo of it does
+    undo_state: str = ""                              # "" / undone / asks / refused
+    undo_reason: str = field(default="", repr=False)  # a fixed word
 
     def __repr__(self) -> str:                # the number, the status and the risk only
         return f"PcStep({self.n}, {self.status}, {self.risk})"
@@ -54,6 +64,7 @@ class PcAskCard:
     reason: str = ""                          # Claude's own words (its description), labelled as Claude's on the card
     kind: str = "card"
     outcome: str = ""                         # "" while it waits; allowed / denied / timed_out / stopped / busy / ended
+    undo_line: str = ""                       # Jarvis's own words for its Undo ("Can't be undone." when it has none)
 
     def __repr__(self) -> str:                # the id and the outcome only
         return f"PcAskCard({self.ask_id}, {self.outcome or 'open'})"
@@ -134,9 +145,11 @@ class PcJobState:
 
     # ---- Jarvis's own steps (the approve tool and the stream's results) ------------------------------------------------
 
-    def add_step(self, what: str, detail: str, risk: str, undo_shape: str, status: str, tool_id: str = "") -> PcStep:
+    def add_step(self, what: str, detail: str, risk: str, undo_shape: str, status: str, tool_id: str = "",
+                 undo_line: str = "") -> PcStep:
         self._numbers += 1
-        step = PcStep(self._numbers, _cut(what, LINE_CAP), detail, risk, undo_shape, status, tool_id)
+        step = PcStep(self._numbers, _cut(what, LINE_CAP), detail, risk, undo_shape, status, tool_id,
+                      undo_line=_cut(undo_line, LINE_CAP))
         self.steps.append(step)
         if len(self.steps) > STEP_CAP:
             del self.steps[: len(self.steps) - STEP_CAP]
@@ -155,6 +168,13 @@ class PcJobState:
         step = self.step_for(tool_id)
         if step is not None and status in STEP_STATUSES and (not only_from or step.status in only_from):
             step.status = status
+
+    def set_undo(self, n: int, state: str, reason: str = "") -> None:
+        """Step number ``n``'s Undo came to ``state`` (undone / asks / refused); a number that is not a step here changes nothing."""
+        for step in self.steps:
+            if step.n == n and state in UNDO_STATES:
+                step.undo_state = state
+                step.undo_reason = reason if reason.replace("_", "").replace(":", "").isalnum() else ""
 
     def end_steps(self) -> None:
         """The job ended: a step that was running was killed with it (stopped halfway); one still waiting never ran."""

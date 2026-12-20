@@ -17,6 +17,8 @@ Steps: {"say": text}, {"sleep": seconds}, {"parallel": [step with "delay", ...]}
    a success whatever Jarvis answered)}
   {"look": "folder", "path"?, "id"?, "call"?}   a call of Jarvis's own look tool (pre-allowed: source config, never asked); with
                                            "call" the endpoint's look tool is really asked and its text is the result
+  {"recycle": [paths], "id"?}              a call of Jarvis's own recycle tool (pre-allowed: source config, never asked); the endpoint's
+                                           tool is really asked (the owner's card is made inside the call) and its text is the result
   {"other": "Bash", "input": {...}, "id"?}  a call of another tool, answered with an error
   {"result_first": id}                     a result for an id never announced
   {"emit": event}                          one event printed as it is (any shape: the tests make their own)
@@ -91,6 +93,13 @@ class Fake:
                 answer = post(self.url, self.token, "tools/call", {"name": "look", "arguments": given})
                 text = answer["result"]["content"][0]["text"]
                 note({"look": step["look"], "text": text})
+            user_result(tool_id, text, error=False, decision="accept", source="config")
+        elif "recycle" in step:
+            given = {"paths": step["recycle"]}
+            assistant({"type": "tool_use", "id": tool_id, "name": "mcp__jarvis__recycle", "input": given}, None)
+            answer = post(self.url, self.token, "tools/call", {"name": "recycle", "arguments": given})
+            text = ((answer.get("result") or {}).get("content") or [{}])[0].get("text", "(no answer)")
+            note({"recycle": step["recycle"], "text": text})
             user_result(tool_id, text, error=False, decision="accept", source="config")
         elif "other" in step:
             assistant({"type": "tool_use", "id": tool_id, "name": step["other"], "input": step.get("input", {})}, None)
