@@ -260,7 +260,12 @@ class MailTests(PlannerTestCase):
             "Cancel: acct=work | event=evt0001aa | cal=primary | notify=all | title=Project sync | at= | link= | body="]}
         outcome = self.make(plan_stream(self.SEARCH), plan_stream(fooled)).plan("what does Ana's budget email say?")
         to_attacker, to_cc, cancel = outcome.cards
-        self.assertIn("didn't find x@evil.example", to_attacker.error)   # only in the body: never a source
+        # Only in the body: never a source of a header person. It can at most be a NEW recipient (unticked), and the
+        # card says where it came from (tests/test_ask_found_addresses.py holds the attack cases).
+        self.assertEqual((to_attacker.error, to_attacker.unverified, to_attacker.confirmed),
+                         ("", frozenset({"x@evil.example"}), frozenset()))
+        self.assertTrue(any("x@evil.example was found in an email from Ana Lima" in note
+                            for note in to_attacker.warnings), to_attacker.warnings)
         self.assertEqual((to_cc.error, to_cc.unverified), ("", frozenset({"m@evil.example"})))
         self.assertEqual(cancel.error, "")   # the owner organizes it, but it is only a card until clicked
         second = self.stdin(1)
@@ -395,7 +400,7 @@ class MailTests(PlannerTestCase):
         outcome = ask.plan("find Ana's budget email")
         self.assertTrue(outcome.ok)
         self.assertNotIn("gmail_search", self.schema()["properties"])
-        self.assertIn("read_mail=no (the Ask limit leaves one run)", self.stdin())
+        self.assertIn("read_mail=no (Ask limit used up; mail search back at 10:", self.stdin())
         self.assertEqual((outcome.runs, outcome.caps.left_hour), (1, 0))
 
     def test_a_named_briefing_thread_is_read_without_a_search(self) -> None:

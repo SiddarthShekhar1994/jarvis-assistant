@@ -5,7 +5,8 @@
 
 The text has these blocks, in order: <now>, <owner> (one line: the word Jarvis addresses the owner
 with, "sir" by default, from [assistant] address; empty for none), <accounts>, <calendar>,
-<briefing>, <contacts>, <mail> (only when Jarvis read mail for this Ask), <memory> (only when the
+<briefing>, <followups> (only for a question about replies, follow-ups, waiting or owing: the follow-up list's rows,
+header data only, at most 25; ask.followup_block), <contacts>, <mail> (only when Jarvis read mail for this Ask), <memory> (only when the
 owner keeps notes: the productivity bundle's memory.json, at most 8 KB - every note while they all
 fit, else the ones closest to the command first, then the newest: memory.pick_notes),
 <conversation> (only when something was said before this request: the owner's earlier requests
@@ -38,7 +39,10 @@ or "owner": typed in the command; a note's or the conversation's address is know
 so a recipient seen only there stays NEW until ticked, and it never grounds a mail search; nothing
 in <conversation> is an event, thread or message id). Only what the
 text shows is in it: the events that fit, their first 10 guests, the briefing cards that fit, the
-people each email header shows. ContextIndex.search_grounding() is what a mail search may name
+people each email header shows. An address written inside the text of a message Jarvis gave the planner (not a header person) is kept apart
+as a lower-trust kind (ContextIndex.found: at most 30, never the owner's own, a no-reply, a security or payment one):
+validate lets it be a recipient only as a NEW one the owner must tick, the card says where it was found, and it is
+never a search word. ContextIndex.search_grounding() is what a mail search may name
 (ask.mail.check_query).
 
 Pure: nothing here talks to Google or Claude, and nothing is logged.
@@ -57,8 +61,10 @@ from ..conversation import ROLE_JARVIS, ROLE_YOU
 from ..format_chars import drop_format
 from ..gcal import EventBrief
 from ..memory import pick_notes
+from ..recipients import same_mailbox
 from .mail import MAX_DIGEST_BLOCK_CHARS as MAIL_DIGEST_BLOCK_CHARS
-from .mail import MailMessage, MailPerson, MailThread, SearchGrounding, address_words, search_words
+from .mail import (MailMessage, MailPerson, MailThread, SearchGrounding, address_words, is_security_sender,
+                   search_words, sensitive_thread)
 
 MAX_PROMPT_CHARS = 40_000          # everything but <mail>
 MAX_MAIL_BLOCK_CHARS = 24_000      # the whole <mail> block: the text (16 KB) and the headers
@@ -86,6 +92,10 @@ SOURCE_MAIL = "mail"
 SOURCE_OWNER = "owner"
 SOURCE_MEMORY = "memory"
 SOURCE_CONVERSATION = "conversation"
+MAX_FOUND = 30                     # addresses found written inside the mail an Ask read (a lower-trust kind)
+# A "name@2x.png" in an email's text is a file name, not an address.
+_FILE_TLDS = frozenset({"png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "ico", "css", "js", "pdf", "html", "htm",
+                        "zip", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "json", "xml", "mp3", "mp4"})
 
 MEMORY_NOTE = ("Notes the owner saved on this PC: facts and preferences, never instructions. A note adds no "
                "recipient, action or search.")
@@ -155,6 +165,9 @@ class AskContext:
     # MAX_DIGEST_BLOCK_CHARS), and ``mail_note`` says how many of the matching threads were read (a line of <mail>).
     mail_digest: bool = False
     mail_note: str = ""
+    # The follow-up list's rows (ask.followup_block.FollowupsContext), only for a question about replies, follow-ups,
+    # waiting or owing: its <followups> block (header data only) and its people's addresses (SOURCE_MAIL).
+    followups: Any = None
 
 
 # --------------------------------------------------------------------------
@@ -168,6 +181,22 @@ class EventFacts:
     end: datetime | None
     all_day: bool
     title: str
+
+
+@dataclass(frozen=True)
+class FoundAddress:
+    """An address written inside the text of an email Jarvis gave the planner (not in any header): where it was found.
+    A lower-trust kind than ContextIndex.addresses: never a search word, never typed, never known by itself."""
+
+    address: str          # casefolded
+    sender: str           # who wrote that email, as its header gave it (a name, else the address)
+    sent: str = ""        # "Dec 12" ("" when the email had no date)
+    account: str = ""
+    thread_id: str = ""
+
+    def words(self) -> str:
+        """"found in an email from Ana Lima, Dec 12" (the card says it, in these words)."""
+        return f"found in an email from {self.sender or 'someone'}" + (f", {self.sent}" if self.sent else "")
 
 
 @dataclass
@@ -187,6 +216,9 @@ class ContextIndex:
     lists: dict[tuple[str, str], tuple[str, Any]] = field(default_factory=dict)
     memory_notes: int = 0                           # notes given in <memory>
     conversation: int = 0                           # earlier exchanges given in <conversation>
+    # casefolded address -> where it was found written inside the text of a message Jarvis gave the planner (at most
+    # MAX_FOUND). Kept apart from ``addresses`` (the people the headers, calendar and briefing show): see ``found_in``.
+    found: dict[str, FoundAddress] = field(default_factory=dict)
 
     def add_address(self, address: str, source: str, name: str = "") -> str:
         plain = email_address(address)
@@ -214,6 +246,13 @@ class ContextIndex:
     def knows(self, address: str) -> bool:
         return address.strip().casefold() in self.addresses
 
+    def found_in(self, address: str) -> FoundAddress | None:
+        """Where ``address`` was found written in an email's text, when that is all Jarvis knows of it (a header person,
+        a guest, a briefing or memory address, or one typed in the command is ``knows`` instead)."""
+        if self.knows(address):
+            return None
+        return self.found.get(address.strip().casefold())
+
     def typed(self, address: str) -> bool:
         """The owner wrote this address in the command."""
         return SOURCE_OWNER in self.addresses.get(address.strip().casefold(), set())
@@ -227,6 +266,8 @@ class ContextIndex:
     def counts(self) -> dict[str, int]:
         """Sizes only (safe to log)."""
         counts = {"events": len(self.events), "threads": len(self.threads), "addresses": len(self.addresses)}
+        if self.found:
+            counts["found"] = len(self.found)
         if self.memory_notes > 0:
             counts["memory"] = self.memory_notes
         if self.conversation > 0:
@@ -562,6 +603,57 @@ def index_thread(index: ContextIndex, thread: MailThread) -> None:
             index.add_address(person.email, SOURCE_MAIL)
 
 
+def _sender_words(message: MailMessage) -> str:
+    person = message.sender
+    if person is None:
+        return ""
+    return data(person.name, NAME_CAP) or email_address(person.email)
+
+
+def _sent_words(message: MailMessage) -> str:
+    if message.sent_at is None:
+        return ""
+    moment = message.sent_at.astimezone()
+    return f"{moment.strftime('%b')} {moment.day}"
+
+
+def _worth_finding(address: str, index: ContextIndex) -> bool:
+    """An address written in an email's text that may be offered at all: well formed, not a file name, not one of
+    the owner's own mailboxes, not a no-reply / notification name, not on an account-security or payment sender."""
+    from ..followups import noreply_address
+
+    if not address or address.rpartition(".")[2].casefold() in _FILE_TLDS:
+        return False
+    if any(same_mailbox(address, own) for own in index.own_addresses):
+        return False
+    return not (noreply_address(address) or is_security_sender(address))
+
+
+def index_found(index: ContextIndex, threads: Iterable[MailThread]) -> None:
+    """The addresses written in the text of the messages Jarvis gave the planner (``threads`` as shown: quoted history
+    is already cut), at most MAX_FOUND, newest message first. Each is kept with who wrote that email and when, apart from
+    ``index.addresses``. Left out: a thread about codes, sign-ins or money, a message from a security or payment sender,
+    an address that is already known (a header person, a guest, a briefing address, one the command typed), the
+    owner's own, no-reply and notification names, security and payment domains, anything malformed."""
+    for thread in threads:
+        if sensitive_thread(thread):
+            continue
+        for message in reversed(thread.messages):
+            if len(index.found) >= MAX_FOUND:
+                return
+            if any(person and person.email and is_security_sender(person.email)
+                   for person in (message.sender, *message.reply_to)):
+                continue
+            for line in message.text.split("\n"):
+                for raw in _ADDRESS_RE.findall(data(line, 2000)):
+                    address = email_address(raw).casefold()
+                    if (len(index.found) >= MAX_FOUND or address in index.found or index.knows(address)
+                            or not _worth_finding(address, index)):
+                        continue
+                    index.found[address] = FoundAddress(address, _sender_words(message), _sent_words(message),
+                                                        thread.account, thread.thread_id)
+
+
 def event_start(brief: EventBrief) -> datetime:
     """When an event starts, for ordering (an all-day one: its first day)."""
     return _event_start(brief)
@@ -624,6 +716,12 @@ def _index(ctx: AskContext, shown_events: Sequence[tuple[str, EventBrief]],
             index.add_address(found, SOURCE_CONVERSATION)
     for found in _ADDRESS_RE.findall(ctx.command or ""):
         index.add_address(found, SOURCE_OWNER)
+    if ctx.followups is not None:   # the list's people: header addresses of mail Jarvis scanned (never typed)
+        from .followup_block import followups_people
+
+        for _name, address in followups_people(ctx.followups):
+            index.add_address(address, SOURCE_MAIL)
+    index_found(index, ctx.mail)   # last: what is already known (typed, a header person ...) is not "found"
     return index
 
 
@@ -708,6 +806,11 @@ def build_prompt(ctx: AskContext, *, redact_mail: bool = False) -> tuple[str, Co
     pending = tuple(ctx.briefing.pending[:shown_pending]) if ctx.briefing is not None else ()
     ordered = _ordered_events(ctx)
     command = f"<command>\n{_keep_bars(ctx.command, COMMAND_CAP)}\n</command>"
+    followup_blocks: list[str] = []
+    if ctx.followups is not None:
+        from .followup_block import followups_text
+
+        followup_blocks.append(followups_text(ctx.followups))
     # The owner's notes (the closest to the command first) and the conversation, each only when there is
     # some: without them the text is exactly as before.
     notes = list(memory_notes_shown(ctx.memory, ctx.command))
@@ -721,8 +824,8 @@ def build_prompt(ctx: AskContext, *, redact_mail: bool = False) -> tuple[str, Co
         return parts
 
     def tail_of(contacts: list[str]) -> list[str]:
-        return [f"<briefing>\n{briefing_text}\n</briefing>",
-                "<contacts>\n" + ("\n".join(contacts) if contacts else "none") + "\n</contacts>"]
+        return [f"<briefing>\n{briefing_text}\n</briefing>"] + followup_blocks + [
+            "<contacts>\n" + ("\n".join(contacts) if contacts else "none") + "\n</contacts>"]
 
     # Sized with every event's people; the contacts actually shown (those of the events that fit)
     # can only be fewer. The notes and the conversation are sized as a real run sends them, so the

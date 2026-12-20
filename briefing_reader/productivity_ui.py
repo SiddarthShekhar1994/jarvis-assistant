@@ -1050,12 +1050,26 @@ class ProductivityController(QObject):
         logger.info("Follow-ups: a typed window of %d day(s)", days)
         self._changed()                         # the section follows the window
 
-    def followups(self, *, windowed: bool = False) -> FollowupView:
+    def followups_for(self, days: int | None) -> tuple[FollowupView, int]:
+        """(the list for a typed question's window, the days its rows cover), for the Ask planner: it changes nothing
+        (no window is set and no scan starts). A window up to scan_days narrows today's rows; a longer one uses the wider
+        scan's rows when one covers it and is fresh, else today's rows (``covers`` then says how far they reach)."""
+        base = self._base_days()
+        if days is None or days <= base:
+            use = base if days is None else max(1, int(days))
+        elif self._wide_covered(days):
+            use = int(days)
+        else:
+            use = base
+        return self.followups(days=use), use
+
+    def followups(self, *, windowed: bool = False, days: int | None = None) -> FollowupView:
         """The list as the app shows it (memory only). Rows older than the scan_days setting are never shown (a
         row kept from an earlier scan ages out). ``windowed``: the typed question's window, when one is valid -
         shorter than scan_days it narrows today's rows, longer it shows the wider scan's rows."""
         now = self._now()
-        days = self._window_days() if windowed else None
+        if days is None:
+            days = self._window_days() if windowed else None
         wide = days is not None and days > self._base_days()
         limit = days if days is not None else self._base_days()
         if wide:

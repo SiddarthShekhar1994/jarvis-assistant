@@ -18,7 +18,10 @@ approve):
    msgid= / gmid= to be a message of that thread.
 6. Every Email / Reply recipient must be in the context (a guest, a briefing line, mail Jarvis read)
    or typed by you; the ones you did not type go into the card's ``unverified`` (NEW until ticked,
-   even in a trusted domain, unless Jarvis sent to them before: recipients.review).
+   even in a trusted domain, unless Jarvis sent to them before: recipients.review). An address written
+   inside the text of a message Jarvis gave the planner (ContextIndex.found) is allowed the same way
+   and nothing more: it is always NEW (unverified), and the card says where it was found ("found in an
+   email from Ana Lima, Dec 12").
 7. A Move to a time in the past is refused; more than FAR_DAYS ahead gets a warning.
 8. A card whose id is already on the page becomes "Already in your list under BRIEFING - use Edit
    there"; a repeat of an earlier line of the same answer is dropped.
@@ -153,7 +156,7 @@ def _problem(action: ProposedAction, index: ContextIndex, now: datetime) -> str:
             return UNKNOWN_MESSAGE
     if kind in MAIL_KINDS:
         for address in action.mail_recipients():
-            if not index.knows(address):
+            if not index.knows(address) and index.found_in(address) is None:
                 return unknown_address(address)
     return ""
 
@@ -176,6 +179,13 @@ def check_line(line: str, index: ContextIndex, *, now: datetime, link_hosts: Seq
     if action.kind in MAIL_KINDS:
         unverified = frozenset(address.casefold() for address in action.mail_recipients() if not index.typed(address))
         action = replace(action, unverified=unverified)
+        # An address written inside an email's text (never a header person) is NEW until ticked, with where it came
+        # from on the card. It is never known, typed, invited or confirmed here, so nothing about it is ticked or
+        # approved on its own.
+        said = tuple(f"{address} was {index.found_in(address).words()}" for address in action.mail_recipients()
+                     if index.found_in(address) is not None)
+        if said:
+            action = replace(action, warnings=action.warnings + said)
     far = now.replace(tzinfo=None) + timedelta(days=FAR_DAYS)
     if action.kind == MOVE and action.start is not None and action.start > far:
         action = replace(action, warnings=action.warnings + (FAR_MOVE,))

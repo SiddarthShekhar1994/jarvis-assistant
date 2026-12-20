@@ -288,7 +288,7 @@ from .stream import (
     run_cli,
     run_planner,
 )
-from .usage import KIND_RESEARCH, USAGE_FILE, CapCheck, UsageLog
+from .usage import KIND_RESEARCH, OUTCOME_LIMITED, USAGE_FILE, CapCheck, UsageLog, limit_read_text, limit_words
 from .validate import (LINE_CARD, LINE_OVER_CAP, LINE_REFUSED, LINE_REPEAT, PLAIN_ASK_KINDS, Cards, keep_valid,
                        to_cards)
 from . import capture_read, dayplan, desktop_mode, docs_mode, meeting_summary, modes, prep, revise
@@ -883,6 +883,13 @@ READ_NEEDS_SIGN_IN = "no (needs a Google sign-in)"
 READ_OFF = "no (turned off: [ask] read_mail)"
 READ_NOT_SET_UP = "no (not set up)"
 READ_LIMIT = "no (the Ask limit leaves one run)"
+# An answer that promises mail work the Ask cap took away ("Certainly, I'll look through your emails ..."): replaced
+# by the plain limit words (AskPlanner._capped_say).
+_PROMISE_RE = re.compile(r"\b(?:i'?ll|i\s+will|let\s+me|i'?m\s+going\s+to|allow\s+me|one\s+moment|just\s+a\s+moment)\b"
+                         r".{0,60}\b(?:look|search|check|go\s+through|read|scan|dig|find|pull|see|review|comb)",
+                         re.IGNORECASE | re.DOTALL)
+_MAIL_WORDS = frozenset({"email", "emails", "mail", "mails", "inbox", "gmail", "message", "messages", "thread",
+                         "threads", "replied", "reply", "replies", "sent", "unread"})
 _READ_WORDS = {PROBLEM_SCOPE: READ_NOT_ALLOWED, PROBLEM_SIGNED_OUT: READ_NEEDS_SIGN_IN,
                PROBLEM_EXPIRED: READ_NEEDS_SIGN_IN, PROBLEM_SETUP: READ_NOT_SET_UP}
 
@@ -1134,6 +1141,9 @@ class AskOutcome:
     # Answered on this PC by the simpler model (LocalReport: the model, why, counts and times; never words). Its
     # answer is ``say``, its label ``message``; it never has cards, frames, a search, a task or a note to keep.
     local: Any = field(default=None, repr=False, compare=False)
+    # The Ask count (usage.LIMIT_HOUR / LIMIT_DAY) that kept this answer's mail search off: the answer says so and when
+    # it frees up; the run is recorded as limited, not ok. "" for every other answer.
+    limited: str = ""
 
     def summary(self) -> str:
         """For the log: kinds and counts only."""
@@ -1153,7 +1163,8 @@ class AskOutcome:
             name = "refused" if card.error else card.kind
             kinds[name] = kinds.get(name, 0) + 1
         listed = ", ".join(f"{kind} {count}" for kind, count in kinds.items()) or "none"
-        text = (f"{self.kind}: {len(self.cards)} card(s) ({listed}), "
+        text = (f"{self.kind}{f' (limited by the Ask {self.limited} count)' if self.limited else ''}: "
+                f"{len(self.cards)} card(s) ({listed}), "
                 f"{self.dropped} dropped, {self.runs} run(s), {self.duration_ms / 1000:.1f} s, "
                 f"mail {self.mail.threads} thread(s) / {self.mail.messages} message(s)")
         report = self.research
@@ -1457,6 +1468,7 @@ class AskPlanner:
         _run_ready(step, self.engine, ready, allow_search, allow_web, allow_remember, mode=mode,
                    allow_agent=allow_agent, allow_standing=allow_standing, allow_doc=allow_doc)
         run = self.usage.start(kind=MODE_USAGE[mode]) if mode else self.usage.start()
+        self._reads.run = run   # this thread's last run (a limited answer relabels it: _limited)
         result: RunResult | None = None
         try:
             extra: dict[str, Any] = {}
@@ -1516,12 +1528,15 @@ class AskPlanner:
              cancel: threading.Event | None = None,
              on_stage: Callable[[str], None] = lambda stage: None, live: LiveTask | None = None,
              conversation: Sequence[Any] = (),
-             on_words: Callable[[int, str, bool, bool], None] | None = None) -> AskOutcome:
+             on_words: Callable[[int, str, bool, bool], None] | None = None,
+             followups: Any = None) -> AskOutcome:
         """One Ask (see the module docs). Never raises for Google or the CLI; one at a time.
         ``live``: the Ask's LIVE view task (its steps are added here; the caller finishes it).
         ``conversation``: what was said before this request (conversation.Turn, oldest first): its
         <conversation> block; never given to web research. ``on_words(run number, text, complete, mail)``: the
-        planner's say as it is written (``mail``: that run's stdin has mail; the words are shown, never logged)."""
+        planner's say as it is written (``mail``: that run's stdin has mail; the words are shown, never logged).
+        ``followups``: the follow-up list's rows for a question about replies / follow-ups (ask.followup_block.
+        FollowupsContext; the app passes it only then): the planner's <followups> block."""
         task = live or NO_TASK
         if not self._busy.acquire(blocking=False):
             task.step(ASK_CHECKS, CHECKS_TITLE, status=STATUS_BLOCKED, summary=BUSY_MESSAGE)
@@ -1534,7 +1549,7 @@ class AskPlanner:
         try:
             try:
                 outcome = self._plan(words, briefing, page_ids, cancel, on_stage, task, tuple(conversation or ()),
-                                     on_words)
+                                     on_words, followups)
             except Exception as exc:  # noqa: BLE001 - an Ask must never take the app down
                 logger.warning("Ask: stopped by an unexpected error (%s)", type(exc).__name__)
                 task.current().done(STATUS_FAILED, summary=f"unexpected error ({type(exc).__name__})")
@@ -1727,7 +1742,8 @@ class AskPlanner:
     def _plan(self, command: str, briefing: BriefingContext | None, page_ids: Sequence[str],
               cancel: threading.Event | None, on_stage: Callable[[str], None],
               live: LiveTask = NO_TASK, conversation: Sequence[Any] = (),
-              on_words: Callable[[int, str, bool, bool], None] | None = None) -> AskOutcome:
+              on_words: Callable[[int, str, bool, bool], None] | None = None,
+              followups: Any = None) -> AskOutcome:
         if not command:
             live.step(ASK_CHECKS, CHECKS_TITLE, status=STATUS_BLOCKED, summary=EMPTY_MESSAGE)
             return AskOutcome(False, EMPTY, EMPTY_MESSAGE)
@@ -1747,6 +1763,8 @@ class AskPlanner:
             ahead()                                   # alongside the context: the run asks again only if it is old
         timing = getattr(self._reads, "timing", None)
         ctx, notes = self._context(command, briefing, now, on_stage, cancel, live, shown, conversation)
+        if followups is not None:                     # a question about replies / follow-ups: the list's rows
+            ctx = replace(ctx, followups=followups)
         self._reads.ctx = ctx                         # an answer on this PC after a failed run reads it again: no
                                                       # second calendar read (it takes the calendar and notes only)
         if cancel is not None and cancel.is_set():
@@ -1764,9 +1782,14 @@ class AskPlanner:
             return heard
 
         searchable = {account.alias for account in ctx.accounts if account.read_mail == "yes"}
-        allow_search = bool(searchable) and self.usage.check(runs=2).allowed
+        search_caps = self.usage.check(runs=2) if searchable else None
+        allow_search = search_caps is not None and search_caps.allowed
+        limit_text = ""      # the Ask count is why mail search is off: the plain words, and when it frees up
         if searchable and not allow_search:
-            ctx = replace(ctx, accounts=tuple(replace(account, read_mail=READ_LIMIT)
+            limit_text = limit_words(search_caps, getattr(self.usage, "max_per_hour", 0),
+                                     getattr(self.usage, "max_per_day", 0), now)
+            read_off = limit_read_text(search_caps, now) or READ_LIMIT
+            ctx = replace(ctx, accounts=tuple(replace(account, read_mail=read_off)
                                               if account.alias in searchable else account for account in ctx.accounts))
         prompt, index = build_prompt(ctx)
         logger.info("Ask: context of %d characters (%s; mail %d thread(s))", len(prompt),
@@ -1776,7 +1799,7 @@ class AskPlanner:
         _given(live, ctx, index)
         _threads_given(shown, ctx.mail, prompt)
         on_stage(STAGE_PLANNING)
-        why_not = "" if allow_search else ("no - the Ask limit leaves one run" if searchable
+        why_not = "" if allow_search else (("no - " + (limit_text or "the Ask limit leaves one run")) if searchable
                                            else "no - no account's mail can be read")
         allow_web, web_words = self._web_allowed()
         # Only a run whose stdin has no <mail> may suggest a note (never run 2).
@@ -1802,6 +1825,9 @@ class AskPlanner:
                               runs=1 if first.started else 0, init=first.init,
                               stats=(first.stats,) if first.started else (), mail=report(ctx.mail))
         plan, final_index, runs, stats = first.plan, index, 1, [first.stats]
+        limited = ""
+        if limit_text:   # mail search is off because of the Ask count: never leave a promise of work that can't be done
+            plan, limited = self._capped_say(plan, command, ctx, limit_text, search_caps)
         suggested = self._suggestion(first.plan.remember, index) if allow_remember else ("", "")
         mail_threads = list(ctx.mail)
         search_text = search_account = mail_needed = ""
@@ -1861,6 +1887,13 @@ class AskPlanner:
                     notes.append(caps.message)
                     live.step(ASK_CHECKS, "Second planner run", status=STATUS_WARN, status_text="SKIPPED",
                               summary=caps.message)
+                    # Run 1 said it would look through the mail; the second run that would is not allowed: say so.
+                    reason = limit_words(caps, getattr(self.usage, "max_per_hour", 0),
+                                         getattr(self.usage, "max_per_day", 0), now) or caps.message
+                    plan = replace(plan, say=f"I found the emails, but I can't go through them now. {reason}",
+                                   question="", lines=(), frames=None, web=None, search=None, searches=())
+                    limited = caps.limit or "limit"
+                    self._limited(limited)
                 else:
                     recent = ran == RECENT_QUERY
                     gathered = list(ctx.mail) + found
@@ -1905,7 +1938,40 @@ class AskPlanner:
         outcome = self._finish(plan, final_index, now=now, page_ids=page_ids, notes=notes, runs=runs,
                                stats=tuple(stats), init=first.init, mail=report(mail_threads), search=search_text,
                                search_account=search_account, live=live, suggested=suggested)
-        return replace(outcome, mail_needed=mail_needed)
+        return replace(outcome, mail_needed=mail_needed, limited=limited)
+
+    def _capped_say(self, plan: Plan, command: str, ctx: AskContext, limit_text: str,
+                    caps: CapCheck | None) -> tuple[Plan, str]:
+        """(``plan``, the cap's kind or "") for a run whose mail search the Ask count switched off. A plain answer to
+        the owner's mail request - no proposal, no question, no frames, nothing handed on, no mail already given -
+        that is about mail or promises to look through it ("Certainly, I'll look through ...") says the plain limit
+        words instead, with when it frees up. Such a run is recorded as limited, not ok (usage file, traces)."""
+        if ctx.mail or plan.lines or plan.question or plan.web is not None or plan.agent is not None \
+                or plan.standing or plan.doc or plan.search is not None:
+            return plan, ""
+        if getattr(plan.frames, "given", False) and getattr(plan.frames, "frames", ()):
+            return plan, ""
+        words = set(re.findall(r"[a-z]+", command.casefold()))
+        if not (words & _MAIL_WORDS or _PROMISE_RE.search(plan.say)):
+            return plan, ""
+        kind = caps.limit if caps is not None and caps.limit else "limit"
+        self._limited(kind)
+        return replace(plan, say=limit_text), kind
+
+    def _limited(self, kind: str) -> None:
+        """The run just made kept its mail search off because of the Ask count: its usage entry and its trace row say
+        ``limited`` (kinds and statuses only: never a word of the request or the answer)."""
+        run = getattr(self._reads, "run", "")
+        relabel = getattr(self.usage, "relabel", None)
+        if run and callable(relabel):
+            try:
+                relabel(run, OUTCOME_LIMITED)
+            except Exception as exc:  # noqa: BLE001 - a log line never changes an answer
+                logger.warning("Ask: the usage count could not be relabelled (%s)", type(exc).__name__)
+        from .. import traces
+
+        traces.record("ask", "cap:" + str(kind), result=OUTCOME_LIMITED)
+        logger.info("Ask: limited by the Ask count (%s): mail search was off", kind)
 
     def _suggestions_on(self) -> bool:
         """The app keeps notes and lets the planner suggest one ([productivity] memory_suggestions;

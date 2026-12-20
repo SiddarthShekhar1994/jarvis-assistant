@@ -13172,7 +13172,7 @@ class AppController(QObject):
                                           blocked=self._ask_blocked, calendars=self._calendars, live=self.live,
                                           route_flags=self._route_flags, memory=self._memory_given,
                                           mode_inputs=self._mode_inputs, desktop_request=self._desktop_request,
-                                          conversation=self._conversation_turns,
+                                          conversation=self._conversation_turns, followups=self._ask_followups,
                                           parent=self)
         controller.busyChanged.connect(self._on_ask_busy)
         controller.outcomeReady.connect(self._on_ask_outcome)
@@ -13217,6 +13217,25 @@ class AppController(QObject):
             logger.warning("Ask: could not prepare the briefing for the request (%s)", type(exc).__name__)
             context = None
         return context, [action.id for action in page_cards]
+
+    def _ask_followups(self, text: str) -> Any:
+        """The follow-up list's rows for an Ask about replies / follow-ups (ask.followup_block.FollowupsContext): the
+        very rows the follow-up frame shows, narrowed by a typed time window ("last 3 weeks": followup_window, in code).
+        It starts no scan and sets no window. GUI thread."""
+        from .ask.followup_block import followups_context
+        from .followup_window import window_days
+
+        controller = self.productivity
+        now = self._now()
+        days = window_days(text, now)
+        if controller is None:
+            return followups_context(None, days or 0, now=now)
+        view, covers = controller.followups_for(days)
+        note = ""
+        if days is not None and days > covers:
+            note = (f"The owner asked about the last {days} days but only the last {covers} days are listed now; "
+                    "say so.")
+        return followups_context(view, covers, note=note, now=now)
 
     def _ask_blocked(self) -> str:
         """Why an Ask may not start now ("" when it may): a Google sign-in is open in the browser
