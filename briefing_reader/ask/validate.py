@@ -185,7 +185,7 @@ def check_line(line: str, index: ContextIndex, *, now: datetime, link_hosts: Seq
         said = tuple(f"{address} was {index.found_in(address).words()}" for address in action.mail_recipients()
                      if index.found_in(address) is not None)
         if said:
-            action = replace(action, warnings=action.warnings + said)
+            action = replace(action, warnings=said + action.warnings)   # first: the card always shows them
     far = now.replace(tzinfo=None) + timedelta(days=FAR_DAYS)
     if action.kind == MOVE and action.start is not None and action.start > far:
         action = replace(action, warnings=action.warnings + (FAR_MOVE,))

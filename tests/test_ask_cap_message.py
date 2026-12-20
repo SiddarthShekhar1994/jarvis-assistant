@@ -14,11 +14,23 @@ from unittest import mock
 from briefing_reader import traces
 from briefing_reader.ask import usage as ask_usage
 from briefing_reader.ask.usage import CapCheck, limit_read_text, limit_words
+from briefing_reader.actions import parse_action_line
+from briefing_reader.ask.context import AccountInfo, BriefingContext
+from briefing_reader.ask.followup_block import FollowupRow, FollowupsContext
+from briefing_reader.ask.planner import unreadable_note
 from tests.ask_fakes import NOW, plan_stream
-from tests.test_ask_planner import EMAIL_LINE, PlannerTestCase
+from tests.test_ask_planner import BRIEFING_REPLY, EMAIL_LINE, PlannerTestCase
 
 PROMISE = "Certainly, I'll look through your emails from the last two weeks."
 LIMIT_WORDS = "I have only one of this hour's 20 Ask runs left and a mail search needs two; mail search is back at "
+CONFIG_READ_OFF = """
+[ask]
+enabled = true
+read_mail = false
+
+[accounts.work]
+features = ["calendar", "gmail_send", "gmail_read"]
+"""
 SEARCH = {"say": "Let me find Ana's budget email.", "lines": [],
           "gmail_search": {"account": "work", "query": "from:ana@example.edu subject:budget", "why": "the budget"}}
 
@@ -162,6 +174,134 @@ class CapMessageTests(PlannerTestCase):
         self.assertIn("only the latest-email search may look in every account", outcome.message)
         self.assertEqual(outcome.limited, "")
         self.assertEqual(self.entries()[-1]["outcome"], "ok")
+
+
+class ReviewFixTests(PlannerTestCase):
+    """The cold review of 98d6c88 (2026-12-20): items 1, 2 and 10."""
+
+    use_runs = CapMessageTests.use_runs
+    entries = CapMessageTests.entries
+    trace_rows = CapMessageTests.trace_rows
+
+    def setUp(self) -> None:
+        super().setUp()
+        traces.configure(self.root / "data")
+        self.addCleanup(traces.configure, None)
+
+    def refuse_after_run_one(self, caps: CapCheck):  # type: ignore[no-untyped-def]
+        real = self.usage.check
+
+        def check(*args: object, **kwargs: object) -> CapCheck:
+            if self.runner.started and not args and not kwargs:   # after run 1
+                return caps
+            return real(*args, **kwargs)     # type: ignore[arg-type]
+
+        return mock.patch.object(self.usage, "check", side_effect=check)
+
+    # ---- 1: a correct plain answer is not replaced --------------------------------------------------------------------
+
+    def test_who_havent_i_replied_to_answered_from_the_list_at_the_cap_is_not_replaced(self) -> None:
+        context = FollowupsContext((FollowupRow("owed", "Ana Lima", "ana@example.edu", "Budget", 3, "work"),), 14)
+        answer = "You haven't replied to Ana Lima about the budget; it has been three days."
+        ask = self.make(plan_stream({"say": answer, "lines": []}))
+        self.use_runs(19)
+        outcome = ask.plan("who haven't I replied to?", followups=context)
+        self.assertEqual((outcome.limited, outcome.say), ("", answer))
+        self.assertEqual(self.entries()[-1]["outcome"], "ok")
+        self.assertEqual([row for row in self.trace_rows() if row["result"] == "limited"], [])
+
+    def test_let_me_know_is_not_a_promise_of_mail_work(self) -> None:
+        answer = "Let me know if you want me to move it; it's Friday at 2"
+        ask = self.make(plan_stream({"say": answer, "lines": []}))
+        self.use_runs(19)
+        outcome = ask.plan("reply to Ana that the sync is Friday at 2")
+        self.assertEqual((outcome.limited, outcome.say), ("", answer))
+        self.assertEqual(self.entries()[-1]["outcome"], "ok")
+
+    def test_a_verb_that_only_starts_with_a_work_verb_is_not_one(self) -> None:
+        answer = "I'll be ready when you are; the email from Ana is seen as handled."   # "ready" / "seen" are not read / see
+        ask = self.make(plan_stream({"say": answer, "lines": []}))
+        self.use_runs(19)
+        outcome = ask.plan("is the email from Ana handled")
+        self.assertEqual((outcome.limited, outcome.say), ("", answer))
+
+    def test_a_promise_with_content_of_its_own_stays(self) -> None:
+        answer = "Your sync is at 2 on Friday. I'll look through your emails for the budget one."
+        ask = self.make(plan_stream({"say": answer, "lines": []}))
+        self.use_runs(19)
+        outcome = ask.plan("when is my sync, and is there an email about it")
+        self.assertEqual((outcome.limited, outcome.say), ("", answer))
+
+    # ---- 2: run 1's cards survive a refused second run; only the Ask count is "limited" -------------------------------
+
+    def refused_second_run(self, caps: CapCheck):  # type: ignore[no-untyped-def]
+        self.reader.threads["18c0ffee00000001"] = {**self.reader.threads["thr0000777"], "id": "18c0ffee00000001"}
+        self.reader.found = ["thr0000777"]
+        briefing = BriefingContext(pending=(parse_action_line(BRIEFING_REPLY),))
+        run_one = {**SEARCH, "say": PROMISE, "lines": [BRIEFING_REPLY]}
+        ask = self.make(plan_stream(run_one))
+        with self.refuse_after_run_one(caps):
+            return ask.plan("reply to Ana's briefing item and also find the budget email", briefing=briefing)
+
+    def test_run_ones_briefing_reply_card_survives_a_refused_second_run(self) -> None:
+        when = NOW + timedelta(minutes=45)
+        outcome = self.refused_second_run(CapCheck(False, 0, 40, "Ask limit reached", when, limit="hour"))
+        self.assertEqual((outcome.runs, outcome.limited), (1, "hour"))
+        self.assertEqual([(card.kind, card.error) for card in outcome.cards], [("reply", "")])
+        self.assertTrue(outcome.say.startswith("I found the emails, but I can't go through them now."))
+        self.assertEqual(self.entries()[-1]["outcome"], "limited")
+
+    def test_a_usage_credits_hold_is_not_recorded_as_limited(self) -> None:
+        when = NOW + timedelta(hours=2)
+        outcome = self.refused_second_run(CapCheck(False, 0, 40, "Ask is paused until 12:15 PM", when, held=True))
+        self.assertEqual((outcome.runs, outcome.limited), (1, ""))
+        self.assertIn("Ask is paused until 12:15 PM", outcome.say)
+        self.assertEqual([(card.kind, card.error) for card in outcome.cards], [("reply", "")])
+        self.assertEqual(self.entries()[-1]["outcome"], "ok")
+        self.assertEqual([row for row in self.trace_rows() if row["result"] == "limited"], [])
+
+    def test_a_research_or_bundle_refusal_is_not_recorded_as_limited_either(self) -> None:
+        for kind in ("research_limit", "bundle_limit"):
+            with self.subTest(kind=kind):
+                outcome = self.refused_second_run(CapCheck(False, 0, 40, "Another limit", NOW, **{kind: True}))
+                self.assertEqual(outcome.limited, "")
+                self.assertEqual(self.entries()[-1]["outcome"], "ok")
+
+    # ---- 3: the planner honours read_mail, global and per account -----------------------------------------------------
+
+    def followups(self) -> FollowupsContext:
+        return FollowupsContext((FollowupRow("owed", "Ana Lima", "ana@example.edu", "Zq7 Budget", 3, "work"),
+                                 FollowupRow("waiting", "Ben Fu", "ben@example.org", "Zq7 Room", 5, "personal")), 14)
+
+    def test_read_mail_off_globally_gives_no_followups_block(self) -> None:
+        self.write_config(CONFIG_READ_OFF)
+        ask = self.make(plan_stream({"say": "Nothing to say.", "lines": []}))
+        ask.plan("did Ana answer my budget question", followups=self.followups())
+        self.assertNotIn("<followups>", self.stdin())
+        self.assertNotIn("Zq7", self.stdin())
+
+    def test_an_account_whose_mail_is_off_gives_no_rows(self) -> None:
+        ask = self.make(plan_stream({"say": "Ana.", "lines": []}))
+        ask.plan("did Ana answer my budget question", followups=self.followups())   # personal: needs a sign-in
+        stdin = self.stdin()
+        self.assertIn("Zq7 Budget", stdin)
+        self.assertNotIn("Zq7 Room", stdin)
+        self.assertNotIn("ben@example.org", stdin)
+
+    # ---- 10 -----------------------------------------------------------------------------------------------------------
+
+    def test_an_ask_that_starts_no_run_never_relabels_the_last_ones(self) -> None:
+        ask = self.make(plan_stream({"say": "Fine.", "lines": []}))
+        ask.plan("when is my Project sync")
+        self.assertTrue(getattr(ask._reads, "run", ""))
+        ask.plan("")                                        # an empty request: no run
+        self.assertEqual(getattr(ask._reads, "run", None), "")
+
+    def test_the_limit_read_text_is_said_in_words_by_the_note(self) -> None:
+        said = limit_read_text(CapCheck(False, 0, 30, "x", NOW + timedelta(minutes=45), limit="hour"), NOW)
+        note = unreadable_note("work", AccountInfo("work", "you@example.edu", "yes", True, said))
+        self.assertEqual(note, "Jarvis didn't search your mail: the Ask limit is used up; mail search back at 10:15 AM")
+        self.assertNotIn("couldn't read your work mail right now", note)
 
 
 if __name__ == "__main__":

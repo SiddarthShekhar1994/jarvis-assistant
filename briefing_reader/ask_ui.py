@@ -1042,6 +1042,8 @@ class AskController(QObject):
         they can't be had, None: the Ask goes on without them)."""
         if self._followups is None or not about_followups(text):
             return None
+        if not getattr(getattr(self.config, "ask", None), "read_mail", False):   # [ask] read_mail off: no mail list
+            return None
         try:
             return self._followups(text)
         except Exception as exc:  # noqa: BLE001 - an Ask without the list is still an Ask

@@ -227,6 +227,7 @@ from .context import (
     mail_protect,
     thread_text,
 )
+from .followup_block import readable_followups
 from .mail import (
     ALL_ACCOUNTS,
     MAX_READ_ATTEMPTS,
@@ -291,7 +292,8 @@ from .stream import (
     run_cli,
     run_planner,
 )
-from .usage import KIND_RESEARCH, OUTCOME_LIMITED, USAGE_FILE, CapCheck, UsageLog, limit_read_text, limit_words
+from .usage import (KIND_RESEARCH, LIMIT_DAY, LIMIT_HOUR, LIMIT_READ_PREFIX, OUTCOME_LIMITED, USAGE_FILE, CapCheck,
+                    UsageLog, limit_read_text, limit_words)
 from .validate import (LINE_CARD, LINE_OVER_CAP, LINE_REFUSED, LINE_REPEAT, PLAIN_ASK_KINDS, Cards, keep_valid,
                        to_cards)
 from . import capture_read, dayplan, desktop_mode, docs_mode, meeting_summary, modes, prep, revise
@@ -887,12 +889,31 @@ READ_OFF = "no (turned off: [ask] read_mail)"
 READ_NOT_SET_UP = "no (not set up)"
 READ_LIMIT = "no (the Ask limit leaves one run)"
 # An answer that promises mail work the Ask cap took away ("Certainly, I'll look through your emails ..."): replaced
-# by the plain limit words (AskPlanner._capped_say).
-_PROMISE_RE = re.compile(r"\b(?:i'?ll|i\s+will|let\s+me|i'?m\s+going\s+to|allow\s+me|one\s+moment|just\s+a\s+moment)\b"
-                         r".{0,60}\b(?:look|search|check|go\s+through|read|scan|dig|find|pull|see|review|comb)",
+# by the plain limit words (AskPlanner._capped_say). A promise is a sentence with a word-bounded "I'll / let me ..."
+# and a work verb, about mail ("let me know" promises nothing).
+_PROMISE_RE = re.compile(r"\b(?:i'?ll|i\s+will|let\s+me(?!\s+know\b)|i'?m\s+going\s+to|allow\s+me|one\s+moment|"
+                         r"just\s+a\s+moment)\b"
+                         r".{0,60}\b(?:look|search|check|go\s+through|read|scan|dig|find|pull|see|review|comb)\b",
                          re.IGNORECASE | re.DOTALL)
 _MAIL_WORDS = frozenset({"email", "emails", "mail", "mails", "inbox", "gmail", "message", "messages", "thread",
                          "threads", "replied", "reply", "replies", "sent", "unread"})
+_SENTENCE_RE = re.compile(r"[^.!?\n]+[.!?]*")
+_FILLER_WORDS = 3          # a sentence this short ("Certainly." "Sure thing.") says nothing of its own
+
+
+def _promises_mail_work(say: str) -> bool:
+    """The answer's words promise to go through mail ("I'll look through your emails ...") and say nothing else: some
+    sentence has a promise about mail, and every other sentence is a few words of filler."""
+    promised = False
+    for sentence in _SENTENCE_RE.findall(say or ""):
+        words = re.findall(r"[a-z']+", sentence.casefold())
+        if not words:
+            continue
+        if _PROMISE_RE.search(sentence) and set(words) & _MAIL_WORDS:
+            promised = True
+        elif len(words) > _FILLER_WORDS:
+            return False
+    return promised
 _READ_WORDS = {PROBLEM_SCOPE: READ_NOT_ALLOWED, PROBLEM_SIGNED_OUT: READ_NEEDS_SIGN_IN,
                PROBLEM_EXPIRED: READ_NEEDS_SIGN_IN, PROBLEM_SETUP: READ_NOT_SET_UP}
 
@@ -1045,6 +1066,9 @@ def unreadable_note(account: str, known: AccountInfo | None) -> str:
         return f"Jarvis didn't read your {account} mail: reading mail is off ([ask] read_mail)"
     if why == READ_NOT_SET_UP:
         return f'Jarvis can\'t read {account} mail: add "gmail_read" to that account in config.toml'
+    if why.startswith(LIMIT_READ_PREFIX):   # limit_read_text: "no (Ask limit used up; mail search back at 2:15 PM)"
+        when = why.partition(";")[2].rstrip(")").strip()
+        return "Jarvis didn't search your mail: the Ask limit is used up" + (f"; {when}" if when else "")
     if why == READ_LIMIT:
         return "Jarvis didn't search your mail: this hour's Ask limit leaves only one planner run"
     return f"Jarvis couldn't read your {account} mail right now"
@@ -1547,6 +1571,7 @@ class AskPlanner:
         started = self._monotonic()
         self._reads.calendar = None
         self._reads.ctx = None
+        self._reads.run = ""                  # this Ask's last run (an earlier Ask's is never relabelled)
         self._reads.timing = _AskTiming(started)
         words = " ".join((command or "").split())[:COMMAND_CAP]
         try:
@@ -1767,6 +1792,8 @@ class AskPlanner:
         timing = getattr(self._reads, "timing", None)
         ctx, notes = self._context(command, briefing, now, on_stage, cancel, live, shown, conversation)
         if followups is not None:                     # a question about replies / follow-ups: the list's rows
+            followups = readable_followups(followups, ctx.accounts) if self.config.ask.read_mail else None
+        if followups is not None:
             ctx = replace(ctx, followups=followups)
         self._reads.ctx = ctx                         # an answer on this PC after a failed run reads it again: no
                                                       # second calendar read (it takes the calendar and notes only)
@@ -1893,10 +1920,13 @@ class AskPlanner:
                     # Run 1 said it would look through the mail; the second run that would is not allowed: say so.
                     reason = limit_words(caps, getattr(self.usage, "max_per_hour", 0),
                                          getattr(self.usage, "max_per_day", 0), now) or caps.message
+                    # Run 1's own cards, question and frames stay (they stand on run 1's context); only the words
+                    # change, and nothing is searched.
                     plan = replace(plan, say=f"I found the emails, but I can't go through them now. {reason}",
-                                   question="", lines=(), frames=None, web=None, search=None, searches=())
-                    limited = caps.limit or "limit"
-                    self._limited(limited)
+                                   web=None, search=None, searches=())
+                    if caps.limit in (LIMIT_HOUR, LIMIT_DAY):   # the Ask count only: a usage-credits hold, research or
+                        limited = caps.limit                      # bundle refusal keeps its own status
+                        self._limited(limited)
                 else:
                     recent = ran == RECENT_QUERY
                     gathered = list(ctx.mail) + found
@@ -1946,17 +1976,17 @@ class AskPlanner:
 
     def _capped_say(self, plan: Plan, command: str, ctx: AskContext, limit_text: str,
                     caps: CapCheck | None) -> tuple[Plan, str]:
-        """(``plan``, the cap's kind or "") for a run whose mail search the Ask count switched off. A plain answer to
-        the owner's mail request - no proposal, no question, no frames, nothing handed on, no mail already given -
-        that is about mail or promises to look through it ("Certainly, I'll look through ...") says the plain limit
-        words instead, with when it frees up. Such a run is recorded as limited, not ok (usage file, traces)."""
-        if ctx.mail or plan.lines or plan.question or plan.web is not None or plan.agent is not None \
-                or plan.standing or plan.doc or plan.search is not None:
+        """(``plan``, the cap's kind or "") for a run whose mail search the Ask count switched off. A plain answer with
+        no content of its own - no proposal, no question, no frames, nothing handed on, no mail or follow-up list
+        already given - whose words only promise mail work ("Certainly, I'll look through your emails ...") says the
+        plain limit words instead, with when it frees up. An answer that says anything else, or that the follow-up list
+        answered, stays. Such a run is recorded as limited, not ok (usage file, traces)."""
+        if ctx.mail or ctx.followups is not None or plan.lines or plan.question or plan.web is not None \
+                or plan.agent is not None or plan.standing or plan.doc or plan.search is not None:
             return plan, ""
         if getattr(plan.frames, "given", False) and getattr(plan.frames, "frames", ()):
             return plan, ""
-        words = set(re.findall(r"[a-z]+", command.casefold()))
-        if not (words & _MAIL_WORDS or _PROMISE_RE.search(plan.say)):
+        if not _promises_mail_work(plan.say):
             return plan, ""
         kind = caps.limit if caps is not None and caps.limit else "limit"
         self._limited(kind)

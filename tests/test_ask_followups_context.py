@@ -12,8 +12,9 @@ from types import SimpleNamespace
 from PySide6.QtWidgets import QApplication
 
 from briefing_reader.ask.context import SOURCE_MAIL, AccountInfo, AskContext, build_prompt
-from briefing_reader.ask.followup_block import (MAX_ROWS, NOT_AVAILABLE, about_followups, followups_context,
-                                                followups_text)
+from briefing_reader.ask.followup_block import (MAX_ROWS, NOT_AVAILABLE, FollowupRow, FollowupsContext,
+                                                about_followups, followups_context, followups_text,
+                                                readable_followups)
 from briefing_reader.followups import OWED, WAITING, FollowupItem, make_view
 from briefing_reader.gmail import MailReadError  # noqa: F401 - keeps the import graph the app's
 from tests.ask_fakes import FakeScanReader, NOW as ASK_NOW, gmail_message, gmail_thread, plan_stream
@@ -42,6 +43,17 @@ class WordTestTests(unittest.TestCase):
         for text in ("what's on Friday?", "move my sync to Friday", "email Ana that I'm late", "", "summarize my day"):
             with self.subTest(text=text):
                 self.assertFalse(about_followups(text))
+
+    def test_a_lone_answer_response_or_waiting_is_not_a_follow_up_question(self) -> None:   # review item 3
+        for text in ("what's the answer to question 3", "what was the response time of the app",
+                     "I'm waiting for the bus, when is the next one", "answer the phone", "the answer is no",
+                     "what's the response to the survey", "summarize the reply-all thread rules"):
+            with self.subTest(text=text):
+                self.assertFalse(about_followups(text))
+        for text in ("who haven't I replied to?", "who's waiting on me", "do I owe anyone a reply",
+                     "did Ana Fu answer my lab budget question?", "any follow-up from Sam", "who hasn't responded"):
+            with self.subTest(text=text):
+                self.assertTrue(about_followups(text))
 
 
 class BlockTests(unittest.TestCase):
@@ -99,7 +111,8 @@ class ControllerGateTests(unittest.TestCase):
         from briefing_reader.ask_ui import AskController
 
         calls: list[str] = []
-        controller = SimpleNamespace(_followups=lambda text: calls.append(text) or "rows")
+        controller = SimpleNamespace(_followups=lambda text: calls.append(text) or "rows",
+                                     config=SimpleNamespace(ask=SimpleNamespace(read_mail=True)))
         given = AskController._followups_given
         self.assertEqual(given(controller, "what's on Friday?"), None)
         self.assertEqual(calls, [])
@@ -110,6 +123,56 @@ class ControllerGateTests(unittest.TestCase):
         controller._followups = lambda text: 1 / 0
         with self.assertLogs("briefing_reader", level="WARNING"):
             self.assertIsNone(given(controller, "did Ana reply?"))      # an Ask without the list is still an Ask
+
+
+class ReviewFixTests(unittest.TestCase):
+    """The cold review of 98d6c88 (2026-12-20): item 3 (read_mail off) and the days of a naive clock (item 10)."""
+
+    def test_the_controller_gives_no_list_while_read_mail_is_off(self) -> None:
+        from briefing_reader.ask_ui import AskController
+
+        calls: list[str] = []
+        ask = SimpleNamespace(read_mail=False)
+        controller = SimpleNamespace(_followups=lambda text: calls.append(text) or "rows", config=SimpleNamespace(ask=ask))
+        self.assertIsNone(AskController._followups_given(controller, "who haven't I replied to?"))
+        self.assertEqual(calls, [])
+        ask.read_mail = True
+        self.assertEqual(AskController._followups_given(controller, "who haven't I replied to?"), "rows")
+
+    def context(self) -> FollowupsContext:
+        return FollowupsContext((FollowupRow("owed", "Ana Lima", "ana@example.edu", "Budget", 3, "work"),
+                                 FollowupRow("waiting", "Ben Fu", "ben@example.org", "Room", 5, "personal")), 14)
+
+    def test_a_row_of_an_account_whose_mail_is_off_is_left_out(self) -> None:
+        accounts = (AccountInfo("work", "you@example.edu", "yes", True, "yes"),
+                    AccountInfo("personal", "you@example.com", "yes", True, "no (not set up)"))
+        kept = readable_followups(self.context(), accounts)
+        self.assertEqual([row.who for row in kept.rows], ["Ana Lima"])
+        self.assertIn("left out", kept.note)
+        text = followups_text(kept)
+        self.assertNotIn("Ben Fu", text)
+        self.assertNotIn("ben@example.org", text)
+
+    def test_no_readable_account_gives_no_block(self) -> None:
+        accounts = (AccountInfo("work", "you@example.edu", "yes", True, "no (turned off: [ask] read_mail)"),)
+        self.assertIsNone(readable_followups(self.context(), accounts))
+        self.assertIsNone(readable_followups(self.context(), ()))
+        self.assertIsNone(readable_followups(None, accounts))
+
+    def test_every_account_readable_changes_nothing(self) -> None:
+        accounts = (AccountInfo("work", "you@example.edu", "yes", True, "yes"),
+                    AccountInfo("personal", "you@example.com", "yes", True, "yes"))
+        context = self.context()
+        self.assertIs(readable_followups(context, accounts), context)
+
+    def test_the_days_of_a_naive_clock_do_not_raise(self) -> None:
+        since = datetime.now(timezone.utc) - timedelta(days=4, hours=1)
+        view = make_view([FollowupItem(row_id="r1", key="k1", kind=OWED, alias="work", thread_id="t", last_gmail_id="m",
+                                       subject="s", who="Ana", who_address="ana@example.edu", since=since)],
+                         scanned_at=datetime.now(timezone.utc))
+        for now in (datetime.now(), datetime.now(timezone.utc), datetime.now(timezone(timedelta(hours=-8)))):
+            with self.subTest(now=now.tzinfo):
+                self.assertEqual(followups_context(view, 14, now=now).rows[0].days, 4)
 
 
 class AppTests(FollowupsAppCase):
@@ -139,6 +202,22 @@ class AppTests(FollowupsAppCase):
         self.assertEqual([row.who for row in self.rows()], ["Ana Fu", "Ben Fu"])    # the very rows the board shows
         stdin = self.ask("what is on my calendar Friday?")              # not about replies: no block
         self.assertEqual(self.block(stdin), "")
+        self.assertNotIn("<followups>", stdin)
+
+    def test_read_mail_off_gives_no_follow_up_block(self) -> None:   # review item 3
+        said = plan_stream({"say": "Ana.", "lines": []})
+        self.make(said, said)
+        self.scan()
+        object.__setattr__(self.c.config.ask, "read_mail", False)         # [ask] read_mail = false (a frozen config)
+        stdin = self.ask("did Ana Fu answer my lab budget question?")
+        self.assertNotIn("<followups>", stdin)
+        self.assertNotIn(SUBJECT, stdin)
+
+    def test_a_question_that_is_not_about_follow_ups_gets_no_block(self) -> None:   # review item 3
+        said = plan_stream({"say": "Ana.", "lines": []})
+        self.make(said, said)
+        self.scan()
+        stdin = self.ask("what's the answer to question 3")
         self.assertNotIn("<followups>", stdin)
 
     def test_a_typed_window_is_honoured(self) -> None:

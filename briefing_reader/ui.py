@@ -13221,10 +13221,12 @@ class AppController(QObject):
     def _ask_followups(self, text: str) -> Any:
         """The follow-up list's rows for an Ask about replies / follow-ups (ask.followup_block.FollowupsContext): the
         very rows the follow-up frame shows, narrowed by a typed time window ("last 3 weeks": followup_window, in code).
-        It starts no scan and sets no window. GUI thread."""
+        It starts no scan and sets no window; None while [ask] read_mail is off. GUI thread."""
         from .ask.followup_block import followups_context
         from .followup_window import window_days
 
+        if not self.config.ask.read_mail:   # [ask] read_mail off: Jarvis reads no mail, so no list of it either
+            return None
         controller = self.productivity
         now = self._now()
         days = window_days(text, now)

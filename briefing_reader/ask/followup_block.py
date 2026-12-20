@@ -24,9 +24,18 @@ from ..actions import email_address
 MAX_ROWS = 25
 NAME_CAP = 60
 SUBJECT_CAP = 120
+# Follow-up phrasing only: "who haven't I replied to", "who is waiting on me", "follow-ups", "get back to", "I owe ... a
+# reply" - never a lone "answer", "response" or "waiting" ("what's the answer to question 3" is not about mail).
 _ABOUT_RE = re.compile(
-    r"\b(?:follow[- ]?ups?|waiting|owe[sd]?|owing|repl(?:y|ies|ied|ying)|respon(?:d|ds|ded|se|ses)|answer(?:ed|s)?|"
-    r"unanswered|(?:get|got|gotten|getting)\s+back|heard\s+back|hear\s+back|ghost(?:ed|ing)?)\b", re.IGNORECASE)
+    r"\b(?:follow[- ]?ups?|unanswered|ghost(?:ed|ing)?|"
+    r"(?:get|got|gotten|getting)\s+back\s+to|(?:heard|hear)\s+back|"
+    r"(?:who|did|does|do|has|have|had|will|would)(?:'s)?\s+(?:[\w']+\s+){0,3}"
+    r"(?:repl(?:y|ied|ies)|respon(?:d|ded|ds)|answered|answer\s+(?:me|my|you|your))|"
+    r"who(?:'s|\s+is|\s+are)?\s+waiting|"
+    r"waiting\s+(?:on|for)\s+(?:me|my|anyone|anybody|someone|somebody|replies|responses|an?\s+(?:repl(?:y|ies)|response|answer))|"
+    r"(?:haven'?t|hasn'?t|have\s+not|has\s+not|never|not\s+yet)\s+(?:[\w']+\s+){0,2}(?:repl(?:y|ied)|respon(?:d|ded))|"
+    r"owe[sd]?\b[^.?!]{0,40}\b(?:repl(?:y|ies)|answers?|responses?)|"
+    r"(?:need|needs|still\s+need)\s+(?:a\s+|my\s+)?repl(?:y|ies))", re.IGNORECASE)
 
 NOT_AVAILABLE = "The follow-up list is not available now (turned off, mail not readable, or not scanned yet)."
 FOLLOWUPS_NOTE = ("Jarvis's follow-up list: the same rows the board shows, header data only (no email text). "
@@ -48,6 +57,7 @@ class FollowupRow:
     address: str = field(default="", repr=False)
     subject: str = field(default="", repr=False)
     days: int = 0
+    alias: str = field(default="", repr=False)   # the account the row came from ("" when unknown); never shown
 
     def __repr__(self) -> str:   # never the person or the subject
         return f"FollowupRow({self.kind}, {self.days} d)"
@@ -73,7 +83,9 @@ def _text(value: Any, cap: int) -> str:
 def _days_since(item: Any, now: datetime | None) -> int:
     since = getattr(item, "since", None)
     if now is not None and isinstance(since, datetime):
-        return max(0, (now - since.astimezone(now.tzinfo)).days if now.tzinfo else (now - since).days)
+        moment = since if since.tzinfo else since.astimezone()    # a naive time is local, as the board reads it
+        moment = moment.astimezone(now.tzinfo) if now.tzinfo else moment.astimezone().replace(tzinfo=None)
+        return max(0, (now - moment).days)
     return int(getattr(item, "hours", 0) or 0) // 24
 
 
@@ -82,7 +94,8 @@ def _row(item: Any, now: datetime | None) -> FollowupRow:
     who = str(getattr(item, "who", "") or "")
     return FollowupRow(str(getattr(item, "kind", "")), f"{who} +{more} more" if who and more > 0 else who,
                        email_address(str(getattr(item, "who_address", "") or "")),
-                       str(getattr(item, "subject", "") or ""), _days_since(item, now))
+                       str(getattr(item, "subject", "") or ""), _days_since(item, now),
+                       str(getattr(item, "alias", "") or ""))
 
 
 def followups_context(view: Any, days: int, *, note: str = "", now: datetime | None = None) -> FollowupsContext:
@@ -101,6 +114,24 @@ def followups_context(view: Any, days: int, *, note: str = "", now: datetime | N
     if getattr(view, "scanned_at", None) is None and not rows:
         note = note or NOT_AVAILABLE
     return FollowupsContext(rows, days, left_out, note)
+
+
+def readable_followups(context: FollowupsContext | None, accounts: Any) -> FollowupsContext | None:
+    """``context`` without the rows of an account whose mail the planner is told it may not read (its read_mail is not
+    "yes"); None when there is no account to read at all (nothing is shown, not even a "none"). A row of an unknown
+    account stays. ``accounts``: ask.context.AccountInfo items."""
+    if context is None:
+        return None
+    status = {str(getattr(account, "alias", "")): str(getattr(account, "read_mail", "")).startswith("yes")
+              for account in accounts or ()}
+    if not any(status.values()):
+        return None
+    rows = tuple(row for row in context.rows if status.get(row.alias, True))
+    dropped = len(context.rows) - len(rows)
+    if not dropped:
+        return context
+    note = (context.note + " " if context.note else "") + "Some accounts' mail can't be read now; their rows are left out."
+    return FollowupsContext(rows, context.days, context.left_out, note)
 
 
 def followups_text(context: FollowupsContext) -> str:

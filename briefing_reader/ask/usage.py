@@ -79,6 +79,7 @@ KIND_MEETING_LIVE = "meeting_live"   # a live meeting check (meeting_watch): cou
 # refuse it (heavy Ask use turned the next briefing into Jarvis's own ranking: bug hunt E-B7); it has its own daily cap.
 KIND_RUNDOWN = "rundown"
 LIMIT_HOUR, LIMIT_DAY = "hour", "day"   # CapCheck.limit
+LIMIT_READ_PREFIX = "no (Ask limit used up"   # what limit_read_text says in <accounts> (planner.unreadable_note maps it)
 OUTCOME_LIMITED = "limited"    # a run's outcome (usage file, traces): it ran, but the Ask cap kept its mail search off
 MAX_RUNDOWN_PER_DAY = 12       # a rundown per page (AM, PM), made again when follow-ups land, catch-up: a few a day
 _KEPT_KINDS = BUNDLE_KINDS | {KIND_RESEARCH, KIND_MEETING_LIVE, KIND_RUNDOWN}
@@ -133,7 +134,7 @@ def limit_read_text(caps: CapCheck, now: datetime | None = None) -> str:
     back at 2:15 PM)"): the model reads it, so it names the reason and the time and promises nothing."""
     if caps.limit not in (LIMIT_HOUR, LIMIT_DAY) or caps.retry_at is None:
         return ""
-    return f"no (Ask limit used up; mail search back at {_clock_words(caps.retry_at, now)})"
+    return f"{LIMIT_READ_PREFIX}; mail search back at {_clock_words(caps.retry_at, now)})"
 
 
 def hold_message(until: datetime, now: datetime | None = None) -> str:
