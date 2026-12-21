@@ -16,7 +16,8 @@ What it holds to:
 * Turn off stops them at once: ``things.consent()`` (version 3 of the card) is asked at every call.
 * A mail search must name what the owner said in this task, exactly as Ask refuses other searches (ask.mail.check_query,
   over this run's own index: the owner's words, and people the calendar supplied whose name they said). What only mail,
-  a note or the conversation supplied never grounds one.
+  a note or the conversation supplied never grounds one. It gets none of the Ask's computed words or dates and reads
+  at most AGENT_MAX_THREADS (3) threads an account, whatever the Ask reads.
 * A file is reached only by a ref issued in this run (desktop.refs, one index a run) and re-checked right before each
   read (desktop.service.read_text): scope, identity, the NEVER list, a name or a folder named for secrets, type,
   online-only. No parser: other types can't be read yet, and it says so.
@@ -84,7 +85,7 @@ from ..ask.context import (MAIL_NOTE, SOURCE_BRIEFING, SOURCE_CONVERSATION, SOUR
                            ContextIndex, addresses_in, conversation_block, conversation_exchanges, data, day_window,
                            event_row, event_start, index_event, index_thread, kept_lines, memory_block,
                            memory_notes_shown, person_row, recipients_named, thread_text)
-from ..ask.mail import (CUT_MARK, MAX_THREADS, MailThread, QueryRefused, check_query, search_words, thread_from_api,
+from ..ask.mail import (CUT_MARK, MailThread, QueryRefused, check_query, search_words, thread_from_api,
                         trim_threads)
 from ..ask.validate import LINE_CARD, to_cards
 from ..desktop import executor as dx
@@ -104,6 +105,7 @@ logger = logging.getLogger(__name__)
 # Caps per task (and per call): plain errors past them.
 MAIL_READ_CAP = 10
 MAIL_SEARCH_CAP = 10
+AGENT_MAX_THREADS = 3          # threads one agent mail_search reads per account (the Ask reads up to 25: ask.mail)
 FILE_READ_CAP = 30
 FILE_PART_CHARS = 12_000
 FIND_ROWS = 60
@@ -1192,7 +1194,7 @@ class OwnerAccess:
             if reader is None or ctx.cancelled():
                 continue
             try:
-                for thread_id in reader.search(query, max_threads=MAX_THREADS)[:MAX_THREADS]:
+                for thread_id in reader.search(query, max_threads=AGENT_MAX_THREADS)[:AGENT_MAX_THREADS]:
                     if ctx.cancelled():
                         break
                     thread = self._threads.get(thread_id) or thread_from_api(reader.thread(thread_id), alias)

@@ -411,6 +411,11 @@ def _noreply(local: str) -> bool:
     return local in NOREPLY_LOCALS or bool(_NOREPLY_NAME_RE.search(local))
 
 
+def noreply_address(address: str) -> bool:
+    """``address`` is one no person answers from (a no-reply, notification or billing name; any "+tag" aside)."""
+    return _noreply(_local(address))
+
+
 def machine_subject(subject: Any) -> bool:
     """A subject of platform notification mail ("<Platform> sent you a new message") or transactional mail (a
     booking, reservation, confirmation, receipt, order, itinerary or ticket): never a person waiting on an answer."""

@@ -42,9 +42,17 @@ research or an action. Its outcome is ok with ``local`` (LocalReport), its words
 An Ask: caps and readiness first (refused without a run), then the context: the calendar of every
 signed-in account, the briefing, and the text of briefing threads the request clearly names (on
 accounts with "gmail_read"). The first run may ask to search mail instead of planning
-({account, query, why}); Jarvis checks that search (ask.mail.check_query), runs it read-only on
-that account, takes at most 3 threads, trims them and runs the planner once more with them as
-quoted data (both runs count against the caps). The one search that names nothing (ask.mail.RECENT_QUERY,
+({account, query, why}, or up to 3 of them as "gmail_searches"); Jarvis checks each search on its own
+(ask.mail.check_query: only words the owner typed, an address they typed or a person they named, plus what
+Jarvis computes from the command in code: the Gmail dates of its time words (ask.mail.mail_time_range: only a period the command ties to the mail itself, added to
+every search whatever dates the planner wrote) and the fixed related words of a group the command typed a
+word of (ask.mail.SYNONYM_GROUPS)), runs each read-only on its account (up to 100 ids listed, to count the
+matches), merges the threads without repeats and reads at most 25 in all, taking turns between the searches.
+The first 3 threads go to run 2 in full text, the others as a digest (ask.mail.digest_threads: headers, who wrote
+the earlier messages and the start of the newest message, at most 40 KB in all; mail from people before automatic
+mail; a thread of a security or payment sender is never kept); run 2's <mail> opens with "Jarvis read N of M matching
+threads", which the prompt tells it to say in its answer when N is less than M. Run 2 never searches (both
+runs count against the caps). The one search that names nothing (ask.mail.RECENT_QUERY,
 "my latest email that asks me to do something") may run on every readable account ("all"): each one's 5
 newest inbox threads of the week, mailing-list, automatic and security mail left out, the newest 5 kept (also for "list my newest emails").
 Every line becomes a card through
@@ -204,6 +212,8 @@ from ..persona import with_address
 from ..pictures import CalendarRead, email_picture, plan_picture, week_picture
 from .context import (
     COMMAND_CAP,
+    MAX_DIGEST_BLOCK_CHARS,
+    MAX_MAIL_BLOCK_CHARS,
     SOURCE_OWNER,
     AccountInfo,
     AskContext,
@@ -213,10 +223,16 @@ from .context import (
     build_prompt,
     day_window,
     fit_mail,
+    mail_cap,
+    mail_protect,
     thread_text,
 )
+from .followup_block import readable_followups
 from .mail import (
     ALL_ACCOUNTS,
+    MAX_READ_ATTEMPTS,
+    MAX_READ_THREADS,
+    MAX_SEARCHES,
     MAX_THREADS,
     RECENT_KEEP,
     RECENT_MAX_IDS,
@@ -225,14 +241,18 @@ from .mail import (
     MailReport,
     MailThread,
     QueryRefused,
+    SEARCH_COUNT_MAX,
     SearchGrounding,
     briefing_threads,
     check_query,
     is_recent_query,
+    mail_time_range,
     report,
+    select_threads,
     sensitive_thread,
     thread_from_api,
     trim_threads,
+    with_time_range_counted,
 )
 from . import research_live
 from .research import (
@@ -265,13 +285,15 @@ from .stream import (
     START_FELL_BACK,
     AskFailure,
     InitSummary,
+    MailSearch,
     Plan,
     RunResult,
     RunStats,
     run_cli,
     run_planner,
 )
-from .usage import KIND_RESEARCH, USAGE_FILE, CapCheck, UsageLog
+from .usage import (KIND_RESEARCH, LIMIT_DAY, LIMIT_HOUR, LIMIT_READ_PREFIX, OUTCOME_LIMITED, USAGE_FILE, CapCheck,
+                    UsageLog, limit_read_text, limit_words)
 from .validate import (LINE_CARD, LINE_OVER_CAP, LINE_REFUSED, LINE_REPEAT, PLAIN_ASK_KINDS, Cards, keep_valid,
                        to_cards)
 from . import capture_read, dayplan, desktop_mode, docs_mode, meeting_summary, modes, prep, revise
@@ -866,6 +888,32 @@ READ_NEEDS_SIGN_IN = "no (needs a Google sign-in)"
 READ_OFF = "no (turned off: [ask] read_mail)"
 READ_NOT_SET_UP = "no (not set up)"
 READ_LIMIT = "no (the Ask limit leaves one run)"
+# An answer that promises mail work the Ask cap took away ("Certainly, I'll look through your emails ..."): replaced
+# by the plain limit words (AskPlanner._capped_say). A promise is a sentence with a word-bounded "I'll / let me ..."
+# and a work verb, about mail ("let me know" promises nothing).
+_PROMISE_RE = re.compile(r"\b(?:i'?ll|i\s+will|let\s+me(?!\s+know\b)|i'?m\s+going\s+to|allow\s+me|one\s+moment|"
+                         r"just\s+a\s+moment)\b"
+                         r".{0,60}\b(?:look|search|check|go\s+through|read|scan|dig|find|pull|see|review|comb)\b",
+                         re.IGNORECASE | re.DOTALL)
+_MAIL_WORDS = frozenset({"email", "emails", "mail", "mails", "inbox", "gmail", "message", "messages", "thread",
+                         "threads", "replied", "reply", "replies", "sent", "unread"})
+_SENTENCE_RE = re.compile(r"[^.!?\n]+[.!?]*")
+_FILLER_WORDS = 3          # a sentence this short ("Certainly." "Sure thing.") says nothing of its own
+
+
+def _promises_mail_work(say: str) -> bool:
+    """The answer's words promise to go through mail ("I'll look through your emails ...") and say nothing else: some
+    sentence has a promise about mail, and every other sentence is a few words of filler."""
+    promised = False
+    for sentence in _SENTENCE_RE.findall(say or ""):
+        words = re.findall(r"[a-z']+", sentence.casefold())
+        if not words:
+            continue
+        if _PROMISE_RE.search(sentence) and set(words) & _MAIL_WORDS:
+            promised = True
+        elif len(words) > _FILLER_WORDS:
+            return False
+    return promised
 _READ_WORDS = {PROBLEM_SCOPE: READ_NOT_ALLOWED, PROBLEM_SIGNED_OUT: READ_NEEDS_SIGN_IN,
                PROBLEM_EXPIRED: READ_NEEDS_SIGN_IN, PROBLEM_SETUP: READ_NOT_SET_UP}
 
@@ -1018,6 +1066,9 @@ def unreadable_note(account: str, known: AccountInfo | None) -> str:
         return f"Jarvis didn't read your {account} mail: reading mail is off ([ask] read_mail)"
     if why == READ_NOT_SET_UP:
         return f'Jarvis can\'t read {account} mail: add "gmail_read" to that account in config.toml'
+    if why.startswith(LIMIT_READ_PREFIX):   # limit_read_text: "no (Ask limit used up; mail search back at 2:15 PM)"
+        when = why.partition(";")[2].rstrip(")").strip()
+        return "Jarvis didn't search your mail: the Ask limit is used up" + (f"; {when}" if when else "")
     if why == READ_LIMIT:
         return "Jarvis didn't search your mail: this hour's Ask limit leaves only one planner run"
     return f"Jarvis couldn't read your {account} mail right now"
@@ -1117,6 +1168,9 @@ class AskOutcome:
     # Answered on this PC by the simpler model (LocalReport: the model, why, counts and times; never words). Its
     # answer is ``say``, its label ``message``; it never has cards, frames, a search, a task or a note to keep.
     local: Any = field(default=None, repr=False, compare=False)
+    # The Ask count (usage.LIMIT_HOUR / LIMIT_DAY) that kept this answer's mail search off: the answer says so and when
+    # it frees up; the run is recorded as limited, not ok. "" for every other answer.
+    limited: str = ""
 
     def summary(self) -> str:
         """For the log: kinds and counts only."""
@@ -1136,7 +1190,8 @@ class AskOutcome:
             name = "refused" if card.error else card.kind
             kinds[name] = kinds.get(name, 0) + 1
         listed = ", ".join(f"{kind} {count}" for kind, count in kinds.items()) or "none"
-        text = (f"{self.kind}: {len(self.cards)} card(s) ({listed}), "
+        text = (f"{self.kind}{f' (limited by the Ask {self.limited} count)' if self.limited else ''}: "
+                f"{len(self.cards)} card(s) ({listed}), "
                 f"{self.dropped} dropped, {self.runs} run(s), {self.duration_ms / 1000:.1f} s, "
                 f"mail {self.mail.threads} thread(s) / {self.mail.messages} message(s)")
         report = self.research
@@ -1440,6 +1495,7 @@ class AskPlanner:
         _run_ready(step, self.engine, ready, allow_search, allow_web, allow_remember, mode=mode,
                    allow_agent=allow_agent, allow_standing=allow_standing, allow_doc=allow_doc)
         run = self.usage.start(kind=MODE_USAGE[mode]) if mode else self.usage.start()
+        self._reads.run = run   # this thread's last run (a limited answer relabels it: _limited)
         result: RunResult | None = None
         try:
             extra: dict[str, Any] = {}
@@ -1499,12 +1555,15 @@ class AskPlanner:
              cancel: threading.Event | None = None,
              on_stage: Callable[[str], None] = lambda stage: None, live: LiveTask | None = None,
              conversation: Sequence[Any] = (),
-             on_words: Callable[[int, str, bool, bool], None] | None = None) -> AskOutcome:
+             on_words: Callable[[int, str, bool, bool], None] | None = None,
+             followups: Any = None) -> AskOutcome:
         """One Ask (see the module docs). Never raises for Google or the CLI; one at a time.
         ``live``: the Ask's LIVE view task (its steps are added here; the caller finishes it).
         ``conversation``: what was said before this request (conversation.Turn, oldest first): its
         <conversation> block; never given to web research. ``on_words(run number, text, complete, mail)``: the
-        planner's say as it is written (``mail``: that run's stdin has mail; the words are shown, never logged)."""
+        planner's say as it is written (``mail``: that run's stdin has mail; the words are shown, never logged).
+        ``followups``: the follow-up list's rows for a question about replies / follow-ups (ask.followup_block.
+        FollowupsContext; the app passes it only then): the planner's <followups> block."""
         task = live or NO_TASK
         if not self._busy.acquire(blocking=False):
             task.step(ASK_CHECKS, CHECKS_TITLE, status=STATUS_BLOCKED, summary=BUSY_MESSAGE)
@@ -1512,12 +1571,13 @@ class AskPlanner:
         started = self._monotonic()
         self._reads.calendar = None
         self._reads.ctx = None
+        self._reads.run = ""                  # this Ask's last run (an earlier Ask's is never relabelled)
         self._reads.timing = _AskTiming(started)
         words = " ".join((command or "").split())[:COMMAND_CAP]
         try:
             try:
                 outcome = self._plan(words, briefing, page_ids, cancel, on_stage, task, tuple(conversation or ()),
-                                     on_words)
+                                     on_words, followups)
             except Exception as exc:  # noqa: BLE001 - an Ask must never take the app down
                 logger.warning("Ask: stopped by an unexpected error (%s)", type(exc).__name__)
                 task.current().done(STATUS_FAILED, summary=f"unexpected error ({type(exc).__name__})")
@@ -1710,7 +1770,8 @@ class AskPlanner:
     def _plan(self, command: str, briefing: BriefingContext | None, page_ids: Sequence[str],
               cancel: threading.Event | None, on_stage: Callable[[str], None],
               live: LiveTask = NO_TASK, conversation: Sequence[Any] = (),
-              on_words: Callable[[int, str, bool, bool], None] | None = None) -> AskOutcome:
+              on_words: Callable[[int, str, bool, bool], None] | None = None,
+              followups: Any = None) -> AskOutcome:
         if not command:
             live.step(ASK_CHECKS, CHECKS_TITLE, status=STATUS_BLOCKED, summary=EMPTY_MESSAGE)
             return AskOutcome(False, EMPTY, EMPTY_MESSAGE)
@@ -1730,6 +1791,10 @@ class AskPlanner:
             ahead()                                   # alongside the context: the run asks again only if it is old
         timing = getattr(self._reads, "timing", None)
         ctx, notes = self._context(command, briefing, now, on_stage, cancel, live, shown, conversation)
+        if followups is not None:                     # a question about replies / follow-ups: the list's rows
+            followups = readable_followups(followups, ctx.accounts) if self.config.ask.read_mail else None
+        if followups is not None:
+            ctx = replace(ctx, followups=followups)
         self._reads.ctx = ctx                         # an answer on this PC after a failed run reads it again: no
                                                       # second calendar read (it takes the calendar and notes only)
         if cancel is not None and cancel.is_set():
@@ -1747,9 +1812,14 @@ class AskPlanner:
             return heard
 
         searchable = {account.alias for account in ctx.accounts if account.read_mail == "yes"}
-        allow_search = bool(searchable) and self.usage.check(runs=2).allowed
+        search_caps = self.usage.check(runs=2) if searchable else None
+        allow_search = search_caps is not None and search_caps.allowed
+        limit_text = ""      # the Ask count is why mail search is off: the plain words, and when it frees up
         if searchable and not allow_search:
-            ctx = replace(ctx, accounts=tuple(replace(account, read_mail=READ_LIMIT)
+            limit_text = limit_words(search_caps, getattr(self.usage, "max_per_hour", 0),
+                                     getattr(self.usage, "max_per_day", 0), now)
+            read_off = limit_read_text(search_caps, now) or READ_LIMIT
+            ctx = replace(ctx, accounts=tuple(replace(account, read_mail=read_off)
                                               if account.alias in searchable else account for account in ctx.accounts))
         prompt, index = build_prompt(ctx)
         logger.info("Ask: context of %d characters (%s; mail %d thread(s))", len(prompt),
@@ -1759,7 +1829,7 @@ class AskPlanner:
         _given(live, ctx, index)
         _threads_given(shown, ctx.mail, prompt)
         on_stage(STAGE_PLANNING)
-        why_not = "" if allow_search else ("no - the Ask limit leaves one run" if searchable
+        why_not = "" if allow_search else (("no - " + (limit_text or "the Ask limit leaves one run")) if searchable
                                            else "no - no account's mail can be read")
         allow_web, web_words = self._web_allowed()
         # Only a run whose stdin has no <mail> may suggest a note (never run 2).
@@ -1785,6 +1855,9 @@ class AskPlanner:
                               runs=1 if first.started else 0, init=first.init,
                               stats=(first.stats,) if first.started else (), mail=report(ctx.mail))
         plan, final_index, runs, stats = first.plan, index, 1, [first.stats]
+        limited = ""
+        if limit_text:   # mail search is off because of the Ask count: never leave a promise of work that can't be done
+            plan, limited = self._capped_say(plan, command, ctx, limit_text, search_caps)
         suggested = self._suggestion(first.plan.remember, index) if allow_remember else ("", "")
         mail_threads = list(ctx.mail)
         search_text = search_account = mail_needed = ""
@@ -1823,8 +1896,12 @@ class AskPlanner:
                 return self._research_routed(command, plan, first, ctx, now, notes, page_ids, cancel, on_stage, live)
         if plan.search is not None and allow_search:
             search = plan.search
-            mail_note, found, ran = self._search(search.account, search.query, ctx, searchable, on_stage, cancel,
-                                                 index.search_grounding(), live, search.why, shown)
+            searches = plan.searches or (search,)
+            # What Jarvis computes in code from the owner's own words (never from email text): the dates of the
+            # command's time words, and the fixed related words of a group the command typed a word of.
+            grounding = replace(index.search_grounding(), synonyms=True, time=mail_time_range(command, now))
+            mail_note, found, ran, counted = self._search(searches, ctx, searchable, on_stage, cancel, grounding, live,
+                                                          shown)
             if cancel is not None and cancel.is_set():
                 return AskOutcome(False, CANCELLED, "Cancelled; nothing was proposed", runs=1, init=first.init,
                                   stats=tuple(stats), mail=report(ctx.mail))
@@ -1832,21 +1909,51 @@ class AskPlanner:
                 search_text, search_account = ran, search.account
             if mail_note:
                 notes.append(mail_note)
-                mail_needed = needs_mail_sign_in(search.account, ctx)
-            elif found:
+                if not found:
+                    mail_needed = needs_mail_sign_in(search.account, ctx)
+            if found:
                 caps = self.usage.check()
                 if not caps.allowed:
                     notes.append(caps.message)
                     live.step(ASK_CHECKS, "Second planner run", status=STATUS_WARN, status_text="SKIPPED",
                               summary=caps.message)
+                    # Run 1 said it would look through the mail; the second run that would is not allowed: say so.
+                    reason = limit_words(caps, getattr(self.usage, "max_per_hour", 0),
+                                         getattr(self.usage, "max_per_day", 0), now) or caps.message
+                    # Run 1's own cards, question and frames stay (they stand on run 1's context); only the words
+                    # change, and nothing is searched.
+                    plan = replace(plan, say=f"I found the emails, but I can't go through them now. {reason}",
+                                   web=None, search=None, searches=())
+                    if caps.limit in (LIMIT_HOUR, LIMIT_DAY):   # the Ask count only: a usage-credits hold, research or
+                        limited = caps.limit                      # bundle refusal keeps its own status
+                        self._limited(limited)
                 else:
-                    mail_threads = trim_threads(list(ctx.mail) + found,
-                                                 max_threads=RECENT_KEEP if ran == RECENT_QUERY else MAX_THREADS)
-                    second_ctx = replace(ctx, mail=tuple(mail_threads), accounts=tuple(
+                    recent = ran == RECENT_QUERY
+                    gathered = list(ctx.mail) + found
+                    digest = not recent and len(gathered) > MAX_THREADS
+                    chosen = (trim_threads(gathered, max_threads=RECENT_KEEP) if recent else select_threads(gathered))
+                    read_keys = {(thread.account, thread.thread_id) for thread in found}
+                    # What fits the prompt is what run 2 saw: the note says how many of the matching threads that is.
+                    cap = mail_cap(replace(ctx, mail_digest=digest))
+                    keep = mail_protect(replace(ctx, mail_digest=digest))
+                    mail_threads = list(fit_mail(tuple(chosen), cap=cap, protect=keep))
+                    note = ""
+                    if counted is not None:
+                        saw = sum(1 for thread in mail_threads if (thread.account, thread.thread_id) in read_keys)
+                        for _ in range(3):   # the note's own line may push one more thread out
+                            note = read_note(saw, *counted)
+                            mail_threads = list(fit_mail(tuple(mail_threads), cap=cap, note=note, protect=keep))
+                            now_saw = sum(1 for thread in mail_threads
+                                          if (thread.account, thread.thread_id) in read_keys)
+                            if now_saw == saw:
+                                break
+                            saw = now_saw
+                    second_ctx = replace(ctx, mail=tuple(mail_threads), mail_digest=digest, mail_note=note,
+                                         accounts=tuple(
                         replace(account, read_mail="no (mail already read for this request)")
                         if account.read_mail == "yes" else account for account in ctx.accounts))
                     second_prompt, final_index = build_prompt(second_ctx)
-                    _threads_given(shown, second_ctx.mail, second_prompt)
+                    _threads_given(shown, second_ctx.mail, second_prompt, digest=digest, note=note)
                     on_stage(STAGE_PLANNING_AGAIN)
                     second = self._run(second_prompt, allow_search=False, cancel=cancel, live=live, number=2,
                                        search_words="no - this is the second run",
@@ -1865,7 +1972,40 @@ class AskPlanner:
         outcome = self._finish(plan, final_index, now=now, page_ids=page_ids, notes=notes, runs=runs,
                                stats=tuple(stats), init=first.init, mail=report(mail_threads), search=search_text,
                                search_account=search_account, live=live, suggested=suggested)
-        return replace(outcome, mail_needed=mail_needed)
+        return replace(outcome, mail_needed=mail_needed, limited=limited)
+
+    def _capped_say(self, plan: Plan, command: str, ctx: AskContext, limit_text: str,
+                    caps: CapCheck | None) -> tuple[Plan, str]:
+        """(``plan``, the cap's kind or "") for a run whose mail search the Ask count switched off. A plain answer with
+        no content of its own - no proposal, no question, no frames, nothing handed on, no mail or follow-up list
+        already given - whose words only promise mail work ("Certainly, I'll look through your emails ...") says the
+        plain limit words instead, with when it frees up. An answer that says anything else, or that the follow-up list
+        answered, stays. Such a run is recorded as limited, not ok (usage file, traces)."""
+        if ctx.mail or ctx.followups is not None or plan.lines or plan.question or plan.web is not None \
+                or plan.agent is not None or plan.standing or plan.doc or plan.search is not None:
+            return plan, ""
+        if getattr(plan.frames, "given", False) and getattr(plan.frames, "frames", ()):
+            return plan, ""
+        if not _promises_mail_work(plan.say):
+            return plan, ""
+        kind = caps.limit if caps is not None and caps.limit else "limit"
+        self._limited(kind)
+        return replace(plan, say=limit_text), kind
+
+    def _limited(self, kind: str) -> None:
+        """The run just made kept its mail search off because of the Ask count: its usage entry and its trace row say
+        ``limited`` (kinds and statuses only: never a word of the request or the answer)."""
+        run = getattr(self._reads, "run", "")
+        relabel = getattr(self.usage, "relabel", None)
+        if run and callable(relabel):
+            try:
+                relabel(run, OUTCOME_LIMITED)
+            except Exception as exc:  # noqa: BLE001 - a log line never changes an answer
+                logger.warning("Ask: the usage count could not be relabelled (%s)", type(exc).__name__)
+        from .. import traces
+
+        traces.record("ask", "cap:" + str(kind), result=OUTCOME_LIMITED)
+        logger.info("Ask: limited by the Ask count (%s): mail search was off", kind)
 
     def _suggestions_on(self) -> bool:
         """The app keeps notes and lets the planner suggest one ([productivity] memory_suggestions;
@@ -3109,82 +3249,152 @@ class AskPlanner:
                               output_tokens=stats.output_tokens, cache_read_tokens=stats.cache_read_tokens,
                               cache_write_tokens=stats.cache_write_tokens)
 
-    def _search(self, account: str, query: str, ctx: AskContext, searchable: set[str],
+    def _search(self, searches: Sequence[MailSearch], ctx: AskContext, searchable: set[str],
                 on_stage: Callable[[str], None], cancel: threading.Event | None,
-                grounding: SearchGrounding, live: LiveTask = NO_TASK, why: str = "",
-                threads_shown: dict[tuple[str, str], LiveStep] | None = None) -> tuple[str, list[MailThread], str]:
-        """(a note when nothing could be read, the new threads, the search as it ran ("" when it
-        did not run)). The search must name only what the owner typed (``grounding``)."""
-        step = live.step(MAIL_SEARCH, "Mail search the planner asked for",
-                         fields=[("Account", account), Field("Planner's query", query, mono=True), ("Why", why)])
-        recent = is_recent_query(query)
-        if account == ALL_ACCOUNTS and not recent:
-            note = "Jarvis didn't search your mail: only the latest-email search may look in every account"
-            step.done(STATUS_BLOCKED, status_text="REFUSED", summary=note)
-            return note, [], ""
-        if account != ALL_ACCOUNTS and account not in searchable:
-            known = next((item for item in ctx.accounts if item.alias == account), None)
-            note = unreadable_note(account, known)
-            step.done(STATUS_BLOCKED, summary=note)
-            return note, [], ""
-        try:
-            query = check_query(query, grounding, recent=True)
-        except QueryRefused as exc:
-            logger.info("Ask: refused a mail search the planner asked for")
-            reason = str(exc)
-            step.done(STATUS_BLOCKED, status_text="REFUSED", summary=f"Jarvis refused it: {reason}")
-            return f"Jarvis didn't search your mail: {reason[:1].lower()}{reason[1:]}", [], ""
-        if recent:
-            return self._search_recent(account, ctx, searchable, step, on_stage, cancel, live, threads_shown)
-        reader = self.sources.reader(account)
-        if reader is None:
-            note = f"Jarvis can't read the {account} account's mail"
-            step.done(STATUS_BLOCKED, summary=note)
-            return note, [], ""
-        if cancel is not None and cancel.is_set():
-            step.done(STATUS_CANCELLED, summary="Cancel clicked - nothing was searched")
-            return "", [], ""
-        on_stage(STAGE_MAIL)
-        seen = {(thread.account, thread.thread_id) for thread in ctx.mail}
-        step.field("Gmail query (exact)", query, mono=True)
-        step.field("Rules", f"read only - never spam or trash - at most {MAX_THREADS} threads")
-        step.note("Sent to Gmail (read only)")
-        try:
-            ids = reader.search(query, max_threads=MAX_THREADS)
-        except GmailError as exc:
-            note = f"Jarvis couldn't search your mail ({exc})"
-            step.done(STATUS_FAILED, summary=note)
-            return note, [], query
-        step.field("Found", _count_words(len(ids), "thread"))
-        notes: list[str] = []
-        found: list[MailThread] = []
-        skipped = limited = 0
-        for thread_id in ids:
-            if cancel is not None and cancel.is_set():
-                step.done(STATUS_CANCELLED, summary="Cancel clicked - the rest was not read")
-                return "", [], query
-            if len(found) + len(ctx.mail) >= MAX_THREADS or (account, thread_id) in seen:
-                if (account, thread_id) in seen:
-                    skipped += 1
-                else:
-                    limited += 1
+                grounding: SearchGrounding, live: LiveTask = NO_TASK,
+                threads_shown: dict[tuple[str, str], LiveStep] | None = None,
+                ) -> tuple[str, list[MailThread], str, tuple[int, bool] | None]:
+        """(a note when a search was refused or failed or nothing could be read, the new threads, the searches as they
+        ran ("; " between them; "" when none ran), (how many threads matched, whether Gmail had more) or None for the
+        latest-mail search). At most MAX_SEARCHES searches, each checked on its own (``grounding``: only what the owner
+        typed or Jarvis computed from it, with the command's dates added); their threads are merged, one of each
+        (account, thread id), and at most MAX_READ_THREADS read in all, taking turns between the searches."""
+        listings: list[_Listing] = []
+        problems: list[str] = []      # a search refused or failed
+        read_problems: list[str] = []  # a thread that could not be read
+        ran: list[str] = []
+        staged = False
+        for search in searches[:MAX_SEARCHES]:
+            account, query = search.account, search.query
+            step = live.step(MAIL_SEARCH, "Mail search the planner asked for",
+                             fields=[("Account", account), Field("Planner's query", query, mono=True),
+                                     ("Why", search.why)])
+            recent = is_recent_query(query)
+            if account == ALL_ACCOUNTS and not recent:
+                note = "Jarvis didn't search your mail: only the latest-email search may look in every account"
+                step.done(STATUS_BLOCKED, status_text="REFUSED", summary=note)
+                problems.append(note)
                 continue
-            thread = self._read_thread(account, thread_id, notes, live, WHY_SEARCH, threads_shown)
-            if thread is not None:
-                found.append(thread)
-        if skipped:
-            step.note(f"{skipped} already read for this request - skipped")
-        if limited:
-            step.note(f"{MAX_THREADS}-thread limit reached")
-        if not found:
-            note = notes[0] if notes else "Jarvis found no email matching that search; nothing was read"
-            if notes:
-                step.done(STATUS_WARN, summary=note)
+            if account != ALL_ACCOUNTS and account not in searchable:
+                known = next((item for item in ctx.accounts if item.alias == account), None)
+                note = unreadable_note(account, known)
+                step.done(STATUS_BLOCKED, summary=note)
+                problems.append(note)
+                continue
+            try:
+                added = (query, 0, 0) if recent else with_time_range_counted(query, grounding.time)
+                query = check_query(added[0], grounding, recent=len(searches) == 1, extra_chars=added[1],
+                                    extra_tokens=added[2])
+            except QueryRefused as exc:
+                logger.info("Ask: refused a mail search the planner asked for")
+                reason = str(exc)
+                step.done(STATUS_BLOCKED, status_text="REFUSED", summary=f"Jarvis refused it: {reason}")
+                problems.append(f"Jarvis didn't search your mail: {reason[:1].lower()}{reason[1:]}")
+                continue
+            if recent:
+                note, found, ran_query = self._search_recent(account, ctx, searchable, step, on_stage, cancel, live,
+                                                             threads_shown)
+                return note, found, ran_query, None
+            reader = self.sources.reader(account)
+            if reader is None:
+                note = f"Jarvis can't read the {account} account's mail"
+                step.done(STATUS_BLOCKED, summary=note)
+                problems.append(note)
+                continue
+            if cancel is not None and cancel.is_set():
+                step.done(STATUS_CANCELLED, summary="Cancel clicked - nothing was searched")
+                for item in listings:   # the searches already listed end here too
+                    item.step.done(STATUS_CANCELLED, summary="Cancel clicked - the rest was not read")
+                return "", [], "; ".join(ran), None
+            if not staged:
+                on_stage(STAGE_MAIL)
+                staged = True
+            step.field("Gmail query (exact)", query, mono=True)
+            step.field("Rules", f"read only - never spam or trash - up to {MAX_READ_THREADS} threads read in all")
+            step.note("Sent to Gmail (read only)")
+            try:
+                ids, more = reader.search_counted(query, count_to=SEARCH_COUNT_MAX)
+            except GmailError as exc:
+                note = f"Jarvis couldn't search your mail ({exc})"
+                step.done(STATUS_FAILED, summary=note)
+                problems.append(note)
+                ran.append(query)
+                continue
+            ran.append(query)
+            step.field("Found", _count_words(len(ids), "thread") + (" or more" if more else ""))
+            listings.append(_Listing(step, account, ids, more))
+        # The turns: each search's newest first, one thread of each in turn, none twice.
+        already = {(thread.account, thread.thread_id) for thread in ctx.mail}
+        queued = set(already)
+        matching: set[tuple[str, str]] = set()   # the threads that matched and are not read yet
+        order: list[tuple[_Listing, str]] = []
+        for rank in range(max((len(listing.ids) for listing in listings), default=0)):
+            for listing in listings:
+                if rank >= len(listing.ids):
+                    continue
+                key = (listing.account, listing.ids[rank])
+                if key in already:
+                    listing.skipped += 1
+                    continue
+                matching.add(key)
+                if key in queued:
+                    listing.skipped += 1
+                    continue
+                queued.add(key)
+                order.append((listing, listing.ids[rank]))
+        # Read in turn until MAX_READ_THREADS threads a person wrote are in hand (at most MAX_READ_ATTEMPTS reads in
+        # all): a thread of an account-security or payment sender is never kept (as the latest-mail search), and
+        # mailing-list or automatic mail goes after the rest, so a flood of alerts cannot take the places - it still
+        # fills what is left (a deadline often comes in automatic mail).
+        gathered: list[tuple[MailThread, _Listing]] = []
+        people = attempts = guarded = 0
+        for listing, thread_id in order:
+            if cancel is not None and cancel.is_set():
+                for item in listings:
+                    item.step.done(STATUS_CANCELLED, summary="Cancel clicked - the rest was not read")
+                return "", [], "; ".join(ran), None
+            if people + len(ctx.mail) >= MAX_READ_THREADS or attempts >= MAX_READ_ATTEMPTS:
+                listing.limited += 1
+                continue
+            attempts += 1
+            thread = self._read_thread(listing.account, thread_id, read_problems, live, WHY_SEARCH, threads_shown)
+            if thread is None:
+                continue
+            if sensitive_thread(thread):   # never handed over, and its senders never become known
+                guarded += 1
+                matching.discard((listing.account, thread_id))
+                listing.guarded += 1
+                continue
+            gathered.append((thread, listing))
+            people += 0 if _bulk_thread(thread) else 1
+        if guarded:
+            logger.info("Ask: %d account, security or payment thread(s) left out of a mail search", guarded)
+        gathered = ([item for item in gathered if not _bulk_thread(item[0])]
+                    + [item for item in gathered if _bulk_thread(item[0])])[:max(0, MAX_READ_THREADS - len(ctx.mail))]
+        found = [thread for thread, _ in gathered]
+        for _thread, listing in gathered:
+            listing.read += 1
+        for listing in listings:
+            if listing.skipped:
+                listing.step.note(f"{listing.skipped} already read for this request - skipped")
+            if listing.guarded:
+                listing.step.note(f"{_count_words(listing.guarded, 'account, security or payment thread')} left out")
+            if listing.limited:
+                listing.step.note(f"{MAX_READ_THREADS}-thread limit reached")
+            if listing.read:
+                listing.step.done(STATUS_OK, summary=f"{_count_words(listing.read, 'thread')} read")
+            elif read_problems:
+                listing.step.done(STATUS_WARN, summary=read_problems[0])
+            elif not listing.ids:
+                listing.step.done(STATUS_WARN, status_text="NOTHING FOUND", summary="nothing was read")
             else:
-                step.done(STATUS_WARN, status_text="NOTHING FOUND", summary="nothing was read")
-            return note, [], query
-        step.done(STATUS_OK, summary=f"{_count_words(len(found), 'thread')} read")
-        return "", found, query
+                listing.step.done(STATUS_WARN, summary="nothing new was read")
+        counted = (len(matching), any(listing.more for listing in listings)) if listings else None
+        if found:
+            return (problems[0] if problems else ""), found, "; ".join(ran), counted
+        if problems or read_problems:
+            return (problems + read_problems)[0], [], "; ".join(ran), counted
+        return ("Jarvis found no email matching that search; nothing was read", [], "; ".join(ran), counted)
 
     def _search_recent(self, account: str, ctx: AskContext, searchable: set[str], step: LiveStep,
                        on_stage: Callable[[str], None], cancel: threading.Event | None, live: LiveTask,
@@ -3363,6 +3573,30 @@ def _newest_sent(thread: MailThread) -> datetime:
     return max((message.sent_at for message in thread.messages if message.sent_at is not None), default=_OLDEST)
 
 
+@dataclass
+class _Listing:
+    """One mail search that ran: its step in the LIVE view, the account, the ids Gmail listed (newest first, at most
+    SEARCH_COUNT_MAX), whether Gmail had more, and what became of them."""
+
+    step: LiveStep
+    account: str
+    ids: list[str]
+    more: bool = False
+    skipped: int = 0
+    limited: int = 0
+    read: int = 0
+    guarded: int = 0
+
+
+def read_note(read: int, matched: int, more: bool) -> str:
+    """The line at the top of run 2's <mail> that says how much of what matched it has: "Jarvis read 25 of 41 matching
+    threads" ("100+" when Gmail had more than were counted), or that it has them all. Counts only. It says nothing
+    about which ones: the searches are taken in turn, mail from people comes before automatic mail."""
+    if read >= matched and not more:
+        return f"Jarvis read all {read} matching thread{'s' if read != 1 else ''}."
+    return f"Jarvis read {read} of {matched}{'+' if more else ''} matching threads."
+
+
 def _count_words(count: int, noun: str, plural: str = "") -> str:
     return f"{count} {noun if count == 1 else (plural or noun + 's')}"
 
@@ -3534,12 +3768,15 @@ def _thread_read(step: LiveStep, thread: MailThread | None, hour24: bool = False
 
 
 @_quiet()
-def _threads_given(shown: Mapping[tuple[str, str], LiveStep], mail: Sequence[MailThread], prompt: str) -> None:
+def _threads_given(shown: Mapping[tuple[str, str], LiveStep], mail: Sequence[MailThread], prompt: str, *,
+                   digest: bool = False, note: str = "") -> None:
     """After a build_prompt: each thread step shows the exact lines the planner got, checked
     against the prompt; a thread that is not in it says so."""
     if not shown:
         return
-    fitted = {(thread.account, thread.thread_id): thread for thread in fit_mail(mail)}
+    cap = MAX_DIGEST_BLOCK_CHARS if digest else MAX_MAIL_BLOCK_CHARS
+    fitted = {(thread.account, thread.thread_id): thread
+              for thread in fit_mail(mail, cap=cap, note=note, protect=MAX_THREADS if digest else 0)}
     for key, step in shown.items():
         thread = fitted.get(key)
         text = thread_text(thread) if thread is not None else ""
@@ -3649,8 +3886,7 @@ def _run_result(step: LiveStep, result: RunResult, *, keep_text: bool = True) ->
             step.item(f"Says: {plan.say}")
         if plan.question:
             step.item(f"Asks: {plan.question}")
-        if plan.search is not None:
-            search = plan.search
+        for search in plan.searches or (() if plan.search is None else (plan.search,)):
             step.item(f"Wants a mail search: {search.account} - {search.query} - {search.why}")
         if plan.web is not None:
             step.item(f"Wants web research: {plan.web.question} - {plan.web.why}")

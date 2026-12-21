@@ -78,6 +78,9 @@ KIND_MEETING_LIVE = "meeting_live"   # a live meeting check (meeting_watch): cou
 # The scheduled briefing's rundown (rundown_ui.run_rundown): it counts for Ask's caps like any run, but Ask's caps never
 # refuse it (heavy Ask use turned the next briefing into Jarvis's own ranking: bug hunt E-B7); it has its own daily cap.
 KIND_RUNDOWN = "rundown"
+LIMIT_HOUR, LIMIT_DAY = "hour", "day"   # CapCheck.limit
+LIMIT_READ_PREFIX = "no (Ask limit used up"   # what limit_read_text says in <accounts> (planner.unreadable_note maps it)
+OUTCOME_LIMITED = "limited"    # a run's outcome (usage file, traces): it ran, but the Ask cap kept its mail search off
 MAX_RUNDOWN_PER_DAY = 12       # a rundown per page (AM, PM), made again when follow-ups land, catch-up: a few a day
 _KEPT_KINDS = BUNDLE_KINDS | {KIND_RESEARCH, KIND_MEETING_LIVE, KIND_RUNDOWN}
 
@@ -95,6 +98,7 @@ class CapCheck:
     research_limit: bool = False   # refused by the web research caps (the Ask caps allow it)
     left_bundle_day: int = 0       # bundle runs left in the last 24 hours ([productivity] max_runs_per_day)
     bundle_limit: bool = False     # refused by the bundle's daily cap (the Ask caps allow it)
+    limit: str = ""                # LIMIT_HOUR / LIMIT_DAY: the Ask count that refused it ("" for any other reason)
 
 
 def _clock_words(moment: datetime, now: datetime | None = None) -> str:
@@ -107,6 +111,30 @@ def _clock_words(moment: datetime, now: datetime | None = None) -> str:
         except TypeError:
             pass
     return text
+
+
+def limit_words(caps: CapCheck, max_hour: int, max_day: int, now: datetime | None = None) -> str:
+    """Why a run that needed two Ask runs can't have them, in plain words and when it frees up: "I've used this hour's
+    20 Ask runs; mail search is back at 2:15 PM". For the Ask count's own refusal (CapCheck.limit); "" for any other
+    reason. No request text."""
+    if caps.limit not in (LIMIT_HOUR, LIMIT_DAY):
+        return ""
+    hour = caps.limit == LIMIT_HOUR
+    used_up = (caps.left_hour if hour else caps.left_day) <= 0
+    span, cap = ("this hour's", max_hour) if hour else ("today's", max_day)
+    when = _clock_words(caps.retry_at, now) if caps.retry_at is not None else "later"
+    if used_up:
+        return f"I've used {span} {cap} Ask runs; mail search is back at {when}."
+    return (f"I have only one of {span} {cap} Ask runs left and a mail search needs two; "
+            f"mail search is back at {when}.")
+
+
+def limit_read_text(caps: CapCheck, now: datetime | None = None) -> str:
+    """What <accounts> says of an account's mail while the Ask count keeps mail search off ("no (Ask limit used up;
+    back at 2:15 PM)"): the model reads it, so it names the reason and the time and promises nothing."""
+    if caps.limit not in (LIMIT_HOUR, LIMIT_DAY) or caps.retry_at is None:
+        return ""
+    return f"{LIMIT_READ_PREFIX}; mail search back at {_clock_words(caps.retry_at, now)})"
 
 
 def hold_message(until: datetime, now: datetime | None = None) -> str:
@@ -366,13 +394,15 @@ class UsageLog:
             retry = day[index] + DAY if day else now
             return CapCheck(False, max(0, left_hour), max(0, left_day),
                             f"Ask's daily limit reached; try again after {_clock_words(retry, now)} "
-                            f"({self.max_per_day} planner runs a day: [ask] max_per_day)", retry, **lefts)
+                            f"({self.max_per_day} planner runs a day: [ask] max_per_day)", retry, limit=LIMIT_DAY,
+                            **lefts)
         if left_hour < runs:
             index = max(0, len(hour) - self.max_per_hour + runs - 1)
             retry = hour[index] + HOUR if hour else now
             return CapCheck(False, max(0, left_hour), max(0, left_day),
                             f"Ask limit reached; try again after {_clock_words(retry, now)} "
-                            f"({self.max_per_hour} planner runs an hour: [ask] max_per_hour)", retry, **lefts)
+                            f"({self.max_per_hour} planner runs an hour: [ask] max_per_hour)", retry,
+                            limit=LIMIT_HOUR, **lefts)
         if research > 0 and left_r_day < research:
             index = max(0, len(research_day) - self.max_research_per_day + research - 1)
             retry = research_day[index] + DAY if research_day else now
@@ -437,6 +467,22 @@ class UsageLog:
                 if entry.get("id") == run and local is not None:
                     entry.update({key: local[key] for key in ("outcome", *_FIELDS)})
             self._write(entries, hold)
+
+    def relabel(self, run: str, outcome: str) -> None:
+        """Change a finished run's outcome word (OUTCOME_LIMITED: the answer was partial). Nothing else changes."""
+        now = self._clock()
+        with self._lock, _FileLock(self.lock_path):
+            local = self._local.get(run)
+            if local is not None:
+                local["outcome"] = str(outcome)[:30]
+            entries, hold = self._state(now)
+            changed = False
+            for entry in entries:
+                if entry.get("id") == run:
+                    entry["outcome"] = str(outcome)[:30]
+                    changed = True
+            if changed or local is not None:
+                self._write(entries, hold)
 
     def hold(self, until: datetime, now: datetime | None = None) -> datetime:
         """Pause Ask until ``until`` (kept to at most MAX_HOLD from now); returns the pause's end."""

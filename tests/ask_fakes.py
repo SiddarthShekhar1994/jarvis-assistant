@@ -279,6 +279,11 @@ class FakeReader:
             return ids[:max_threads]
         return self.found[:max_threads]
 
+    def search_counted(self, query: str, *, count_to: int = 100) -> tuple[list[str], bool]:
+        """The ids of up to ``count_to`` matches and whether there were more (gmail.GmailReader's); recorded like search."""
+        ids = self.search(query, max_threads=count_to + 1)
+        return ids[:count_to], len(ids) > count_to
+
     def thread(self, thread_id: str) -> dict:
         self.reads.append(thread_id)
         if thread_id not in self.threads:

@@ -12,7 +12,24 @@
                                    names. Email text never grounds a search. With ``recent`` (an Ask
                                    only) the one fixed RECENT_QUERY (the inbox's last week, no
                                    promotions / social / updates / forums) needs no word, when the
-                                   command is about mail.
+                                   command is about mail. Two more things Jarvis computes in code
+                                   count as grounded, for the Ask planner only (SearchGrounding's
+                                   ``synonyms`` and ``time``): the fixed SYNONYM_GROUPS words
+                                   (career, deadline), only when the command typed a word of that
+                                   group, and never in a from: / to: / cc: value (nor in the bracket group or quotes after an empty
+                                   "from:", nor the word after "from: "); and the Gmail dates
+                                   of the command's own time words (below)
+    time_range(command, now)       the period the command names (today, yesterday, this week / month,
+                                   last / past N days / weeks / months, since <weekday> or <month
+                                   day>) as a TimeRange, computed in code from the owner's local
+                                   ``now``; None when it names none. Email text is never looked at
+    mail_time_range(command, now)  the period the command ties to the mail itself ("emails from the
+                                   last 2 weeks", "in the past 3 days", "received today", "today's
+                                   emails"); None for a time that is only about what the mail says
+                                   ("my interview today", "due this week", "the last day of classes")
+    with_time_range(query, span)   ``query`` carrying that period as after: / before: (the planner's
+                                   own date operators are replaced by them; with_time_range_counted
+                                   also says how much was added: check_query does not count it)
     is_recent_query(query)         ``query`` is that fixed search
     sensitive_thread(thread)       a thread that search never hands over (a security or payment
                                    sender, a subject about codes, sign-ins, banking ...)
@@ -26,8 +43,20 @@
     trim_threads(threads)          at most MAX_THREADS threads and MAX_MAIL_CHARS characters: the
                                    newest message of each thread in full (up to NEWEST_CHARS), older
                                    ones cut to OLDER_CHARS, the oldest left out first
+    digest_threads(threads)        a compact digest, in the order given: each thread's headers (From,
+                                   To, Cc, Date, Subject), who wrote its other messages
+                                   (earlier_senders) and only its newest message cut to DIGEST_CHARS;
+                                   context.fit_mail then drops the last ones past
+                                   MAX_DIGEST_BLOCK_CHARS in all
+    select_threads(threads)        the first MAX_THREADS threads in today's full-text form
+                                   (trim_threads), every other one a digest (digest_threads)
     briefing_threads(command, ...) the briefing's Reply cards a request clearly names (their threads
                                    are read without a search)
+
+An Ask's search (planner.AskPlanner._search): run 1 may ask for up to MAX_SEARCHES searches; each is
+checked and run read-only (the computed dates added), their threads merged and de-duplicated by
+(account, thread id), at most MAX_READ_THREADS read in all; run 2, which has the mail in its prompt,
+never searches. Agent tasks (agent.owner) keep their own, smaller limit.
 
 Everything here is pure and works on data already fetched (gmail.GmailReader does the read-only
 API calls). The text lives in memory for one Ask only: nothing here logs or saves it.
@@ -41,14 +70,20 @@ import html
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import getaddresses
 from typing import Any
 
 from ..actions import REPLY, ProposedAction, email_address
 from ..format_chars import drop_format, has_format
 
-MAX_THREADS = 3
+MAX_THREADS = 3                # threads in the full-text form (trim_threads); more are a digest
+MAX_SEARCHES = 3               # searches one planner run 1 may ask for
+MAX_READ_THREADS = 25          # threads an Ask reads across its searches
+MAX_READ_ATTEMPTS = 40          # threads an Ask opens to find MAX_READ_THREADS a person wrote (the rest is automatic mail)
+SEARCH_COUNT_MAX = 100         # matching threads counted (ids only) to say "read N of M"
+DIGEST_CHARS = 800             # a digest keeps this much of each thread's newest message
+MAX_DIGEST_BLOCK_CHARS = 40_000   # the whole <mail> block of a digest (context.fit_mail)
 MAX_MAIL_CHARS = 16000
 NEWEST_CHARS = 6000
 OLDER_CHARS = 600
@@ -187,6 +222,9 @@ class MailThread:
     subject: str
     messages: tuple[MailMessage, ...]      # oldest first
     left_out: int = 0                      # older messages not shown
+    # A digest keeps only the newest message; who wrote the others (their From headers, once each, newest first
+    # after the newest message's own sender, at most MAX_PEOPLE) stays here, shown as one line and indexed.
+    earlier_senders: tuple[MailPerson, ...] = ()
 
     @property
     def chars(self) -> int:
@@ -223,15 +261,27 @@ class SearchGrounding:
     addresses: frozenset[str] = frozenset()
     people: Mapping[str, frozenset[str]] = field(default_factory=dict, hash=False)
     msgids: frozenset[str] = frozenset()
+    # Only the Ask planner sets these two (planner.AskPlanner._plan): ``synonyms`` lets a typed word of a
+    # SYNONYM_GROUPS group ground the group's other words (in words and phrases, never in from: / to: / cc:);
+    # ``time`` is the period the command's time words name, which Jarvis adds to the search (with_time_range).
+    synonyms: bool = False
+    time: "TimeRange | None" = None
 
-    def word(self, word: str) -> bool:
+    def typed(self, word: str) -> bool:
         """``word`` (casefolded) is one the owner typed (or the same word with another ending)."""
         return any(same_word(word, typed) for typed in self.words)
+
+    def word(self, word: str) -> bool:
+        """``typed``, or (with ``synonyms``) a word of a SYNONYM_GROUPS group the command typed a word of."""
+        if self.typed(word):
+            return True
+        return self.synonyms and any(_stem(word) in stems and any(_stem(typed) in stems for typed in self.words)
+                                     for stems in _SYNONYM_STEMS)
 
     def named_people(self) -> dict[str, frozenset[str]]:
         """The supplied people the command names (a name or address word of theirs was typed)."""
         return {address: words for address, words in self.people.items()
-                if any(len(word) >= 3 and word not in _ADDRESS_NOISE and self.word(word) for word in words)}
+                if any(len(word) >= 3 and word not in _ADDRESS_NOISE and self.typed(word) for word in words)}
 
 
 def search_words(text: str) -> set[str]:
@@ -269,9 +319,12 @@ def is_recent_query(query: Any) -> bool:
     return len(tokens) == len(_RECENT_TOKENS) and set(tokens) == _RECENT_TOKENS
 
 
-def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent: bool = False) -> str:
+def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent: bool = False,
+                extra_chars: int = 0, extra_tokens: int = 0) -> str:
     """``query`` with its spaces tidied, when Jarvis may run it; else QueryRefused. With ``recent``
-    (an Ask's own search only) RECENT_QUERY is allowed too, when the command is about mail."""
+    (an Ask's own search only) RECENT_QUERY is allowed too, when the command is about mail. ``extra_chars`` and
+    ``extra_tokens`` are what Jarvis itself added in code (with_time_range_counted: the command's dates and the
+    brackets round the planner's search): they do not count against MAX_QUERY_CHARS / MAX_QUERY_TOKENS."""
     if not isinstance(query, str):
         raise QueryRefused("The search is not text")
     text = " ".join(query.split())
@@ -281,8 +334,9 @@ def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent:
         if grounding is not None and not grounding.words & _MAIL_COMMAND_WORDS:
             raise QueryRefused("Jarvis reads your latest mail only when you ask about your email")
         return RECENT_QUERY
-    if len(text) > MAX_QUERY_CHARS:
-        raise QueryRefused(f"The search is too long ({len(text)} characters, at most {MAX_QUERY_CHARS})")
+    if len(text) - max(0, extra_chars) > MAX_QUERY_CHARS:
+        raise QueryRefused(f"The search is too long ({len(text) - max(0, extra_chars)} characters, "
+                           f"at most {MAX_QUERY_CHARS})")
     if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in query) or has_format(query) \
             or any(char in "<>|\\`;[]*=" for char in text):
         raise QueryRefused("The search has characters Jarvis does not allow")
@@ -294,12 +348,26 @@ def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent:
     if text.count('"') % 2:
         raise QueryRefused("The search's quotes do not match")
     tokens = _TOKEN_RE.findall(text)
-    if len(tokens) > MAX_QUERY_TOKENS:
+    if len(tokens) - max(0, extra_tokens) > MAX_QUERY_TOKENS:
         raise QueryRefused("The search has too many parts")
     named = grounding.named_people() if grounding is not None else {}
     narrowing = False
     depth = 0
+    # A from: / to: / cc: names a person: what follows it (its value, or the quoted phrase or bracket group after an
+    # empty "from:") is checked as a person's name or address (_owned_who: typed words only), never with the fixed
+    # related words, which only ground what the mail is about.
+    waiting: bool | None = None            # an empty from: / to: / cc: is waiting for its value (True: negated)
+    who_groups: list[tuple[int, bool]] = []   # the bracket depths of such groups (and whether negated)
     for token in tokens:
+        who: bool | None = who_groups[-1][1] if who_groups else None
+        if waiting is not None and token not in ("OR", "AND", "-"):
+            pending, waiting = waiting, None
+            if token in ("(", "{"):
+                depth += 1
+                who_groups.append((depth, pending))
+                continue
+            if token not in (")", "}"):
+                who = pending
         if token in ("(", "{"):
             depth += 1
             continue
@@ -307,11 +375,16 @@ def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent:
             depth -= 1
             if depth < 0:
                 raise QueryRefused("The search's brackets do not match")
+            while who_groups and who_groups[-1][0] > depth:
+                who_groups.pop()
             continue
         if token.startswith('"'):
             if len(token) < 3 or not _plain(token[1:-1]):
                 raise QueryRefused("A quoted phrase in the search is empty or has odd characters")
-            narrowing = _owned_text(token[1:-1], grounding, named) or narrowing
+            if who is not None:
+                narrowing = _owned_who(token[1:-1].strip(), grounding, named, who) or narrowing
+            else:
+                narrowing = _owned_text(token[1:-1], grounding, named) or narrowing
             continue
         if token in ("OR", "AND", "-"):
             continue
@@ -323,6 +396,8 @@ def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent:
             if not value:   # "subject:" before a quoted phrase or a bracket group, checked on its own
                 if _OPERATORS[operator] not in ("who", "text"):
                     raise QueryRefused(f"{operator}: needs a value")
+                if _OPERATORS[operator] == "who":
+                    waiting = negated
                 continue
             _check_value(operator, value)
             kind = _OPERATORS[operator]
@@ -339,6 +414,9 @@ def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent:
             raise QueryRefused(f"Jarvis does not run searches with {_short(name)}:")
         if not _plain(word):
             raise QueryRefused("A word in the search has odd characters")
+        if who is not None:
+            narrowing = _owned_who(word, grounding, named, negated or who) or narrowing
+            continue
         if negated:
             continue   # leaving mail out never reads more of it
         narrowing = _owned_text(word, grounding, named) or narrowing
@@ -411,7 +489,7 @@ def _owned_who(value: str, grounding: SearchGrounding | None, named: Mapping[str
         return not negated
     if at and (folded in grounding.addresses or folded in named):
         return True
-    if all(grounding.word(word) or any(word in person for person in named.values()) for word in words):
+    if all(grounding.typed(word) or any(word in person for person in named.values()) for word in words):
         return True
     raise QueryRefused("The search names someone you didn't mention; Jarvis searches only for what you asked")
 
@@ -445,6 +523,250 @@ def _check_value(operator: str, value: str) -> None:
             raise QueryRefused("Jarvis searches only the inbox, sent, starred, important or snoozed mail (never "
                                "spam or trash)")
         raise QueryRefused(f"{operator}: has a value Jarvis does not allow")
+
+
+# --------------------------------------------------------------------------
+# What Jarvis computes in code: time words -> Gmail dates, and a short fixed list of related words
+# --------------------------------------------------------------------------
+
+# A typed word of a group lets a search use the group's other words too ("internships or jobs" may search
+# internship, job, application, interview, recruiter, offer, position, role). Nothing else widens a search, and
+# the planner never extends this list: it is fixed here. "apply by" is two words; "by" is too short to matter.
+SYNONYM_GROUPS: dict[str, frozenset[str]] = {
+    "career": frozenset({"internship", "internships", "job", "jobs", "application", "applications", "interview",
+                         "recruiter", "offer", "position", "role"}),
+    "deadline": frozenset({"deadline", "deadlines", "due", "apply", "submit", "closes"}),
+}
+
+
+def _stem(word: str) -> str:
+    return word[:-1] if word.endswith("s") and len(word) > 3 else word
+
+
+_SYNONYM_STEMS = tuple(frozenset(_stem(word) for word in group) for group in SYNONYM_GROUPS.values())
+
+
+@dataclass(frozen=True)
+class TimeRange:
+    """The period a command's time words name: mail on or after ``after`` (a local date) and before ``before``."""
+
+    after: date | None = None
+    before: date | None = None
+
+    def operators(self) -> str:
+        """Gmail's words for it: "after:2026/12/06 before:2026/12/07" (dates are checked by check_query)."""
+        parts = [f"after:{self.after:%Y/%m/%d}"] if self.after else []
+        parts += [f"before:{self.before:%Y/%m/%d}"] if self.before else []
+        return " ".join(parts)
+
+
+_NUMBER_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+                 "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "couple": 2, "few": 3}
+_SPAN_RE = re.compile(r"\b(?:last|past|previous)\s+(?:(\d{1,3}|an?|one|two|three|four|five|six|seven|eight|nine|ten|"
+                      r"eleven|twelve|(?:a\s+)?couple(?:\s+of)?|(?:a\s+)?few)\s+)?(hour|day|week|month)s?\b")
+_THIS_RE = re.compile(r"\bthis\s+(week|month)\b")
+_TODAY_RE = re.compile(r"\btoday\b")
+_YESTERDAY_RE = re.compile(r"\byesterday\b")
+_WEEKDAYS = {"monday": 0, "mon": 0, "tuesday": 1, "tue": 1, "tues": 1, "wednesday": 2, "wed": 2, "thursday": 3,
+             "thu": 3, "thur": 3, "thurs": 3, "friday": 4, "fri": 4, "saturday": 5, "sat": 5, "sunday": 6, "sun": 6}
+_MONTHS = {"january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3, "april": 4, "apr": 4, "may": 5,
+           "june": 6, "jun": 6, "july": 7, "jul": 7, "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
+           "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12}
+_SINCE_WEEKDAY_RE = re.compile(r"\bsince\s+(" + "|".join(sorted(_WEEKDAYS, key=len, reverse=True)) + r")\b")
+_MONTH_PATTERN = "|".join(sorted(_MONTHS, key=len, reverse=True))
+_SINCE_MONTH_DAY_RE = re.compile(rf"\bsince\s+({_MONTH_PATTERN})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?\b")
+_SINCE_DAY_MONTH_RE = re.compile(rf"\bsince\s+(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({_MONTH_PATTERN})\b")
+# A date operator of the planner's, alone (a "-" in front of it, no bracket or quote in its value): one token of _TOKEN_RE.
+_OWN_DATE_TOKEN_RE = re.compile(r'-?(?:after|before|newer_than|older_than):[^\s(){}"]*', re.IGNORECASE)
+
+
+def _months_back(day: date, months: int) -> date:
+    index = day.year * 12 + day.month - 1 - months
+    year, month = divmod(index, 12)
+    month += 1
+    last = [31, 29 if year % 4 == 0 and (year % 100 or year % 400 == 0) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30,
+            31][month - 1]
+    return date(year, month, min(day.day, last))
+
+
+def _calendar_day(year: int, month: int, day: int) -> date | None:
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _periods(command: str, now: datetime) -> tuple[str, list[tuple[int, int, str, TimeRange]]]:
+    """(the command casefolded with its spaces tidied, every period it names as (start, end, kind, the period)): kind
+    is "day" (today, yesterday), "this" (this week / month), "span" (last / past N units) or "since"."""
+    folded = " ".join(str(command or "").casefold().split())
+    today = now.date()
+    found: list[tuple[int, int, str, TimeRange]] = []
+    for match in _TODAY_RE.finditer(folded):
+        found.append((match.start(), match.end(), "day", TimeRange(today)))
+    for match in _YESTERDAY_RE.finditer(folded):
+        found.append((match.start(), match.end(), "day", TimeRange(today - timedelta(days=1), today)))
+    for match in _THIS_RE.finditer(folded):
+        found.append((match.start(), match.end(), "this",
+                      TimeRange(today - timedelta(days=today.weekday()) if match.group(1) == "week"
+                                else today.replace(day=1))))
+    for match in _SPAN_RE.finditer(folded):
+        word, unit = re.sub(r"^a\s+", "", match.group(1) or "a").split()[0], match.group(2)
+        count = int(word) if word.isdigit() else _NUMBER_WORDS.get(word, 1)
+        if count < 1:
+            continue
+        if unit == "hour":
+            after = (now - timedelta(hours=min(count, 24 * 366))).date()
+        elif unit == "day":
+            after = today - timedelta(days=min(count, 3650))
+        elif unit == "week":
+            after = today - timedelta(weeks=min(count, 520))
+        else:
+            after = _months_back(today, min(count, 120))
+        found.append((match.start(), match.end(), "span", TimeRange(after)))
+    for match in _SINCE_WEEKDAY_RE.finditer(folded):
+        back = (today.weekday() - _WEEKDAYS[match.group(1)]) % 7 or 7
+        found.append((match.start(), match.end(), "since", TimeRange(today - timedelta(days=back))))
+    for match in _SINCE_MONTH_DAY_RE.finditer(folded):
+        found.append((match.start(), match.end(), "since", _since(today, _MONTHS[match.group(1)], int(match.group(2)))))
+    for match in _SINCE_DAY_MONTH_RE.finditer(folded):
+        found.append((match.start(), match.end(), "since", _since(today, _MONTHS[match.group(2)], int(match.group(1)))))
+    return folded, found
+
+
+def _widest(found: Sequence[TimeRange]) -> TimeRange | None:
+    found = [item for item in found if item.after is not None]
+    if not found:
+        return None
+    after = min(item.after for item in found if item.after)
+    before = max(item.before for item in found if item.before) if all(item.before for item in found) else None
+    return TimeRange(after, before)
+
+
+def time_range(command: str, now: datetime) -> TimeRange | None:
+    """The period ``command`` names, from the owner's local ``now``: today (after today), yesterday (after
+    yesterday, before today), this week (since Monday) / this month (since the 1st), last / past N hours / days /
+    weeks / months or "past week" / "last month" (rolling: after the date that long ago), since <weekday> (the
+    latest one before today) or since <month day> (this year, else last year). Several: the widest. None when it
+    names none. The words are the owner's own; email text is never looked at. Wherever they appear: what Jarvis
+    adds to a search is mail_time_range."""
+    return _widest([item[3] for item in _periods(command, now)[1]])
+
+
+_MAIL_NOUN = r"(?:e-?mails?|mails?|messages?|inbox|threads?)"
+# "emails from <period>", "mail since <period>", "emails <period>", "emails I got <period>", "received <period>" ...
+_TIED_AFTER_MAIL_RE = re.compile(
+    rf"\b{_MAIL_NOUN}\s+(?:(?:from|since|during|over|in|within|of|sent|received|got|(?:i|that|which|you)\s+"
+    rf"(?:got|get|received|sent|had|came|come|arrived)(?:\s+in)?)\s+)?(?:(?:the|this)\s+)?$")
+_TIED_AFTER_VERB_RE = re.compile(
+    r"\b(?:received|sent|got|get|gets|came|come|comes|arrived|emailed|mailed|delivered)\s+(?:(?:in|on|during|over|within|since|from)\s+)?"
+    r"(?:(?:the|this)\s+)?$")
+_TIED_RUN_RE = re.compile(r"\b(?:in|over|during|within|this)\s+(?:the\s+)?$")     # "in the last 2 weeks", "this past week"
+_TIED_BEFORE_MAIL_RE = re.compile(rf"^\s*(?:'s|\u2019s|s'|s\u2019)?\s+{_MAIL_NOUN}\b")      # "today's emails"
+_OF_RE = re.compile(r"^\s+of\b")                                                    # "the last day of classes"
+
+
+def _tied_to_mail(folded: str, start: int, end: int, kind: str) -> bool:
+    """The period at ``folded[start:end]`` is about when the mail itself came, not about something the mail talks
+    about: it follows "emails (from)", "received", "got" and the like, is "in / over / during the last N units" or "this
+    past week", or is followed by "'s emails". "the last day of classes" is not a period at all."""
+    before, after = folded[:start], folded[end:]
+    if kind in ("span", "this") and _OF_RE.match(after):
+        return False
+    if _TIED_BEFORE_MAIL_RE.match(after):
+        return True
+    if _TIED_AFTER_MAIL_RE.search(before) or _TIED_AFTER_VERB_RE.search(before):
+        return True
+    return kind == "span" and bool(_TIED_RUN_RE.search(before))
+
+
+def mail_time_range(command: str, now: datetime) -> TimeRange | None:
+    """The period of ``time_range`` that ``command`` ties to the mail itself ("emails from the last 2 weeks", "in the
+    past 3 days", "this past week", "received today", "today's emails", "since Monday" after "emails"): the only
+    one Jarvis adds to a search. A period about what the mail says ("my interview today", "assignments due this
+    week", "the last day of classes") is None, and the planner's own dates stay as it wrote them."""
+    folded, found = _periods(command, now)
+    return _widest([item[3] for item in found if _tied_to_mail(folded, item[0], item[1], item[2])])
+
+
+def _since(today: date, month: int, day: int) -> TimeRange:
+    when = _calendar_day(today.year, month, day)
+    if when is not None and when > today:
+        when = _calendar_day(today.year - 1, month, day)
+    return TimeRange(when)
+
+
+def _enclosed(text: str) -> bool:
+    """``text`` is one bracketed group: its first "(" closes at its last character."""
+    if not (text.startswith("(") and text.endswith(")")):
+        return False
+    depth = 0
+    for position, char in enumerate(text):
+        depth += (char == "(") - (char == ")")
+        if depth == 0:
+            return position == len(text) - 1
+    return False
+
+
+def _rebuild(query: str) -> str | None:
+    """``query`` without the planner's own date operators (anywhere, after a "(" or a "-" too; a bracket group or an OR
+    left empty by that goes with them), the rest exactly as written. None when a quote does not match (check_query
+    refuses that query on its own)."""
+    if query.count('"') % 2:
+        return None
+    out: list[tuple[str, bool]] = []     # (token, a space came before it)
+    last_end = 0
+    for match in _TOKEN_RE.finditer(query):
+        token = match.group(0)
+        spaced = bool(query[last_end:match.start()].strip() == "" and last_end != match.start())
+        last_end = match.end()
+        if _OWN_DATE_TOKEN_RE.fullmatch(token):
+            if out and out[-1][0] == "-":
+                out.pop()
+            continue
+        if token in ("OR", "AND") and (not out or out[-1][0] in ("(", "{", "OR", "AND", "-")):
+            continue
+        if token in (")", "}"):
+            while out and out[-1][0] in ("OR", "AND", "-"):
+                out.pop()
+            if out and out[-1][0] in ("(", "{"):
+                out.pop()
+                while out and (out[-1][0].endswith(":") or out[-1][0] == "-"):
+                    out.pop()
+                continue
+        out.append((token, spaced))
+    while out and out[-1][0] in ("OR", "AND", "-"):
+        out.pop()
+    text = ""
+    for index, (token, spaced) in enumerate(out):
+        if index and spaced and out[index - 1][0] not in ("(", "{") and token not in (")", "}"):
+            text += " "
+        text += token
+    return text
+
+
+def with_time_range_counted(query: str, span: TimeRange | None) -> tuple[str, int, int]:
+    """(``with_time_range``, the characters and the tokens Jarvis added to what the planner wrote: the dates and the
+    brackets). check_query does not count them against MAX_QUERY_CHARS / MAX_QUERY_TOKENS."""
+    if span is None or not span.operators():
+        return query, 0, 0
+    base = _rebuild(query)
+    if not base or not base.strip():
+        return query, 0, 0
+    text = base
+    if re.search(r"(?<!\S)OR(?!\S)", text) and not _enclosed(text):
+        text = f"({text})"
+    final = f"{text} {span.operators()}"
+    base = " ".join(base.split())
+    final = " ".join(final.split())
+    return final, len(final) - len(base), len(_TOKEN_RE.findall(final)) - len(_TOKEN_RE.findall(base))
+
+
+def with_time_range(query: str, span: TimeRange | None) -> str:
+    """``query`` carrying ``span``: the planner's own after: / before: / newer_than: / older_than: (outside quotes,
+    after a bracket or a "-" too) are replaced by Jarvis's, so the search covers exactly what the command said; a query
+    with OR is bracketed first so the dates apply to all of it. ``query`` unchanged without a period."""
+    return with_time_range_counted(query, span)[0]
 
 
 # --------------------------------------------------------------------------
@@ -726,6 +1048,48 @@ def trim_threads(threads: Sequence[MailThread], *, max_threads: int = MAX_THREAD
             left -= len(text)
         trimmed.append(replace(thread, messages=tuple(reversed(kept)), left_out=left_out))
     return trimmed
+
+
+def _earlier_senders(thread: MailThread) -> tuple[MailPerson, ...]:
+    """The people who wrote the messages of ``thread`` other than its newest, by address, once each, newest first,
+    without the newest message's own sender and without the thread's earlier digest line's."""
+    newest = thread.messages[-1].sender if thread.messages else None
+    seen = {newest.email.casefold()} if newest is not None and newest.email else set()
+    people: list[MailPerson] = []
+    for message in reversed(thread.messages[:-1]):
+        person = message.sender
+        if person is None or not person.email or person.email.casefold() in seen:
+            continue
+        seen.add(person.email.casefold())
+        people.append(person)
+    for person in thread.earlier_senders:
+        if person.email and person.email.casefold() not in seen:
+            seen.add(person.email.casefold())
+            people.append(person)
+    return tuple(people[:MAX_PEOPLE])
+
+
+def digest_threads(threads: Sequence[MailThread], *, max_threads: int = MAX_READ_THREADS,
+                   newest_chars: int = DIGEST_CHARS) -> list[MailThread]:
+    """A compact digest of at most ``max_threads`` threads, in the order given (the planner's merge order: people's
+    mail first, then automatic mail; context.fit_mail leaves out the last ones first): each keeps its headers (From,
+    To, Cc, Date and the subject), only its newest message cut to ``newest_chars`` (CUT_MARK at its end), and who wrote
+    its other messages (``earlier_senders``); those other messages count in ``left_out``."""
+    digest: list[MailThread] = []
+    for thread in [thread for thread in threads if thread.messages][:max_threads]:
+        newest = thread.messages[-1]
+        text, cut = _cut(newest.text, newest_chars)
+        digest.append(replace(thread, messages=(replace(newest, text=text, cut=cut or newest.cut),),
+                              left_out=thread.left_out + len(thread.messages) - 1,
+                              earlier_senders=_earlier_senders(thread)))
+    return digest
+
+
+def select_threads(threads: Sequence[MailThread]) -> list[MailThread]:
+    """``threads`` as the planner gets them: the first MAX_THREADS in today's full text (trim_threads), every other one
+    a digest (digest_threads), in the order given; as many as MAX_THREADS or fewer are all full text."""
+    first = trim_threads(threads[:MAX_THREADS])
+    return first + digest_threads(threads[MAX_THREADS:])
 
 
 # --------------------------------------------------------------------------

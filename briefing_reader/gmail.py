@@ -8,7 +8,9 @@ the threads an Ask is about (gmail.readonly only; GmailReader, a separate client
     encode_raw(message)          base64url text for users.messages.send
     thread_link(address, id)     the sent message's thread in Gmail (the card's Open link)
     GmailSender(account)         one account's sending: ready(), sign_in(), send(mail) -> SentMail
-    GmailReader(account)         Ask Jarvis's reading: available(), search(query), thread(id);
+    GmailReader(account)         Ask Jarvis's reading: available(), search(query),
+                                 search_counted(query, count_to=) (up to 100 matching ids, following
+                                 nextPageToken, ids only), thread(id);
                                  never signs in, never sends, never changes or deletes mail. The
                                  productivity bundle's follow-up list reads headers only through
                                  scan_ids(label=, days=, max_threads=), thread_metadata(id) and
@@ -705,6 +707,10 @@ class GmailSender:
 
 READ_RETRIES = 2              # reads are safe to retry
 MAX_SEARCH_THREADS = 3
+SEARCH_PAGE = 100             # ids of one search page (Gmail's own cap; ids only)
+SEARCH_COUNT_MAX = 100        # search_counted lists at most this many ids to count the matches
+SEARCH_COUNT_PAGES = 12       # ... in at most this many pages (a page may hold fewer ids than asked for)
+SEARCH_LIST_FIELDS = "threads(id),nextPageToken"
 # The follow-up list's header scan (the productivity bundle): the labels it lists, the categories the
 # inbox leaves out (Updates stay: a known correspondent's mail there is listed), the only headers it
 # reads and the field masks of its requests: never a snippet, a size or a body.
@@ -809,6 +815,38 @@ class GmailReader:
                 found.append(thread_id)
         logger.info("%s: a search found %d thread(s)", self.log_name, len(found[:max_threads]))
         return found[:max_threads]
+
+    def search_counted(self, query: str, *, count_to: int = SEARCH_COUNT_MAX) -> tuple[list[str], bool]:
+        """(the ids of up to ``count_to`` (at most SEARCH_COUNT_MAX) threads matching ``query`` (already checked by
+        ask.mail.check_query), newest first, never spam or trash; whether Gmail had more). Follows nextPageToken: ids
+        only (the field mask), read-only. "More" is Gmail's own word for it, a nextPageToken left over: a short page
+        says nothing (Gmail may return fewer ids than asked and still have more), so the pages are followed until
+        there is no token, ``count_to`` + 1 ids are in hand, or SEARCH_COUNT_PAGES pages were asked (a token left
+        then is "more" too)."""
+        count_to = max(1, min(int(count_to), SEARCH_COUNT_MAX))
+        found: list[str] = []
+        token = ""
+        with self._lock:
+            service = self._get_service()
+            for _page in range(SEARCH_COUNT_PAGES):
+                kwargs: dict[str, Any] = {"userId": "me", "q": query, "includeSpamTrash": False,
+                                          "maxResults": min(SEARCH_PAGE, count_to + 1 - len(found)),
+                                          "fields": SEARCH_LIST_FIELDS}
+                if token:
+                    kwargs["pageToken"] = token
+                answer = self._execute(service.users().threads().list(**kwargs), "searching")
+                answer = answer if isinstance(answer, dict) else {}
+                for item in answer.get("threads") or ():
+                    thread_id = item.get("id") if isinstance(item, dict) else None
+                    if isinstance(thread_id, str) and _GMAIL_ID_RE.fullmatch(thread_id) and thread_id not in found:
+                        found.append(thread_id)
+                token = answer.get("nextPageToken") if isinstance(answer.get("nextPageToken"), str) else ""
+                if not token or len(found) > count_to:
+                    break
+        more = len(found) > count_to or bool(token)
+        logger.info("%s: a search found %d thread(s)%s", self.log_name, min(len(found), count_to),
+                    " or more" if more else "")
+        return found[:count_to], more
 
     def thread(self, thread_id: str) -> dict[str, Any]:
         """users.threads.get (format=full) of one thread: its messages' headers and bodies, as

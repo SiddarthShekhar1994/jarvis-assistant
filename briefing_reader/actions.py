@@ -2267,6 +2267,7 @@ _ALREADY_TEXTS = {(RSVP, "yes"): "Already accepted", (RSVP, "no"): "Already decl
                   (CANCEL, ""): "Already cancelled"}
 _RAW_SHOWN = 160
 _MAX_WARNINGS_SHOWN = 2
+FOUND_NOTE_MARK = " was found in an email from "   # ask.validate's note for an address found in a mail's text
 _ACCOUNT_KINDS = frozenset({REPLY, EMAIL, RSVP, MOVE, CANCEL, SHARE})
 _OPEN_TEXTS = {REPLY: "Open thread", EMAIL: "Open", RSVP: "Open event", MOVE: "Open event",
                CANCEL: "Open event", SHARE: "Open request", SLACK: "Open in Slack", TODO: "Open",
@@ -2398,11 +2399,15 @@ def card_view(action: ProposedAction, today: date) -> CardView:
     detail = action.describe(today)
     if action.source == SOURCE_CAPTURE:
         detail = _SEPARATOR.join(part for part in (detail, capture_origin(action)) if part)
-    notes = list(action.warnings[:_MAX_WARNINGS_SHOWN])
+    # Where a recipient's address came from is never cut off: each "found in an email" note shows, then the first
+    # _MAX_WARNINGS_SHOWN of the other warnings.
+    warnings = action.warnings
     if action.web and action.link and idn_host(action.link):
         # In the detail, above Open page (the note is drawn below Deny / Done).
         detail = _SEPARATOR.join(part for part in (detail, IDN_WARNING) if part)
-        notes = [note for note in action.warnings if note != IDN_WARNING][:_MAX_WARNINGS_SHOWN]
+        warnings = tuple(note for note in warnings if note != IDN_WARNING)
+    found = [note for note in warnings if FOUND_NOTE_MARK in note]
+    notes = found + [note for note in warnings if FOUND_NOTE_MARK not in note][:_MAX_WARNINGS_SHOWN]
     if action.kind in (MOVE, CANCEL) and action.body and action.changes_event:
         notes.append(NOTE_NOT_SENT)
     if action.sends_mail:

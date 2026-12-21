@@ -161,6 +161,7 @@ from .ask import planner as ask_planner
 from .ask import prestart as ask_prestart
 from .ask.context import COMMAND_CAP, MEMORY_PROMPT_CAP, conversation_exchanges, kept_lines
 from .ask.files import default_reader
+from .ask.followup_block import about_followups
 from .ask.modes import (MODE_CAPTURE, MODE_DESKTOP, MODE_DOC, MODE_MEETING, MODE_NUDGE, MODE_PLAN, MODE_PREP,
                         MODE_REVISE, MODE_TASKS,
                         MODE_TITLES, ORIGIN_AUTO, ORIGIN_CHOICE, ORIGIN_TYPED, ModeInputs, ModeRequest)
@@ -299,6 +300,8 @@ class _PlanJob:
     cancel: threading.Event
     live: Any = None                    # the Ask's LiveTask (None: no LIVE view; the planner gets no keyword)
     conversation: tuple[Any, ...] = dataclasses.field(default=(), repr=False)   # said before (never "web:")
+    # The follow-up list's rows for a question about replies / follow-ups (ask.followup_block; None: not that question)
+    followups: Any = dataclasses.field(default=None, repr=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -436,6 +439,8 @@ class _AskWorker:
         extra: dict[str, Any] = {"live": job.live} if job.live is not None else {}
         if job.conversation:
             extra["conversation"] = job.conversation
+        if job.followups is not None:
+            extra["followups"] = job.followups
         if getattr(self._planner, "streams_words", False):
             extra["on_words"] = on_words
         outcome = self._planner.plan(job.text, briefing=job.briefing, page_ids=job.page_ids, cancel=job.cancel,
@@ -491,6 +496,7 @@ class AskController(QObject):
                  mode_inputs: Callable[[], ModeInputs] | None = None,
                  desktop_request: Callable[[str], Any] | None = None,
                  conversation: Callable[[], Sequence[Any]] | None = None,
+                 followups: Callable[[str], Any] | None = None,
                  parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.config = config
@@ -500,6 +506,9 @@ class AskController(QObject):
         self._route_flags = route_flags or RouteFlags
         self._memory = memory                 # (the notes the planner gets for a command, how many out); None: off
         self._conversation = conversation     # what was said before (conversation.Turn); None: no <conversation>
+        # The follow-up list's rows for the command (ask.followup_block.FollowupsContext), asked only when its words are
+        # about replies / follow-ups / waiting / owing (GUI thread; None: the planner never sees the list)
+        self._followups = followups
         self._mode_inputs = mode_inputs or ModeInputs   # the app's to-dos and deadlines (GUI thread)
         # A typed desktop request (ROUTE_DESKTOP; [desktop] on): the app takes it onto the HUD and answers a local
         # route there (None), or hands back the planner's job (ask.desktop_mode.DesktopJob). None: no desktop.
@@ -906,7 +915,8 @@ class AskController(QObject):
         self._running = running
         logger.info("Ask %d started", running.seq)
         self._worker.put(_PlanJob(running.seq, text, briefing, tuple(page_ids), running.cancel,
-                                  live=task if task is not NO_TASK else None, conversation=earlier))
+                                  live=task if task is not NO_TASK else None, conversation=earlier,
+                                  followups=self._followups_given(text) if kind == TASK_ASK else None))
         self.bar.take_request(text)          # accepted: the words leave the bar at once (Up brings them back)
         self.askStarted.emit(running.seq, text)
         self.bar.set_running(True)
@@ -1025,6 +1035,19 @@ class AskController(QObject):
         try:
             return self._memory(command)
         except Exception:  # noqa: BLE001 - only what the LIVE step shows
+            return None
+
+    def _followups_given(self, text: str) -> Any:
+        """The follow-up list's rows for ``text`` when it is about replies, follow-ups, waiting or owing (else, or when
+        they can't be had, None: the Ask goes on without them)."""
+        if self._followups is None or not about_followups(text):
+            return None
+        if not getattr(getattr(self.config, "ask", None), "read_mail", False):   # [ask] read_mail off: no mail list
+            return None
+        try:
+            return self._followups(text)
+        except Exception as exc:  # noqa: BLE001 - an Ask without the list is still an Ask
+            logger.warning("Ask: the follow-up list could not be read for the request (%s)", type(exc).__name__)
             return None
 
     def _earlier(self) -> tuple[Any, ...]:
