@@ -12,6 +12,7 @@ its place when it can't be.
                           keyboard focus: its Bring back stays offered), retryRequested(id) (a failed frame's Try
                           again: only one the app sent with "retry", once per sending), todoRequested(id, key, done) (the
                           box of a to-do frame's row: ticked or not), goItemRequested(id, token) (a to-do row's Go: the app holds the link),
+                          laterRequested / scheduleRequested / nextUndoRequested (a NEXT UP row's Later and Schedule, the toast's Undo),
                           settingRequested(id, key, on) (a settings frame's press: a row's
                           box "tick:<n>" or a button's word), codeRequested(id, key, ask) (a code frame's press),
                           meetingRequested(id, key, card, why) (a meeting frame's press; ``why``: the owner's optional
@@ -243,11 +244,13 @@ class BoardBridge(QObject):
                  deliver: Callable[[protocol.Request], None] | None = None, counts: Counter[str] | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  retryable: Callable[[], Collection[str]] = frozenset,
-                 meetings: Callable[[], Mapping[str, tuple[Collection[str], Collection[str]]]] | None = None) -> None:
+                 meetings: Callable[[], Mapping[str, tuple[Collection[str], Collection[str]]]] | None = None,
+                 next_up: Callable[[], Mapping[str, Mapping[str, int]]] | None = None) -> None:
         super().__init__(parent)
         self._known = known
         self._retryable = retryable
         self._meetings = meetings
+        self._next_up = next_up
         self._retries: deque[float] = deque()
         self._deliver = deliver
         self._clock = clock
@@ -281,7 +284,8 @@ class BoardBridge(QObject):
                 return
             request = protocol.check_request(kind, payload, self._known(),
                                              self._retryable() if kind == "retry" else (),
-                                             self._meetings() if kind == "meeting" and self._meetings else None)
+                                             self._meetings() if kind == "meeting" and self._meetings else None,
+                                             self._next_up() if kind in ("later", "schedule") and self._next_up else None)
         except protocol.Refused as refused:
             self._drop(word, refused.reason)
             return
@@ -529,6 +533,9 @@ class BoardView(QWidget):
     briefingRequested = Signal(str, int, str, str)   # a briefing frame's button: the frame, its row, the word
     #                                                  (BRIEFING_ACTS) and the row's token
     goItemRequested = Signal(str, str)               # a to-do row's Go: the frame, the row's Go token (the app holds the link)
+    laterRequested = Signal(str, str, str, str)      # a NEXT UP row's Later: the frame, the row's ref, a choice word, a picked time
+    scheduleRequested = Signal(str, str, int, str)   # ... its Schedule: the frame, the ref, an offered slot's index (-1 none), a picked time
+    nextUndoRequested = Signal(str)                  # the toast's Undo: its token
     todoRequested = Signal(str, str, bool)           # a to-do frame's box: the frame, the row's key, ticked (True) or not
     settingRequested = Signal(str, str, bool)        # a settings frame's press: the frame, its key ("tick:<n>" or a
     #                                                  button's word: protocol.SETTING_ACTS), ticked (True) or not
@@ -574,6 +581,8 @@ class BoardView(QWidget):
         self._retryable: set[str] = set()    # frames sent with "retry" whose Try again was not asked for since
         # The ids a "meeting" frame names (its cards, its listed meetings): a press about any other is refused.
         self._meeting_ids: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+        # The refs of a NEXT UP frame's rows and how many slots each was sent: a Later or Schedule press about any other is refused.
+        self._next_rows: dict[str, dict[str, int]] = {}
         # The app's frames as the page has them, in the order they came: each frame's last message and its picture's
         # data: URL. The read-only tiles show them if the board falls back (also after messages were queued or sent).
         self._frames: dict[str, dict[str, Any]] = {}
@@ -751,6 +760,11 @@ class BoardView(QWidget):
                 self._meeting_ids[frame_id] = protocol.meeting_ids(self._frames[frame_id].get("body"))
             else:
                 self._meeting_ids.pop(frame_id, None)
+            rows = protocol.next_up_rows(self._frames[frame_id])
+            if rows:
+                self._next_rows[frame_id] = rows
+            else:
+                self._next_rows.pop(frame_id, None)
             if group_id:
                 self._frame_group.setdefault(frame_id, group_id)
         elif kind == "remove":
@@ -759,6 +773,7 @@ class BoardView(QWidget):
             self._known.clear()
             self._retryable.clear()
             self._meeting_ids.clear()
+            self._next_rows.clear()
             self._frames.clear()
             self._pictures.clear()
             self._groups.clear()
@@ -782,6 +797,7 @@ class BoardView(QWidget):
         self._known.discard(frame_id)
         self._retryable.discard(frame_id)
         self._meeting_ids.pop(frame_id, None)
+        self._next_rows.pop(frame_id, None)
         self._frames.pop(frame_id, None)
         self._pictures.pop(frame_id, None)
         self._frame_group.pop(frame_id, None)
@@ -991,7 +1007,8 @@ class BoardView(QWidget):
         self._connect(page, profile)
         channel = QWebChannel(page)
         bridge = BoardBridge(page, known=lambda: self._known, deliver=self._on_request, counts=self._requests,
-                             retryable=lambda: self._retryable, meetings=lambda: self._meeting_ids)
+                             retryable=lambda: self._retryable, meetings=lambda: self._meeting_ids,
+                             next_up=lambda: self._next_rows)
         channel.registerObject("bridge", bridge)
         page.setWebChannel(channel, self._main_world)
         view.setPage(page)
@@ -1162,6 +1179,12 @@ class BoardView(QWidget):
             self.todoRequested.emit(request.frame_id, request.key, request.on)
         elif kind == "go_item":
             self.goItemRequested.emit(request.frame_id, request.token)
+        elif kind == "later":
+            self.laterRequested.emit(request.frame_id, request.ref, request.when, request.at)
+        elif kind == "schedule":
+            self.scheduleRequested.emit(request.frame_id, request.ref, request.slot, request.at)
+        elif kind == "next_undo":
+            self.nextUndoRequested.emit(request.token)
         elif kind == "setting":
             self.settingRequested.emit(request.frame_id, request.key, request.on)
         elif kind == "code":

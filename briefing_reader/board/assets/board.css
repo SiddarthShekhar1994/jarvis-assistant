@@ -304,6 +304,50 @@ button.td-box:focus-visible, :root.keys button.td-box:focus { outline: 2px solid
 .td-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }       /* a briefing item's buttons, under its summary */
 .td-acts .bf-act { height: 22px; padding: 0 8px; font-size: 11px; }
 .td-row.done .td-go { visibility: hidden; }              /* (a row the owner just ticked: nothing left to go to) */
+/* NEXT UP's Later and Schedule (the "Next up" plan, part 3a): two .f-act buttons over the row's right end, shown on hover and while the
+   keyboard is inside the row (they are always in the page, so Tab reaches them), and a popover on the body (fixed, over the frames). */
+.td-row { position: relative; }
+.td-tools {
+  position: absolute; right: 0; top: 50%; z-index: 1; display: flex; gap: 6px; padding-left: 16px; transform: translateY(-50%);
+  background: linear-gradient(90deg, transparent, var(--tile) 16px); opacity: 0; pointer-events: none;
+  transition: opacity calc(120ms * var(--k)) var(--ease-out);
+}
+.td-row.has-go .td-tools { right: 66px; }
+.td-row:hover .td-tools, .td-row:focus-within .td-tools, .td-row.tools-open .td-tools { opacity: 1; pointer-events: auto; }
+.td-row.done .td-tools { display: none; }
+.td-tool { height: 24px; padding: 0 10px; font-size: 12px; }
+.td-tool:focus-visible, :root.keys .td-tool:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
+.td-back {                                               /* "back from later": a small mark after the words */
+  margin-left: 8px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 2px; color: var(--ink-2);
+  font-style: normal; font-size: 9px; line-height: 12px; letter-spacing: .14em; text-transform: uppercase; vertical-align: 1px;
+}
+.td-meta.sched { color: var(--ok); }                     /* the block is on the calendar: "✓ Sat 10 AM" */
+.td-meta.sched.wait { color: var(--amber); }
+.td-pop {
+  position: fixed; z-index: 26; width: 292px; padding: 12px; background: rgba(2, 10, 14, .98); border: 1px solid var(--line-strong);
+  box-shadow: 0 0 0 1px #000, 0 18px 40px rgba(0, 0, 0, .7); color: var(--ink-2);
+}
+.td-pop-h { margin: 0 0 10px; color: var(--ink-1); font: 600 9.5px/12px var(--font-mono); letter-spacing: .2em; text-transform: uppercase; }
+.td-pop .td-slot { display: flex; justify-content: space-between; width: 100%; height: 32px; margin-bottom: 6px; font-size: 13px; }
+.td-pop .td-slot:focus-visible, :root.keys .td-pop button:focus { outline: 2px solid var(--focus); outline-offset: 1px; }
+.td-slot-tag { color: var(--ok); font: 500 9.5px/12px var(--font-mono); letter-spacing: .14em; text-transform: uppercase; }
+.td-pick { color: var(--ink-3); }
+.td-pop-note { margin: 8px 0 0; color: var(--ink-3); font: 400 11.5px/16px var(--font-body); }
+.td-days { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
+.td-times { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; max-height: 164px; overflow-y: auto; padding-right: 2px; }
+.td-pop .td-day, .td-pop .td-time { height: 26px; padding: 0 8px; justify-content: center; font-size: 12px; }
+.td-pop .td-day[aria-pressed="true"], .td-pop .td-time[aria-pressed="true"] {
+  border-color: var(--line-strong); background: var(--tile-focus); color: #fff;
+}
+.td-pop-foot { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; }
+.td-set[disabled] { opacity: .45; cursor: default; }
+.td-toast {                                              /* the app's one line about a Later or Schedule press */
+  position: fixed; left: 50%; bottom: 176px; z-index: 27; display: flex; align-items: center; gap: 12px; max-width: 520px;
+  transform: translateX(-50%); padding: 9px 12px; background: rgba(2, 10, 14, .98); border: 1px solid var(--line-strong);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .55); color: var(--ink-1); font: 500 11px/15px var(--font-mono); letter-spacing: .1em;
+  text-transform: uppercase;
+}
+.td-toast .f-act { height: 24px; padding: 0 10px; font-size: 11px; }
 .td-note { margin: 8px 0 0; padding-top: 8px; border-top: 1px solid var(--line-faint); color: var(--amber-tx);
            font: 400 12px/17px var(--font-body); }
 

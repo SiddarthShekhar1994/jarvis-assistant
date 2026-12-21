@@ -128,7 +128,8 @@ from . import (alive, approvals_view, batch, brief_view, briefing_view, context_
                standing_view, states_view, transcript_view, voice_approve, voice_fx)
 from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, career_daily, career_done,
                desk_view, digest,
-               go_links, overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan, trust)
+               go_links, next_up_ui, overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan,
+               trust)
 from . import dock as dock_mod
 from .standing import inbox as inbox_run
 from . import holo, home, hud, window_chrome
@@ -6961,6 +6962,7 @@ class AppController(QObject):
             todo_auto.Ledger(Path(config.data_dir), self._tn_db) if self._tn_db else None)
         # Next up part 1b: the link of the card a row was made from, kept here (never in Notion) so the row's Go opens it.
         self._tl: go_links.NotionLinkStore | None = go_links.NotionLinkStore(config.data_dir) if self._tn_db else None
+        self.next_up = next_up_ui.NextUp(self, config.data_dir)   # Later and Schedule on the board's NEXT UP rows (next_up_ui.py)
         self._next_up_keys: frozenset[str] | None = None   # the titles the canvas's NEXT UP frame lists now (None: it is not up)
         self._ta_busy = False                      # a worker is adding rows
         self._ta_flight: set[str] = set()          # card ids whose row is being added
@@ -10945,11 +10947,24 @@ class AppController(QObject):
         self._batch_result(action_id, result, error, status)
         own = self._ca_inflight.pop(action_id, None)
         ok = result is not None and error is None and status in (STATUS_CREATED, STATUS_EXISTS, STATUS_SENT)
+        self._next_up_result(action_id, ok)
         if own is not None:
             self._ca_finished(action_id, action, status, ok)
         elif ok and action is not None:
             self._tr_note(action, "approve")         # the owner's click went through
         self._ca_schedule()          # the next card that may go by itself goes now (one at a time)
+
+    def _next_up_result(self, action_id: str, ok: bool) -> None:
+        """A calendar card's call is in: when it is the block a NEXT UP row's Schedule asked for, the board's toast says so (with
+        the card's own Undo) and the row shows its mark. Never raises."""
+        try:
+            outcome = self.next_up.on_card_result(action_id, ok)
+            desk = getattr(getattr(self, "look", None), "desk", None)
+            if outcome is not None and desk is not None:
+                desk.toast(outcome.text, outcome.undo)
+                desk._refresh_now()  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001 - the card's own result is what matters
+            logger.debug("Next up: a block's result was not told (%s)", type(exc).__name__)
 
     def _calendar_result(self, action_id: str, action: ProposedAction | None, result: ExecResult | None,
                          error: ExecError | None, status: str, *, saved: bool = False) -> None:

@@ -91,7 +91,7 @@ import shiboken6
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QApplication, QWidget
 
-from . import go_links, holo, hud
+from . import go_links, holo, hud, next_up_time
 from . import live as live_events
 from . import pictures, snapshots, todo_done, todo_notion, todo_rescan
 from .board import ask_frames
@@ -344,6 +344,11 @@ class DeskController(QObject):
         go_item = getattr(view, "goItemRequested", None)
         if go_item is not None:
             go_item.connect(self._on_go_item)
+        for name, handler in (("laterRequested", self._on_later), ("scheduleRequested", self._on_schedule),
+                              ("nextUndoRequested", self._on_next_undo)):
+            signal = getattr(view, name, None)
+            if signal is not None:
+                signal.connect(handler)
         setting = getattr(view, "settingRequested", None)
         if setting is not None:
             setting.connect(self._on_setting)
@@ -812,6 +817,81 @@ class DeskController(QObject):
             return
         opened = go_links.open_with(link, opener)
         self.counts["go_item:opened" if opened else "go_item:refused"] += 1
+
+    def _next_up_row(self, frame_id: str, ref: str) -> dict[str, Any] | None:
+        """The open row of a NEXT UP frame the app sent that has ``ref`` (what a Later or Schedule press may be about); None for any
+        other frame or row."""
+        message = self.feed.frame_message(frame_id) or {}
+        if message.get("kind") != "todos" or message.get("title") != board_protocol.NEXT_UP_TITLE:
+            return None
+        rows = (message.get("body") or {}).get("rows")
+        return next((item for item in rows or () if isinstance(item, dict) and item.get("ref") == ref
+                     and item.get("state") == "open" and item.get("text")), None)
+
+    def _on_later(self, frame_id: str, ref: str, when: str, at: str) -> None:
+        """The Later of a NEXT UP row (board.protocol's "later" request, checked): only an open row this frame has goes to the app's
+        next_up controller, which hides it until that time (a file on this PC; Notion is never written) and says so in a toast
+        with its Undo. Counted by word only."""
+        controller = getattr(self.host, "next_up", None)
+        row = self._next_up_row(frame_id, ref)
+        moment = next_up_time.parse_moment(at) if at else None
+        if row is None or controller is None or (at and moment is None) or bool(when) == bool(at):
+            self.counts["later:refused"] += 1
+            return
+        self._next_up_done("later", controller.later(ref, word=when, at=moment))
+
+    def _on_schedule(self, frame_id: str, ref: str, slot: int, at: str) -> None:
+        """The Schedule of a NEXT UP row (board.protocol's "schedule" request, checked): an open row this frame has, and either the
+        slot of that row it was sent (its time is read from the frame the app sent, never from the page) or a picker time. The
+        app's next_up controller asks for the Google Calendar block through its own cards (every rule of theirs holds); the row's
+        title and its Go link (the app's own table: the page never has it) are the event's title and notes."""
+        controller = getattr(self.host, "next_up", None)
+        row = self._next_up_row(frame_id, ref)
+        if row is None or controller is None:
+            self.counts["schedule:refused"] += 1
+            return
+        slots = row.get("slots") or []
+        if slot >= 0:
+            start = next_up_time.parse_moment(slots[slot]["at"]) if slot < len(slots) else None
+        else:
+            start = next_up_time.parse_moment(at)
+        if start is None or (slot >= 0) == bool(at):
+            self.counts["schedule:refused"] += 1
+            return
+        title = str(row.get("text") or "")
+        link = self.go_links.resolve(row.get("go", "")) if row.get("go") else ""
+        minutes = next_up_time.block_minutes(title, row.get("summary", ""))
+        self._next_up_done("schedule", controller.schedule(ref, title, link, start, minutes, offered=slot >= 0))
+
+    def _on_next_undo(self, token: str) -> None:
+        """The toast's Undo (board.protocol's "next_undo" request, checked): the app's next_up controller brings a row back or
+        runs the card's own Undo, only for a token it gave. Counted by word only."""
+        controller = getattr(self.host, "next_up", None)
+        taken = controller is not None and bool(controller.undo(token))
+        self.counts["next_undo:taken" if taken else "next_undo:refused"] += 1
+        if taken:
+            self._refresh_now()
+
+    def _next_up_done(self, word: str, outcome: Any) -> None:
+        self.counts[f"{word}:taken" if outcome.ok else f"{word}:refused"] += 1
+        self.toast(outcome.text, outcome.undo)
+        self._refresh_now()
+
+    def toast(self, text: str, undo: str = "") -> None:
+        """The app's one line to the page about a Later or Schedule press (the board's "toast" message); ``undo`` is the token of
+        its Undo ("" none). Never raises."""
+        words = board_frames.clean(" ".join(str(text or "").split()), board_protocol.TITLE_CAP)
+        if words:
+            self._send([{"type": "toast", "text": words, "undo": undo if board_protocol.NEXT_UNDO_RE.fullmatch(undo or "") else ""}])
+
+    def _refresh_now(self) -> None:
+        """The Now group is drawn again at once (the row that left or came, its mark), not at its next sync."""
+        try:
+            now = getattr(getattr(self, "canvas", None), "now", None)
+            if now is not None:
+                now.refresh()
+        except Exception as exc:  # noqa: BLE001 - the next sync does it
+            logger.debug("Board: the Now group was not refreshed (%s)", type(exc).__name__)
 
     def _on_setting(self, frame_id: str, key: str, on: bool) -> None:
         """A press on the settings card (board.protocol's "setting" request, checked): only a frame this board holds as a

@@ -968,10 +968,11 @@ class PageTests(unittest.TestCase):
 
     def test_the_renderer_checks_the_new_fields_and_holds_no_word_of_the_data_in_an_attribute(self) -> None:
         renderer = self.renderer()
-        self.assertIn("onlyKeys(data, ['rows', 'note'])", renderer)
+        self.assertIn("onlyKeys(data, ['rows', 'note', 'later', 'pick'])", renderer)    # (later, pick: Later and Schedule)
         self.assertIn("TODO_NOTES.indexOf(data.note) < 0", renderer)
-        self.assertIn("['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token']",
-                      renderer)    # (summary, go, host, acts: the Next-up plan)
+        self.assertIn("['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token',\n"
+                      "                             'ref', 'slots', 'back', 'sched', 'sched_wait']", renderer)
+        # (summary, go, host, acts: the Next-up plan; ref, slots, back, sched: Later and Schedule)
         self.assertIn("row.unsaved === true && row.state === 'done'", renderer)
         self.assertIn("make('p', 'td-note', TODO_NOTE_WORDS[data.note])", renderer)     # the page's own words, by code
         self.assertNotIn("innerHTML", renderer)

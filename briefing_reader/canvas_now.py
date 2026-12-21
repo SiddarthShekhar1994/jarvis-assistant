@@ -314,17 +314,25 @@ class NowController(QObject):
         rundown = getattr(host, "rundown", None)
         made = rundown.current(getattr(host, "_briefing", None)) if rundown is not None else None
         top = rundown.next_up_items(made) if made is not None and hasattr(rundown, "next_up_items") else []
+        plan = None                                     # Later and Schedule (part 3a): what the app keeps and the free times
+        controller = getattr(host, "next_up", None)
+        if controller is not None:
+            try:
+                plan = controller.plan(hour24)
+            except Exception as exc:  # noqa: BLE001 - the list without Later and Schedule
+                logger.debug("Now: Later and Schedule were not read (%s)", type(exc).__name__)
         built = board_frames.from_todos(todos, deadlines, frame_id="now-todos", now=now, statuses=statuses,
                                         done_keys=ticked, as_of=read_at, hour24=hour24, notion=notion, note=note, go=go,
-                                        briefing=top, next_up=True)
+                                        briefing=top, next_up=True, plan=plan)
         if (built.frame or {}).get("status") != "ok":
             return None                                 # nothing to do: no frame at rest
 
         def build(frame_id: str) -> Any:
             made_now = board_frames.from_todos(todos, deadlines, frame_id=frame_id, now=now, statuses=statuses,
                                                done_keys=ticked, as_of=read_at, hour24=hour24, notion=notion, note=note,
-                                               go=go, briefing=top, next_up=True)
-            self._listed = frozenset(go_links.title_key(row.get("text", "")) for row in _rows_of(made_now)) - {""}
+                                               go=go, briefing=top, next_up=True, plan=plan)
+            hidden = frozenset(plan.hidden_titles) if plan is not None else frozenset()   # (put off to later: not drawn again)
+            self._listed = (frozenset(go_links.title_key(row.get("text", "")) for row in _rows_of(made_now)) | hidden) - {""}
             if top and hasattr(rundown, "note_next_up"):
                 rundown.note_next_up(frame_id, top, made_now)      # (a press on a row's own buttons finds its item)
             return made_now

@@ -140,6 +140,15 @@ Cases:
                (the frame and the token, nothing else); a row without one has no Go button; no attribute holds a link
                or a token; the tick still asks "todo" alone; a ticked row's Go goes; hostile words stay text; bodies with a
                bad summary or token are refused by the page and the protocol
+    next_later Later and Schedule on the NEXT UP rows (the "Next up" plan, part 3a) in the real canvas page: the two buttons are
+               in every open row, shown on a real hover and while the keyboard is inside the row (and not otherwise), left
+               of the Go; a real click opens the popover (Later: the app's choices; Schedule: the row's own free times, a
+               Free tag on each) and a real click on a choice posts "later" / "schedule" with the frame, the ref and the
+               choice or the slot's index; Pick a time: the days and half hours the app offered, Set posting the picked
+               time; the keyboard opens a popover (Enter), walks it (arrows) and Esc closes it and gives the button the
+               focus back; a row put off is gone from the frame (its count in the meta), a row back from later is marked, a
+               row with its block shows the check and its time and no Schedule; the toast with its Undo posting
+               "next_undo" and its token; hostile bodies refused by the page and the protocol; stills
     todo_tick  the to-do tick (PLAN-todo part 1) in the real canvas page: the boxes of open and done rows are real
                buttons (role checkbox, a 32 px hit area, none on a WAITS row); a real click ticks (the classes, the
                strike across the words, DONE, the app told once with the frame, the key and the state), the row slides
@@ -1099,6 +1108,8 @@ def main(case: str) -> dict[str, Any]:
         report.update(todo_tick_case(make, wait_until, pump, main_world, settle_end))
     elif case == "todo_go":
         report.update(todo_go_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "next_later":
+        report.update(next_later_case(make, wait_until, pump, main_world, settle_end))
     elif case == "settings":
         report.update(settings_case(make, wait_until, pump, main_world, settle_end))
     elif case == "code":
@@ -6515,6 +6526,314 @@ def todo_go_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_
     report["blocked"] = counts.get("blocked", {})
     report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
     settle_end(report, board)
+    return report
+
+
+LATER_ROWS = """JSON.stringify(Array.from(document.querySelectorAll('#board .td-row')).map(function (r) {
+  var tools = r.querySelector('.td-tools');
+  var buttons = tools ? Array.from(tools.querySelectorAll('button')) : [];
+  var go = r.querySelector('button.td-go');
+  var tb = tools ? tools.getBoundingClientRect() : null, rb = r.getBoundingClientRect();
+  var side = r.querySelector('.td-meta');
+  var back = r.querySelector('.td-back');
+  return {title: r.querySelector('.td-text > span').textContent, tools: buttons.map(function (b) { return b.textContent; }),
+          opacity: tools ? parseFloat(getComputedStyle(tools).opacity) : null,
+          events: tools ? getComputedStyle(tools).pointerEvents : null,
+          inside: tb ? (tb.left >= rb.left && tb.right <= rb.right && tb.top >= rb.top - 1 && tb.bottom <= rb.bottom + 1) : null,
+          clear_of_go: tb && go ? tb.right <= go.getBoundingClientRect().left : null,
+          names: buttons.map(function (b) { return b.getAttribute('aria-labelledby').split(' ').map(function (id) {
+            return document.getElementById(id).textContent; }).join(' | '); }),
+          side: side.textContent, side_cls: side.className, back: back ? back.textContent : null,
+          has_go: !!go, cls: r.className, top: Math.round(rb.top), height: Math.round(rb.height),
+          btn_box: buttons.map(function (b) { var x = b.getBoundingClientRect(); return [Math.round(x.width), Math.round(x.height)]; })};
+}))"""
+
+LATER_POP = """JSON.stringify((function () {
+  var pop = document.querySelector('.td-pop');
+  if (!pop) { return null; }
+  var box = pop.getBoundingClientRect();
+  var active = document.activeElement;
+  return {head: pop.querySelector('.td-pop-h').textContent, role: pop.getAttribute('role'),
+          items: Array.from(pop.querySelectorAll('.td-slot')).map(function (b) {
+            return [b.firstChild.textContent, b.querySelector('small') ? b.querySelector('small').textContent : '']; }),
+          notes: Array.from(pop.querySelectorAll('.td-pop-note')).map(function (n) { return n.textContent; }),
+          days: Array.from(pop.querySelectorAll('.td-day')).map(function (b) { return [b.textContent, b.getAttribute('aria-pressed')]; }),
+          times: Array.from(pop.querySelectorAll('.td-time')).map(function (b) { return [b.textContent, b.getAttribute('aria-pressed')]; }),
+          set: pop.querySelector('.td-set') ? pop.querySelector('.td-set').disabled : null,
+          inside_view: box.left >= 0 && box.top >= 0 && box.right <= window.innerWidth && box.bottom <= window.innerHeight,
+          box: [Math.round(box.left), Math.round(box.top), Math.round(box.width), Math.round(box.height)],
+          focus: active ? (active.textContent || '').slice(0, 30) : '', focus_in: pop.contains(active),
+          z: getComputedStyle(pop).zIndex, position: getComputedStyle(pop).position,
+          open_row: Array.from(document.querySelectorAll('.td-row.tools-open')).length};
+})())"""
+
+
+def next_later_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """The Next-up plan, part 3a: Later and Schedule in the real canvas page (see the module doc's "next_later")."""
+    import tempfile
+    from datetime import date, datetime, timedelta
+
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from briefing_reader import next_up_time
+    from briefing_reader.board import frames, protocol
+    from briefing_reader.board.frames import NextUpItem
+    from briefing_reader.go_links import GoLinks, TodoGo
+    from briefing_reader.rundown import RundownItem
+    from briefing_reader.todo_notion import NotionTodo
+
+    report: dict[str, Any] = {}
+    now = datetime(2026, 11, 17, 10, 0)
+    tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    store = next_up_time.LaterStore(tmp.name)
+    mail = "https://mail.google.com/mail/u/0/#all/abc123"
+    links = GoLinks()
+    go = TodoGo(links, [RundownItem(key="k1", title="Fill the Harbor Lights survey", why="Survey link from the Harbor Lights mail.",
+                                    link=mail)])
+    rows = [NotionTodo("0123456789abcdef0123456789abcdef", "Adatum online assessment", "Not started", date(2026, 11, 20), "",
+                       kind="Homework"),
+            NotionTodo("fedcba9876543210fedcba9876543210", "Fill the Harbor Lights survey", "Not started", date(2026, 11, 18), "",
+                       kind="Homework"),
+            NotionTodo("00112233445566778899aabbccddeeff", "Lab write-up for the seminar", "Not started", date(2026, 11, 24), "",
+                       kind="Homework")]
+    brief = [NextUpItem(title="Prepare the Contoso demo", key="c1", why="Demo on Friday.", when="Fri",
+                        link="https://example.org/demo", acts=("review",), token="0a1b2c3d", due=date(2026, 11, 20))]
+    busy = [next_up_time.brief_of(type("E", (), dict(title="Class", start=datetime(2026, 11, 17, 10, 0),
+                                                      end=datetime(2026, 11, 17, 12, 0), all_day_start=None, all_day_end=None,
+                                                      free=False, declined=False, calendar_id="primary"))())]
+
+    def model(card_state: Any = None, at_: datetime = now) -> dict[str, Any]:
+        plan = next_up_time.Plan(store, at_, events=busy, card_state=card_state or (lambda _card: ""))
+        built = frames.from_todos([], [], frame_id="nl1", now=at_, notion=rows, go=go, briefing=brief, next_up=True, plan=plan)
+        return dict(built.frame, group="g1", changed=False)
+
+    host, board = _canvas2_start(make, wait_until, pump, (1440, 900))
+    report["ready"] = board.is_ready()
+    board.set_motion("lively")
+    later_asked: list[list[Any]] = []
+    sched_asked: list[list[Any]] = []
+    undo_asked: list[str] = []
+    other_asked: list[str] = []
+    board.laterRequested.connect(lambda frame_id, ref, word, at_: later_asked.append([frame_id, ref, word, at_]))
+    board.scheduleRequested.connect(lambda frame_id, ref, slot, at_: sched_asked.append([frame_id, ref, slot, at_]))
+    board.nextUndoRequested.connect(lambda token: undo_asked.append(token))
+    board.goItemRequested.connect(lambda frame_id, token: other_asked.append("go"))
+    board.todoRequested.connect(lambda frame_id, key, done: other_asked.append("todo"))
+    first = model()
+    report["frame_body_keys"] = sorted(first["body"])
+    report["refs"] = [row["ref"] for row in first["body"]["rows"]]
+    report["slots_of_rows"] = [len(row.get("slots", [])) for row in first["body"]["rows"]]
+    _canvas2_put(board, [first])
+    pump(2.0)
+
+    def table() -> list[dict[str, Any]]:
+        raw = main_world(board, LATER_ROWS)
+        return json.loads(raw)
+
+    def popup() -> Any:
+        return json.loads(main_world(board, LATER_POP))
+
+    def rect(selector: str, text: str, scope: str = "#board .td-row") -> dict[str, float]:
+        script = ("JSON.stringify((function () { var r = Array.from(document.querySelectorAll(%s))"
+                  ".find(function (x) { return x.textContent.indexOf(%s) >= 0; }).querySelector(%s)"
+                  ".getBoundingClientRect(); return {left: r.left, top: r.top, width: r.width, height: r.height}; })())")
+        return json.loads(main_world(board, script % (json.dumps(scope), json.dumps(text), json.dumps(selector))))
+
+    def centre(box: dict[str, float]) -> QPoint:
+        return QPoint(int(box["left"] + box["width"] / 2), int(box["top"] + box["height"] / 2))
+
+    def hover(row_text: str) -> None:
+        box = rect(".td-text", row_text)
+        QTest.mouseMove(board.web_view().focusProxy(), centre(box))
+        pump(0.5)
+
+    def away() -> None:
+        QTest.mouseMove(board.web_view().focusProxy(), QPoint(40, 700))
+        pump(0.5)
+
+    def click(selector: str, row_text: str) -> None:
+        hover(row_text)                                                       # (the buttons are there on hover)
+        QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         centre(rect(selector, row_text)))
+        pump(0.5)
+
+    def click_pop(selector: str, text: str) -> None:
+        script = ("JSON.stringify((function () { var r = Array.from(document.querySelectorAll('.td-pop ' + %s))"
+                  ".find(function (x) { return x.textContent.indexOf(%s) >= 0; }).getBoundingClientRect();"
+                  "return {left: r.left, top: r.top, width: r.width, height: r.height}; })())")
+        box = json.loads(main_world(board, script % (json.dumps(selector), json.dumps(text))))
+        QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre(box))
+        pump(0.4)
+
+    def key(code: Any) -> None:
+        QTest.keyClick(board.web_view().focusProxy(), code)
+        pump(0.3)
+
+    def focus_button(row_text: str, word: str) -> None:
+        main_world(board, "(function () { var r = Array.from(document.querySelectorAll('#board .td-row')).find(function (x) {"
+                          "return x.textContent.indexOf(%s) >= 0; }); Array.from(r.querySelectorAll('.td-tool')).find(function (b) {"
+                          "return b.textContent === %s; }).focus(); return 1; })()" % (json.dumps(row_text), json.dumps(word)))
+        pump(0.4)
+
+    # 1. the buttons are in every open row, there only on hover or keyboard focus within the row, left of the Go
+    away()
+    report["rest"] = table()
+    hover("Adatum online assessment")
+    report["hovered"] = {row["title"]: row for row in table()}
+    away()
+    focus_button("Lab write-up", "Later")
+    report["focused"] = {row["title"]: row for row in table()}
+    report["active_after_focus"] = main_world(board, "document.activeElement.textContent")
+    main_world(board, "document.activeElement.blur()")
+    away()
+
+    # 2. Later: a real click opens the popover with the app's choices; a real click on one posts it
+    click(".td-tool", "Adatum online assessment")
+    report["later_pop"] = popup()
+    stills = os.environ.get("JARVIS_PROBE_STILLS", "")
+    if stills:
+        Path(stills).mkdir(parents=True, exist_ok=True)
+        host.grab().save(str(Path(stills) / "next_later_1.png"))
+    click_pop(".td-slot", "Tomorrow")
+    report["later_asked"] = [list(item) for item in later_asked]
+    report["pop_after_later"] = popup()
+
+    # 3. Schedule: the row's own free times (a survey gets half hours), a real click on the second posts its index
+    away()
+    click(".td-tool:nth-child(2)", "Fill the Harbor Lights survey")
+    report["sched_pop"] = popup()
+    if stills:
+        host.grab().save(str(Path(stills) / "next_later_2.png"))
+    click_pop(".td-slot", report["sched_pop"]["items"][1][0])
+    report["sched_asked"] = [list(item) for item in sched_asked]
+    away()
+
+    # 4. Pick a time (Schedule): the days and half hours the app offered; Set posts the picked time
+    click(".td-tool:nth-child(2)", "Lab write-up")
+    click_pop(".td-pick", "Pick a time")
+    report["pick_pop"] = popup()
+    click_pop(".td-day", "Tomorrow")
+    click_pop(".td-time", "9:30 AM")
+    report["pick_after"] = popup()
+    if stills:
+        host.grab().save(str(Path(stills) / "next_later_3.png"))
+    click_pop(".td-set", "Set")
+    report["sched_asked_after_pick"] = [list(item) for item in sched_asked]
+    report["pop_after_pick"] = popup()
+    away()
+
+    # 5. the keyboard: Enter on a focused button opens it, the arrows walk it, Esc closes it and gives the button the focus back
+    focus_button("Lab write-up", "Later")
+    key(Qt.Key.Key_Return)
+    report["key_open"] = popup()
+    key(Qt.Key.Key_Down)
+    report["key_down"] = popup()["focus"]
+    key(Qt.Key.Key_Down)
+    key(Qt.Key.Key_Down)
+    report["key_down3"] = popup()["focus"]
+    key(Qt.Key.Key_Down)
+    report["key_wrap"] = popup()["focus"]
+    key(Qt.Key.Key_Escape)
+    report["key_esc"] = popup()
+    report["key_esc_focus"] = main_world(board, "document.activeElement.textContent")
+    report["key_esc_ask"] = [item for item in other_asked]
+    key(Qt.Key.Key_Return)                                                      # opens again, then Enter on a choice posts
+    key(Qt.Key.Key_Return)
+    report["later_asked_after_keys"] = [list(item) for item in later_asked]
+    away()
+
+    # 6. a press outside puts the popover away; the same button again too
+    click(".td-tool", "Adatum online assessment")
+    report["outside_open"] = popup() is not None
+    QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(80, 780))
+    pump(0.4)
+    report["outside_closed"] = popup() is None
+
+    # 7. the app's frames: a row put off is gone (and counted), one back from later marked, one with its block shows the check
+    store.hide("nt-0123456789abcdef0123456789abcdef", datetime(2026, 11, 17, 19, 0), "Tonight 7 PM", now)
+    board.apply(model())
+    pump(1.5)
+    report["after_hide"] = [row["title"] for row in table()]
+    report["meta_after_hide"] = main_world(board, "document.querySelector('#board .frame .f-meta').textContent")
+    store.hide("nt-fedcba9876543210fedcba9876543210", datetime(2026, 11, 17, 10, 30), "Today", now)
+    board.apply(model(at_=datetime(2026, 11, 17, 10, 40)))
+    pump(1.5)
+    report["after_back"] = {row["title"]: row for row in table()}
+    report["order_after_back"] = [row["title"] for row in table()]
+    store.block(report["refs"][3], "a1b2c3d4e5f60719", datetime(2026, 11, 21, 10, 0), datetime(2026, 11, 21, 11, 0), "Sat 10 AM")
+    store.block(report["refs"][1], "a1b2c3d4e5f60718", datetime(2026, 11, 21, 12, 0), datetime(2026, 11, 21, 13, 0), "Sat 12 PM")
+    board.apply(model(card_state=lambda card: "added" if card.endswith("19") else "waits", at_=datetime(2026, 11, 17, 10, 40)))
+    pump(1.5)
+    report["after_block"] = {row["title"]: row for row in table()}
+    if stills:
+        host.grab().save(str(Path(stills) / "next_later_4.png"))
+
+    # 8. the toast and its Undo
+    board.apply({"type": "toast", "text": "Later: Tomorrow 9 AM", "undo": "u0123456789ab"})
+    pump(0.6)
+    report["toast"] = json.loads(main_world(board, """JSON.stringify((function () {
+      var t = document.querySelector('.td-toast'); if (!t) { return null; }
+      var b = t.getBoundingClientRect();
+      return {text: t.querySelector('.td-toast-text').textContent, undo: t.querySelector('button') ? t.querySelector('button').textContent : null,
+              role: t.getAttribute('role'), inside: b.left >= 0 && b.right <= window.innerWidth && b.bottom <= window.innerHeight};
+    })())"""))
+    if stills:
+        host.grab().save(str(Path(stills) / "next_later_5.png"))
+    undo_box = json.loads(main_world(board, "JSON.stringify((function () { var r = document.querySelector('.td-toast button')"
+                                            ".getBoundingClientRect(); return {left: r.left, top: r.top, width: r.width, height: r.height}; })())"))
+    QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre(undo_box))
+    pump(0.4)
+    report["undo_asked"] = list(undo_asked)
+    report["toast_after_undo"] = main_world(board, "document.querySelectorAll('.td-toast').length")
+    board.apply({"type": "toast", "text": "Couldn't add it", "undo": ""})
+    pump(0.4)
+    report["toast_no_undo"] = main_world(board, "document.querySelector('.td-toast').querySelectorAll('button').length")
+
+    # 9. nothing but the app's own words is in an attribute, hostile words stay text
+    report["no_leak"] = json.loads(main_world(board, """JSON.stringify({
+        attrs: Array.from(document.querySelectorAll('#board .frame *, .td-pop *, .td-toast *')).some(function (el) {
+          return Array.from(el.attributes).some(function (a) { return /https?:|g[0-9a-f]{20}|nt-[0-9a-f]{32}|ti-[0-9a-f]{20}|2026-/.test(a.value); }); }),
+        made: document.querySelectorAll('#board .frame img, #board .frame a, #board .frame script').length})"""))
+    report["other_asked"] = list(other_asked)
+
+    # 10. bodies the page and the protocol refuse
+    base = {"type": "frame", "id": "bad", "kind": "todos", "title": "Bad", "meta": "", "status": "ok",
+            "status_text": "", "status_meta": "", "waits": "", "changed": False, "pinned": False, "closed": False}
+    row = {"text": "x", "meta": "", "state": "open", "key": "a1b2c3d4e5f60718", "ref": "a1b2c3d4e5f60718"}
+    slot = {"at": "2026-11-18T09:00", "text": "Tomorrow 9-10 AM"}
+    bad = [
+        dict(base, body={"rows": [dict(row, state="done")]}),
+        dict(base, body={"rows": [dict(row, ref="bad ref")]}),
+        dict(base, body={"rows": [dict(row, slots=[slot] * 4)]}),
+        dict(base, body={"rows": [dict(row, slots=[dict(slot, at="2026-11-18T09:15")])]}),
+        dict(base, body={"rows": [dict(row, slots=[dict(slot, url="https://example.org/")])]}),
+        dict(base, body={"rows": [dict(row, back=False)]}),
+        dict(base, body={"rows": [dict(row, sched_wait=True)]}),
+        dict(base, body={"rows": [{k: v for k, v in dict(row, slots=[slot]).items() if k != "ref"}]}),
+        dict(base, body={"rows": [row], "later": [{"word": "soon", "text": "x"}]}),
+        dict(base, body={"rows": [row], "pick": {"days": [], "h24": False}}),
+        dict(base, body={"rows": [row], "pick": {"days": [{"day": "2026-11-18", "text": "T", "from": "06:30"}], "h24": False}}),
+        dict(base, body={"rows": [row], "link": "https://example.org/"}),
+        {"type": "toast", "text": "x", "undo": "g0123456789abcdef0123"},
+        {"type": "toast", "text": "", "undo": ""},
+        {"type": "toast", "text": "x", "undo": "", "link": "https://example.org/"},
+    ]
+    report["page_refuses"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in bad]
+    refused = []
+    for item in bad:
+        try:
+            protocol.check_message(item, set())
+            refused.append(False)
+        except protocol.Refused:
+            refused.append(True)
+    report["protocol_refuses"] = refused
+    report["bad_frames"] = main_world(board, "document.querySelectorAll('#title-bad').length")
+    counts = board.counts()
+    report["blocked"] = counts.get("blocked", {})
+    report["requests_refused"] = {key_: value for key_, value in counts.items() if key_.startswith("refused:")}
+    settle_end(report, board)
+    tmp.cleanup()
     return report
 
 

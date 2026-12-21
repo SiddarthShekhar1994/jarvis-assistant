@@ -40,6 +40,15 @@
   var TODO_KEY = /^[A-Za-z0-9_-]{1,40}$/;      // a to-do row's key (board.protocol.TODO_KEY_CAP)
   var NOTION_KEY = /^nt-[0-9a-f]{32}$/;         // a Notion row's key (board.protocol._NOTION_KEY): exactly this, or no key
   var TODO_NOTES = ['unsaved', 'share'];       // the words under a to-do list, by code (board.protocol.TODO_NOTES)
+  var LATER_WORDS = ['tonight', 'tomorrow', 'weekend'];     // a Later choice (board.protocol.LATER_WORDS)
+  var MOMENT = /^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[03]0$/;   // a slot's start
+  var PICK_DAY = /^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/;
+  var PICK_CLOCK = /^([01][0-9]|2[0-3]):[03]0$/;
+  var PICK_FIRST = 7 * 60;                      // the picker's times: 7:00 to 23:00 every half hour (board.protocol.PICK_*)
+  var PICK_LAST = 23 * 60;
+  var PICK_STEP = 30;
+  var UNDO_TOKEN = /^u[0-9a-f]{12}$/;           // a toast's Undo token (board.protocol.NEXT_UNDO_RE)
+  var TOAST_MS = 12000;                         // a toast stays this long
   // The to-do tick (the mock's timings, each x --k except the beat): the row slides to its place SLIDE_MS after the
   // beat BEAT_MS (an un-tick: UNDO_MS), and the owner's tick stands in for the app's frame for HOLD_MS at most.
   var TICK = {beat: 900, undo: 250, slide: 340, hold: 8000, grace: 80};
@@ -131,7 +140,11 @@
     keysFirst: 'Enter open big · P pin', keysSecond: 'Del close · Esc ask bar', dot: '·',
     approvalsKey: 'Ctrl 3', pin: 'Pin', unpin: 'Unpin', openBig: 'Open big', close: 'Close', frameWord: ' frame',
     waits: 'Waits', done: 'Done', tick: 'Mark done', untick: 'Mark not done', pictureOnly: 'Picture only', unread: 'Unread',
-    notSaved: 'Not saved', go: 'Go \u2197',
+    notSaved: 'Not saved', go: 'Go \u2197', later: 'Later', schedule: 'Schedule', backFromLater: 'Back from later',
+    laterWhen: 'Come back when?', scheduleWhen: 'Do this when?', pickTime: 'Pick a time\u2026', pickTitle: 'Pick a time',
+    free: 'Free', noFree: 'No free time found in the next days.', calNote: 'Adds a block to your Google Calendar.',
+    laterNote: 'The row hides until then. Nothing else changes.', set: 'Set', backBack: 'Back', undo: 'Undo',
+    daysWord: 'Day', timesWord: 'Time',
     board: 'Board', frame: ' frame', frames: ' frames', waitsCount: ' waits', all: 'All', pinned: 'Pinned',
     clear: 'Clear', show: 'Show', newAbove: 'New answer above', moreBelow: ' more below', boardCleared: 'Board cleared',
     pinsFull: '6 pins at most · unpin one first', strip: 'Frames on the board', waitsOnYou: ', waits on you',
@@ -332,13 +345,317 @@
     });
   };
 
+  // ---- Later and Schedule on the NEXT UP rows (the "Next up" plan, part 3a) ---------------------------------------------
+  // A row with a "ref" has two buttons that show on hover and while the keyboard is inside the row. Each opens a small popover
+  // (kept on the body, over the frames): Later - the choices the app sent; Schedule - the free times the app sent for that row;
+  // both end with "Pick a time...": a day (the next 7, the app's own words) and a half hour from 7:00 to 23:00. A press posts the
+  // frame, the row's ref and the choice, a slot's index or the picked time - never a word of the row, never a link. The app
+  // answers with a frame (the row leaves, or shows its time) and a toast.
+
+  function slotOk(slot) {
+    return onlyKeys(slot, ['at', 'text']) && typeof slot.at === 'string' && MOMENT.test(slot.at)
+      && words(slot.text, CAPS.meta) && slot.text !== '';
+  }
+
+  function rowLaterOk(row) {                   // the fields of a NEXT UP row: all need its ref, and an open row with words
+    var any = row.slots !== undefined || row.back !== undefined || row.sched !== undefined || row.sched_wait !== undefined;
+    if (row.ref === undefined) {
+      return !any;
+    }
+    return todoKey(row.ref) && row.state === 'open' && row.text !== ''
+      && (row.slots === undefined || (list(row.slots, 3) && row.slots.length > 0 && row.slots.every(slotOk)))
+      && (row.back === undefined || row.back === true)
+      && (row.sched === undefined || (words(row.sched, CAPS.meta) && row.sched !== ''))
+      && (row.sched_wait === undefined || (row.sched_wait === true && row.sched !== undefined));
+  }
+
+  function laterOk(choices) {
+    return list(choices, LATER_WORDS.length) && choices.every(function (choice) {
+      return onlyKeys(choice, ['word', 'text']) && LATER_WORDS.indexOf(choice.word) >= 0
+        && words(choice.text, CAPS.meta) && choice.text !== '';
+    }) && new Set(choices.map(function (choice) { return choice.word; })).size === choices.length;
+  }
+
+  function pickOk(pick) {
+    return onlyKeys(pick, ['days', 'h24']) && typeof pick.h24 === 'boolean' && list(pick.days, 7) && pick.days.length > 0
+      && pick.days.every(function (day) {
+        return onlyKeys(day, ['day', 'text', 'from']) && typeof day.day === 'string' && PICK_DAY.test(day.day)
+          && words(day.text, 16) && day.text !== '' && typeof day.from === 'string' && PICK_CLOCK.test(day.from)
+          && clockMinutes(day.from) >= PICK_FIRST && clockMinutes(day.from) <= PICK_LAST;
+      });
+  }
+
+  function clockMinutes(text) {                // "07:30" -> 450
+    return parseInt(text.slice(0, 2), 10) * 60 + parseInt(text.slice(3), 10);
+  }
+
+  function clockText(minutes, h24) {           // 450 -> "7:30 AM" ("07:30" with the 24-hour clock)
+    var h = Math.floor(minutes / 60), m = minutes % 60;
+    if (h24) {
+      return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m;
+    }
+    return (h % 12 || 12) + ':' + (m < 10 ? '0' : '') + m + (h < 12 ? ' AM' : ' PM');
+  }
+
+  var tdPop = null;                            // the open popover: {el, trigger, row, close}
+
+  function closeTdPop(refocus) {
+    var pop = tdPop;
+    if (!pop) {
+      return false;
+    }
+    tdPop = null;
+    pop.row.classList.remove('tools-open');
+    if (pop.el.parentNode) {
+      pop.el.parentNode.removeChild(pop.el);
+    }
+    if (refocus && pop.trigger && pop.trigger.isConnected && typeof pop.trigger.focus === 'function') {
+      pop.trigger.focus({preventScroll: true});
+    }
+    return true;
+  }
+
+  function placePop(pop, trigger) {            // under the button (above it when there is no room), inside the view
+    var box = trigger.getBoundingClientRect();
+    var width = pop.offsetWidth, height = pop.offsetHeight;
+    var left = Math.max(8, Math.min(box.right - width, window.innerWidth - width - 8));
+    var top = box.bottom + 6;
+    if (top + height > window.innerHeight - 8) {
+      top = Math.max(8, box.top - height - 6);
+    }
+    pop.style.left = Math.round(left) + 'px';
+    pop.style.top = Math.round(top) + 'px';
+  }
+
+  function popItems(el) {
+    return Array.prototype.filter.call(el.querySelectorAll('button'), function (item) { return !item.disabled; });
+  }
+
+  function popKey(event) {                     // the arrows walk the buttons (Tab does too); Esc is the page's own (onKey)
+    var key = event.key;
+    var forward = key === 'ArrowDown' || key === 'ArrowRight', backward = key === 'ArrowUp' || key === 'ArrowLeft';
+    if (!forward && !backward && key !== 'Home' && key !== 'End') {
+      return;
+    }
+    var items = popItems(tdPop.el);
+    var at = items.indexOf(document.activeElement);
+    var next = key === 'Home' ? 0 : key === 'End' ? items.length - 1
+      : (at < 0 ? 0 : (at + (forward ? 1 : -1) + items.length) % items.length);
+    if (items[next]) {
+      items[next].focus({preventScroll: true});
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  function popHead(pop, words_) {
+    pop.appendChild(make('h4', 'td-pop-h', words_));
+  }
+
+  function postChoice(kind, payload) {         // the two requests the popovers make, each by its own word
+    if (kind === 'later') {
+      post('later', payload);
+    } else {
+      post('schedule', payload);
+    }
+  }
+
+  function showPick(pop, frameId, row, data, kind) {       // the picker: a day, a half hour, Set
+    pop.textContent = '';
+    popHead(pop, WORDS.pickTitle);
+    var days = data.pick ? data.pick.days : [];
+    var h24 = !!(data.pick && data.pick.h24);
+    var chosen = {day: days.length ? days[0] : null, time: ''};
+    var dayBox = make('div', 'td-days');
+    dayBox.setAttribute('role', 'group');
+    dayBox.setAttribute('aria-label', WORDS.daysWord);
+    var timeBox = make('div', 'td-times');
+    timeBox.setAttribute('role', 'group');
+    timeBox.setAttribute('aria-label', WORDS.timesWord);
+    var set = button('f-act td-set', '', function () {
+      if (!chosen.day || !chosen.time) {
+        return;
+      }
+      var payload = {id: frameId, ref: row.ref, at: chosen.day.day + 'T' + chosen.time};
+      closeTdPop(false);
+      postChoice(kind, payload);
+    });
+    set.textContent = WORDS.set;
+    set.disabled = true;
+    function fillTimes() {
+      timeBox.textContent = '';
+      chosen.time = '';
+      set.disabled = true;
+      if (!chosen.day) {
+        return;
+      }
+      for (var at = Math.max(PICK_FIRST, clockMinutes(chosen.day.from)); at <= PICK_LAST; at += PICK_STEP) {
+        (function (minutes) {
+          var stamp = (minutes < 600 ? '0' : '') + Math.floor(minutes / 60) + ':' + (minutes % 60 ? '30' : '00');
+          var item = button('f-act td-time', '', function () {
+            Array.prototype.forEach.call(timeBox.children, function (other) { other.setAttribute('aria-pressed', 'false'); });
+            item.setAttribute('aria-pressed', 'true');
+            chosen.time = stamp;
+            set.disabled = false;
+          });
+          item.textContent = clockText(minutes, h24);
+          item.setAttribute('aria-pressed', 'false');
+          timeBox.appendChild(item);
+        })(at);
+      }
+    }
+    days.forEach(function (day) {
+      var chip = button('f-act td-day', '', function () {
+        Array.prototype.forEach.call(dayBox.children, function (other) { other.setAttribute('aria-pressed', 'false'); });
+        chip.setAttribute('aria-pressed', 'true');
+        chosen.day = day;
+        fillTimes();
+      });
+      chip.textContent = day.text;
+      chip.setAttribute('aria-pressed', String(day === chosen.day));
+      dayBox.appendChild(chip);
+    });
+    var back = button('f-act td-back-btn', '', function () { showList(pop, frameId, row, data, kind, true); });
+    back.textContent = WORDS.backBack;
+    var foot = make('div', 'td-pop-foot');
+    foot.append(back, set);
+    pop.append(dayBox, timeBox, foot);
+    fillTimes();
+    var first = dayBox.firstChild;
+    if (first) {
+      first.focus({preventScroll: true});
+    }
+    placePop(pop, tdPop ? tdPop.trigger : pop);
+  }
+
+  function showList(pop, frameId, row, data, kind, focus) {   // the choices (Later) or the free times (Schedule), then "Pick a time"
+    pop.textContent = '';
+    var later = kind === 'later';
+    popHead(pop, later ? WORDS.laterWhen : WORDS.scheduleWhen);
+    var items = later ? (data.later || []).map(function (choice) {
+      return {text: choice.text, tag: '', press: function () { return {when: choice.word}; }};
+    }) : (row.slots || []).map(function (slot, index) {
+      return {text: slot.text, tag: WORDS.free, press: function () { return {slot: index}; }};
+    });
+    items.forEach(function (item) {
+      var node = button('f-act td-slot', '', function () {
+        var payload = item.press();
+        payload.id = frameId;
+        payload.ref = row.ref;
+        closeTdPop(false);
+        postChoice(kind, payload);
+      });
+      node.appendChild(make('span', '', item.text));
+      if (item.tag) {
+        node.appendChild(make('small', 'td-slot-tag', item.tag));
+      }
+      pop.appendChild(node);
+    });
+    if (!later && items.length === 0) {
+      pop.appendChild(make('p', 'td-pop-note', WORDS.noFree));
+    }
+    if (data.pick) {
+      var pick = button('f-act td-slot td-pick', '', function () { showPick(pop, frameId, row, data, kind); });
+      pick.appendChild(make('span', '', WORDS.pickTime));
+      pop.appendChild(pick);
+    }
+    pop.appendChild(make('p', 'td-pop-note', later ? WORDS.laterNote : WORDS.calNote));
+    if (focus !== false) {
+      var firstItem = popItems(pop)[0];
+      if (firstItem) {
+        firstItem.focus({preventScroll: true});
+      }
+    }
+    placePop(pop, tdPop ? tdPop.trigger : pop);
+  }
+
+  function openTdPop(kind, trigger, frameId, row, data, line) {
+    var same = tdPop && tdPop.trigger === trigger;
+    closeTdPop(false);
+    if (same) {
+      return;                                  // the button again: the popover goes
+    }
+    var pop = make('div', 'td-pop');
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', kind === 'later' ? WORDS.laterWhen : WORDS.scheduleWhen);
+    pop.addEventListener('keydown', popKey);
+    pop.addEventListener('mousedown', function (event) { event.stopPropagation(); });
+    tdPop = {el: pop, trigger: trigger, row: line};
+    line.classList.add('tools-open');
+    document.body.appendChild(pop);
+    showList(pop, frameId, row, data, kind);
+  }
+
+  function laterTools(frameId, row, data, title) {   // the two buttons of an open NEXT UP row (hover and focus within show them)
+    todoSeq += 1;
+    var tools = make('span', 'td-tools');
+    title.id = title.id || 'td-tt-' + todoSeq;
+    var line = null;
+    [['later', WORDS.later], ['schedule', WORDS.schedule]].forEach(function (kind) {
+      if (kind[0] === 'schedule' && row.sched) {
+        return;                                // the block is on its way or made: no second one from here
+      }
+      var node = button('f-act td-tool', '', function () {
+        openTdPop(kind[0], node, frameId, row, data, node.closest('.td-row') || tools);
+      });
+      node.textContent = kind[1];
+      node.id = 'td-b-' + kind[0] + '-' + todoSeq;
+      node.setAttribute('aria-labelledby', node.id + ' ' + title.id);      // "Later" + the row's own words, by reference
+      node.setAttribute('aria-haspopup', 'dialog');
+      tools.appendChild(node);
+    });
+    return tools;
+  }
+
+  document.addEventListener('mousedown', function (event) {    // a press outside the popover puts it away
+    if (tdPop && !tdPop.el.contains(event.target) && !(event.target.closest && event.target.closest('.td-tool'))) {
+      closeTdPop(false);
+    }
+  }, true);
+
+  // The app's one line about a Later or Schedule press: a small bar over the frames, with Undo when the app gave a token.
+  var tdToast = null;
+
+  function showToast(text, undo) {
+    if (tdToast) {
+      clearTimeout(tdToast.timer);
+      if (tdToast.el.parentNode) {
+        tdToast.el.parentNode.removeChild(tdToast.el);
+      }
+    }
+    var el = make('div', 'td-toast');
+    el.setAttribute('role', 'status');
+    el.appendChild(make('span', 'td-toast-text', text));
+    var hide = function () {
+      if (tdToast && tdToast.el === el) {
+        clearTimeout(tdToast.timer);
+        tdToast = null;
+      }
+      if (el.parentNode) {
+        el.parentNode.removeChild(el);
+      }
+    };
+    if (undo) {
+      var press = button('f-act td-toast-undo', '', function () {
+        hide();
+        post('next_undo', {token: undo});
+      });
+      press.textContent = WORDS.undo;
+      el.appendChild(press);
+    }
+    document.body.appendChild(el);
+    tdToast = {el: el, timer: setTimeout(hide, TOAST_MS)};
+  }
+
   KINDS.todos = function (body, frame) {
     var data = frame.body;
-    if (!onlyKeys(data, ['rows', 'note'])
-        || (data.note !== undefined && data.note !== '' && TODO_NOTES.indexOf(data.note) < 0)) {
+    if (!onlyKeys(data, ['rows', 'note', 'later', 'pick'])
+        || (data.note !== undefined && data.note !== '' && TODO_NOTES.indexOf(data.note) < 0)
+        || (data.later !== undefined && !laterOk(data.later)) || (data.pick !== undefined && !pickOk(data.pick))) {
       throw new TypeError('todos');
     }
-    var rows = rowsOf(data, ['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token'], function (row) {
+    var rows = rowsOf(data, ['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token',
+                             'ref', 'slots', 'back', 'sched', 'sched_wait'], function (row) {
       return words(row.text, CAPS.title) && words(row.meta, CAPS.meta) && TODO_STATES.indexOf(row.state) >= 0
         && (row.summary === undefined          // one line under the words: only a row with words has one
             || (words(row.summary, SUMMARY_CAP) && row.summary !== '' && row.text !== ''))
@@ -352,8 +669,9 @@
         && (row.key === undefined || row.key === ''       // a key: a row with words that is not WAITS (a box to press)
             || (todoKey(row.key) && row.text !== '' && row.state !== 'waits'))
         && (row.unsaved === undefined      // true only on a done row with a box: its change is kept here, not in Notion yet
-            || (row.unsaved === true && row.state === 'done' && typeof row.key === 'string' && row.key !== ''));
-    }, ['key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token']);
+            || (row.unsaved === true && row.state === 'done' && typeof row.key === 'string' && row.key !== ''))
+        && rowLaterOk(row);
+    }, ['key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token', 'ref', 'slots', 'back', 'sched', 'sched_wait']);
     var standing = false;                      // a row shows the owner's tick, not the app's state
     var anyGo = rows.some(function (row) { return row.go !== undefined && row.text !== ''; });   // (the rows share a Go column)
     rows.forEach(function (row, index) {
@@ -376,12 +694,16 @@
       var text = make('span', 'td-text');
       var title = make('span', '', row.text);
       text.appendChild(title);                      // inside, so the line through the words runs across wrapped lines
+      if (row.back && state === 'open') {
+        text.appendChild(make('em', 'td-back t-badge', WORDS.backFromLater));   // it came back from Later: first in its bucket
+      }
       if (row.summary) {
         text.appendChild(make('div', 'td-sum', row.summary));   // one line under the words, clipped (never wrapped)
       }
-      var side = make('span', 'td-meta t-badge', state === 'waits' ? WORDS.waits
-                      : state === 'done' ? (unsaved ? WORDS.notSaved : WORDS.done) : row.meta);
-      var info = {frame: frame.id, key: key, order: order, meta: row.meta, done: state === 'done', box: box,
+      var shown = row.sched || row.meta;               // a block already on the calendar takes the due words' place
+      var side = make('span', 'td-meta t-badge' + (row.sched ? (row.sched_wait ? ' sched wait' : ' sched') : ''),
+                      state === 'waits' ? WORDS.waits : state === 'done' ? (unsaved ? WORDS.notSaved : WORDS.done) : shown);
+      var info = {frame: frame.id, key: key, order: order, meta: shown, done: state === 'done', box: box,
                   metaEl: side, word: null, timer: 0, unsaved: unsaved};
       if (state === 'waits') {
         box.appendChild(glyph('diamond', 'td-mark', true));
@@ -399,6 +721,9 @@
         text.appendChild(acts);
       }
       line.append(box, text, side);
+      if (row.ref && state === 'open') {
+        line.appendChild(laterTools(frame.id, row, data, title));      // Later and Schedule: on hover and keyboard focus
+      }
       if (anyGo) {
         // The Go: a row with a token has the button, the others a gap of its width (see goButton).
         line.classList.add('has-go');
@@ -422,7 +747,7 @@
         info.word = make('span', '', state === 'done' ? WORDS.untick : WORDS.tick);
         info.word.hidden = true;
         info.word.id = 'td-w-' + todoSeq;
-        title.id = 'td-t-' + todoSeq;
+        title.id = title.id || 'td-t-' + todoSeq;
         box.type = 'button';
         box.setAttribute('role', 'checkbox');
         box.setAttribute('aria-checked', String(state === 'done'));
@@ -2709,6 +3034,11 @@
       return;
     }
     document.documentElement.classList.add('keys');   // the keyboard's own focus shows (as :focus-visible)
+    if (event.key === 'Escape' && tdPop) {
+      closeTdPop(true);                        // Later's or Schedule's popover first (the focus goes back to its button)
+      event.preventDefault();
+      return;
+    }
     if (!inCanvasChrome(event.target)) {
       signOfReading();                         // (a key on one of the canvas's corner buttons is not the board's)
     }
@@ -3691,6 +4021,15 @@
       return drop('shape');
     }
     retrace();
+    return true;
+  };
+
+  HANDLERS.toast = function (message) {       // the app's line about a Later or Schedule press (board.protocol "toast")
+    if (!onlyKeys(message, ['type', 'text', 'undo']) || !words(message.text, CAPS.title) || message.text === ''
+        || typeof message.undo !== 'string' || (message.undo !== '' && !UNDO_TOKEN.test(message.undo))) {
+      return drop('shape');
+    }
+    showToast(message.text, message.undo);
     return true;
   };
 
