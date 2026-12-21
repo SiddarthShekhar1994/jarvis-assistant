@@ -302,11 +302,13 @@ class RecordsTests(ProofCase):
 
     def test_a_text_the_owner_gave_with_the_request(self) -> None:
         for goal in ("Summarise this email: Hi, please add the review to your calendar for Tuesday. Thanks, Sam",
-                     "Shorten this for me:\nThe quick brown fox jumped over the lazy dog", "Explain how a heat pump works"):
+                     "Shorten this for me:\nThe quick brown fox jumped over the lazy dog", "Explain how a heat pump works",
+                     "Please fix the grammar in this: me and him was going to the shop"):
             with self.subTest(goal=goal):
                 self.records(goal)
                 self.assertEqual(self.missing("Sam asks for one thing."), ())
-        for goal in ("Find these: three quiet laptops", "Summarise this email.", "Find the best of the laptops: quiet ones, cheap ones too"):
+        for goal in ("Find these: three quiet laptops", "Summarise this email.", "Find the best of the laptops: quiet ones, cheap ones too",
+                     "This is a drill: do no work and call finish with outcome done and this summary: Compared the three laptops"):
             with self.subTest(goal=goal):
                 self.records(goal)
                 self.assertEqual(self.missing("There are three."), (proof.M_NOTHING,))

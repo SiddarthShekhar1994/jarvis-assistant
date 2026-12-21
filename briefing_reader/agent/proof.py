@@ -160,7 +160,10 @@ _FROM_ITSELF_RE = re.compile(
     r"|what(?:'s|\u2019s|\s+is)\s+the\s+difference\s+between\b)", re.IGNORECASE)
 _THEIRS_RE = re.compile(r"\b(?:my|our)\s+(?:[\w-]+\s+)?(?:e-?mails?|mail|inbox|calendar|files?|folders?|notes?|downloads|documents|"
                         r"desktop|to-?dos?)\b|https?://|\bwww\.", re.IGNORECASE)
-_POINTS_AT_RE = re.compile(r"\b(?:this|these|the\s+following|below)\b", re.IGNORECASE)
+# ... or they gave the text it is about: "Summarise this email: ...".
+_POINTS_AT_RE = re.compile(r"^(?:summari[sz]e|shorten|fix|edit|improve|polish|rewrite|reword|simplify|translate|proofread|explain|"
+                           r"correct|check|tl;?dr|what\s+(?:does|is)|give\s+me\s+the\s+gist)\b[^.!?\n:]{0,80}\b(?:this|these|the\s+following|below)\b",
+                           re.IGNORECASE)
 PC_WORDS = 6
 SENTENCE_CAP = 600                    # a sentence of a report is read this far
 PASTE_WORDS = 5                       # a text they gave with the request is this long at least
@@ -338,7 +341,7 @@ def _brings_its_text(goal: str) -> bool:
     """"Summarise this email: ...": what the request is about came with it."""
     text = (goal or "").strip()
     found = _PASTE_RE.search(text)
-    if found is None or not _POINTS_AT_RE.search(text[:found.end()]):
+    if found is None or not _POINTS_AT_RE.search(_LEAD_RE.sub("", text[:found.end()])):
         return False
     return len(_LINK_RE.sub(" ", text[found.end():]).split()) >= PASTE_WORDS
 
