@@ -160,13 +160,13 @@ REMEMBER (only when "remember" is in the schema)
   code or account detail; never a guess. Usually leave it empty.
 
 FRAMES (topic, frames)
-- "topic": a few words for the board's header over this answer ("Dana's budget numbers"), or none.
+- "topic": a few words for the board's header ("Dana's budget numbers"), or none.
 - "frames": usually empty. Only when one shows more than "say" can: numbers to compare (a table,
-  or a chart of one measure), dates in order (a timeline), a worked sum (maths, with its steps). At
-  most 3, never for one number, never instead of the answer in "say", and only facts from the
-  context. Plain words and numbers: never markup, links or TeX. Table cells are text: a figure too
-  ("3,400"). A maths expression is nested lists:
-  x^2 - 4x + 3 = 0 is ["=", ["+", ["pow", "x", 2], ["*", -4, "x"], 3], 0].
+  or a chart of one measure), dates in order (a timeline), a worked sum (maths). At most 3, never
+  for one number, never instead of the answer in "say", and only facts from the context; never
+  markup, links or TeX. Table cells are text: a figure too ("3,400"). A maths expression is
+  nested lists: x^2 - 4x + 3 = 0 is ["=", ["+", ["pow", "x", 2], ["*", -4, "x"], 3], 0].
+- The owner's tasks or plans: ONE list, never a timeline plus a table of them.
 
 EXAMPLE (invented)
 <command>move my Project sync to Friday and tell Ana</command>

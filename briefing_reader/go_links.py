@@ -218,6 +218,26 @@ def _key(title: Any) -> str:
 
 title_key = _key        # the same rule for the "Next up" list's merge (board.frames.from_todos): exact, never fuzzy
 
+FILLER_TAIL = frozenset({"only"})      # a last word that adds nothing to what a to-do is ("X" and "X only" are one task)
+
+
+def fold_key(title: Any) -> str:
+    """``title_key`` with a trailing filler word (FILLER_TAIL) dropped, so "X" and "X only" read the same. Nothing is dropped
+    when that would leave no words. Never fuzzy: every other word has to match."""
+    words = _key(title).split()
+    if len(words) > 1 and words[-1] in FILLER_TAIL:
+        words.pop()
+    return " ".join(words)
+
+
+_NOTION_LINK = re.compile(r"https://(?:www\.)?notion\.so/(?:[^/?#]+/)?(?:[^/?#]*-)?([0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})/?(?:[?#].*)?\Z")
+
+
+def notion_page_of(link: Any) -> str:
+    """The page id (32 lowercase hex) a Notion page link names; "" for any other link."""
+    found = _NOTION_LINK.match(link) if isinstance(link, str) else None
+    return found.group(1).replace("-", "").lower() if found else ""
+
 
 def matchable(title: Any) -> bool:
     """A title that may be matched to a briefing item by its exact words: MATCH_WORDS or more words, and at least one that is
