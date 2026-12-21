@@ -195,6 +195,34 @@ class ChangingTests(GuardCase):
     def test_a_number_stepper(self) -> None:
         self.assertEqual(set(self.click_and_look(lambda n: f"Quantity {n}", 4)), {GO})
 
+    def test_a_task_that_looks_when_told_goes_on(self) -> None:
+        self.assertEqual(self.many(3, "click", "Clicked.", ref="e7"), [GO, GO, HOLD])
+        self.do("look_at_page", page_text("Add Delete"))        # its first look: nothing to hold it against
+        self.assertEqual(self.many(3, "click", "Clicked.", ref="e7"), [GO, GO, HOLD])
+        self.do("look_at_page", page_text("Add Delete"))        # and nothing came of those two
+        self.assertEqual(self.do("click", "Clicked.", ref="e7"), STOP)
+
+    def test_twice_between_looks_and_five_in_all(self) -> None:
+        self.do("list_controls", page_text("Add"))
+        said = []
+        for number in range(3):
+            said += [self.do("click", "Clicked.", ref="e7") for _ in range(2)]
+            self.do("list_controls", page_text("Add" + " Delete" * (number + 1) * 2))
+        self.assertEqual(said, [GO, GO, GO, GO, GO, HOLD])
+
+    def test_as_often_as_the_owner_asked(self) -> None:
+        for goal, times in (("click Add Element five times", 5), ("Press + 8 times, then stop", 8), ("give it 12 clicks", 12)):
+            with self.subTest(goal=goal):
+                self.guard = RepeatGuard(goal)
+                self.assertEqual(self.many(times + 1, "click", "Clicked.", ref="e7"), [GO] * times + [HOLD])
+        self.guard = RepeatGuard("click it 900 times")
+        self.assertEqual(self.many(40, "click", "Clicked.", ref="e7").count(GO), repeats.OWNER_TIMES_MAX)
+        self.guard = RepeatGuard("click it")
+        self.guard.owner_spoke("do it four more times")
+        self.assertEqual(self.many(5, "click", "Clicked.", ref="e7"), [GO] * 4 + [HOLD])
+        self.assertEqual([repeats.owner_times(words) for words in ("", "at 9 on Friday", "a 13 inch laptop", "New York Times")],
+                         [0, 0, 0, 0])
+
     def test_the_same_words_typed_or_the_same_card_made_again(self) -> None:
         for name, args in (("type_text", {"ref": "e1", "text": "Ada"}), ("propose_action", {"lines": ["To-do: water plants"]}),
                            ("write_file", {"name": "a.md", "text": "same"})):

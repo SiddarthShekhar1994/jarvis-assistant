@@ -1,13 +1,13 @@
 """The no-repeat guard: a task that makes the same call again and again is told so once, then stopped. No Qt, no model,
 nothing logged.
 
-    RepeatGuard()
+    RepeatGuard(goal)                its words count for one thing: how many times the owner asked for something
         before(tool, args, ctx)  -> (key, verdict)   right before a call is made. HOLD: a change made too often already is not
                                      made, and the model hears why; STOP: it was told, and asked again
         after(key, tool, result) -> verdict          what the call came to. TELL: the result goes back with TELL_TEXT under
                                      it; STOP: the task ends as partly done
         dropped(key)                 the call was not made after all (held, or it waits for the owner's click)
-        owner_spoke()                the owner clicked, answered or typed: every count starts again
+        owner_spoke(words)           the owner clicked, answered or typed: every count starts again
     call_key(tool, args, ctx)        what makes two calls the same: spaces, capitals, order, a spoken line and a page's number
                                      or address aside
 
@@ -21,10 +21,11 @@ only the news counts, not the order. A page that says it is still loading gets m
 
 CHANGING (a click, typing, a choice, a press, a card, an open, a PC control, a file written). Stricter: it counts by the
 call alone, whatever it came back with, and nothing read elsewhere clears it. Twice is allowed; the third is not made
-unless the page has been looked at since and showed something else (CHANGED_LIMIT then). A page where only a clock or a
-counter moves is "something else" but not a new page: only NEW_WORDS new words on it start the count again. A control is
-known by its page, its role and its name, so a page that renumbers its controls each time hides nothing; two controls of
-one name in one list are told apart by their ref.
+until the page has been looked at and showed something else, and then twice more, CHANGED_LIMIT in all. A page where only
+a clock or a counter moves is "something else" but not a new page: only NEW_WORDS new words on it start the count again.
+As often as the owner's own words ask ("click it six times") is always allowed. A control is known by its page, its role
+and its name, so a page that renumbers its controls each time hides nothing; two controls of one name in one list are
+told apart by their ref.
 
 The honest limit: a page that invents new words at every click looks new each time; the task's own caps (turns, minutes,
 page actions) ask the owner then. The idea (say so once, then stop) is Open Ultron's loop guard's; no code of it is here.
@@ -50,7 +51,8 @@ GO, TELL, HOLD, STOP = "", "tell", "hold", "stop"
 READ_TELL, READ_STOP = 2, 4           # repeats after the first with no news between: told at the third, ended at the fifth
 LOADING_MORE = 4                      # ... and this many more of each while the page says it is still loading
 CHANGE_LIMIT = 2                      # one change this often with nothing seen to come of it; the next is not made
-CHANGED_LIMIT = 5                     # ... with the page seen to change a little after it
+CHANGED_LIMIT = 5                     # ... in all, with the page seen to change a little in between
+OWNER_TIMES_MAX = 30                  # ... or as often as the owner asked, up to this
 NEW_WORDS = 3                         # words this run had not seen on a page: that is a new page
 MAX_TELLS = 2                         # a task is told this often in all (one loop, then another); the next one ends it
 
@@ -62,6 +64,9 @@ _MARK_ID_RE = re.compile(r' id="[0-9a-f]{8}"')                                # 
 _BLOCK_RE = re.compile(r'<untrusted source="[^"]*" id="([0-9a-f]{8})">\n(.*?)\n</untrusted id="\1">', re.DOTALL)
 _WORD_RE = re.compile(r"[^\W\d_]{2,}")
 _DIGITS_RE = re.compile(r"\d+")
+_NUMBERS = {word: number for number, word in enumerate(
+    "one two three four five six seven eight nine ten eleven twelve".split(), start=1)}
+_TIMES_RE = re.compile(rf"\b(\d{{1,3}}|{'|'.join(_NUMBERS)})\s*(?:more\s+)?(?:times|clicks|x)\b", re.IGNORECASE)
 
 TELL_TEXT = ("(Jarvis: you have made this same call several times and nothing new came of it. Do not make it again. Try "
              "something different, or call finish and say honestly how far you got: partial or failed is a fine answer.)")
@@ -77,6 +82,12 @@ STOP_AT_A_WAIT_TEXT = ("That call was not made: it repeats what you have done al
 def untrusted_text(text: str) -> str:
     """Only what others wrote in a tool's result: the insides of its untrusted blocks."""
     return "\n".join(match[2] for match in _BLOCK_RE.finditer(text or ""))
+
+
+def owner_times(words: str) -> int:
+    """How many times the owner asked for something ("five times", "12 clicks"): the largest named, 0 for none."""
+    named = [int(found) if found.isdecimal() else _NUMBERS[found.casefold()] for found in _TIMES_RE.findall(words or "")]
+    return min(max(named, default=0), OWNER_TIMES_MAX)
 
 
 def _changes(tool: Tool) -> bool:
@@ -144,15 +155,16 @@ class _Change:
 
     def __init__(self) -> None:
         self.made = 0
-        self.moved = False                # the page showed something else since it was last made
+        self.unseen = 0                   # ... since the page was last seen to change
         self.told = False
 
 
 class RepeatGuard:
     """See the module docs. Thread-safe: tool calls may come side by side, and two of one kind count as two."""
 
-    def __init__(self) -> None:
+    def __init__(self, goal: str = "") -> None:
         self._lock = threading.Lock()
+        self._times = owner_times(goal)
         self._had: set[tuple[str, str]] = set()          # every (call, what it came to) of this run
         self._stale: Counter[tuple[str, str]] = Counter()     # ... had again since the last news
         self._streak_told = False
@@ -170,14 +182,13 @@ class RepeatGuard:
             return key, GO
         with self._lock:
             change = self._changes.setdefault(key, _Change())
-            if change.made < (CHANGED_LIMIT if change.moved else CHANGE_LIMIT):
+            if change.made < self._times or (change.unseen < CHANGE_LIMIT and change.made < CHANGED_LIMIT):
                 change.made += 1          # taken before it is made: two at once are two
-                change.moved = False
+                change.unseen += 1
                 return key, GO
             if change.told or self._tells >= MAX_TELLS:
                 return key, STOP
             change.told = True
-            change.moved = False
             self._tells += 1
             return key, HOLD
 
@@ -186,6 +197,7 @@ class RepeatGuard:
             change = self._changes.get(key)
             if change is not None and change.made > 0:
                 change.made -= 1
+                change.unseen = max(0, change.unseen - 1)
 
     def after(self, key: str, tool: Tool, result: ToolResult) -> str:
         if tool.tier in (TIER_WAIT, TIER_END):
@@ -234,12 +246,18 @@ class RepeatGuard:
         moved = before is not None and now != before
         self._shown[tool.name] = now
         for change in self._changes.values():
-            change.moved = change.moved or moved
             if fresh:
                 change.made = 0
+            if not (moved or fresh or (before is None and change.told)):      # (a first look is no change, but it looked)
+                continue
+            change.unseen = 0
+            if change.told and change.made < CHANGED_LIMIT:       # it looked, as it was told to, and there was something
+                change.told = False
+                self._tells -= 1
 
-    def owner_spoke(self) -> None:
+    def owner_spoke(self, words: str = "") -> None:
         with self._lock:
+            self._times = max(self._times, owner_times(words))
             self._had.clear()
             self._stale.clear()
             self._streak_told = False
@@ -247,4 +265,4 @@ class RepeatGuard:
 
 
 __all__ = ["GO", "HOLD", "HOLD_TEXT", "RepeatGuard", "STOP", "STOP_AT_A_WAIT_TEXT", "STOP_TEXT", "TELL", "TELL_TEXT",
-           "call_key", "untrusted_text"]
+           "call_key", "owner_times", "untrusted_text"]

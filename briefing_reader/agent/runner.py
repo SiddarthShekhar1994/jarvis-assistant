@@ -534,7 +534,7 @@ class AgentRun:
         self._finished: tuple[str, str, tuple[str, ...]] | None = None
         self._finished_at = 0.0
         self._stdin_closed = False
-        self._repeats = repeats.RepeatGuard()
+        self._repeats = repeats.RepeatGuard(goal)
         self._proof = Proof(goal)
         self._sent_back = False             # a "done" went back once with what the records don't show
         self._finish_code = C_FINISHED
@@ -659,7 +659,7 @@ class AgentRun:
                         or _echoes(flat, self._model_words))
             self._asked_since = False
             self._model_words = set()
-            self._repeats.owner_spoke()
+            self._repeats.owner_spoke(flat)
             self._proof.owner_said(flat)
             self._note_owner(text, answer=answered)
             text = flat
