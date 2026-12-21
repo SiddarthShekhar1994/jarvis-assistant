@@ -4,7 +4,10 @@
                                    words, quoted phrases and a short list of operators only; never
                                    spam / trash, never passwords, codes, sign-in or security mail,
                                    banking or account recovery, never an account-security sender,
-                                   never a URL; something of 3+ characters must narrow it. With
+                                   never a URL; something of 3+ characters must narrow it, except
+                                   (an Ask's ``date_only``) the dates Jarvis computed from a period the
+                                   command ties to the mail, at most MAX_DATE_ONLY_DAYS back, on the
+                                   inbox or sent mail ("in:inbox" is added when no folder is named). With
                                    ``grounding`` (the planner always passes it) every word, phrase
                                    and from: / to: / cc: value must come from the owner: the words
                                    typed in the command, an address typed there, or a person Jarvis
@@ -27,6 +30,8 @@
                                    last 2 weeks", "in the past 3 days", "received today", "today's
                                    emails"); None for a time that is only about what the mail says
                                    ("my interview today", "due this week", "the last day of classes")
+    date_search_allowed(span, today)  that period may be a search on its own, with no word, name or subject
+                                   ("summarise my inbox from today"): it starts at most MAX_DATE_ONLY_DAYS back
     with_time_range(query, span)   ``query`` carrying that period as after: / before: (the planner's
                                    own date operators are replaced by them; with_time_range_counted
                                    also says how much was added: check_query does not count it)
@@ -56,7 +61,8 @@
 An Ask's search (planner.AskPlanner._search): run 1 may ask for up to MAX_SEARCHES searches; each is
 checked and run read-only (the computed dates added), their threads merged and de-duplicated by
 (account, thread id), at most MAX_READ_THREADS read in all; run 2, which has the mail in its prompt,
-never searches. Agent tasks (agent.owner) keep their own, smaller limit.
+never searches. Agent tasks (agent.owner) keep their own, smaller limit, and never run a search of dates alone
+(they never pass ``date_only``; neither do standing rules).
 
 Everything here is pure and works on data already fetched (gmail.GmailReader does the read-only
 API calls). The text lives in memory for one Ask only: nothing here logs or saves it.
@@ -80,6 +86,7 @@ from ..format_chars import drop_format, has_format
 MAX_THREADS = 3                # threads in the full-text form (trim_threads); more are a digest
 MAX_SEARCHES = 3               # searches one planner run 1 may ask for
 MAX_READ_THREADS = 25          # threads an Ask reads across its searches
+MAX_DATE_ONLY_DAYS = 31        # a search of only dates (no word, name or subject) may start this many days back at most
 MAX_READ_ATTEMPTS = 40          # threads an Ask opens to find MAX_READ_THREADS a person wrote (the rest is automatic mail)
 SEARCH_COUNT_MAX = 100         # matching threads counted (ids only) to say "read N of M"
 DIGEST_CHARS = 800             # a digest keeps this much of each thread's newest message
@@ -266,6 +273,10 @@ class SearchGrounding:
     # ``time`` is the period the command's time words name, which Jarvis adds to the search (with_time_range).
     synonyms: bool = False
     time: "TimeRange | None" = None
+    # Only the Ask planner sets this (planner.AskPlanner._plan, from date_search_allowed): ``time`` came from the
+    # command's own words about the mail and starts at most MAX_DATE_ONLY_DAYS back, so a search with no word, name or
+    # subject may run on those dates alone (the planner's search then passes ``date_only`` to check_query).
+    date_only: bool = False
 
     def typed(self, word: str) -> bool:
         """``word`` (casefolded) is one the owner typed (or the same word with another ending)."""
@@ -320,11 +331,17 @@ def is_recent_query(query: Any) -> bool:
 
 
 def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent: bool = False,
-                extra_chars: int = 0, extra_tokens: int = 0) -> str:
+                extra_chars: int = 0, extra_tokens: int = 0, date_only: bool = False) -> str:
     """``query`` with its spaces tidied, when Jarvis may run it; else QueryRefused. With ``recent``
     (an Ask's own search only) RECENT_QUERY is allowed too, when the command is about mail. ``extra_chars`` and
     ``extra_tokens`` are what Jarvis itself added in code (with_time_range_counted: the command's dates and the
-    brackets round the planner's search): they do not count against MAX_QUERY_CHARS / MAX_QUERY_TOKENS."""
+    brackets round the planner's search): they do not count against MAX_QUERY_CHARS / MAX_QUERY_TOKENS.
+    ``date_only`` (an Ask's own search only; the planner passes it when Jarvis put the dates of a period the command
+    ties to the mail on this very search, and that period is recent: date_search_allowed) lets a search with no word,
+    name or subject run on its after: date, but only in the inbox or sent mail: no folder given means "in:inbox" is
+    added, any other folder (starred, important, snoozed) or a left-out folder is still refused as too broad, and so is an
+    OR, a bracket group or an empty operator (they could reach past the folder). Dates the
+    planner wrote never count: they were replaced before this check. Everything else refused stays refused."""
     if not isinstance(query, str):
         raise QueryRefused("The search is not text")
     text = " ".join(query.split())
@@ -352,6 +369,8 @@ def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent:
         raise QueryRefused("The search has too many parts")
     named = grounding.named_people() if grounding is not None else {}
     narrowing = False
+    folders: list[tuple[str, bool]] = []   # every in: value and whether it is negated (a date-only search's folder)
+    dated = False                          # the search carries an after: date
     depth = 0
     # A from: / to: / cc: names a person: what follows it (its value, or the quoted phrase or bracket group after an
     # empty "from:") is checked as a person's name or address (_owned_who: typed words only), never with the fixed
@@ -401,6 +420,10 @@ def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent:
                 continue
             _check_value(operator, value)
             kind = _OPERATORS[operator]
+            if operator == "in":
+                folders.append((value.lower(), negated))     # lower: a long s never folds into "sent"
+            elif operator == "after" and not negated:
+                dated = True
             if kind == "who":
                 narrowing = _owned_who(value, grounding, named, negated) or narrowing
             elif kind == "text" and not negated:
@@ -423,7 +446,15 @@ def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent:
     if depth != 0:
         raise QueryRefused("The search's brackets do not match")
     if not narrowing:
-        raise QueryRefused("The search is too broad (it needs a word, a name or a subject of 3 or more letters)")
+        # Flat parts only (Gmail ANDs them): an OR, a bracket group, a lone "-" or an empty operator could reach past the
+        # inbox and sent mail ("in:inbox OR is:starred", "-(in:inbox)", "from:(in:inbox)").
+        flat = not any(token == "-" or token.upper() == "OR" or token in ("(", ")", "{", "}") or token.endswith(":")
+                       for token in tokens)
+        if not (date_only and dated and flat
+                and all(folder in ("inbox", "sent") and not negated for folder, negated in folders)):
+            raise QueryRefused("The search is too broad (it needs a word, a name or a subject of 3 or more letters)")
+        if not folders:
+            text = f"in:inbox {text}"      # a dates-only search never reads more than the inbox
     return text
 
 
@@ -687,6 +718,15 @@ def mail_time_range(command: str, now: datetime) -> TimeRange | None:
     week", "the last day of classes") is None, and the planner's own dates stay as it wrote them."""
     folded, found = _periods(command, now)
     return _widest([item[3] for item in found if _tied_to_mail(folded, item[0], item[1], item[2])])
+
+
+def date_search_allowed(span: TimeRange | None, today: date) -> bool:
+    """A search with no word, name or subject may run on ``span`` alone ("summarise my inbox from today", "my sent
+    emails from the last 3 weeks"): ``span`` is what mail_time_range made from the owner's command (so tied to the
+    mail, never a date the planner wrote) and it starts at most MAX_DATE_ONLY_DAYS before ``today`` (and not after it)."""
+    if span is None or span.after is None:
+        return False
+    return 0 <= (today - span.after).days <= MAX_DATE_ONLY_DAYS
 
 
 def _since(today: date, month: int, day: int) -> TimeRange:

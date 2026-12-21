@@ -1,0 +1,483 @@
+"""Two live-test findings (2026-12-20), "who am I still waiting on a reply from? check my sent emails from the last 3
+weeks" and "summarise my inbox from today":
+
+1. A search with only a folder and dates ran into "too broad", so those commands could never work. Now a search with no
+   word, name or subject runs when, and only when, Jarvis put the dates of a period the command ties to the mail on it
+   and that period starts at most 31 days back, on the inbox or sent mail. The planner's own dates never count.
+2. When run 1 asked for a mail search and none ran, the answer is not run 1's promise ("Certainly, I'll go through your
+   mail ..."): it is one plain sentence saying the mail was not searched and why, run 1's cards stay, a real answer beside
+   the promise stays, and the run is recorded as refused.
+
+Agent tasks and standing rules never get date-only searches. Invented names only (example.com / example.edu); no network,
+no model."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from dataclasses import replace
+from datetime import date, timedelta
+
+from briefing_reader import traces
+from briefing_reader.actions import parse_action_line
+from briefing_reader.agent import owner
+from briefing_reader.ask import mail, planner
+from briefing_reader.ask.context import BriefingContext
+from briefing_reader.ask.mail import (MAX_DATE_ONLY_DAYS, QueryRefused, SearchGrounding, TimeRange, check_query,
+                                      date_search_allowed, mail_time_range)
+from briefing_reader.ask.planner import not_searched_words
+from briefing_reader.ask_ui import AskController
+from briefing_reader.standing import filters
+from tests.ask_fakes import NOW, plan_stream
+from tests.owner_fakes import OwnerBench
+from tests.test_ask_mail_reach import mail_thread
+from tests.test_ask_planner import BRIEFING_REPLY, PlannerTestCase
+
+WAITING = "who am I still waiting on a reply from? check my sent emails from the last 3 weeks"
+INBOX_TODAY = "summarise my inbox from today"
+PROMISE = ("Certainly, sir. I'll go through the mail you've sent from both accounts over the last three weeks, then see "
+           "who hasn't answered.")
+TODAY = NOW.date()
+
+
+def day(days_back: int) -> str:
+    return f"after:{TODAY - timedelta(days=days_back):%Y/%m/%d}"
+
+
+class DateOnlyCheckTests(unittest.TestCase):
+    """check_query alone: the folder rule, and that nothing else was loosened."""
+
+    grounding = SearchGrounding(words=frozenset({"summarise", "inbox", "from", "today"}))
+
+    def check(self, query: str, **kwargs: object) -> str:
+        return check_query(query, self.grounding, date_only=True, **kwargs)  # type: ignore[arg-type]
+
+    def test_a_folder_and_a_date_pass_when_jarvis_put_the_date_on(self) -> None:
+        self.assertEqual(self.check("in:sent after:2026/09/16"), "in:sent after:2026/09/16")
+        self.assertEqual(self.check("in:inbox after:2026/10/07"), "in:inbox after:2026/10/07")
+        self.assertEqual(self.check("after:2026/10/07"), "in:inbox after:2026/10/07")        # no folder: the inbox
+        self.assertEqual(self.check("is:unread after:2026/10/07"), "in:inbox is:unread after:2026/10/07")
+
+    def test_without_the_flag_it_stays_too_broad(self) -> None:
+        for query in ("in:sent after:2026/09/16", "after:2026/10/07", "in:inbox after:2026/10/07 before:2026/10/08"):
+            with self.subTest(query=query), self.assertRaisesRegex(QueryRefused, "too broad"):
+                check_query(query, self.grounding)
+
+    def test_no_date_no_pass(self) -> None:
+        with self.assertRaisesRegex(QueryRefused, "too broad"):
+            self.check("in:inbox")
+        with self.assertRaisesRegex(QueryRefused, "too broad"):
+            self.check("in:inbox -after:2026/10/07")
+
+    def test_only_the_inbox_and_sent_and_never_spam_or_trash(self) -> None:
+        for query in ("in:spam after:2026/10/07", "in:trash after:2026/10/07", "in:anywhere after:2026/10/07"):
+            with self.subTest(query=query), self.assertRaisesRegex(QueryRefused, "never spam or trash"):
+                self.check(query)
+        for query in ("in:starred after:2026/10/07", "in:important after:2026/10/07", "-in:inbox after:2026/10/07",
+                      "in:inbox -in:sent after:2026/10/07"):
+            with self.subTest(query=query), self.assertRaisesRegex(QueryRefused, "too broad"):
+                self.check(query)
+
+    def test_no_shape_of_query_reaches_past_the_folder(self) -> None:
+        for query in ("-(in:inbox)", "-{in:sent}", "- in:inbox", "(in:inbox OR is:starred)", "in:inbox OR has:attachment",
+                      "{in:inbox is:starred}", "from:(in:inbox)", "subject:(in:sent)", "in:inbox from:", "(in:inbox)"):
+            with self.subTest(query=query), self.assertRaises(QueryRefused):
+                self.check(f"{query} after:2026/10/07")
+
+    def test_everything_else_still_refused(self) -> None:
+        for query, why in (("in:inbox after:2026/10/07 password", "passwords"), ("in:inbox after:2026/10/07 from:noreply@accounts.google.com", "security|account"),
+                           ("in:inbox after:2026/10/07 secretword", "words you didn't type"),
+                           ("in:inbox after:2026/10/07 https://example.com", "web address")):
+            with self.subTest(query=query), self.assertRaisesRegex(QueryRefused, why):
+                self.check(query)
+
+    def test_the_period_must_be_recent_and_tied(self) -> None:
+        today = date(2026, 10, 7)
+        self.assertTrue(date_search_allowed(TimeRange(today), today))
+        self.assertTrue(date_search_allowed(TimeRange(today - timedelta(days=MAX_DATE_ONLY_DAYS)), today))
+        self.assertFalse(date_search_allowed(TimeRange(today - timedelta(days=MAX_DATE_ONLY_DAYS + 1)), today))
+        self.assertFalse(date_search_allowed(TimeRange(today + timedelta(days=1)), today))
+        self.assertFalse(date_search_allowed(None, today))
+        self.assertFalse(date_search_allowed(TimeRange(None, today), today))
+
+    def test_the_owners_sentences_tie_a_period_to_the_mail(self) -> None:
+        cases = {WAITING: TimeRange(TODAY - timedelta(days=21)), INBOX_TODAY: TimeRange(TODAY),
+                 "today's emails": TimeRange(TODAY), "what came in yesterday": TimeRange(TODAY - timedelta(days=1), TODAY),
+                 "my sent emails from the last 3 weeks": TimeRange(TODAY - timedelta(days=21)),
+                 "emails I sent this week": TimeRange(date(2026, 10, 5))}
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(mail_time_range(command, NOW), expected)
+
+
+class AskDateSearchTests(PlannerTestCase):
+    SECOND = {"say": "Here is the summary.", "lines": []}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.reader.threads.clear()
+        traces.configure(self.root / "data")
+        self.addCleanup(traces.configure, None)
+
+    def stock(self, count: int = 2) -> None:
+        for number in range(count):
+            self.reader.threads[f"thr{10000 + number}"] = mail_thread(number)
+        self.reader.found = list(self.reader.threads)
+
+    def first(self, *queries: str, say: str = PROMISE, lines: tuple[str, ...] = ()) -> dict:
+        searches = [{"account": "work", "query": query, "why": "the owner's period"} for query in queries]
+        return {"say": say, "lines": list(lines), "gmail_searches": searches}
+
+    def entries(self) -> list[dict]:
+        return json.loads(self.usage.path.read_text(encoding="utf-8"))["runs"]
+
+    def trace_rows(self) -> list[dict]:
+        rows: list[dict] = []
+        for path in sorted(traces.folder().glob("traces-*.jsonl")):
+            rows += [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        return rows
+
+    # ---- 1: date-only searches --------------------------------------------------------------------------------------
+
+    def test_the_sent_mail_of_the_last_three_weeks_runs(self) -> None:
+        self.stock()
+        ask = self.make(plan_stream(self.first("in:sent newer_than:21d")), plan_stream(self.SECOND))
+        outcome = ask.plan(WAITING)
+        self.assertTrue(outcome.ok, outcome)
+        self.assertEqual((outcome.runs, outcome.say), (2, "Here is the summary."))
+        self.assertEqual(self.reader.searches, [f"in:sent {day(21)}"])      # Jarvis's date, not the planner's
+        self.assertEqual(len(self.reader.reads), 2)
+        self.assertIn("Jarvis read all 2 matching threads.", self.stdin(1))
+
+    def test_the_inbox_from_today_runs(self) -> None:
+        self.stock()
+        ask = self.make(plan_stream(self.first("in:inbox")), plan_stream(self.SECOND))
+        outcome = ask.plan(INBOX_TODAY)
+        self.assertTrue(outcome.ok, outcome)
+        self.assertEqual(self.reader.searches, [f"in:inbox {day(0)}"])
+        self.assertEqual(outcome.runs, 2)
+
+    def test_no_folder_means_the_inbox(self) -> None:
+        self.stock()
+        ask = self.make(plan_stream(self.first("is:unread")), plan_stream(self.SECOND))
+        self.assertTrue(ask.plan("what unread mail came in yesterday").ok)
+        self.assertEqual(self.reader.searches, [f"in:inbox is:unread {day(1)} before:{TODAY:%Y/%m/%d}"])
+
+    def test_the_people_first_order_and_the_note_apply_too(self) -> None:
+        self.stock(4)
+        self.reader.threads["thr10000"] = mail_thread(0, sender="Noreply <noreply@news.example.com>")
+        ask = self.make(plan_stream(self.first("in:inbox")), plan_stream(self.SECOND))
+        self.assertTrue(ask.plan(INBOX_TODAY).ok)
+        self.assertIn("Jarvis read all 4 matching threads.", self.stdin(1))
+
+    def test_a_planners_own_date_with_no_period_in_the_command_is_still_too_broad(self) -> None:
+        self.stock()
+        ask = self.make(plan_stream(self.first("in:inbox newer_than:30d")))
+        outcome = ask.plan("summarise my inbox")
+        self.assertEqual((self.reader.searches, outcome.runs), ([], 1))
+        self.assertIn("too broad", outcome.message)
+
+    def test_a_period_the_mail_is_not_tied_to_is_too_broad(self) -> None:
+        self.stock()
+        outcome = self.make(plan_stream(self.first("in:inbox newer_than:2d"))).plan("what is due this week in my inbox")
+        self.assertEqual(self.reader.searches, [])
+        self.assertIn("too broad", outcome.message)
+
+    def test_a_period_over_31_days_with_no_word_is_refused(self) -> None:
+        self.stock()
+        for command in ("summarise my emails from the last 2 months", "summarise my emails from the last 5 weeks"):
+            with self.subTest(command=command):
+                outcome = self.make(plan_stream(self.first("in:inbox"))).plan(command)
+                self.assertEqual(self.reader.searches, [])
+                self.assertIn("too broad", outcome.message)
+
+    def test_a_period_over_31_days_still_runs_with_a_word(self) -> None:
+        self.stock()
+        ask = self.make(plan_stream(self.first("budget")), plan_stream(self.SECOND))
+        self.assertTrue(ask.plan("find the budget emails from the last 2 months").ok)
+        self.assertEqual(len(self.reader.searches), 1)
+
+    def test_spam_and_trash_with_a_date_are_refused(self) -> None:
+        self.stock()
+        for query in ("in:spam", "in:trash", "in:anywhere", "in:spam newer_than:1d"):
+            with self.subTest(query=query):
+                outcome = self.make(plan_stream(self.first(query))).plan(INBOX_TODAY)
+                self.assertEqual(self.reader.searches, [])
+                self.assertIn("never spam or trash", outcome.message)
+
+    def test_a_folder_that_is_not_the_inbox_or_sent_is_refused(self) -> None:
+        self.stock()
+        outcome = self.make(plan_stream(self.first("in:starred"))).plan(INBOX_TODAY)
+        self.assertEqual(self.reader.searches, [])
+        self.assertIn("too broad", outcome.message)
+
+    def test_a_security_thread_a_date_search_finds_is_never_handed_over(self) -> None:
+        self.stock(3)
+        self.reader.threads["thr10001"] = mail_thread(1, sender="Google <no-reply@accounts.google.com>")
+        ask = self.make(plan_stream(self.first("in:inbox")), plan_stream(self.SECOND))
+        self.assertTrue(ask.plan(INBOX_TODAY).ok)
+        self.assertNotIn("accounts.google.com", self.stdin(1))
+        self.assertIn("Jarvis read all 2 matching threads.", self.stdin(1))
+
+    def test_run_2_never_searches(self) -> None:
+        self.stock()
+        greedy = dict(self.SECOND, gmail_searches=[{"account": "work", "query": "in:inbox", "why": "more"}])
+        outcome = self.make(plan_stream(self.first("in:inbox")), plan_stream(greedy)).plan(INBOX_TODAY)
+        self.assertEqual((outcome.runs, len(self.reader.searches)), (2, 1))
+        self.assertNotIn("gmail_searches", self.schema(1)["properties"])
+
+    # ---- 2: no empty promise ----------------------------------------------------------------------------------------
+
+    def refused_plain_sentence(self, outcome: object) -> None:
+        self.assertTrue(outcome.ok)                                                    # type: ignore[attr-defined]
+        self.assertRegex(outcome.say, r"^I didn't search your mail: the search is too broad")   # type: ignore[attr-defined]
+        for word in ("Certainly", "I'll go through", "see who"):
+            self.assertNotIn(word, outcome.say)                                        # type: ignore[attr-defined]
+
+    def test_every_search_refused_gives_the_plain_sentence_and_no_promise(self) -> None:
+        self.stock()
+        ask = self.make(plan_stream(self.first("in:sent newer_than:21d", "in:inbox newer_than:21d")))
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            outcome = ask.plan("who am I still waiting on a reply from?")            # no period: nothing ties dates on
+        self.refused_plain_sentence(outcome)
+        self.assertEqual((outcome.runs, self.reader.searches), (1, []))
+        self.assertIn("Jarvis didn't search your mail", outcome.message)
+        text = "\n".join(logs.output)
+        for secret in ("Certainly", "waiting on a reply", "newer_than"):
+            self.assertNotIn(secret, text)                                             # ids, kinds, counts only
+
+    def test_the_log_status_is_refused_not_ok(self) -> None:
+        self.stock()
+        outcome = self.make(plan_stream(self.first("in:inbox newer_than:21d"))).plan("go through my inbox")
+        self.refused_plain_sentence(outcome)
+        self.assertEqual(self.entries()[-1]["outcome"], "refused")
+        self.assertEqual(self.usage.counts(NOW), (1, 1))                               # it still counts as a run
+        row, = [row for row in self.trace_rows() if row["result"] == "refused"]
+        self.assertEqual((row["kind"], row["what"]), ("ask", "search"))
+
+    def test_run_ones_cards_survive_a_run_where_no_search_ran(self) -> None:
+        self.stock()
+        briefing = BriefingContext(pending=(parse_action_line(BRIEFING_REPLY),))
+        run_one = self.first("in:inbox newer_than:21d", say="Let me go through my emails for you, sir.",
+                             lines=(BRIEFING_REPLY,))
+        outcome = self.make(plan_stream(run_one)).plan("reply to Ana's briefing item and go through my inbox",
+                                                        briefing=briefing)
+        self.assertEqual([(card.kind, card.error) for card in outcome.cards], [("reply", "")])
+        self.assertRegex(outcome.say, r"^I didn't search your mail: the search is too broad")
+        self.assertNotIn("Let me go through", outcome.say)
+        self.assertEqual(self.entries()[-1]["outcome"], "refused")
+
+    def test_run_ones_question_survives_too(self) -> None:
+        self.stock()
+        run_one = dict(self.first("in:inbox newer_than:21d"), question="Which account did you mean?")
+        outcome = self.make(plan_stream(run_one)).plan("go through my inbox")
+        self.assertEqual(outcome.question, "Which account did you mean?")
+        self.assertRegex(outcome.say, r"^I didn't search your mail")
+
+    def test_a_real_answer_beside_the_promise_survives(self) -> None:
+        self.stock()
+        real = "Your Project sync is tomorrow at two."
+        run_one = self.first("in:inbox newer_than:21d", say=f"{real} I'll look through your emails for the budget one.")
+        outcome = self.make(plan_stream(run_one)).plan("when is my sync, and is there an email about it")
+        self.assertTrue(outcome.say.startswith(real), outcome.say)
+        self.assertNotIn("I'll look", outcome.say)               # the promise itself goes: nothing will follow it
+        self.assertRegex(outcome.say, r"I didn't search your mail: the search is too broad[^.]*\)\.$")
+        self.assertEqual(self.entries()[-1]["outcome"], "refused")
+
+    def test_a_search_that_finds_nothing_does_not_leave_a_promise(self) -> None:
+        run_one = self.first("in:inbox", say="Certainly, sir. I'll go through today's emails.")
+        outcome = self.make(plan_stream(run_one)).plan("summarise my inbox from today")
+        self.assertEqual(outcome.say, "I found no email matching that search.")
+        self.assertEqual(len(self.reader.searches), 1)
+        self.assertEqual(self.entries()[-1]["outcome"], "ok")    # it did search
+
+    def test_a_gmail_failure_does_not_leave_a_promise(self) -> None:
+        from briefing_reader.gmail import MailReadError
+
+        self.reader.error = MailReadError("Gmail is limiting requests right now; try again later", status=429)
+        run_one = self.first("in:inbox", say="Certainly, sir. I'll go through today's emails.")
+        outcome = self.make(plan_stream(run_one)).plan("summarise my inbox from today")
+        self.assertTrue(outcome.say.startswith("I couldn't search your mail"), outcome.say)
+
+    def test_dropping_the_promise_keeps_the_rest_as_written(self) -> None:
+        self.assertEqual(planner._without_promise("Lunch is at 2.30 p.m. I'll check your inbox. It's room 4.5."),
+                         "Lunch is at 2.30 p.m. It's room 4.5.")
+
+    def test_an_answer_that_promises_nothing_is_kept_and_still_says_the_mail_was_not_searched(self) -> None:
+        self.stock()
+        run_one = self.first("in:inbox newer_than:21d", say="Your Project sync is tomorrow at two.")
+        outcome = self.make(plan_stream(run_one)).plan("when is my sync, and is there an email about it")
+        self.assertRegex(outcome.say, r"^Your Project sync is tomorrow at two\. I didn't search your mail: the search is too")
+        self.assertIn("too broad", outcome.message)
+        self.assertEqual(self.entries()[-1]["outcome"], "refused")
+
+    def test_a_promise_with_no_search_asked_for_is_not_the_answer(self) -> None:
+        self.stock()
+        run_one = dict(self.first("in:inbox"), gmail_searches=None, gmail_search=None,
+                       say="Certainly, sir. I\u2019ll go through your emails.")
+        outcome = self.make(plan_stream(run_one)).plan("go through my inbox")
+        self.assertTrue(outcome.say.startswith("I didn't search your mail: ask again with"), outcome.say)
+        self.assertEqual(self.reader.searches, [])
+
+    def test_one_refused_and_one_empty_search_says_both(self) -> None:
+        run_one = self.first("in:spam", "in:inbox", say="Certainly, sir. I'll go through today's emails.")
+        outcome = self.make(plan_stream(run_one)).plan("summarise my inbox from today")
+        self.assertTrue(outcome.say.startswith("I found nothing in the mail I could search, and one search did not run: "),
+                        outcome.say)
+
+    def test_what_is_only_a_promise(self) -> None:
+        for say in ("Certainly, sir. I\u2019ll go through your emails.", "I'll summarise today's inbox.",
+                    "Certainly, sir, right away. Let me fetch your messages.", "Checking your sent mail.",
+                    "Certainly, I'll go through your emails from Dr. Smith, then see who hasn't answered.",
+                    "Going through your inbox now.",
+                    "Certainly, sir. I'll go through the mail you've sent from both accounts over the last three weeks, "
+                    "then see who hasn't answered."):
+            with self.subTest(say=say):
+                self.assertEqual(planner._mail_promise(say), "only")
+
+    def test_what_is_a_real_answer(self) -> None:
+        for say in ("You have two unread messages, and I'll check the calendar for the 3 pm clash.",
+                    "Ana replied yesterday that the budget is approved, so I'll look at the calendar next.",
+                    "Let me check: your sync is at 3, and the thread with Ana is resolved.",
+                    "I'll see you at the 2 pm sync; the message from Ben is about the agenda.",
+                    "You have two unread messages, and I'll go through your inbox.",
+                    "I'll check your mail, but your sync is at three.", "Let me know if you'd like a reply sent.",
+                    "Reading the email from Ana, the deadline is Friday.", "At two."):
+            with self.subTest(say=say):
+                self.assertEqual(planner._mail_promise(say), "")
+                self.assertEqual(planner._without_promise(say), say)
+
+    def test_one_search_refused_and_another_ran_run_2_answers(self) -> None:
+        self.stock()
+        ask = self.make(plan_stream(self.first("in:spam", "in:sent")), plan_stream(self.SECOND))
+        outcome = ask.plan(WAITING)
+        self.assertEqual((outcome.runs, outcome.say), (2, "Here is the summary."))
+        self.assertEqual(self.reader.searches, [f"in:sent {day(21)}"])
+        self.assertIn("Jarvis didn't search your mail", outcome.message)              # the note names the refusal
+        self.assertEqual(self.entries()[-1]["outcome"], "ok")
+
+    def test_no_account_that_can_be_read_does_not_leave_a_promise_either(self) -> None:
+        self.sources.accounts_list = [replace(account, read_mail="no (not set up)") for account in self.sources.accounts_list]
+        # the planner is not offered a search then; one that asks for it anyway is not run and promises nothing
+        self.stock()
+        outcome = self.make(plan_stream(self.first("in:inbox", say="Certainly, I'll go through your emails."))).plan(INBOX_TODAY)
+        self.assertEqual(self.reader.searches, [])
+        self.assertTrue(outcome.say.startswith("I didn't search your mail"), outcome.say)
+        self.assertEqual(self.entries()[-1]["outcome"], "refused")
+
+    def test_a_card_with_no_readable_account_keeps_its_words(self) -> None:
+        self.sources.accounts_list = [replace(account, read_mail="no (not set up)") for account in self.sources.accounts_list]
+        briefing = BriefingContext(pending=(parse_action_line(BRIEFING_REPLY),))
+        say = "I'll go ahead and draft the reply to Ana."
+        run_one = {"say": say, "lines": [BRIEFING_REPLY]}
+        outcome = self.make(plan_stream(run_one)).plan("reply to Ana's briefing item", briefing=briefing)
+        self.assertEqual(outcome.say, say)
+        self.assertEqual(self.entries()[-1]["outcome"], "ok")
+
+    def test_matches_kept_back_are_never_told_as_no_email(self) -> None:
+        self.stock(1)
+        self.reader.threads["thr10000"] = mail_thread(0, sender="Google <no-reply@accounts.google.com>")
+        outcome = self.make(plan_stream(self.first("in:inbox"))).plan(INBOX_TODAY)
+        self.assertEqual(outcome.say, "I left out the emails that matched (account, security or payment mail).")
+
+    def test_one_refused_and_one_failed_search_does_not_say_nothing_was_found(self) -> None:
+        from briefing_reader.gmail import MailReadError
+
+        self.reader.error = MailReadError("Gmail is limiting requests right now; try again later", status=429)
+        outcome = self.make(plan_stream(self.first("in:spam", "in:inbox"))).plan(INBOX_TODAY)
+        self.assertTrue(outcome.say.startswith("I didn't search your mail: "), outcome.say)
+        self.assertNotIn("found nothing", outcome.say)
+        self.assertEqual(self.entries()[-1]["outcome"], "refused")
+
+    def test_the_sentence_is_worded_for_the_owner(self) -> None:
+        self.assertEqual(not_searched_words("Jarvis didn't search your mail: the search is too broad (it needs a word)"),
+                         "I didn't search your mail: the search is too broad (it needs a word).")
+        self.assertEqual(not_searched_words("Jarvis couldn't read your work mail: sign in to the work account first"),
+                         "I couldn't read your work mail: sign in to the work account first.")
+        self.assertEqual(not_searched_words("Jarvis can't read work mail: add it"), "I can't read work mail: add it.")
+
+
+class AgentsAndRulesStayWithoutDateSearchesTests(unittest.TestCase):
+    def test_an_agent_task_refuses_a_date_only_search(self) -> None:
+        bench = OwnerBench(self, "go through my inbox from today")
+        bench.things.reader.found = ["thr1"]
+        for words in ("in:inbox", "in:inbox after:2026/10/07", "in:sent newer_than:3d", "after:2026/10/07"):
+            with self.subTest(words=words):
+                result = bench.call("mail_search", words=words)
+                self.assertTrue(result.is_error)
+                self.assertEqual(result.code, owner.MAIL_REFUSED)
+        self.assertEqual(bench.things.reader.searches, [])
+
+    def test_the_agent_and_standing_groundings_never_allow_it(self) -> None:
+        self.assertFalse(filters.grounding_of("anything from today").date_only)
+        self.assertFalse(SearchGrounding().date_only)
+        with self.assertRaises(QueryRefused):
+            check_query("in:inbox after:2026/10/07", filters.grounding_of("my inbox from today"))
+        with self.assertRaises(QueryRefused):
+            check_query("in:inbox after:2026/10/07", mail.SearchGrounding(time=TimeRange(TODAY), synonyms=True,
+                                                                          words=frozenset({"inbox", "today"})))
+
+    def test_a_standing_filter_cannot_be_a_date(self) -> None:
+        for query in ("in:inbox", "in:inbox after:2026/10/07", "in:inbox newer_than:1d", "after:2026/10/07"):
+            with self.subTest(query=query), self.assertRaises(filters.FilterRefused):
+                filters.check_filter(query, "tell me about my inbox from today")
+
+
+class SecondReviewTests(unittest.TestCase):
+    """The second cold review's sentences: a promise after any lead-in goes, a stated fact beside one stays."""
+
+    def test_a_promise_after_a_lead_in(self) -> None:
+        for say in ("Alright, I'll look through your emails.", "Got it, I'll go through your inbox.",
+                    "No problem, I'll check your mail.", "Thank you, sir. Let me go through your inbox.",
+                    "I'll go through your inbox, and list what is due.",
+                    "I'll go through the mail you've sent, then see who is still waiting.",
+                    "I'll check your inbox, sir, to see which are unread."):
+            with self.subTest(say=say):
+                self.assertEqual(planner._mail_promise(say), planner.PROMISE_ONLY)
+                self.assertEqual(planner._without_promise(say).replace("Thank you, sir.", ""), "")
+
+    def test_a_fact_in_a_later_clause_stays(self) -> None:
+        for say in ("I'll go through your inbox, and Ana's reply says Friday works.",
+                    "Let me check \u2014 your sync is at three.", "Let me check - the sync's at three.",
+                    "I'll start with the Ana email, which says the budget is approved.",
+                    "No, I'll check your inbox for it."):
+            with self.subTest(say=say):
+                self.assertEqual(planner._without_promise(say, any_work=True), say)
+
+    def test_a_folder_word_in_odd_letters_is_not_sent_mail(self) -> None:
+        with self.assertRaises(QueryRefused):
+            check_query("in:\u017fent after:2026/10/07", SearchGrounding(words=frozenset()), date_only=True)
+
+
+class ToldOnceTests(unittest.TestCase):
+    """The window joins Jarvis's note and the answer: a search that gave nothing is told once, in the answer's words."""
+
+    NOTE = "Jarvis didn't search your mail: the search is too broad"
+    SAID = "I didn't search your mail: the search is too broad."
+
+    def answer(self, say: str, message: str = NOTE, said: tuple[str, str] = (NOTE, SAID), **more) -> str:
+        return AskController._answer(planner.AskOutcome(True, "ok", message, say=say, note_said=said, **more))
+
+    def test_only_the_sentence(self) -> None:
+        self.assertEqual(self.answer(self.SAID), self.SAID)
+
+    def test_a_real_answer_beside_it_and_another_note_stay(self) -> None:
+        self.assertEqual(self.answer("The sync is at three. " + self.SAID), self.SAID + " The sync is at three.")
+        self.assertEqual(self.answer(self.SAID, self.NOTE + "; 2 lines left out"),
+                         "I didn't search your mail: the search is too broad; 2 lines left out.")
+
+    def test_a_question_is_still_asked(self) -> None:
+        self.assertEqual(self.answer(self.SAID, question="Which week?"), self.SAID + " Which week?")
+
+    def test_a_question_after_an_answer_that_asks_another_is_kept_and_the_same_one_is_asked_once(self) -> None:
+        self.assertEqual(self.answer("Is it Ana? " + self.SAID, question="Which week?"),
+                         self.SAID + " Is it Ana? Which week?")
+        self.assertEqual(self.answer("Which week? " + self.SAID, question="Which week?"), self.SAID + " Which week?")
+
+    def test_an_answer_without_the_sentence_keeps_the_note(self) -> None:
+        self.assertEqual(self.answer("The sync is at three."), self.NOTE + ". The sync is at three.")
+        self.assertEqual(self.answer("The sync is at three.", said=("", "")), self.NOTE + ". The sync is at three.")
+
+
+if __name__ == "__main__":
+    unittest.main()

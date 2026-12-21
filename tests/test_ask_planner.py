@@ -344,7 +344,10 @@ class MailTests(PlannerTestCase):
                 self.assertEqual(outcome.runs, 1)
                 self.assertTrue(outcome.message.startswith("Jarvis didn't search your mail: "))
                 self.assertEqual(self.reader.searches, [])
-                self.assertEqual(outcome.say, "Let me find Ana's budget email.")
+                # Run 1's announcement is not the answer when nothing was searched (2026-12-20): one plain sentence says why
+                self.assertEqual(outcome.say, planner.not_searched_words(outcome.message))
+                self.assertTrue(outcome.say.startswith("I didn't search your mail: "), outcome.say)
+                self.assertNotIn("Let me find", outcome.say)
 
     def test_search_on_an_account_that_cannot_be_read(self) -> None:
         search = dict(self.SEARCH, gmail_search={"account": "personal", "query": "from:ben", "why": "x"})

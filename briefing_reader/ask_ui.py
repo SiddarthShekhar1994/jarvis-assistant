@@ -1244,13 +1244,18 @@ class AskController(QObject):
             return " ".join(part for part in (outcome.say, DOC_DONE_TEXT) if part)
         if getattr(outcome, "note_kind", ""):
             return outcome.message
+        # A search that gave nothing is told once: say's sentence for it goes where the note was (what to do first).
+        say, note = outcome.say, (outcome.message or "").strip()
+        told, sentence = getattr(outcome, "note_said", None) or ("", "")
+        if told and sentence and told in note and say.endswith(sentence):
+            say, note = say[:-len(sentence)].strip(), note.replace(told, sentence.rstrip("."), 1)
         # The question is asked once: a say that already ends with one stands alone (persona.say_asks).
-        parts = [part for part in (outcome.say, "" if say_asks(outcome.say) else outcome.question) if part]
+        asked = say_asks(outcome.say) or (say_asks(say) and bool(outcome.question) and outcome.question in say)
+        parts = [part for part in (say, "" if asked else outcome.question) if part]
         if not parts and getattr(outcome, "research", None) is not None:
             parts.append(NO_ANSWER)
-        if not parts and not outcome.cards:
+        if not parts and not outcome.cards and not sentence:
             parts.append(NOTHING_TEXT + ("." if outcome.message else ""))
-        note = (outcome.message or "").strip()
         if note:
             note = note[:1].upper() + note[1:]
             note = note if note.endswith((".", "!", "?", ")")) else note + "."
