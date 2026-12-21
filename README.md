@@ -5764,6 +5764,8 @@ timeout_seconds` (90) long; Cancel ends it at once.
 out Claude Code's own retries: a request stops after a few seconds with no
 answer and, with a model ready, this PC takes over. To tell, Jarvis may open a
 plain connection to `api.anthropic.com` (or your HTTPS proxy), sending nothing.
+The same goes for reading your calendar first: if that hangs and Claude can't be
+reached either, this PC answers without the calendar and says so.
 For the next 30 seconds after Claude couldn't be used (a plan limit: until it
 resets, at most 5 minutes), with a model ready, a new request goes straight to
 this PC without asking Claude.
