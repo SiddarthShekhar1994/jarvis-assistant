@@ -37,6 +37,7 @@ from briefing_reader.actions import (
     parse_action_line,
 )
 from briefing_reader.config import AccountConfig, load_config
+from briefing_reader.desktop import guard
 from briefing_reader.executor import (
     CALENDAR_SETUP_NOTE,
     COMPOSIO_NOTE,
@@ -1068,6 +1069,62 @@ class MailTestCase(ExecutorTestCase):
             sender.watch = action.id
         return run_action(kwargs.pop("executor", None) or self.mail_executor(), action,
                           on_stage=self.stages.append, **kwargs)
+
+
+class FakeThreadReader:
+    """gmail.GmailReader.thread: the one read a Reply with a marked subject makes at the send."""
+
+    def __init__(self, subject: str) -> None:
+        self.subject = subject
+        self.read: list[str] = []
+
+    def thread(self, thread_id: str) -> dict[str, Any]:
+        self.read.append(thread_id)
+        if not self.subject:
+            raise GmailError("Gmail could not be reached")
+        headers = [{"name": "Subject", "value": self.subject}]
+        return {"id": thread_id, "messages": [{"id": "18c0ffee00000002", "threadId": thread_id,
+                                               "payload": {"headers": headers}}]}
+
+
+class LeftOutDraftTests(MailTestCase):
+    """A draft never goes out with the mark of a left-out secret in it."""
+
+    def test_a_marked_body_is_refused_until_the_owner_edits_it_away(self) -> None:
+        card = example("Reply", body=f"Your code is {guard.SECRET_MARK}")
+        self.assertEqual(self.mail_executor().readiness(card), actions.LEFT_OUT_PROBLEM)
+        outcome = self.run_mail(card)
+        self.assertNotEqual(outcome.status, executor.STATUS_SENT)
+        self.assertEqual(self.senders["work"].sent, [])
+        edited = apply_edit(card, ActionEdit(body="Your code is in the first email"))
+        self.assertEqual(self.mail_executor().readiness(edited), "")
+        self.mail_executor().execute(edited, interactive=False)
+        self.assertEqual([mail.body for mail in self.senders["work"].sent], ["Your code is in the first email"])
+
+    def test_a_marked_reply_subject_is_sent_as_the_threads_own(self) -> None:
+        card = example("Reply", subject=f"Re: Door code {guard.SECRET_MARK}")
+        for found, sent in (("Door code 0000-TEST", "Re: Door code 0000-TEST"),
+                            ("RE: Door code 0000-TEST", "RE: Door code 0000-TEST")):
+            with self.subTest(found=found):
+                reader = FakeThreadReader(found)
+                backend = GmailBackend(self.senders, history=self.history, trusted_domains=("example.edu",),
+                                       readers={"work": reader})
+                shown = backend.preview(card)
+                self.assertNotIn("0000-TEST", repr([(item.label, item.value) for item in shown.fields]))
+                self.assertEqual(reader.read, [])   # the preview reads nothing
+                backend.execute(card, interactive=False)
+                self.assertEqual(self.senders["work"].sent[-1].subject, sent)
+                self.assertEqual(reader.read, ["18c0ffee00000001"])
+                self.assertIn(guard.SECRET_MARK, card.title)   # the card never holds the real subject
+
+    def test_a_marked_reply_subject_that_cannot_be_read_sends_nothing(self) -> None:
+        card = example("Reply", subject=f"Re: {guard.SECRET_MARK}")
+        for readers in ({"work": FakeThreadReader("")}, {}):
+            backend = GmailBackend(self.senders, history=self.history, trusted_domains=("example.edu",),
+                                   readers=readers)
+            with self.assertRaisesRegex(executor.ExecError, "nothing was sent"):
+                backend.execute(card, interactive=False)
+        self.assertEqual(self.senders["work"].sent, [])
 
 
 class MailSelectionTests(MailTestCase):

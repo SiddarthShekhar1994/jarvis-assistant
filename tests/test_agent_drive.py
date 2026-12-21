@@ -31,6 +31,7 @@ from briefing_reader.agent.firewall import ReadWords, WebFirewall
 from briefing_reader.agent.tools import Registry, RunContext
 from briefing_reader.agent.workspace import TaskFolder
 from briefing_reader.config import AGENT_PRIVATE
+from briefing_reader.desktop import guard
 from tests.agent_fakes import FAST, FakeChromeExtension, FakeControl, FakeDriveBrowser, FakeEngine, FakePage
 from tests.test_agent_run import RunCase
 
@@ -253,6 +254,27 @@ class ListTests(DriveCase):
         self.assertIn("1 control(s) the owner can't see were left out", result.text)
         self.assertNotIn('"Hidden"', result.text)
         self.assertTrue(result.text.startswith("Tab 1 of 1."))
+
+    def test_a_field_s_secret_never_reaches_the_model_and_refs_still_work(self) -> None:
+        page = self.page()
+        first = len(page.controls) + 1
+        page.controls += [FakeControl("textbox", "API key", value="abcd1234efgh5678"),
+                          FakeControl("textbox", "Backup", value="4111 1111 1111 1111"),
+                          FakeControl("button", "Use 482913 to sign in"),
+                          FakeControl("select", "Saved", value="Card 4111111111111111",
+                                      options=["Card 4111111111111111", "None"]),
+                          FakeControl("textbox", "City", value="Springfield 95112")]
+        self.opened()
+        result = self.listed()
+        for secret in ("abcd1234efgh5678", "4111", "482913"):
+            self.assertNotIn(secret, result.text)
+        self.assertIn(f'e{first} textbox "API key" value "{guard.SECRET_MARK}"', result.text)
+        self.assertIn('textbox "City" value "Springfield 95112"', result.text)
+        found = self.session._lookup(f"e{first}")          # the tab's own controls are as read
+        self.assertEqual(found.value, "abcd1234efgh5678")
+        self.assertEqual(self.session.label_of(f"e{first + 2}"), "Use 482913 to sign in")
+        typed = self.call("type_text", ref="e1", text=NAME)
+        self.assertFalse(typed.is_error, typed.text)
 
     def test_a_ref_from_another_page_is_refused(self) -> None:
         self.ready()

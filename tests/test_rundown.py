@@ -26,6 +26,7 @@ from briefing_reader.ask import cli
 from briefing_reader.ask.planner import ClaudeEngine
 from briefing_reader.briefing_prefs import VERDICT_DONE, VERDICT_IMPORTANT, VERDICT_NOT_IMPORTANT, BriefingPrefs
 from briefing_reader.config import AskConfig, BriefingConfig, load_config
+from briefing_reader.desktop import guard
 from briefing_reader.desktop.backend import TEST_GUARD_ENV
 from briefing_reader.models import BULLETED, DIVIDER, HEADING, NUMBERED, PARAGRAPH, Briefing, FlatLine
 from briefing_reader.notion_client import parse_header
@@ -167,6 +168,15 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(self.block("SAVED_ANSWERS").strip(), "(none)")
         self.assertIn("Limits: at most 5 items and at most 3 questions.", self.prompt)
         self.assertIn("This is the AM briefing", self.prompt)
+
+    def test_a_follow_up_s_subject_loses_its_code_and_card(self) -> None:
+        item = SimpleNamespace(kind="OWED", who="Jordan", subject="Your code is 482913, card 4111 1111 1111 1111",
+                               hours=20)
+        made = request(followups=(item,))
+        self.assertNotIn("482913", made.prompt)
+        self.assertNotIn("4111", made.prompt)
+        self.assertIn(f"Jordan | Your code is {guard.SECRET_MARK}, card {guard.SECRET_MARK} |", made.prompt)
+        self.assertIn("482913", item.subject)
 
     def test_saved_answers_given(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

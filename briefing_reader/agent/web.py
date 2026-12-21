@@ -15,7 +15,10 @@ are.
                                     can run no string, runs the shipped function of that name (chrome_scripts() holds
                                     these three and agent.drive's seven; chrome_scripts_js(), chrome_scripts_hash(): the
                                     extension's scripts.js)
-    read_page(raw), read_results(raw)   what those scripts gave back, checked and capped
+    read_page(raw), read_results(raw)   what those scripts gave back, checked and capped; in a page's title, text and
+                                    link words and a result's title and snippet, a one-time code, a card number, a
+                                    key or a password is guard.SECRET_MARK (the whole text, before it is cut into
+                                    parts; addresses stay as they are)
     wall_kind(text, url)            a captcha, a consent wall or a block: never answered, Jarvis moves on
     AddressBook                     the run's numbered addresses (results and links keep their number for the whole
                                     run) and every address seen in it, as exact strings: the firewall's list
@@ -444,6 +447,11 @@ def one_line(text: str, cap: int) -> str:
     return words if len(words) <= cap else words[:cap - 3].rstrip() + "..."
 
 
+def _secretless_line(text: str, cap: int) -> str:
+    """one_line, with what guard.scrub_secrets takes out gone first: a cap never leaves half a value behind."""
+    return one_line(guard.scrub_secrets(one_line(text, max(len(text), cap)))[0], cap)
+
+
 def _same_page(first: str, second: str) -> bool:
     return first.partition("#")[0] == second.partition("#")[0]
 
@@ -459,13 +467,13 @@ def read_page(raw: Any) -> PageRead | None:
     for item in found.get("links") if isinstance(found.get("links"), list) else ():
         if not (isinstance(item, list) and len(item) == 2):
             continue
-        words, address = one_line(_text(item[0]), LINK_TEXT_CAP), _text(item[1])
+        words, address = _secretless_line(_text(item[0]), LINK_TEXT_CAP), _text(item[1])
         if words and not web_link_problem(address) and not _same_page(address, url):
             links.append((words, address))
     size = found.get("length")
     raw_text, raw_title = _text(found.get("text"), TEXT_KEEP), _text(found.get("title"))
-    text = clean_text(raw_text)
-    return PageRead(one_line(raw_title, TITLE_CAP), url, text,
+    text = guard.scrub_secrets(clean_text(raw_text))[0]
+    return PageRead(_secretless_line(raw_title, TITLE_CAP), url, text,
                     size if isinstance(size, int) and not isinstance(size, bool) else len(text), tuple(links),
                     guard.hidden_message(raw_text) or guard.hidden_message(raw_title)
                     or found.get("hiddenText") is True)
@@ -481,9 +489,9 @@ def read_results(raw: Any) -> ResultsRead | None:
     for item in found.get("results") if isinstance(found.get("results"), list) else ():
         if not (isinstance(item, list) and len(item) == 3):
             continue
-        title, address = one_line(_text(item[0]), TITLE_CAP), _text(item[1])
+        title, address = _secretless_line(_text(item[0]), TITLE_CAP), _text(item[1])
         if title and not web_link_problem(address):
-            results.append((title, address, one_line(_text(item[2]), SNIPPET_CAP)))
+            results.append((title, address, _secretless_line(_text(item[2]), SNIPPET_CAP)))
             hidden = hidden or guard.hidden_message(_text(item[0])) or guard.hidden_message(_text(item[2]))
     return ResultsRead(one_line(_text(found.get("title")), TITLE_CAP), _text(found.get("url"), URL_CAP * 2),
                        _text(found.get("text")), tuple(results[:MAX_RESULTS]), hidden)

@@ -180,10 +180,11 @@ MAIL_NOT_RUN_TEXT = ("That search was not run: {reason}. Mail is searched only w
 UNKNOWN_THREAD_TEXT = ("Jarvis reads only a thread a mail_search of this task found. Search first, with the owner's "
                        "words.")
 MAIL_FAILED_TEXT = "Jarvis couldn't read that mail right now. Try once more later, or say so in your report."
-SECRET_NOTE = "{count} left out: what looks like a key or a password"     # Live's: never a word of it
-SECRET_TOLD = ("(Jarvis took out {count} here, marked {mark}: what looks like a key or a password, never read. The "
-               "rest is as written. It is not missing, and the owner need not give it to you: carry on, and if it "
-               "matters say in your report that it was left out.)")
+# Live's: never a word of what was taken out.
+SECRET_NOTE = "{count} left out: what looks like a code, a card number, a key or a password"
+SECRET_TOLD = ("(Jarvis took out {count} here, marked {mark}: what looks like a code, a card number, a key or a "
+               "password, never read. The rest is as written. It is not missing, and the owner need not give it to "
+               "you: carry on, and if it matters say in your report that it was left out.)")
 NO_MAIL_TEXT = "No mail is connected for reading. Say so in your report."
 NOTHING_FOUND_TEXT = "Nothing matched."
 BAD_DAY_TEXT = '"from" and "to" must be days written YYYY-MM-DD, "from" first, at most {days} days apart.'

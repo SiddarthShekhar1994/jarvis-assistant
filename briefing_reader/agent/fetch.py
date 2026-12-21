@@ -8,7 +8,8 @@ refusal. Claude Code's WebFetch, the fetcher web research uses, says who it is a
         fetch(url, question, call)      a separate short run of Claude Code with WebFetch as its only tool, allowed for
                                         that address's one host (its own settings file: cli.build_fetch_argv) and an
                                         empty folder; it sees only the address and the question, on stdin. The answer's
-                                        text (at most TEXT_CAP characters), or web.WebRefused
+                                        text (at most TEXT_CAP characters; a one-time code, a card number, a key or a
+                                        password in it as guard.SECRET_MARK), or web.WebRefused
 
 The firewall looks at the call first, exactly as at open_page (agent.firewall). Before the run the host is resolved as
 the window's network gate does it (snapshot_gate._resolve, snapshots.resolved_problem) and refused in the window's words
@@ -34,6 +35,7 @@ from ..actions import link_host, web_link_problem
 from ..ask import cli
 from ..ask.research import normalize_url
 from ..ask.stream import GuardTrip, parse_event, rate_limit_signal
+from ..desktop import guard
 from ..desktop.backend import real_backend_blocked
 from . import web
 
@@ -241,7 +243,7 @@ class Fetcher:
             logger.info("Agent: a read another way gave no answer (%s)",
                         "marked" if text.startswith(FAILED_MARK) else "failed")
             raise web.WebRefused(W_FETCH_FAILED, FAILED_TEXT)
-        return text[:TEXT_CAP]
+        return guard.scrub_secrets(text)[0][:TEXT_CAP]
 
 
 __all__ = ["FETCH_CAP", "Fetcher", "TEXT_CAP", "W_FETCH_CAP", "W_FETCH_FAILED", "W_FETCH_GUARD", "check_fetch_init"]

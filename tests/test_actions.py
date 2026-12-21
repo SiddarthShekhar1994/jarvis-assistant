@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 from briefing_reader import actions, gcal
+from briefing_reader.desktop import guard
 from briefing_reader.actions import (
     BLOCK_WARNING,
     BUILTIN_LINK_HOSTS,
@@ -2335,6 +2336,25 @@ class MailCardTests(unittest.TestCase):
         self.assertEqual(actions.mail_problem(example("RSVP")), "")
         empty = dataclasses.replace(example("Email"), body="  ")
         self.assertEqual(actions.mail_problem(empty), actions.EMPTY_MAIL_PROBLEM)
+
+    def test_a_draft_that_holds_the_left_out_mark_is_not_sent(self) -> None:
+        mark = guard.SECRET_MARK
+        for label, field, value in (("Email", "body", f"Your code is {mark}."),
+                                    ("Email", "body", "Your code is Left out:  looks like a KEY or a password"),
+                                    ("Email", "subject", f"Fwd: {mark}"), ("Reply", "body", f"Use {mark}")):
+            with self.subTest(label=label, field=field, value=value):
+                card = example(label, **{field: value})
+                self.assertEqual(actions.mail_problem(card), actions.LEFT_OUT_PROBLEM)
+                self.assertIn(actions.LEFT_OUT_PROBLEM, card_view(card, TODAY).note)
+        email = example("Email")
+        for changes in ({"title": f"Re: {mark}"},
+                        {"fields": (*email.fields, ("cc", "left out: looks like a key or a password"))},
+                        {"fields": tuple((name, mark if name == "to" else value) for name, value in email.fields)}):
+            with self.subTest(changes=changes):
+                self.assertEqual(actions.mail_problem(dataclasses.replace(email, **changes)), actions.LEFT_OUT_PROBLEM)
+        # A Reply's subject is its thread's: the executor puts the real one back at the send.
+        self.assertEqual(actions.mail_problem(example("Reply", subject=f"Re: {mark}")), "")
+        self.assertEqual(actions.mail_problem(example("Email", body="We left out the agenda.")), "")
 
     def test_body_links_and_review(self) -> None:
         text = "a https://x.example.edu/p?q=1). b http://y.example.com c www.z.example.org"

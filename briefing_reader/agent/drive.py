@@ -721,15 +721,16 @@ def _luhn(digits: str) -> bool:
 
 
 def value_refused(text: str) -> tuple[str, str] | None:
-    """(code, Jarvis's words) when ``text`` holds what is never typed into a page: what guard.scrub_secrets takes out, a
-    Luhn-valid number of 13 to 19 digits (spaces and dashes aside), an IBAN's shape, an ID number's shape."""
+    """(code, Jarvis's words) when ``text`` holds what is never typed into a page: a Luhn-valid number of 13 to 19 digits
+    (spaces and dashes aside; asked first, so a card is named as one), what guard.scrub_secrets takes out, an IBAN's
+    shape, an ID number's shape."""
     plain = unicodedata.normalize("NFKC", drop_invisible(text or ""))
-    if guard.holds_secret(plain):
-        return D_SECRET_VALUE, SECRET_VALUE_TEXT
     for found in _DIGIT_RUN_RE.findall(plain):
         digits = re.sub(r"\D", "", found)
         if 13 <= len(digits) <= 19 and _luhn(digits):
             return D_CARD_NUMBER, CARD_NUMBER_TEXT
+    if guard.holds_secret(plain):
+        return D_SECRET_VALUE, SECRET_VALUE_TEXT
     if _IBAN_RE.search(plain.upper()):
         return D_IBAN, IBAN_TEXT
     if any(pattern.search(plain.upper()) for pattern in _ID_RES):

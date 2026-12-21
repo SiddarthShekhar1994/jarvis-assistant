@@ -8,7 +8,8 @@
 
 The rows are the very ones the follow-up frame lists (productivity_ui's controller: kind waiting / owed, who, the
 subject, the days since the deciding message), so an answer and the board agree. Header data only: a person's name
-and address, a subject, a number of days; never any email text. Every field is sanitized with context.data(). Pure:
+and address, a subject (a code, a card number, a key or a password in it goes as guard.SECRET_MARK; the board's own
+list keeps it), a number of days; never any email text. Every field is sanitized with context.data(). Pure:
 nothing here reads mail, a file or the network, and nothing is logged.
 """
 
@@ -20,6 +21,7 @@ from datetime import datetime
 from typing import Any
 
 from ..actions import email_address
+from ..desktop import guard
 
 MAX_ROWS = 25
 NAME_CAP = 60
@@ -141,8 +143,9 @@ def followups_text(context: FollowupsContext) -> str:
         lines.append(_text(context.note, 300))
     for row in context.rows:
         who = _text(row.who, NAME_CAP)
+        subject = _text(guard.scrub_secrets(row.subject)[0], SUBJECT_CAP) or "(no subject)"
         lines.append(" | ".join((f"kind={row.kind}", f"who={who}" + (f" ({row.address})" if row.address else ""),
-                                 f"subject={_text(row.subject, SUBJECT_CAP) or '(no subject)'}", f"days={row.days}")))
+                                 f"subject={subject}", f"days={row.days}")))
     if not context.rows and not context.note:
         lines.append("none: nobody is waiting and the owner owes nobody a reply in that time.")
     if context.left_out > 0:

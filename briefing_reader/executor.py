@@ -82,7 +82,7 @@ import re
 import threading
 import traceback
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -857,6 +857,8 @@ class GmailBackend:
             raise ExecError(HOLD_ONLY_MESSAGE)
         mail = self._message(action)
         sender = self._senders[action.account]
+        if action.kind == REPLY and "[left out" in mail.subject.casefold():   # a mark, whole or cut short
+            mail = replace(mail, subject=self._thread_subject(action))
         # Once more right before the send, against the message itself and the account as it is
         # now: never without a known sender, never to the sending account's own mailbox.
         if not mail.from_addr:
@@ -899,6 +901,8 @@ class GmailBackend:
         """The message execute() would send for ``action``, exactly as built (no network, never a
         sign-in); ExecError when it may not go out as it stands."""
         mail = self._message(action)
+        if action.kind == REPLY and "[left out" in mail.subject.casefold():
+            mail = replace(mail, subject=THREAD_SUBJECT_SHOWN)
         try:
             view = mail_view(mail)
         except GmailError as exc:
@@ -921,8 +925,24 @@ class GmailBackend:
                             status=exc.status) from None
         on_stage(STAGE_SIGNED_IN)
 
+    def _thread_subject(self, action: ProposedAction) -> str:
+        """The "Re: ..." subject of a Reply's thread, for a card whose subject had a secret taken out before the
+        planner saw it: read from Gmail at the send and never put on the card, so it never goes back to Claude.
+        ExecError (nothing was sent) when it can't be read."""
+        from .ask.mail import thread_from_api
+        try:
+            found = self._reader(action.account).thread(action.field("thread"))
+            subject = thread_from_api(found, action.account).subject
+        except Exception as exc:  # noqa: BLE001 - no reader, no sign-in, no network, no such thread
+            logger.info("Action %s: its thread's subject was not read (%s)", action.id, type(exc).__name__)
+            subject = ""
+        if not subject:
+            raise ExecError(NO_THREAD_SUBJECT_MESSAGE)
+        return subject if subject.casefold().startswith("re:") else f"Re: {subject}"
+
     def _message(self, action: ProposedAction) -> OutgoingMail:
-        """The message exactly as the card shows it, or ExecError (failed: nothing was sent)."""
+        """The message exactly as the card shows it (but see _thread_subject), or ExecError (failed: nothing
+        was sent)."""
         sender = self._senders.get(action.account)
         if sender is None:
             raise ExecError(MAIL_SETUP_NOTE, problem=PROBLEM_SETUP)
@@ -950,6 +970,9 @@ class GmailBackend:
 
 
 NEW_RECIPIENT_NOTE = "New recipient: tick it on the card before Send"
+THREAD_SUBJECT_SHOWN = "Re: (the thread's own subject, unchanged)"
+NO_THREAD_SUBJECT_MESSAGE = ("Jarvis left something out of this reply's subject and couldn't read the thread to put it "
+                             "back; nothing was sent. Reply from Gmail instead")
 
 
 def _run_in_thread(task: Callable[[], None]) -> None:

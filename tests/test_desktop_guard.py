@@ -15,6 +15,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import tokenize
 import unittest
 import uuid
@@ -848,6 +849,109 @@ class RealBackendMethodTests(unittest.TestCase):
         for method, target in bad:
             with self.subTest(method=method, target=ascii(target)):
                 self.assertNotEqual(dbk.open_problem(method, target), "")
+
+
+class UnlabelledSecretTests(unittest.TestCase):
+    """A card number and a one-time code with no label before them (scrub_secrets, scrub_part). The card numbers are
+    the networks' test numbers; every code is invented."""
+
+    HIDE = ("482913 is your verification code", "G-482913 is your Google verification code",
+            "482913 is your Example code", "482913 is your OTP", "123456 is your Example login code.",
+            "482913 is the verification code for your account", "Your code is 482913. Don't share it.",
+            "Your Example code is 482913", "Your sign-in code is 482913", "Your one-time code is: 482 913",
+            "Your Example verification code is **482913**", "Use code 482913 to verify your account",
+            "Enter the code 482913 to sign in", "Use 482913 to sign in to Example.",
+            "Use the verification code 482913 to log in.", "Enter code 482913 to confirm your email",
+            "Enter this code to sign in:\n\n482913\n\nIt expires in 10 minutes.",
+            "Enter this code to sign in:\r\n\r\nHi Sam,\r\n\r\n482913\r\n", "Here is your one-time code\n\n  482 913\n",
+            "Your code is\n\n482913", "Your Example code:\n482913", "Enter the following code:\n\nK7Q2M9",
+            "Use this security code:\n4829 1333", "*Your verification code*\n\n482\u00a0913",
+            "Your verification code is 48\u200b2913", "card 4111 1111 1111 1111 exp 04/29", "4111111111111111",
+            "4111 1111 1111 1111 04/29", "card 4111 1111 1111 1111 123", "Dec 21 4111111111111111",
+            "(4111-1111-1111-1111)", "4222222222222", "Amex 3782 822463 10005", "5555-5555-5555-4444 was used",
+            "2221 0000 0000 0009", "6011 1111 1111 1117", "3530111333300000", "3056 930902 5904",
+            "Use the code below to log in to Contoso:\n739204",
+            "Use the following code to verify your account:\n739204", "Here's your code:\n739204",
+            "Copy this code to sign in\n\n739204", "Your OTP for the transaction of Rs. 500 is 739204",
+            "Your verification code for Contoso is 739204",
+            "Your one-time password for the payment at Contoso Inc. is 739204.",
+            "To finish signing in, enter 739204 on the sign-in page.",
+            "To finish signing in, please enter 739204.", "Enter 739204 on the verification screen.",
+            "Your code: 739204", "Your Contoso code: 739204", "Here is your code: 739204")
+    KEEP = ("Your order number is 482913", "Order #112-4829133-1234567 has shipped",
+            "Confirmation code: ABC123 for your flight", "Use code SAVE20 at checkout", "Use code 20OFF for 20% off",
+            "Tracking 9400 1112 0255 5512 3456 78", "Meeting ID: 845 1234 5678", "Call 408-555-0142",
+            "Your code review is due 12212026", "Course code: 482913 MATH 42", "The zip code is 95112",
+            "Invoice 20261221 total $482.91", "Error code 500123 in the build", "Room code 1204",
+            "Case ID 4829131234567890", "promo code: 482913", "Your promo code is 482913",
+            "Your discount code is SAVE2026", "Ticket 2026122112345678", "Dec 21 2026 at 1:30 PM",
+            "Your verification code expires in 10 minutes", "See code 2026 of the handbook",
+            "Your order code is 482913", "Your zip code is 95112", "Your confirmation code is ABC123",
+            "Your booking code is QX7P2L", "Your meeting code is 482 913", "Your referral code is ABC123X",
+            "482913 is your order number", "482913 is your ticket number", "12345 is the zip code",
+            "Use code 482913 to confirm your order", "Use code WELCOME10 to save",
+            "Enter this code at checkout:\n\nSAVE2026", "Enter the promo code:\n\n482913",
+            "Never share your verification code.\n\nOrder number:\n482913",
+            "Enter this code to sign in.\n\nA\nB\nC\n482913", "https://example.com/p/4111111111111111",
+            "https://example.com/?id=4111111111111111&x=1", "ID AB-4111111111111111", "ref_4111111111111111",
+            "X4111111111111111", "41111111111111110000", "+4111111111111111", "1234567812345678",
+            "4111 1111 1111 1112", "UPS 1Z999AA10123456784", "Flight UA 4829, confirmation ABC123",
+            "Your confirmation code\n\nQX7P2L", "Flight confirmation code:\nABC123", "ABC123 is the confirmation code",
+            "Promo code: 482913", "Your class code: 482913", "Your booking code: 482913", "Code: 482913",
+            "Your verification code for Contoso is on its way. Order 739204 is ready.",
+            "Your sign-in was blocked. The ticket number is 739204.", "Enter 739204 students on the roster page.",
+            "Your login code is valid for 1000 seconds", "Copy this code to the repository\n\n739204",
+            "Use the code below to get 20% off:\nSAVE2026", "Our security code of conduct is 2026 edition.")
+
+    def test_hidden(self) -> None:
+        for text in self.HIDE:
+            with self.subTest(text=ascii(text)):
+                shown, count = guard.scrub_secrets(text)
+                self.assertEqual((count, shown.count(guard.SECRET_MARK)), (1, 1), ascii(shown))
+                self.assertTrue(guard.holds_secret(text))
+
+    def test_kept(self) -> None:
+        for text in self.KEEP:
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(guard.scrub_secrets(text), (text, 0))
+
+    def test_only_the_value_goes(self) -> None:
+        self.assertEqual(guard.scrub_secrets("G-482913 is your Google verification code"),
+                         (f"{guard.SECRET_MARK} is your Google verification code", 1))
+        self.assertEqual(guard.scrub_secrets("Card 4111 1111 1111 1111 04/29."),
+                         (f"Card {guard.SECRET_MARK} 04/29.", 1))
+
+    def test_scrubbing_twice_changes_nothing_more(self) -> None:
+        for text in (*self.HIDE, *self.KEEP, "\n".join(self.HIDE), "\n\n".join(self.KEEP)):
+            with self.subTest(text=ascii(text[:60])):
+                once = guard.scrub_secrets(text)[0]
+                self.assertEqual(guard.scrub_secrets(once), (once, 0))
+
+    def test_a_part_reads_as_in_its_place(self) -> None:
+        text = "Hello\n" * 400 + "Enter this code to sign in:\n\n482913\nand card 4111 1111 1111 1111 now\n"
+        for found in ("482913", "4111 1111"):
+            first = text.index(found) + 2                 # the part starts inside the value
+            shown, count = guard.scrub_part(text, first, len(text), 200)
+            self.assertNotIn("2913", shown)
+            self.assertNotIn("1111", shown)
+            self.assertGreaterEqual(count, 1)
+
+    def test_hostile_text_costs_its_length(self) -> None:
+        size = 400_000
+        for name, piece in (("digits", "4"), ("spaced", "4 "), ("hyphens", "4-"), ("groups", "4111 "),
+                            ("code is", "code is "), ("your code", "your code "), ("your code is", "your code is "),
+                            ("is your", "482913 is your "), ("use code", "use code "),
+                            ("talk", "enter this code\n"), ("cards", "4111111111111111\n"),
+                            ("addresses", "http://a.example "), ("alone", "verification code\n482913\n"),
+                            ("spaces", "your verification code is" + " " * 1000), ("capitals", "AAAA-"),
+                            ("blank", "\n"), ("otp", "your otp "), ("named", "verification code for x "),
+                            ("abbreviations", "otp Rs. "), ("enter", "enter 123456 "), ("colon", "your code: "),
+                            ("to sign in", "to sign in, enter ")):
+            text = (piece * (size // len(piece) + 1))[:size]
+            with self.subTest(name):
+                started = time.perf_counter()
+                guard.scrub_secrets(text)
+                self.assertLess(time.perf_counter() - started, 2.0)
 
 
 if __name__ == "__main__":
