@@ -284,6 +284,26 @@ class FakeReader:
         ids = self.search(query, max_threads=count_to + 1)
         return ids[:count_to], len(ids) > count_to
 
+    def list_messages(self, query: str, *, max_results: int) -> tuple[list[tuple[str, str]], int]:
+        """(message id, thread id) of the newest inbox messages of ``threads``, newest first, and how many there are
+        (gmail.GmailReader's); the query is recorded like search, its dates are not applied."""
+        self.searches.append(query)
+        if self.error is not None:
+            raise self.error
+        inbox = sorted((message for data in self.threads.values() for message in data["messages"]
+                        if "INBOX" in message["labelIds"]), key=lambda message: int(message["internalDate"]),
+                       reverse=True)
+        return [(message["id"], message["threadId"]) for message in inbox[:max_results]], len(inbox)
+
+    def message_metadata(self, message_id: str) -> dict:
+        """One message of ``threads`` with its headers only."""
+        self.reads.append(message_id)
+        for data in self.threads.values():
+            for message in data["messages"]:
+                if message["id"] == message_id:
+                    return dict(message, payload={"headers": message["payload"]["headers"]})
+        raise MailReadError("Gmail has no such message", status=404)
+
     def thread(self, thread_id: str) -> dict:
         self.reads.append(thread_id)
         if thread_id not in self.threads:

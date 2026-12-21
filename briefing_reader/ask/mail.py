@@ -115,7 +115,7 @@ RECENT_QUERY = "in:inbox newer_than:7d -category:promotions -category:social -ca
 RECENT_MAX_IDS = 5
 RECENT_KEEP = 5                # threads of that search the planner gets (a "newest 5 emails" list)
 ALL_ACCOUNTS = "all"           # a recent-mail search's account: every account Jarvis may read
-# "List my N newest emails" (newest_request): the inbox as it is, newsletters and automatic mail included. Jarvis
+# "List my N newest emails" (newest_request): the inbox's messages, newsletters and automatic mail included. Jarvis
 # runs it himself and writes the list from the headers (planner.AskPlanner._list_newest): no planner run.
 NEWEST_QUERY = "in:inbox"
 NEWEST_MAX = 10                # the most such a list holds
@@ -337,25 +337,50 @@ def is_recent_query(query: Any) -> bool:
     return len(tokens) == len(_RECENT_TOKENS) and set(tokens) == _RECENT_TOKENS
 
 
+# The words that lead up to a newest-mail request's one stated period ("from", "I got", "in the"): they go with it.
+_PERIOD_LEAD_RE = re.compile(r"(?: (?:that (?:came|arrived)(?: in)?|i (?:got|received)|from|in|over|during|within|received))?"
+                             r"(?: (?:in|over|during|within|from))?(?: (?:the|this))?$")
+
+
+def _without_period(text: str) -> str:
+    """``text`` without the one period it states (mail.time_range reads it; "... from last week"); as it is when it
+    states none, several, or a day that does not exist."""
+    periods = _periods(text, datetime.now())[1]
+    if len(periods) != 1 or periods[0][3].after is None:
+        return text
+    start, end = periods[0][0], periods[0][1]
+    return _PERIOD_LEAD_RE.sub("", text[:start].rstrip()) + text[end:]
+
+
+# Every first line of Jarvis's own newest-mail list says "inbox email" and its rows are numbered from "1) ".
+def holds_newest_list(text: str) -> bool:
+    """``text`` (a JARVIS turn of the conversation) is a newest-mail list: senders' names and subjects, so a run
+    that is given it is treated like one given mail (no memory note)."""
+    said = str(text or "")
+    return "inbox email" in said and re.search(r"(?<!\S)1\) ", said) is not None
+
+
 def newest_request(command: str, accounts: Collection[str] = ()) -> tuple[int, str] | None:
     """(how many, the account named or "") when the whole of ``command`` asks for the owner's newest emails by number
-    ("list my 10 newest emails", "show my latest five emails", "what are my 3 most recent work emails"), else None: a
-    sender, a subject, a period, "unread" or any other word makes it the planner's to read. ``accounts``: the aliases
+    ("list my 10 newest emails", "show my latest five emails", "what are my 3 most recent work emails from last week"),
+    else None: a sender, a subject, "unread", "read me ..." or any other word makes it the planner's to read. It may
+    state one period (time_range(command) is that period). ``accounts``: the aliases
     a request may name. The number is as asked (above NEWEST_MAX too); the words are the owner's own, never mail's."""
     text = " ".join(str(command or "").casefold().replace("\u2019", "'").split()).rstrip(".?! ")
     names = {str(alias).casefold(): str(alias) for alias in accounts if str(alias)}
     name = "|".join(re.escape(alias) for alias in sorted(names, key=len, reverse=True)) or r"(?!)"
     number = r"\d{1,4}|" + "|".join(sorted(_COUNT_WORDS, key=len, reverse=True))
     fresh = r"(?:newest|latest|most recent|last)"
+    text = _without_period(text)
     found = re.fullmatch(
         r"(?:(?:hey |ok |okay )?jarvis,? )?(?:(?:can|could|would|will) you )?(?:please )?"
-        r"(?:(?:list|show|give|get|read|tell|pull up|display|fetch|check|what are|what're|what is|what's|whats)"
-        r"(?: out)?(?: me)?(?: out)? )?(?:(?:my|the) )?"
+        r"(?:(?:list|show|give|what are|what're|what is|what's|whats)(?: out)?(?: me)?(?: out)? )?(?:(?:my|the) )?"
         rf"(?:(?P<before>{number}) {fresh}|{fresh} (?P<after>{number})) "
         rf"(?:(?P<box>{name}) )?(?:inbox )?(?:e-?mails?|mails?|messages?)"
         r"(?: i(?: have|'ve)? (?:got|received))?"
         rf"(?: (?:in|from|on) (?:my |the )?(?:(?P<inbox>{name}) )?(?:inbox|e-?mail|mail|gmail)(?: account)?"
         rf"| (?:in|from|on) (?:my |the )?(?P<account>{name}) account"
+        rf"| (?:in|from|on) (?:my |the )?(?P<bare>{name})"
         r"| (?:across|on|in|from) (?:both|all)(?: of)?(?: my| the)? (?:accounts|inboxes))?"
         r"(?:,? (?:please|sir|jarvis))*", text)
     if found is None:
@@ -364,7 +389,7 @@ def newest_request(command: str, accounts: Collection[str] = ()) -> tuple[int, s
     count = int(said) if said.isdigit() else _COUNT_WORDS[said]
     if count < 1:
         return None
-    alias = found.group("box") or found.group("inbox") or found.group("account") or ""
+    alias = found.group("box") or found.group("inbox") or found.group("account") or found.group("bare") or ""
     return count, names.get(alias, "")
 
 
