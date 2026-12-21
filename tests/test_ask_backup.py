@@ -241,7 +241,7 @@ class WhileReachableTests(unittest.TestCase):
     def setUp(self) -> None:
         self.release = threading.Event()
         self.addCleanup(self.release.set)
-        patch = mock.patch.object(backup, "READ_FROM_S", 0.1)
+        patch = mock.patch.multiple(backup, READ_FROM_S=0.1, READ_STOP_S=0.4)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -267,6 +267,24 @@ class WhileReachableTests(unittest.TestCase):
     def test_a_slow_read_is_waited_for_while_claude_answers_or_nothing_else_can(self) -> None:
         for reach in (self.reach(up=True), self.reach(ready=False)):
             self.assertEqual(backup.while_reachable(lambda: self.release.wait(0.6) or "read", reach), "read")
+
+    def test_a_read_that_is_only_slow_is_kept(self) -> None:        # unreachable at 0.1 s, the read done before 0.4 s
+        self.assertEqual(backup.while_reachable(lambda: self.release.wait(0.25) or "read", self.reach()), "read")
+        self.assertEqual(backup.READ_STOP_S, 0.4)
+
+    def test_each_read_asks_afresh(self) -> None:
+        up = [True]
+
+        def connect(address: Any, timeout: float) -> Socket:
+            if up[0]:
+                return Socket()
+            raise OSError("no route")
+
+        reach = backup.Reach(lambda: {}, connect=connect)
+        self.assertEqual(backup.while_reachable(lambda: self.release.wait(0.5) or "read", reach), "read")
+        up[0] = False                                               # the network goes between two reads
+        with self.assertRaises(backup.GaveUp):
+            backup.while_reachable(lambda: self.release.wait(5), reach)
 
     def test_cancel_ends_the_wait(self) -> None:
         cancel = threading.Event()

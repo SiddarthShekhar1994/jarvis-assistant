@@ -3484,7 +3484,7 @@ class ClaudeDownTests(PlannerTestCase):
 
         self.sources.event_briefs = event_briefs
         ask._reach = planner.backup.Reach(lambda: {}, ready=lambda: not ask._backup_reason(), connect=connect)
-        patch = mock.patch.object(planner.backup, "READ_FROM_S", 0.1)
+        patch = mock.patch.multiple(planner.backup, READ_FROM_S=0.1, READ_STOP_S=0.3)
         patch.start()
         self.addCleanup(patch.stop)
         return reads
@@ -3511,6 +3511,43 @@ class ClaudeDownTests(PlannerTestCase):
         self.hang_the_calendar(ask, up=True)
         ask._reach._connect = mock.Mock(side_effect=OSError("no route"))
         self.assertEqual((self.ask_at(ask, 0).say, ask.local.asked), ("Done.", 0))
+
+    def test_a_hung_read_after_the_calendar_keeps_the_calendar(self) -> None:
+        for hung in ("mail thread", "time zone"):
+            with self.subTest(hung):
+                self.setUp()
+                ask = self.make(self.good())
+                ask.local = Backup()
+                kept = self.sources.event_briefs
+                self.hang_the_calendar(ask, up=False)
+                self.sources.event_briefs = kept                       # the calendar answers, then the network goes
+                release = threading.Event()
+                self.addCleanup(release.set)
+                briefing = None
+                if hung == "time zone":
+                    self.sources.time_zone = lambda: release.wait(20) or "UTC"
+                else:
+                    self.reader.thread = lambda _id: release.wait(20)
+                    briefing = mock.Mock(pending=())
+                    refs = mock.patch.object(planner, "briefing_threads",
+                                             return_value=[mock.Mock(account="work", thread_id="thr0000777")])
+                    refs.start()
+                    self.addCleanup(refs.stop)
+                with self.assertLogs("briefing_reader", level="INFO"):
+                    outcome = ask.plan(COMMAND, briefing=briefing)
+                self.assertEqual((outcome.ok, outcome.local.reason, outcome.runs), (True, "offline", 0))
+                self.assertGreaterEqual(outcome.local.agenda, 0)
+                self.assertEqual(self.runner.started, [])
+
+    def test_hung_accounts_are_given_up_on_too(self) -> None:
+        ask = self.make(self.good())
+        ask.local = Backup()
+        self.hang_the_calendar(ask, up=False)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.sources.accounts = lambda: release.wait(20) or []
+        outcome = self.ask_at(ask, 0)
+        self.assertEqual((outcome.ok, outcome.local.agenda, outcome.runs), (True, -1, 0))
 
     def test_cancel_during_a_hung_calendar_read(self) -> None:
         ask = self.make(self.good())

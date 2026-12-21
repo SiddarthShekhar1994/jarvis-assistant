@@ -24,8 +24,8 @@ from urllib.parse import urlsplit
 
 from ..live import NO_STEP, LiveStep, LiveTask
 from ..local_llm import TEST_GUARD_ENV
-from .stream import (ERROR, GARBLED, GUARD, LIMIT, MAX_TURNS, NO_INIT, NOT_SIGNED_IN, OFFLINE, SCHEMA_RETRIES,
-                     SERVER_BUSY, TIMEOUT, TIMEOUT_WORKING, RunResult, clock_words, failure)
+from .stream import (ERROR, GARBLED, GUARD, LIMIT, MAX_TURNS, NO_INIT, NOT_SIGNED_IN, OFFLINE, REACH_STOP_S,
+                     SCHEMA_RETRIES, SERVER_BUSY, TIMEOUT, TIMEOUT_WORKING, RunResult, clock_words, failure)
 from .usage import LIMIT_DAY, LIMIT_HOUR, CapCheck
 
 logger = logging.getLogger(__name__)
@@ -38,7 +38,8 @@ REACH_GIVE_UP_S = 4.0            # nothing connected in this long (a name lookup
 REMEMBER_S = 30.0
 REMEMBER_LIMIT_S = 300.0         # a plan limit: until it resets, at most this long
 CALENDAR_CAP_S = 2.5
-READ_FROM_S = 1.0                # a Google read still going after this: can Claude be reached at all?
+READ_FROM_S = 1.0                # a Google read still going after this: can Claude be reached at all? ...
+READ_STOP_S = REACH_STOP_S       # ... and at this a no ends the wait: a read that is only slow has long finished
 # A run that ended like this did reach Claude.
 _ANSWERED = (GARBLED, SCHEMA_RETRIES, MAX_TURNS)
 
@@ -73,11 +74,11 @@ class Reach:
     on the first call has failed REACH_TRIES times, or nothing connected in REACH_GIVE_UP_S. ``answered(result)`` after
     the run: an answer from a server the check called unreachable means the check is wrong on this network, and it is
     not trusted again this session. ``may_stop()``: ``ready`` says the model on this PC can answer (asked only when a
-    run is about to be stopped: it connects to Ollama). ``connect`` (tests) replaces socket.create_connection; without it, under the test
-    guard, nothing is connected to."""
+    run is about to be stopped: it connects to Ollama). ``connect`` (tests) replaces socket.create_connection; without
+    it, under the test guard, nothing is connected to."""
 
-    def __init__(self, environ: Callable[[], Mapping[str, str]], *, ready: Callable[[], bool] = lambda: True, connect: Callable[..., Any] | None = None,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, environ: Callable[[], Mapping[str, str]], *, ready: Callable[[], bool] = lambda: True,
+                 connect: Callable[..., Any] | None = None, clock: Callable[[], float] = time.monotonic) -> None:
         self._environ = environ
         self._connect = connect
         self._ready = ready
@@ -251,8 +252,10 @@ class GaveUp(Exception):
 def while_reachable(work: Callable[[], Any], unreachable: Reach, cancel: threading.Event | None = None) -> Any:
     """``work()``, a Google read, on a thread of its own: its result, or its exception. On a network that hangs one such
     read takes a minute or more, before Claude is even asked: one still going after READ_FROM_S has ``unreachable``
-    asked too, and is given up on (GaveUp; the thread is left to finish and its result dropped) when Claude can't be
-    reached and the model on this PC can answer. While Claude can be reached it is waited for, however slow."""
+    asked afresh, and at READ_STOP_S it is given up on (GaveUp; the thread is left to finish and its result dropped)
+    when Claude can't be reached and the model on this PC can answer. While Claude can be reached it is waited for,
+    however slow."""
+    unreachable.begin()
     done = threading.Event()
     found: list[Any] = []
     raised: list[BaseException] = []
@@ -270,7 +273,8 @@ def while_reachable(work: Callable[[], Any], unreachable: Reach, cancel: threadi
     while not done.wait(0.05):
         if cancel is not None and cancel.is_set():
             raise GaveUp
-        if time.monotonic() - began >= READ_FROM_S and unreachable() and unreachable.may_stop():
+        waited = time.monotonic() - began
+        if waited >= READ_FROM_S and unreachable() and waited >= READ_STOP_S and unreachable.may_stop():
             raise GaveUp
     if raised:
         raise raised[0]

@@ -1505,16 +1505,22 @@ class AskPlanner:
         notes: list[str] = []
         threads: list[MailThread] = []
         readable = {account.alias for account in updated if account.read_mail == "yes"}
-        if briefing is not None and readable:
-            for ref in briefing_threads(command, briefing.pending, readable):
-                if cancel is not None and cancel.is_set():
-                    break
-                thread = self._read_thread(ref.account, ref.thread_id, notes, live, WHY_BRIEFING, threads_shown, cancel)
-                if thread is not None:
-                    threads.append(thread)
-        ctx = AskContext(now=now, time_zone=self._google(self.sources.time_zone, cancel), command=command,
-                         accounts=tuple(updated),
-                         events=events, briefing=briefing, mail=tuple(trim_threads(threads)), owner=self._owner(),
+        try:
+            if briefing is not None and readable:
+                for ref in briefing_threads(command, briefing.pending, readable):
+                    if cancel is not None and cancel.is_set():
+                        break
+                    thread = self._read_thread(ref.account, ref.thread_id, notes, live, WHY_BRIEFING, threads_shown,
+                                               cancel)
+                    if thread is not None:
+                        threads.append(thread)
+            zone = self._google(self.sources.time_zone, cancel)
+        except backup.GaveUp:        # the calendar was read before the network went: the answer on this PC has it
+            self._reads.ctx = AskContext(now=now, time_zone="", command=command, accounts=tuple(updated), events=events,
+                                         memory=self._memory_notes())
+            raise
+        ctx = AskContext(now=now, time_zone=zone, command=command, accounts=tuple(updated), events=events,
+                         briefing=briefing, mail=tuple(trim_threads(threads)), owner=self._owner(),
                          memory=self._memory_notes(), conversation=tuple(conversation),
                          files=self._named_files(command))
         return ctx, notes
