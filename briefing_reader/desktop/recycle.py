@@ -311,6 +311,12 @@ class RecycleBin:
         "" when it can take it. Nothing is changed and the item's own facts are the caller's (fileops)."""
         return self._text(path) or self._drive(path) or self._room(path, size)
 
+    def look(self, path: str) -> str:
+        """The item as ``recycle`` will find it at the click, looked at now and nothing changed: "" when it is one the bin will take
+        (never a link, never online-only, a folder walked: no scope place, code marker, secret folder or file in it), else the
+        reason. A caller that must promise a batch (a card) asks this for each path first."""
+        return self._item(path, None)[0]
+
     def recycle(self, path: str, identity: FileIdentity | None = None) -> None:
         """``path`` into the Recycle Bin - every pre-check first, then the one call and its sink's verdict (see the
         module docstring). RecycleUnavailable with the reason when it didn't go (``stop`` for BIN_STOPS); OSError

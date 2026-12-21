@@ -31,6 +31,7 @@ from desktop_fakes import FakeDesktopBackend, FakeRecycleBin  # noqa: E402
 from pc_undo_fakes import FakeRegistry, PretendFiles  # noqa: E402
 from briefing_reader.desktop import fileops as fo  # noqa: E402
 from briefing_reader.desktop import journal as dj  # noqa: E402
+from briefing_reader.desktop import recycle  # noqa: E402
 from briefing_reader.desktop.backend import RealBackendInTests  # noqa: E402
 from briefing_reader.pcjob import decision as dec  # noqa: E402
 from briefing_reader.pcjob import journal as pj  # noqa: E402
@@ -55,6 +56,18 @@ VALUES = [("string", "hello"), ("string", ""), ("expand_string", "%TEMP%\\x"), (
 
 def card(shape: str, targets: tuple[str, ...], what: str = "") -> dec.Decision:
     return dec.Decision(verdict=dec.CARD, kind=dec.K_CARD, undo_shape=shape, targets=tuple(targets), what=what)
+
+
+def hold_places(ctx: Any, gate: threading.Event) -> None:
+    """Every bounded place of ``ctx`` taken by a worker that waits for ``gate``."""
+    def hold() -> None:
+        try:
+            ctx.run(lambda: gate.wait(10))
+        except undo.TimedOut:
+            pass
+
+    for _ in range(undo.MAX_BUSY):
+        threading.Thread(target=hold, daemon=True).start()
 
 
 def real_decision(row_id: str) -> dec.Decision:
@@ -1193,6 +1206,41 @@ class BoundTests(UndoCase):
         self.assertEqual(self.undo.undo(1), Outcome(REFUSED, undo.R_TOO_LONG))
         self.assertEqual(self.undo.settle(Before(dec.U_REGISTRY_SET, {"key": KEY, "name": "Flag"})), {})
 
+    def test_a_call_waits_for_a_place_instead_of_being_refused(self) -> None:
+        workers = [threading.Thread(target=lambda: self.undo.ctx.run(lambda: time.sleep(0.25)), daemon=True) for _ in range(undo.MAX_BUSY)]
+        for worker in workers:
+            worker.start()
+        time.sleep(0.05)                                                            # all four places are taken ...
+        began = time.monotonic()
+        self.assertEqual(self.undo.ctx.run(lambda: "done"), "done")                 # ... the fifth waits for one, and is not refused
+        self.assertGreater(time.monotonic() - began, 0.1)
+        for worker in workers:
+            worker.join(5)
+
+    def test_a_call_that_finds_every_place_stuck_is_refused_after_the_limit(self) -> None:
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        hold_places(self.undo.ctx, gate)
+        time.sleep(0.05)
+        began = time.monotonic()
+        with self.assertRaises(undo.TimedOut):
+            self.undo.ctx.run(lambda: "never")
+        self.assertGreaterEqual(time.monotonic() - began, 0.3)                      # (it waited the limit, 0.4 s)
+        self.assertLess(time.monotonic() - began, 3.0)
+
+    def test_parallel_prepares_all_get_their_before_state(self) -> None:
+        self.put(NOTES, b"zero")
+        self.files.on_call = lambda method, path: time.sleep(0.02)
+        results: list[Any] = []
+        threads = [threading.Thread(target=lambda: results.append(self.undo.prepare(card(dec.U_FILE_WRITE, (NOTES,)))), daemon=True)
+                   for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+        self.assertEqual(len(results), 8)
+        self.assertTrue(all(each is not None for each in results))
+
     def test_the_stuck_calls_never_pile_up_without_end(self) -> None:
         self.put(NOTES, b"zero")
         self.files.hang.set()
@@ -2027,6 +2075,458 @@ class EveryAttemptTests(FixCase):
 # ==========================================================================================================================
 # policy.judge_write: the policy's own write rules, for the places Undo reads from a journal
 # ==========================================================================================================================
+
+# ==========================================================================================================================
+# The recycle tool's step (BRIEF pc-6 item 4, built in pc-7)
+# ==========================================================================================================================
+
+class RecycleTests(FixCase):
+    """What Jarvis's own recycle tool moves to the Recycle Bin: judged by the policy's write rules and the bin's checks, identity taken
+    when the card is made and passed to the bin, undone from the bin, never over anything new."""
+
+    def things(self, count: int = 2) -> tuple[str, ...]:
+        paths = tuple(f"{DOCS}\\gone{number}.txt" for number in range(1, count + 1))
+        for number, path in enumerate(paths, 1):
+            self.put(path, f"content {number}".encode())
+        return paths
+
+    def prepare(self, *paths: str) -> Before | None:
+        return self.undo.prepare(card(dec.U_RECYCLE, tuple(paths), "Moves items to the Recycle Bin"))
+
+    def recycle_step(self, seq: int, *paths: str) -> tuple[Before, int, str]:
+        before = self.prepare(*paths)
+        assert before is not None
+        self.undo.begin(seq, before)
+        moved, why = self.undo.recycle(before)
+        self.undo.end(seq, before, not why, self.undo.settle(before), why)
+        return before, moved, why
+
+    def test_files_and_a_folder_go_to_the_bin_and_come_back_byte_for_byte(self) -> None:
+        data = {DOCS + "\\a.dat": os.urandom(5000), DOCS + "\\b.txt": b"", DOCS + "\\Stuff\\inner.txt": b"inside\r\n"}
+        for path, content in data.items():
+            self.put(path, content)
+        before, moved, why = self.recycle_step(1, DOCS + "\\a.dat", DOCS + "\\b.txt", DOCS + "\\Stuff")
+        self.assertEqual((moved, why), (3, ""))
+        self.assertEqual(before.shape, dec.U_RECYCLE)
+        self.assertEqual(self.undo.line(before), "Undo: takes all 3 back out of the Recycle Bin.")
+        self.assertEqual(self.bin.recycled, [DOCS + "\\a.dat", DOCS + "\\b.txt", DOCS + "\\Stuff"])
+        self.assertEqual(self.bin.nuked, [])
+        self.assertFalse(any(self.there(path) for path in (DOCS + "\\a.dat", DOCS + "\\b.txt", DOCS + "\\Stuff")))
+        self.assertEqual(self.journal.items()[1].state, "done")
+        self.assertEqual(self.undo.undo(1), Outcome(UNDONE))
+        for path, content in data.items():
+            self.assertEqual(self.read(path), content)
+        self.assertEqual(self.state(1), "undone")
+        self.assertEqual(self.bin.binned, [])
+
+    def test_one_path_has_its_own_words(self) -> None:
+        (path,) = self.things(1)
+        before = self.prepare(path)
+        assert before is not None
+        self.assertEqual(self.undo.line(before), "Undo: takes it back out of the Recycle Bin.")
+        self.assertEqual(undo.recycle_paths(before), (path,))
+        self.assertEqual(before.data["n"], 1)
+
+    def test_twenty_paths_are_one_step_and_twenty_one_are_none(self) -> None:
+        paths = self.things(20)
+        before, moved, _why = self.recycle_step(1, *paths)
+        self.assertEqual((moved, len(undo.recycle_paths(before))), (20, 20))
+        self.assertEqual(self.undo.undo(1), Outcome(UNDONE))
+        self.assertTrue(all(self.there(path) for path in paths))
+        self.assertIsNone(self.prepare(*paths, DOCS + "\\one-more.txt"))
+        self.assertIsNone(self.prepare())
+
+    def test_one_bad_path_is_no_step_at_all(self) -> None:
+        (good,) = self.things(1)
+        self.put("C:\\Windows\\x.txt", b"x")
+        self.put(ME + "\\AppData\\Roaming\\Claude\\a.txt", b"x")
+        self.put("C:\\JarvisApp\\data.txt", b"x")
+        self.put(ME + "\\.ssh\\id.txt", b"x")
+        self.put(ME + "\\run.ps1", b"x")
+        self.put(ME + "\\.env", b"x")
+        for bad in ("C:\\Windows\\x.txt", ME + "\\AppData\\Roaming\\Claude\\a.txt", "C:\\JarvisApp\\data.txt", ME + "\\.ssh\\id.txt",
+                    ME + "\\run.ps1", ME + "\\.env", "relative.txt", DOCS + "\\not-there.txt", DOCS + "\\*", "C:\\", ME, DOCS, ME + "\\Desktop"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(self.prepare(good, bad))
+                self.assertIsNone(self.prepare(bad, good))
+        self.assertIsNotNone(self.prepare(good))
+        self.assertEqual((self.bin.calls and [c for c in self.bin.calls if c[0] == "recycle_item"]), [])
+
+    def test_the_same_item_twice_or_something_and_what_is_in_it_is_no_step(self) -> None:
+        (path,) = self.things(1)
+        self.put(DOCS + "\\Stuff\\inner.txt", b"x")
+        self.assertIsNone(self.prepare(path, path.upper()))
+        self.assertIsNone(self.prepare(DOCS + "\\Stuff", DOCS + "\\Stuff\\inner.txt"))
+        self.assertIsNone(self.prepare(DOCS + "\\Stuff\\inner.txt", DOCS + "\\Stuff"))
+        self.assertIsNotNone(self.prepare(DOCS + "\\Stuff", path))
+
+    def test_the_bin_that_would_not_take_it_makes_it_no_step(self) -> None:
+        paths = self.things(2)
+        self.bin.states["C:\\"] = recycle.BinState(False)                       # the bin is off for that drive
+        self.assertIsNone(self.prepare(*paths))
+        self.bin.states["C:\\"] = recycle.BinState(True, None)                  # its size is not known
+        self.assertIsNone(self.prepare(*paths))
+        self.bin.states["C:\\"] = recycle.BinState(True, 5, 0, 0)               # no room for these
+        self.assertIsNone(self.prepare(*paths))
+        self.bin.states.clear()
+        self.fake.set_drive("C:\\", 2)                                          # a removable drive (DRIVE_REMOVABLE) has no bin
+        self.assertIsNone(self.prepare(*paths))
+
+    def test_a_link_or_a_hard_link_is_no_step(self) -> None:
+        (path,) = self.things(1)
+        os.link(self.fake.real(path), self.fake.real(DOCS + "\\other-name.txt"))
+        self.assertIsNone(self.prepare(path))
+        self.fake.junction(DOCS + "\\jlink", DOCS + "\\Stuff")
+        self.addCleanup(lambda: os.path.isjunction(self.fake.real(DOCS + "\\jlink")) and os.rmdir(self.fake.real(DOCS + "\\jlink")))
+        self.assertIsNone(self.prepare(DOCS + "\\jlink"))
+
+    def test_what_goes_to_the_bin_is_what_the_card_was_made_for(self) -> None:
+        """A swap while the card waits: the identity taken then is the one passed to the bin, which refuses another item."""
+        paths = self.things(2)
+        before = self.prepare(*paths)
+        assert before is not None
+        given: list[Any] = []
+        real_recycle = self.bin.recycle
+        self.bin.recycle = lambda path, identity=None: (given.append(identity), real_recycle(path, identity))[1]   # type: ignore[method-assign]
+        os.unlink(self.fake.real(paths[1]))
+        self.put(paths[1], b"a stranger, made after the card")
+        self.undo.begin(1, before)
+        moved, why = self.undo.recycle(before)
+        self.assertEqual((moved, why), (1, fo.R_CHANGED))                      # the first went; the stranger did not
+        card_own = [each.identity() for each in undo.decode_items(before.kept or b"") or []]
+        self.assertEqual(len(given), 2)
+        self.assertTrue(all(one.same_item(two) and (one.volume, one.file_id, one.size, one.mtime_ns) == (two.volume, two.file_id, two.size, two.mtime_ns)
+                            for one, two in zip(given, card_own)))                          # the card's own, both
+        self.assertEqual(self.read(paths[1]), b"a stranger, made after the card")
+        self.assertEqual(self.bin.recycled, [paths[0]])
+
+    def test_the_identity_is_the_backends_own(self) -> None:
+        (path,) = self.things(1)
+        was = self.fake.identity(path)
+        before = self.prepare(path)
+        assert before is not None
+        item = undo.decode_items(before.kept or b"")[0]                         # type: ignore[index]
+        given = item.identity()
+        self.assertEqual((given.volume, given.file_id, given.size, given.mtime_ns, given.is_dir),
+                         (was.volume, was.file_id, was.size, was.mtime_ns, was.is_dir))
+
+    def test_a_job_that_stops_halfway_is_undone_for_what_was_moved(self) -> None:
+        paths = self.things(3)
+        before = self.prepare(*paths)
+        assert before is not None
+        self.undo.begin(1, before)
+        real_recycle = self.bin.recycle
+
+        def second_refused(path: str, identity: Any = None) -> None:
+            if path == paths[1]:
+                raise fo.RecycleUnavailable(fo.R_BIN_FULL)
+            real_recycle(path, identity)
+
+        self.bin.recycle = second_refused                                      # type: ignore[method-assign]
+        self.assertEqual(self.undo.recycle(before), (1, fo.R_BIN_FULL))        # the batch stops at the first the bin will not take
+        self.undo.end(1, before, False, self.undo.settle(before), fo.R_BIN_FULL)
+        self.assertEqual(self.journal.items()[1].state, "failed")
+        self.assertEqual([self.there(path) for path in paths], [False, True, True])
+        self.assertEqual(self.undo.undo(1), Outcome(UNDONE))
+        self.assertTrue(all(self.there(path) for path in paths))
+
+    def test_undo_never_goes_over_something_new_in_the_old_place(self) -> None:
+        paths = self.things(2)
+        self.recycle_step(1, *paths)
+        self.put(paths[0], b"a new file of the owner's, same name")
+        self.assertEqual(self.undo.undo(1), Outcome(REFUSED, fo.R_OCCUPIED))
+        self.assertEqual(self.undo.undo(1, "anything"), Outcome(REFUSED, fo.R_OCCUPIED))          # no yes goes over it
+        self.assertEqual(self.read(paths[0]), b"a new file of the owner's, same name")
+        self.assertFalse(self.there(paths[1]))                                                   # nothing was restored either
+        self.assertEqual(self.state(1), "undo_refused")
+        os.unlink(self.fake.real(paths[0]))
+        self.assertEqual(self.undo.undo(1), Outcome(UNDONE))                                     # and it can be tried again
+
+    def test_a_bin_that_was_emptied_or_a_folder_that_is_gone_is_a_refusal(self) -> None:
+        paths = self.things(2)
+        self.recycle_step(1, *paths)
+        self.bin.clear_bin()
+        self.assertEqual(self.undo.undo(1), Outcome(REFUSED, fo.R_BIN_EMPTIED))
+        self.assertFalse(any(self.there(path) for path in paths))
+        paths = tuple(DOCS + f"\\Stuff\\later{number}.txt" for number in (1, 2))
+        for path in paths:
+            self.put(path, b"x")
+        self.recycle_step(2, *paths)
+        shutil.rmtree(self.fake.real(DOCS + "\\Stuff"))
+        self.assertEqual(self.undo.undo(2), Outcome(REFUSED, fo.R_OLD_PLACE_GONE))
+
+    def test_a_bin_that_does_not_restore_is_a_refusal_and_it_can_be_tried_again(self) -> None:
+        paths = self.things(2)
+        self.recycle_step(1, *paths)
+        self.bin.restore_fails = True
+        self.assertEqual(self.undo.undo(1), Outcome(REFUSED, fo.R_NOT_RESTORED))
+        self.bin.restore_fails = False
+        self.assertEqual(self.undo.undo(1), Outcome(UNDONE))
+        self.assertTrue(all(self.there(path) for path in paths))
+
+    def test_a_stop_test_is_looked_at_before_every_path(self) -> None:
+        paths = self.things(4)
+        before = self.prepare(*paths)
+        assert before is not None
+        self.undo.begin(1, before)
+        calls: list[int] = []
+        self.assertEqual(self.undo.recycle(before, lambda: calls.append(1) or len(calls) > 2), (2, undo.R_STOPPED))
+        self.assertEqual(self.bin.recycled, list(paths[:2]))
+        self.assertTrue(self.there(paths[2]) and self.there(paths[3]))
+
+    def test_a_stop_test_that_breaks_stops_the_batch(self) -> None:
+        paths = self.things(2)
+        before = self.prepare(*paths)
+        assert before is not None
+        self.undo.begin(1, before)
+        self.assertEqual(self.undo.recycle(before, lambda: 1 / 0), (0, undo.R_STOPPED))
+        self.assertEqual(self.bin.recycled, [])
+
+    def test_the_move_says_when_its_worker_really_ends_and_a_late_call_is_void(self) -> None:
+        paths = self.things(2)
+        self.undo = self.make_undo(limit_s=0.4)
+        before = self.prepare(*paths)
+        assert before is not None
+        self.undo.begin(1, before)
+        gate, inside = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+        real = self.bin.recycle
+
+        def stuck(path: str, identity: Any = None) -> Any:
+            inside.set()
+            gate.wait(10)
+            return real(path, identity)
+
+        self.bin.recycle = stuck                                                    # type: ignore[method-assign]
+        move = undo.Move()
+        ended: list[int] = []
+        self.assertEqual(self.undo.recycle(before, None, move), (0, undo.R_TOO_LONG))
+        self.assertTrue(inside.is_set())
+        self.assertFalse(move.over.is_set())                                        # the return was not the worker's end
+        move.when_over(lambda: ended.append(1))
+        time.sleep(0.1)
+        self.assertEqual(ended, [])
+        gate.set()
+        self.assertTrue(move.over.wait(5))
+        deadline = time.monotonic() + 5
+        while not ended and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(ended, [1])
+        self.assertEqual((self.bin.recycled, self.there(paths[0]), self.there(paths[1])), ([], True, True))      # the late call refused
+        move.when_over(lambda: ended.append(2))                                     # already over: it runs at once
+        time.sleep(0.2)
+        self.assertEqual(ended, [1, 2])
+
+    def test_a_move_whose_place_never_came_is_over_at_once(self) -> None:
+        paths = self.things(1)
+        self.undo = self.make_undo(limit_s=0.3)
+        before = self.prepare(*paths)
+        assert before is not None
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        hold_places(self.undo.ctx, gate)
+        time.sleep(0.05)
+        move = undo.Move()
+        self.assertEqual(self.undo.recycle(before, None, move), (0, undo.R_TOO_LONG))
+        self.assertTrue(move.over.is_set())                                         # no worker was ever started: nothing to wait for
+        self.assertEqual(self.bin.recycled, [])
+
+    def test_a_folder_the_bins_walk_refuses_is_no_step_and_the_whole_batch_is_refused(self) -> None:
+        (path,) = self.things(1)
+        for marker, is_dir in ((".git", True), ("node_modules", True), (".env", False), (".ssh", True), ("id_rsa", False)):
+            with self.subTest(marker=marker):
+                self.folder(DOCS + "\\Proj")
+                self.put(DOCS + "\\Proj\\x.txt", b"x")
+                (self.folder if is_dir else self.put)(DOCS + "\\Proj\\" + marker)
+                self.assertIsNone(self.prepare(path, DOCS + "\\Proj"))
+                self.assertIsNone(self.prepare(DOCS + "\\Proj"))
+                shutil.rmtree(self.fake.real(DOCS + "\\Proj"))
+        self.assertEqual(self.bin.asked_to_bin(), [])
+        self.assertIsNotNone(self.prepare(path))
+
+    def test_a_folder_holding_a_link_is_no_step(self) -> None:
+        (path,) = self.things(1)
+        self.folder(DOCS + "\\Proj")
+        self.fake.junction(DOCS + "\\Proj\\lnk", ME + "\\Backup")
+        self.addCleanup(lambda: os.path.isjunction(self.fake.real(DOCS + "\\Proj\\lnk")) and os.rmdir(self.fake.real(DOCS + "\\Proj\\lnk")))
+        self.assertIsNone(self.prepare(path, DOCS + "\\Proj"))
+
+    def test_the_bins_look_is_the_walk_the_click_makes(self) -> None:
+        (path,) = self.things(1)
+        self.assertEqual(self.bin.look(path), "")
+        self.folder(DOCS + "\\Proj")
+        self.folder(DOCS + "\\Proj\\.git")
+        self.assertEqual(self.bin.look(DOCS + "\\Proj"), "holds_code")
+        self.assertEqual(self.prepare(DOCS + "\\Proj"), None)
+
+    def test_the_bins_room_is_checked_for_the_whole_batch(self) -> None:
+        paths = self.things(2)                                                      # 9 bytes each
+        self.bin.states["C:\\"] = recycle.BinState(True, 12, 0, 0)                 # room for one, not for both
+        self.assertIsNotNone(self.prepare(paths[0]))
+        self.assertIsNotNone(self.prepare(paths[1]))
+        self.assertIsNone(self.prepare(*paths))
+        self.bin.states["C:\\"] = recycle.BinState(True, 18, 0, 0)
+        self.assertIsNotNone(self.prepare(*paths))
+
+    def test_a_file_added_or_changed_inside_a_folder_changes_what_was_saved(self) -> None:
+        self.folder(DOCS + "\\Proj")
+        self.folder(DOCS + "\\Proj\\x")
+        self.put(DOCS + "\\Proj\\x\\deep.txt", b"deep")
+        first = self.prepare(DOCS + "\\Proj")
+        assert first is not None
+        self.assertEqual(self.prepare(DOCS + "\\Proj"), first)                      # nothing changed: the same
+        self.put(DOCS + "\\Proj\\x\\new.docx", b"N" * 100)
+        added = self.prepare(DOCS + "\\Proj")
+        self.assertNotEqual(added, first)
+        self.put(DOCS + "\\Proj\\x\\deep.txt", b"deeper than before")
+        self.assertNotEqual(self.prepare(DOCS + "\\Proj"), added)
+
+    def test_a_step_the_bin_called_not_recycled_says_it_may_be_gone_for_good(self) -> None:
+        (path,) = self.things(1)
+        self.bin.nuke = True                                                        # the shell finished the delete with no new bin item
+        _before, moved, why = self.recycle_step(1, path)
+        self.assertEqual((moved, why), (0, fo.R_NOT_RECYCLED))
+        self.assertFalse(self.there(path))
+        self.assertEqual(self.undo.undo(1), Outcome(REFUSED, undo.R_GONE))
+        self.assertEqual(self.journal.items()[1].last.reason, undo.R_GONE)
+
+    def test_a_bin_that_says_it_restored_but_the_item_is_not_there_is_not_taken_at_its_word(self) -> None:
+        paths = self.things(2)
+        self.recycle_step(1, *paths)
+        with mock.patch.object(self.bin, "restore", lambda entry, original: None):          # a restore that did nothing, silently
+            self.assertEqual(self.undo.undo(1), Outcome(REFUSED, fo.R_NOT_RESTORED))
+        self.assertFalse(any(self.there(path) for path in paths))
+        self.assertEqual(self.undo.undo(1), Outcome(UNDONE))
+        self.assertTrue(all(self.there(path) for path in paths))
+
+    def test_half_undone_goes_on_with_the_rest(self) -> None:
+        paths = self.things(3)
+        self.recycle_step(1, *paths)
+        real_restore = self.bin.restore
+        seen: list[str] = []
+
+        def restore(entry: Any, original: str) -> None:
+            seen.append(original)
+            if len(seen) == 2:
+                raise OSError(errno.EACCES, "in use")
+            real_restore(entry, original)
+
+        self.bin.restore = restore                                             # type: ignore[method-assign]
+        self.assertEqual(self.undo.undo(1), Outcome(REFUSED, fo.R_ACCESS))
+        self.assertEqual([self.there(path) for path in paths], [False, False, True])        # newest first
+        self.bin.restore = real_restore                                        # type: ignore[method-assign]
+        self.assertEqual(self.undo.undo(1), Outcome(UNDONE))                    # the one that is back is "there already"
+        self.assertTrue(all(self.there(path) for path in paths))
+
+    def test_a_job_that_died_between_doing_and_done_asks_and_then_puts_back_what_is_in_the_bin(self) -> None:
+        paths = self.things(2)
+        before = self.prepare(*paths)
+        assert before is not None
+        self.undo.begin(1, before)
+        self.assertEqual(self.undo.undo(1), Outcome(UNDONE, undo.R_NOTHING))   # nothing was moved: it is all there
+        self.undo.begin(2, before)
+        self.bin.recycle(paths[0], self.fake.identity(paths[0]))               # the bin took one, then the job died: no "done"
+        asked = self.undo.undo(2)
+        self.assertEqual((asked.kind, asked.now, asked.back), (ASK, "1 of 2 may be in the Recycle Bin", "takes them back out of the Recycle Bin"))
+        self.assertFalse(self.there(paths[0]))
+        self.assertEqual(self.yes(2), Outcome(UNDONE))
+        self.assertTrue(all(self.there(path) for path in paths))
+
+    def test_the_yes_counts_only_for_what_was_asked(self) -> None:
+        paths = self.things(2)
+        before = self.prepare(*paths)
+        assert before is not None
+        self.undo.begin(1, before)
+        self.bin.recycle(paths[0], self.fake.identity(paths[0]))
+        asked = self.undo.undo(1)
+        self.bin.recycle(paths[1], self.fake.identity(paths[1]))                # what is in the bin has changed since he was asked
+        again = self.undo.undo(1, asked.token)
+        self.assertEqual(again.kind, ASK)
+        self.assertNotEqual(again.token, asked.token)
+        self.assertFalse(self.there(paths[0]))
+
+    def test_it_works_from_the_journal_alone_after_a_restart(self) -> None:
+        paths = self.things(2)
+        self.recycle_step(1, *paths)
+        again = self.make_undo()                                                # a new process: nothing but the journal folder
+        self.assertEqual(again.undo(1), Outcome(UNDONE))
+        self.assertTrue(all(self.there(path) for path in paths))
+
+    def test_a_job_with_other_steps_is_put_back_newest_first(self) -> None:
+        (path,) = self.things(1)
+        self.put(NOTES, b"zero")
+        self.step(1, card(dec.U_FILE_WRITE, (NOTES,)), lambda: self.put(NOTES, b"one"))
+        self.recycle_step(2, path)
+        result = self.undo.undo_job()
+        self.assertEqual((result.complete, [(seq, outcome.kind) for seq, outcome in result.results]), (True, [(2, UNDONE), (1, UNDONE)]))
+        self.assertEqual((self.read(NOTES), self.there(path)), (b"zero", True))
+
+    def test_a_journal_line_that_names_another_place_is_judged_again_and_refused(self) -> None:
+        paths = self.things(2)
+        self.recycle_step(1, *paths)
+        lines = self.journal_root / "pc"
+        kept = next(lines.glob("job1-1.keep"))
+        for place in ("C:\\Windows\\x.txt", ME + "\\AppData\\Roaming\\Claude\\a.txt", "C:\\JarvisApp\\data.txt", ME + "\\run.ps1", "relative.txt",
+                      DOCS, ME):
+            with self.subTest(place=place):
+                text = json.loads(kept.read_bytes())
+                text[0]["p"], text[0]["d"] = place, place in (DOCS, ME)                # (the folders: as a forged line would say)
+                tampered = json.dumps(text, sort_keys=True, separators=(",", ":")).encode("ascii")
+                kept.write_bytes(tampered)
+                self.tamper(1, kept=undo.sha(tampered))                          # the line and the bytes agree: only the policy is left
+                for outcome in (self.undo.undo(1), self.yes(1)):
+                    self.assertEqual(outcome.kind, REFUSED)
+                    self.assertTrue(outcome.reason.startswith("closed:"), outcome.reason)
+        self.assertEqual(self.bin.calls.count(("restore_entry", "C:\\Windows\\x.txt")), 0)
+
+    def test_the_bytes_kept_are_the_ones_saved(self) -> None:
+        paths = self.things(2)
+        self.recycle_step(1, *paths)
+        kept = self.journal_root / "pc" / "job1-1.keep"
+        good = kept.read_bytes()
+        kept.write_bytes(good.replace(b"gone1", b"gone9"))
+        self.assertEqual(self.undo.undo(1), Outcome(REFUSED, undo.R_SAVED_CHANGED))
+        kept.unlink()
+        self.assertEqual(self.undo.undo(1), Outcome(REFUSED, undo.R_SAVED_CHANGED))
+        kept.write_bytes(good)
+        self.assertEqual(self.undo.undo(1), Outcome(UNDONE))
+
+    def test_garbage_in_the_kept_bytes_is_not_an_item(self) -> None:
+        for raw in (b"", b"[]", b"{}", b"[1]", b"[{}]", b"not json", b"\xff\xfe", b"[" * 5000, json.dumps([{"p": "x", "d": 1, "v": 1, "f": 1, "s": 1, "m": 1, "t": ""}]).encode(),
+                    json.dumps([{"p": "x", "d": False, "v": True, "f": 1, "s": 1, "m": 1, "t": ""}]).encode(),
+                    json.dumps([{"p": "x", "d": False, "v": 1, "f": 1, "s": 1, "m": 1, "x": 1}]).encode(),
+                    json.dumps([{"p": "x", "d": False, "v": 1, "f": 1, "s": 1, "m": 1}]).encode(),                 # no digest: not one of ours
+                    json.dumps([{"p": "x", "d": False, "v": 1, "f": 1, "s": 1, "m": 1, "t": 5}]).encode(),
+                    json.dumps([{"p": "x", "d": False, "v": 1, "f": 1, "s": 1, "m": 1, "t": "z" * 101}]).encode(),
+                    json.dumps([{"p": "", "d": False, "v": 1, "f": 1, "s": 1, "m": 1, "t": ""}]).encode(),
+                    json.dumps([{"p": "x", "d": False, "v": 1, "f": 1, "s": 1, "m": 1, "t": ""}] * 21).encode()):
+            with self.subTest(raw=raw[:20]):
+                self.assertIsNone(undo.decode_items(raw))
+        good = json.dumps([{"p": "x", "d": False, "v": 1, "f": 1, "s": 1, "m": 1, "t": ""}]).encode()
+        self.assertEqual(len(undo.decode_items(good) or []), 1)
+        self.assertEqual(undo.recycle_paths(Before(dec.U_NEW_ITEM, {}, good)), ())      # only a recycle step has paths
+
+    def test_a_step_that_was_never_prepared_has_nothing_to_move(self) -> None:
+        self.assertEqual(self.undo.recycle(Before(dec.U_FILE_WRITE, {}, b"x")), (0, undo.R_NO_STEP))
+        self.assertEqual(self.undo.recycle(Before(dec.U_RECYCLE, {}, b"junk")), (0, undo.R_BAD_LINE))
+
+    def test_logs_hold_counts_and_words_never_a_path_or_a_name(self) -> None:
+        self.put(DOCS + "\\SENTINEL-NAME.txt", b"SENTINEL-CONTENT")
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            logging.getLogger("briefing_reader").info("start")
+            before, _moved, _why = self.recycle_step(1, DOCS + "\\SENTINEL-NAME.txt")
+            self.undo.line(before)
+            self.assertIsNone(self.prepare(DOCS + "\\SENTINEL-MISSING.txt"))
+            self.undo.undo(1)
+        text = "\n".join(logs.output) + repr(before) + repr(self.undo)
+        for word in ("SENTINEL", "Documents", "Users"):
+            self.assertNotIn(word, text)
+
+    def test_the_real_seams_cannot_be_made_while_the_tests_run(self) -> None:
+        with self.assertRaises(RealBackendInTests):
+            undo_win.real_seams()
+        self.assertEqual(repr(undo.Seams(self.files, self.registry, self.bin)), "Seams()")
+
 
 class JudgeWriteTests(unittest.TestCase):
     def setUp(self) -> None:

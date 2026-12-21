@@ -9,7 +9,8 @@
 
 The only command tool is PowerShell, and ``--permission-prompt-tool`` sends every call of it to Jarvis (``permissions.ask`` in
 pc_settings.json is what makes Claude Code ask at all: without it some calls ran by themselves). ``own_tools`` are Jarvis's own
-read tools (``mcp__jarvis__<word>``): pre-allowed, never PowerShell and never the approve tool itself.
+tools (``mcp__jarvis__<word>``: the look tool, which only reads, and the recycle tool, whose owner's card Jarvis makes itself inside
+the call): pre-allowed, never PowerShell and never the approve tool itself.
 """
 
 from __future__ import annotations

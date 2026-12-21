@@ -3,7 +3,8 @@ never from Claude's words - what the command will change and saves it in the jou
 that back, also after a restart. No Qt, nothing in the app uses it yet.
 
 One small class per undo shape the policy gives out (decision.UNDO_SHAPES): ``set_registry_value``, ``remove_registry_value``,
-``write_file``, ``new_item``, ``move_item``, ``copy_item``. Each has
+``write_file``, ``new_item``, ``move_item``, ``copy_item`` - and ``recycle``, the one of Jarvis's own recycle tool (the files and
+folders it moved to the Recycle Bin; undo = taken back out of the bin, never over anything new). Each has
 
     prepare(decision) -> Before | None      read now; None when it can't be saved (the card then says "Can't be undone")
     line(before) -> str                     Jarvis's plain words for the card ("Undo: puts it back to 1"); a value the look tool
@@ -28,7 +29,11 @@ The rules, each with its own test:
     put back exactly, is "Can't be undone".
   * Everything that touches a disk, the registry or the journal runs on a bounded worker (``limit_s``): a read that hangs is a
     refusal. A worker that timed out is cancelled: before every change (keeping bytes, writing, renaming, recycling) it looks, and
-    a cancelled one changes nothing more (``cancelled()``; the seams look right before their one call).
+    a cancelled one changes nothing more (``cancelled()``; the seams look right before their one call). A call that finds all the
+    places taken waits for one (up to the limit) before it is refused: parallel calls queue, they are not turned away.
+  * The recycle tool's batch (``Recycle.perform``) looks at the job's end before every path and hands the bin an identity that stops
+    matching when the batch's time runs out, so a bin call that was stuck and wakes up late refuses. ``Move`` says when the worker
+    REALLY ends (the caller keeps its slot and refuses an Undo until then).
   * Logs carry the shape, the outcome word and counts: never a path, a key, a value or bytes.
 
 The real disk and registry are ``undo_win`` (WinFiles, WinRegistry); the tests use a pretend disk over a temporary folder and a
@@ -48,6 +53,7 @@ import json
 import logging
 import ntpath
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -55,7 +61,7 @@ from typing import Any, Protocol
 from ..desktop import fileops as fo
 from ..desktop.backend import FileIdentity
 from . import look, policy
-from .decision import (U_COPY, U_FILE_WRITE, U_MOVE, U_NEW_ITEM, U_REGISTRY_REMOVE, U_REGISTRY_SET, Decision)
+from .decision import (U_COPY, U_FILE_WRITE, U_MOVE, U_NEW_ITEM, U_RECYCLE, U_REGISTRY_REMOVE, U_REGISTRY_SET, Decision)
 from .journal import DOING, DONE, FAILED, MAX_KEPT, SHAPES, UNDO_REFUSED, Item, JournalError, PcJournal, PcRecord
 from .journal import UNDONE as STATE_UNDONE
 
@@ -66,8 +72,12 @@ MAX_REGISTRY = 1 << 20                  # a registry value saved: at most 1 MB
 MAX_NAMES = 2000                        # a folder's own entries looked at
 MAX_TREE = 2000                         # everything under a folder, looked at
 LIMIT_S = 30.0                          # one prepare, settle or undo
+SETTLE_S = 5.0                          # reading what a command left, for its closing line (the job does not wait for more)
 MAX_BUSY = 4                            # bounded jobs at once (a stuck one keeps its place until it is over)
 SHOWN = 40                              # characters of a value on a card
+MAX_RECYCLE = 20                        # the paths of one recycle call
+BIN_SLACK_S = 10.0                      # the bin's own date of an item may differ this much from Jarvis's clock
+CANT = "Can't be undone."               # the card's words for a step Jarvis can't save
 MAX_SHOWN_SOURCE = look.SCAN_CHARS      # a value longer than this is not shown at all
 
 # Fixed words an Outcome's ``reason`` holds (REFUSED), besides desktop.fileops' own R_ codes and "closed:<decision kind>".
@@ -80,6 +90,8 @@ R_SAVED_CHANGED = "saved_copy_changed"  # the bytes kept in the journal are not 
 R_NOT_PLACE = fo.R_MOVED_SINCE          # the place the journal names is not the place it was
 R_BAD_LINE = "bad_journal_line"
 R_BUSY = "busy"                         # an Undo of this job is running (or stuck) already
+R_STOPPED = "stopped"                   # a recycle batch: the job ended, so nothing more is moved
+R_GONE = "may_be_gone"                  # a recycle step the shell may have deleted for good: nothing in the bin to put back
 
 
 class _Cant(Exception):
@@ -264,6 +276,19 @@ class JobUndo:
         return not self.stopped
 
 
+@dataclass(frozen=True)
+class Seams:
+    """What a job's Undo reaches the PC with: the disk, the registry and the Recycle Bin (the real ones are ``undo_win.real_seams()``;
+    the tests' are pretend ones)."""
+
+    files: Files = field(repr=False)
+    registry: Registry = field(repr=False)
+    bin: Any = field(repr=False)
+
+    def __repr__(self) -> str:
+        return "Seams()"
+
+
 # --------------------------------------------------------------------------
 # Plain words
 # --------------------------------------------------------------------------
@@ -435,11 +460,13 @@ class Context:
     def __repr__(self) -> str:
         return "Context()"
 
-    def run(self, work: Callable[[], Any], release: threading.Lock | None = None) -> Any:
+    def run(self, work: Callable[[], Any], release: threading.Lock | None = None, limit_s: float | None = None) -> Any:
         """``work()`` on a worker thread and its answer (or what it raises); TimedOut when it takes longer than the limit, or when
-        MAX_BUSY stuck calls hold the places. A call that times out is cancelled (``cancelled()``). ``release`` (a lock the caller
-        holds) is released when the worker is over - or here, when no worker was started."""
-        if not self._busy.acquire(blocking=False):
+        MAX_BUSY stuck calls still hold every place after the limit (a place is waited for: parallel calls queue for one, they are
+        not refused). A call that times out is cancelled (``cancelled()``). ``release`` (a lock the caller holds) is released when
+        the worker is over - or here, when no worker was started. ``limit_s``: a shorter limit than the context's."""
+        limit = self.limit_s if limit_s is None else min(self.limit_s, max(0.0, float(limit_s)))
+        if not self._busy.acquire(timeout=limit):
             if release is not None:
                 release.release()
             raise TimedOut()
@@ -467,7 +494,7 @@ class Context:
             if release is not None:
                 release.release()
             raise TimedOut() from None
-        if not done.wait(self.limit_s):
+        if not done.wait(limit):
             cancel.set()
             raise TimedOut()
         ok, value = box[0]
@@ -550,10 +577,10 @@ class Shape:
 
     # ---- settle --------------------------------------------------------------------------------------------------
 
-    def settle(self, before: Before) -> dict[str, str | int | bool]:
+    def settle(self, before: Before, limit_s: float | None = None) -> dict[str, str | int | bool]:
         """What the command left (read now): the data of the step's "done" line. {} when it can't be read."""
         try:
-            return self.ctx.run(lambda: self._settle(before))
+            return self.ctx.run(lambda: self._settle(before), limit_s=limit_s)
         except TimedOut:
             logger.info("PC undo: %s not read after (%s)", self.name, R_TOO_LONG)
         except (FileRefused, RegistryRefused) as refused:
@@ -977,6 +1004,284 @@ class MoveItem(Shape):
         return Outcome(UNDONE)
 
 
+# ---- the recycle tool's step -------------------------------------------------------------------------------------------------
+
+class _Permit(FileIdentity):
+    """The identity a batch hands the bin: it stops matching once ``void`` is set (the batch's time ran out), and the bin compares it
+    once more right before its one call, so a call that was stuck and wakes up late refuses ("changed") instead of moving."""
+
+    def __init__(self, void: threading.Event, *fields: Any) -> None:
+        super().__init__(*fields)
+        object.__setattr__(self, "_void", void)
+
+    def same_item(self, other: Any) -> bool:
+        return not self._void.is_set() and super().same_item(other)
+
+
+class Move:
+    """One recycle batch in flight: what it has moved, and when its worker REALLY ends (``over``, set in the worker's own ``finally``
+    - not when ``perform`` returned, which may be long before). ``void`` is set when the batch's time ran out. ``when_over(fn)``:
+    ``fn`` runs on a thread of its own once the worker is over (at once when it is)."""
+
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+        self.started = threading.Event()
+        self.void = threading.Event()
+        self.over = threading.Event()
+        self._lock = threading.Lock()
+        self._then: list[Callable[[], None]] = []
+
+    def __repr__(self) -> str:
+        return "Move()"
+
+    def finish(self) -> None:
+        with self._lock:
+            first = not self.over.is_set()
+            self.over.set()
+            then, self._then = self._then, []
+        if first:
+            for fn in then:
+                self._go(fn)
+
+    def when_over(self, fn: Callable[[], None]) -> None:
+        with self._lock:
+            if not self.over.is_set():
+                self._then.append(fn)
+                return
+        self._go(fn)
+
+    @staticmethod
+    def _go(fn: Callable[[], None]) -> None:
+        def run() -> None:
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001 - nothing to tell: the step stays "doing", Undo asks the owner
+                logger.warning("PC undo: the end of a recycle was not recorded (%s)", type(exc).__name__)
+
+        threading.Thread(target=run, name="pc-recycle-end", daemon=True).start()
+
+
+@dataclass(frozen=True)
+class RecycleItem:
+    """One path of a recycle call, as it was when the card was made: its judged real path, its identity and, for a folder, a digest
+    of everything under it."""
+
+    path: str = field(repr=False)
+    is_dir: bool
+    volume: int
+    file_id: int
+    size: int
+    mtime_ns: int
+    tree: str = field(default="", repr=False)
+
+    def identity(self, void: threading.Event | None = None) -> FileIdentity:
+        if void is None:
+            return FileIdentity(self.volume, self.file_id, self.size, self.mtime_ns, self.is_dir)
+        return _Permit(void, self.volume, self.file_id, self.size, self.mtime_ns, self.is_dir)
+
+    def here(self, facts: Facts | None) -> bool:
+        """``facts`` is this very item (the same volume, id and kind: a restored item keeps them)."""
+        return facts is not None and (facts.volume, facts.file_id, facts.is_dir) == (self.volume, self.file_id, self.is_dir)
+
+
+def encode_items(items: list[RecycleItem]) -> bytes:
+    rows = [{"p": each.path, "d": each.is_dir, "v": each.volume, "f": each.file_id, "s": each.size, "m": each.mtime_ns, "t": each.tree}
+            for each in items]
+    return json.dumps(rows, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def decode_items(raw: bytes) -> list[RecycleItem] | None:
+    """The paths a recycle step saved, read back exactly; None for anything that is not one."""
+    try:
+        rows = json.loads(raw.decode("ascii"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_RECYCLE:
+        return None
+    found: list[RecycleItem] = []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"p", "d", "v", "f", "s", "m", "t"}:
+            return None
+        path, is_dir, tree = row["p"], row["d"], row["t"]
+        numbers = [row[name] for name in ("v", "f", "s", "m")]
+        if not isinstance(path, str) or not path or len(path) > 1024 or not isinstance(is_dir, bool) \
+                or not isinstance(tree, str) or len(tree) > 100 \
+                or any(isinstance(each, bool) or not isinstance(each, int) for each in numbers):
+            return None
+        found.append(RecycleItem(path, is_dir, *numbers, tree))
+    return found
+
+
+def recycle_paths(before: Before) -> tuple[str, ...]:
+    """The paths a recycle step will move, for the card (empty when the step holds none)."""
+    found = decode_items(before.kept or b"") if before.shape == U_RECYCLE else None
+    return tuple(each.path for each in found) if found else ()
+
+
+class Recycle(Shape):
+    """What Jarvis's own recycle tool moves to the Recycle Bin: up to 20 files and folders, one card, one step. ``prepare`` judges
+    every path by the policy's write rules (a folder as a moved folder) and by the bin's own checks, and keeps each one's identity;
+    one bad path is no step at all. Undo takes each back out of the bin (RecycleBin.find, then restore), newest first, never over
+    anything that is in the old place now."""
+
+    name = U_RECYCLE
+
+    def _prepare(self, decision: Decision, targets: tuple[str, ...]) -> Before:
+        if not 1 <= len(targets) <= MAX_RECYCLE:
+            raise _Cant("targets")
+        files = self.ctx.files
+        found: list[RecycleItem] = []
+        drives: dict[str, int] = {}                       # the bytes the batch puts in each drive's bin
+        for text in targets:
+            probe = self.ctx.place(text, policy.ITEM_FOLDER)
+            facts = files.inspect(probe)
+            if facts is None:
+                raise _Cant("gone")
+            path = self.ctx.place(text, policy.ITEM_MOVED_FOLDER if facts.is_dir else policy.ITEM_FILE)
+            size, tree = facts.size, ""
+            if facts.is_dir:
+                rows = files.tree(path, MAX_TREE)
+                if rows is None:
+                    raise _Cant("big")
+                size = sum(max(0, row[1]) for row in rows)
+                tree = _tree_sha(rows)                    # a file added or changed anywhere below is a change
+            problem = self.ctx.bin.check(path, size=size) or self.ctx.bin.look(path)   # (look: the bin's own walk of the click)
+            if problem:
+                raise _Cant(problem)
+            drive = ntpath.splitdrive(path)[0].casefold()
+            drives[drive] = drives.get(drive, 0) + max(0, size)
+            found.append(RecycleItem(path, facts.is_dir, facts.volume, facts.file_id, facts.size, facts.mtime_ns, tree))
+        keys = [ntpath.normcase(each.path).rstrip("\\") for each in found]
+        if len(set(keys)) != len(keys) or any(one != other and one.startswith(other + "\\") for one in keys for other in keys):
+            raise _Cant("nested")                         # the same item twice, or something and what is inside it
+        for drive, total in drives.items():               # room in each bin for the whole batch, not for one item at a time
+            first = next(each.path for each in found if ntpath.splitdrive(each.path)[0].casefold() == drive)
+            problem = self.ctx.bin.check(first, size=total)
+            if problem:
+                raise _Cant(problem)
+        kept = encode_items(found)
+        return Before(self.name, {"n": len(found), "size": len(kept), "kept": sha(kept)}, kept)
+
+    def line(self, before: Before) -> str:
+        count = before.data.get("n")
+        return "Undo: takes it back out of the Recycle Bin." if count == 1 else \
+            f"Undo: takes all {count if isinstance(count, int) else 'of them'} back out of the Recycle Bin."
+
+    def _settle(self, before: Before) -> dict[str, str | int | bool]:
+        found = decode_items(before.kept or b"") or []
+        gone = 0
+        for each in found:
+            try:
+                gone += 1 if self.ctx.files.inspect(each.path) is None else 0
+            except FileRefused:
+                pass                                       # a link there now: not gone
+        return {"n": len(found), "gone": gone}
+
+    def perform(self, before: Before, stop: Callable[[], bool] | None = None, move: Move | None = None) -> tuple[int, str]:
+        """Move each path to the Recycle Bin, in order, each with the identity the card was made with (the bin compares it once more
+        right before its call); the first one it will not take stops the batch, and so does ``stop()`` (the job ended), looked at
+        before every path. (How many went, "" or the fixed reason it stopped.) On the bounded worker; never raises. ``move`` tells the
+        caller when the worker REALLY ends: when the time runs out the call returns (R_TOO_LONG) but the worker may still be inside
+        the bin's one call - whose identity is then void, so it refuses if it wakes up late."""
+        move = move if move is not None else Move()
+        found = decode_items(before.kept or b"")
+        if found is None:
+            move.finish()
+            return 0, R_BAD_LINE
+
+        def work() -> str:
+            try:
+                move.started.set()
+                if move.void.is_set():                     # the time ran out before this worker got going
+                    return R_TOO_LONG
+                return self._perform(found, move, stop)
+            finally:
+                move.finish()
+
+        try:
+            reason = self.ctx.run(work)
+        except TimedOut:
+            move.void.set()
+            if not move.started.is_set():
+                move.finish()                              # no worker was ever started (or it is not going to do anything)
+            return len(move.paths), R_TOO_LONG
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("PC undo: %s broke (%s)", self.name, type(exc).__name__)
+            return len(move.paths), R_FAILED
+        return len(move.paths), reason
+
+    def _perform(self, found: list[RecycleItem], move: Move, stop: Callable[[], bool] | None) -> str:
+        for each in found:
+            self.ctx.check()
+            try:
+                if stop is not None and stop():
+                    return R_STOPPED
+            except Exception:  # noqa: BLE001 - a stop test that breaks stops it
+                return R_STOPPED
+            try:
+                self.ctx.bin.recycle(each.path, each.identity(move.void))
+            except fo.RecycleUnavailable as unavailable:
+                return unavailable.reason
+            except OSError as exc:
+                return fo.R_ACCESS if isinstance(exc, PermissionError) else R_FAILED
+            move.paths.append(each.path)
+        return ""
+
+    @staticmethod
+    def _end_of(item: Item) -> Any:
+        return next((record for record in reversed(item.records) if not record.undo and record.state in (DONE, FAILED)), None)
+
+    def _undo(self, item: Item, confirm: str) -> Outcome:
+        data = self._before_data(item)
+        kept = self.ctx.journal.read_kept(item.seq)
+        if kept is None or sha(kept) != data.get("kept"):
+            raise _Refuse(R_SAVED_CHANGED)
+        found = decode_items(kept)
+        if found is None:
+            raise _Refuse(R_BAD_LINE)
+        for each in found:
+            if self.ctx.place(each.path, policy.ITEM_MOVED_FOLDER if each.is_dir else policy.ITEM_FILE).casefold() != each.path.casefold():
+                raise _Refuse(R_NOT_PLACE)
+        files, bin_ = self.ctx.files, self.ctx.bin
+        end = self._end_of(item)
+        since = (item.doing.at if item.doing is not None and item.doing.at else 0.0) - BIN_SLACK_S
+        until = (end.at if end is not None and end.at else time.time()) + BIN_SLACK_S
+        plan: list[tuple[RecycleItem, Any]] = []
+        for each in reversed(found):
+            facts = files.inspect(each.path)
+            if facts is not None:
+                if each.here(facts):
+                    continue                             # it is there: never taken, or put back already
+                raise _Refuse(fo.R_OCCUPIED)             # something new is in its place: never over it
+            parent = files.inspect(ntpath.dirname(each.path))
+            if parent is None or not parent.is_dir:
+                raise _Refuse(fo.R_OLD_PLACE_GONE)
+            try:
+                entry = bin_.find(each.path, size=each.size, is_dir=each.is_dir, since=since, until=until)
+            except fo.RecycleUnavailable as unavailable:
+                raise _Refuse(unavailable.reason) from None
+            if entry is None:                            # (a step the bin reported as "not recycled": the shell may have deleted it)
+                raise _Refuse(R_GONE if end is not None and end.reason == fo.R_NOT_RECYCLED else fo.R_BIN_EMPTIED)
+            plan.append((each, entry))
+        if not plan:
+            return Outcome(UNDONE, R_NOTHING)
+        if end is None:                                  # the job ended mid-command: what was taken is not known, the owner says
+            self._yes(confirm, _token(*(each.path.casefold() for each, _entry in plan)),
+                      lambda: f"{len(plan)} of {len(found)} may be in the Recycle Bin", lambda: "takes them back out of the Recycle Bin")
+        self.ctx.begin_undo(item)
+        for each, entry in plan:
+            self.ctx.check()
+            try:
+                bin_.restore(entry, each.path)
+            except fo.RecycleUnavailable as unavailable:
+                raise _Refuse(unavailable.reason) from None
+            except OSError as exc:
+                raise _Refuse(fo.R_ACCESS if isinstance(exc, PermissionError) else R_FAILED) from None
+            if not each.here(files.inspect(each.path)):
+                raise _Refuse(fo.R_NOT_RESTORED)
+        return Outcome(UNDONE)
+
+
 # --------------------------------------------------------------------------
 # The whole of it
 # --------------------------------------------------------------------------
@@ -989,7 +1294,7 @@ class PcUndo:
         self.ctx = Context(journal, job, files, registry, bin, limit_s=limit_s)
         self._shapes: dict[str, Shape] = {shape.name: shape for shape in (
             SetRegistryValue(self.ctx), RemoveRegistryValue(self.ctx), WriteFile(self.ctx), NewItem(self.ctx), MoveItem(self.ctx),
-            CopyItem(self.ctx))}
+            CopyItem(self.ctx), Recycle(self.ctx))}
         self._one_at_a_time = threading.Lock()
 
     def __repr__(self) -> str:
@@ -1005,11 +1310,23 @@ class PcUndo:
         try:
             return self._shapes[before.shape].line(before)
         except Exception:  # noqa: BLE001 - a card is never the place for an error
-            return "Can't be undone."
+            return CANT
 
-    def settle(self, before: Before) -> dict[str, str | int | bool]:
+    def settle(self, before: Before, limit_s: float | None = None) -> dict[str, str | int | bool]:
         shape = self._shapes.get(getattr(before, "shape", ""))
-        return shape.settle(before) if shape is not None else {}
+        return shape.settle(before, limit_s) if shape is not None else {}
+
+    def recycle(self, before: Before, stop: Callable[[], bool] | None = None, move: Move | None = None) -> tuple[int, str]:
+        """The recycle tool's one call: every path of the step moved to the Recycle Bin, in order (how many went, "" or the fixed
+        reason the batch stopped: a path the bin refused, ``stop()`` - the job ended - or the time). Only after ``begin``; never
+        raises. ``move`` (made by the caller) says when the worker really ends, which may be after this returns."""
+        shape = self._shapes[U_RECYCLE]
+        assert isinstance(shape, Recycle)
+        if before.shape != U_RECYCLE:
+            if move is not None:
+                move.finish()
+            return 0, R_NO_STEP
+        return shape.perform(before, stop, move)
 
     def begin(self, seq: int, before: Before) -> PcRecord:
         """Write-ahead: the kept bytes, then the step's "doing" line, on disk before the command may run. JournalError: it must

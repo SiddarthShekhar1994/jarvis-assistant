@@ -13,6 +13,7 @@ from briefing_reader.ask import cli
 from briefing_reader.ask.stream import GuardTrip
 from briefing_reader.pcjob import argv as pa
 from briefing_reader.pcjob import look as plook
+from briefing_reader.pcjob import recycle_tool as rtool
 
 ASSETS = Path(pa.__file__).resolve().parent / "assets"
 MCP = "C:\\jobs\\j1\\mcp.json"
@@ -223,6 +224,20 @@ class LookToolTests(unittest.TestCase):
         self.assertIn("refused means never", flat)                     # a refusal is final ...
         self.assertIn("doesn't show that one without the owner's OK", flat)        # ... "needs the owner's OK" is not
         self.assertIn("read it with ONE PowerShell command", flat)
+
+    def test_the_recycle_tool_is_a_name_a_job_may_pre_allow_and_the_prompt_sends_deletes_to_it(self) -> None:
+        recycle_tool_name = "mcp__jarvis__recycle"
+        self.assertEqual(rtool.TOOL, recycle_tool_name)
+        self.assertEqual(pa.own_tool_names((rtool.TOOL,)), (recycle_tool_name,))
+        argv = good_argv(own_tools=(plook.TOOL, rtool.TOOL))
+        self.assertEqual(argv[argv.index("--allowedTools") + 1], f"{LOOK},{recycle_tool_name}")
+        pa.check_pc_argv(argv)
+        pa.check_pc_init(init(tools=["PowerShell", LOOK, recycle_tool_name]), os.getcwd(), (plook.TOOL, rtool.TOOL))
+        with self.assertRaises(GuardTrip):
+            pa.check_pc_init(init(tools=["PowerShell", LOOK]), os.getcwd(), (plook.TOOL, rtool.TOOL))
+        flat = " ".join((ASSETS / "pc_prompt.md").read_text(encoding="utf-8").split())
+        self.assertIn(recycle_tool_name, flat)
+        self.assertIn("never use Remove-Item", flat)
 
     def test_the_init_event_of_a_job_with_the_look_tool_must_list_it(self) -> None:
         pa.check_pc_init(init(tools=["PowerShell", LOOK]), os.getcwd(), (plook.TOOL,))

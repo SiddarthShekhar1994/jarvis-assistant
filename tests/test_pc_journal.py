@@ -57,6 +57,11 @@ class RecordTests(JournalCase):
         self.assertEqual(pj.pc_folder(self.root).parent, sj.settings_folder(self.root).parent)
         self.assertNotEqual(pj.pc_folder(self.root), sj.settings_folder(self.root))
 
+    def test_the_recycle_tools_step_is_a_shape_of_its_own(self) -> None:
+        self.assertIn(dec.U_RECYCLE, pj.SHAPES)
+        self.journal.append(record(1, pj.DOING, dec.U_RECYCLE, data={"n": 20, "size": 5}))
+        self.assertEqual(self.journal.records()[0].shape, dec.U_RECYCLE)
+
     def test_a_line_that_is_not_a_record_is_counted_and_left_out(self) -> None:
         self.journal.append(record(1))
         good = self.journal.path.read_bytes()
