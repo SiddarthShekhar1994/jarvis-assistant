@@ -1,26 +1,30 @@
 """The latest-email search (ask.mail.RECENT_QUERY): "my most recent email that asks me to do something"
 needs no word from the owner, but only in its one fixed form, only for an Ask about mail, with mailing
-lists, automatic mail and account-security mail left out. Every other too-broad search is still refused."""
+lists, automatic mail and account-security mail left out. Every other too-broad search is still refused.
+"List my N newest emails" is not that search: Jarvis reads and lists the inbox's newest himself, unfiltered."""
 
 from __future__ import annotations
 
 import unittest
 from typing import Any
 
+from briefing_reader.ask import planner
 from briefing_reader.ask.context import AccountInfo
 from briefing_reader.ask.mail import (
     ALL_ACCOUNTS,
+    NEWEST_QUERY,
     RECENT_MAX_IDS,
     RECENT_QUERY,
     QueryRefused,
     SearchGrounding,
     check_query,
     is_recent_query,
+    newest_request,
     sensitive_thread,
     thread_from_api,
 )
-from tests.ask_fakes import FakeReader, gmail_message, gmail_thread, plan_stream
-from tests.test_ask_planner import PlannerTestCase
+from tests.ask_fakes import FakeReader, MailReadError, gmail_message, gmail_thread, plan_stream
+from tests.test_ask_planner import NOW, PlannerTestCase
 
 COMMAND = "Pull the to-dos out of my most recent email that asks me to do something."
 MAIL_WORDS = SearchGrounding(words=frozenset({"pull", "the", "to", "dos", "out", "of", "my", "most", "recent",
@@ -142,7 +146,7 @@ class RecentSearchTests(PlannerTestCase):
                 self.assertEqual((self.personal.searches, self.reader.searches), ([], []))
                 self.assertIn(words, outcome.message)
 
-    def test_list_my_newest_emails_gets_five(self) -> None:
+    def test_the_latest_search_keeps_five(self) -> None:
         for number in range(1, 5):
             thread_id = f"thr000x{number}"
             self.personal.threads[thread_id] = thread(thread_id, sender=f"Person {number} <p{number}@example.com>",
@@ -150,7 +154,7 @@ class RecentSearchTests(PlannerTestCase):
                                                       at_ms=1791000000000 + number * 1000)
         self.personal.found = ["thr000x4", "thr000x3", "thr000x2", "thr000x1", "thr000p1"]
         ask = self.make(plan_stream(self.first()), plan_stream({"say": "Here are your newest five.", "lines": []}))
-        outcome = ask.plan("list my 5 newest emails")
+        outcome = ask.plan("list my newest emails")
         self.assertTrue(outcome.ok, outcome)
         self.assertEqual(outcome.runs, 2)
         self.assertEqual(outcome.mail.threads, 5)   # 6 from people across both accounts, the newest 5 kept
@@ -176,6 +180,163 @@ class RecentSearchTests(PlannerTestCase):
                 self.assertIn(RECENT_QUERY, " ".join(text.split()))
                 self.assertIn('"account": "all"', text)
                 self.assertIn("Skip sales, marketing", text)
+
+
+class NewestRequestTests(unittest.TestCase):
+    ACCOUNTS = ("personal", "work")
+
+    def test_a_numbered_request_for_the_newest_mail(self) -> None:
+        cases = {"list my 10 newest emails": (10, ""), "Show my latest 5 emails.": (5, ""),
+                 "what are my 3 most recent emails?": (3, ""), "What\u2019s my 1 latest email": (1, ""),
+                 "show me my last two emails please": (2, ""), "list my newest ten messages": (10, ""),
+                 "Jarvis, can you list my five newest e-mails": (5, ""), "my 4 latest emails": (4, ""),
+                 "list my 25 newest emails": (25, ""), "list my twenty newest emails": (20, ""),
+                 "list my 5 newest work emails": (5, "work"), "show my latest 3 emails in my work inbox": (3, "work"),
+                 "give me the 3 newest emails on my personal account": (3, "personal"),
+                 "list my 6 newest emails across both accounts": (6, ""),
+                 "what are the 3 latest emails I got": (3, ""), "list my 5 newest emails in my inbox, sir": (5, "")}
+        for command, wanted in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(newest_request(command, self.ACCOUNTS), wanted)
+
+    def test_anything_more_is_the_planners(self) -> None:
+        for command in ("list my 5 newest emails from Ana", "list my 5 newest emails about the budget",
+                        "list my 5 newest unread emails", "list my 5 newest emails from today",
+                        "list my 5 newest emails since Monday", "show my latest 5 emails from the last 2 weeks",
+                        "list the last 5 emails I sent", "reply to the newest 5 emails", "list my newest emails",
+                        "what is my most recent email that asks me to do something", "list my 0 newest emails",
+                        "summarise my 5 newest emails", "list my 5 newest school emails", "show my latest 5 files",
+                        "what emails came in the last 3 days", COMMAND):
+            with self.subTest(command=command):
+                self.assertIsNone(newest_request(command, self.ACCOUNTS))
+
+
+BASE_MS = 1791000000000      # invented mail times: a bigger step is newer
+
+
+class NewestListTests(PlannerTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.sources.accounts_list = [
+            AccountInfo("personal", "you@example.com", "yes", True, "yes", "America/Los_Angeles"),
+            AccountInfo("work", "you@example.edu", "yes", True, "yes", "America/Los_Angeles")]
+        self.personal = FakeReader("personal")
+        self.sources.readers["personal"] = self.personal
+        self.reader.threads.clear()
+
+    def add(self, reader: FakeReader, number: int, subject: str, *, sender: str = "",
+            headers: dict[str, str] | None = None) -> None:
+        """A thread ``number`` steps after BASE_MS; the reader lists its newest first, as Gmail does."""
+        thread_id = f"thr{number:05d}"
+        reader.threads[thread_id] = thread(thread_id, sender=sender or f"Person {number} <p{number}@example.com>",
+                                           subject=subject, body=f"Bodytext {number}.",
+                                           at_ms=BASE_MS + number * 60_000, headers=headers)
+        reader.found = sorted(set(reader.found) | {thread_id}, reverse=True)
+
+    def rows(self, say: str) -> list[str]:
+        return say.split("\n")[1:]
+
+    def test_the_real_newest_across_accounts_automatic_mail_too_and_no_planner_run(self) -> None:
+        self.add(self.personal, 1, "Saturday", sender="Ben Park <ben@example.com>")
+        self.add(self.reader, 2, "Build finished", headers={"Auto-Submitted": "auto-generated"})
+        self.add(self.personal, 3, "Weekly club news", headers={"List-Unsubscribe": "<mailto:leave@club.example>"})
+        self.add(self.reader, 4, "Your verification code is 482913", sender="Shop <hello@shop.example>")
+        self.add(self.personal, 5, "Invitation", sender="Ana Lima <ana@example.edu>")
+        self.add(self.reader, 0, "Oldest")
+        ask = self.make()
+        stages: list[str] = []
+        outcome = ask.plan("list my 5 newest emails", on_stage=stages.append)
+        self.assertTrue(outcome.ok, outcome)
+        self.assertEqual((outcome.runs, len(self.runner.started)), (0, 0))   # no model saw any mail
+        self.assertEqual(stages, [planner.STAGE_CONTEXT, planner.STAGE_MAIL])
+        self.assertEqual((self.personal.searches, self.reader.searches), ([NEWEST_QUERY], [NEWEST_QUERY]))
+        self.assertEqual((outcome.search, outcome.search_account, outcome.mail.threads), (NEWEST_QUERY, "all", 5))
+        self.assertTrue(outcome.say.startswith("Here are your 5 newest inbox emails, sir, newest first.\n"),
+                        outcome.say)
+        rows = self.rows(outcome.say)
+        wanted = ("1) Ana Lima: Invitation - personal, ",
+                  "2) Shop: (account, security or payment mail: subject not shown) - work, ",
+                  "3) Person 3: Weekly club news - personal, ", "4) Person 2: Build finished - work, ",
+                  "5) Ben Park: Saturday - personal, ")
+        self.assertEqual(len(rows), 5, outcome.say)
+        for row, start in zip(rows, wanted):
+            self.assertTrue(row.startswith(start), row)
+        for absent in ("482913", "Oldest", "Bodytext", "@example"):
+            self.assertNotIn(absent, outcome.say)
+        self.assertEqual(self.usage.counts(NOW), (0, 0))
+
+    def test_ten_is_ten_and_more_than_ten_says_so(self) -> None:
+        for number in range(1, 15):
+            self.add(self.personal if number % 2 else self.reader, number, f"Note {number}")
+        for command, lead in (("list my 10 newest emails", "Here are your 10 newest inbox emails, sir, newest first."),
+                              ("list my 25 newest emails", "The most I list is 10, sir. Here are your 10 newest "
+                                                           "inbox emails, newest first.")):
+            with self.subTest(command=command):
+                outcome = self.make().plan(command)
+                self.assertEqual(outcome.say.split("\n")[0], lead)
+                subjects = [row.split(": ", 1)[1].split(" - ")[0] for row in self.rows(outcome.say)]
+                self.assertEqual(subjects, [f"Note {number}" for number in range(14, 4, -1)])
+
+    def test_the_owners_later_reply_does_not_stand_in_for_the_mail(self) -> None:
+        self.add(self.reader, 1, "Deck", sender="Ana Lima <ana@example.edu>")
+        reply = gmail_message("mreply1", sender="You <you@example.edu>", to="ana@example.edu", subject="Re: Deck",
+                              body="Done.", msgid="<reply1@mail.example.edu>", at_ms=BASE_MS + 9 * 60_000,
+                              labels=("SENT",))
+        self.reader.threads["thr00001"]["messages"].append(dict(reply, threadId="thr00001"))
+        outcome = self.make().plan("list my 1 newest email")
+        self.assertIn("1) Ana Lima: Deck - ", outcome.say)
+
+    def test_fewer_than_asked_one_account_and_a_failed_search(self) -> None:
+        self.add(self.personal, 1, "Saturday")
+        self.add(self.reader, 2, "Deck")
+        outcome = self.make().plan("list my 3 newest emails")
+        self.assertEqual(outcome.say.split("\n")[0], "I found only 2 emails in your inbox, sir.")
+        self.personal.searches.clear()
+        outcome = self.make().plan("list my 1 newest work email")
+        self.assertEqual(outcome.say.split("\n")[0], "Here is your newest inbox email, sir.")
+        self.assertEqual((self.personal.searches, outcome.search_account), ([], "work"))
+        self.personal.error = MailReadError("Gmail is busy")
+        outcome = self.make().plan("list my 3 newest emails")
+        self.assertEqual(outcome.say.split("\n")[0],
+                         "I could only list 1 of the 3, sir: some of your mail couldn't be read.")
+        self.assertIn("Jarvis couldn't search your personal mail (Gmail is busy)", outcome.message)
+        self.reader.error = MailReadError("Gmail is busy")
+        outcome = self.make().plan("list my 3 newest emails")
+        self.assertTrue(outcome.say.startswith("I couldn't search your personal mail"), outcome.say)
+        self.assertEqual(outcome.search, "")
+
+    def test_an_account_that_cannot_be_read_is_named(self) -> None:
+        self.sources.accounts_list[0] = AccountInfo("personal", "you@example.com", "yes", True,
+                                                    "no (needs a Google sign-in)", "America/Los_Angeles")
+        self.add(self.reader, 2, "Deck")
+        outcome = self.make().plan("list my 1 newest email")
+        self.assertIn("Your personal mail isn't included.", outcome.say)
+        self.assertIn("personal mail", outcome.message)
+        self.assertEqual((self.personal.searches, outcome.mail_needed), ([], "personal"))
+
+
+class NoEmptyPromiseTests(PlannerTestCase):
+    SAY = "Certainly, sir. I'm looking through the newest inbox mail on both accounts now."
+
+    def test_work_said_to_be_going_on_is_a_promise(self) -> None:
+        for say in (self.SAY, "I am now searching your inbox.", "I'm just pulling up your latest emails.",
+                    "I am going to check your mail."):
+            with self.subTest(say=say):
+                self.assertEqual(planner._mail_promise(say), planner.PROMISE_ONLY)
+        for say in ("I'm going to reply to Ana once you OK it.", "I'm afraid I can't read your mail just now.",
+                    "I'm not looking at your mail."):
+            with self.subTest(say=say):
+                self.assertEqual(planner._mail_promise(say), "")
+
+    def test_a_refused_search_leaves_no_claim_that_one_is_running(self) -> None:
+        first = {"say": self.SAY, "lines": [],
+                 "gmail_searches": [{"account": "work", "query": "in:inbox", "why": "newest"},
+                                    {"account": "work", "query": "in:inbox newer_than:7d", "why": "newest"}]}
+        outcome = self.make(plan_stream(first)).plan("what has come into my inbox lately?")
+        self.assertTrue(outcome.ok, outcome)
+        self.assertEqual(self.reader.searches, [])
+        self.assertTrue(outcome.say.startswith("I didn't search your mail: the search is too broad"), outcome.say)
+        self.assertNotIn("looking", outcome.say)
 
 
 if __name__ == "__main__":

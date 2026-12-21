@@ -54,7 +54,11 @@ mail; a thread of a security or payment sender is never kept); run 2's <mail> op
 threads", which the prompt tells it to say in its answer when N is less than M. Run 2 never searches (both
 runs count against the caps). The one search that names nothing (ask.mail.RECENT_QUERY,
 "my latest email that asks me to do something") may run on every readable account ("all"): each one's 5
-newest inbox threads of the week, mailing-list, automatic and security mail left out, the newest 5 kept (also for "list my newest emails").
+newest inbox threads of the week, mailing-list, automatic and security mail left out, the newest 5 kept.
+"List my 10 newest emails" (ask.mail.newest_request, read from the command alone) asks the planner nothing:
+AskPlanner._list_newest reads each account's newest inbox threads (ask.mail.NEWEST_QUERY), newsletters and automatic
+mail included, keeps the newest of them all (at most 10) and writes the list from their headers; a security or payment
+thread is listed without its subject.
 A search of only a folder (in:inbox / in:sent) and dates ("summarise my inbox from today", "my sent emails from the
 last 3 weeks") runs when Jarvis added the dates of a period the command ties to the mail, at most 31 days back
 (ask.mail.date_search_allowed; check_query's ``date_only``); a search the planner dated itself is "too broad". When
@@ -240,10 +244,13 @@ from .mail import (
     MAX_READ_THREADS,
     MAX_SEARCHES,
     MAX_THREADS,
+    NEWEST_MAX,
+    NEWEST_QUERY,
     RECENT_KEEP,
     RECENT_MAX_IDS,
     RECENT_QUERY,
     MailPerson,
+    MailMessage,
     MailReport,
     MailThread,
     QueryRefused,
@@ -251,9 +258,11 @@ from .mail import (
     SearchGrounding,
     briefing_threads,
     check_query,
+    clean_line,
     date_search_allowed,
     is_recent_query,
     mail_time_range,
+    newest_request,
     report,
     select_threads,
     sensitive_thread,
@@ -902,9 +911,14 @@ READ_LIMIT = "no (the Ask limit leaves one run)"
 # word ("let me know" promises nothing; "I'll check the calendar" is not about mail), or a bare "Checking your inbox now."
 _MAIL_WORD = (r"(?:e-?mails?|mails?|inbox(?:es)?|gmail|messages?|threads?|replies|replied|reply|sent|unread)")
 _PROMISE_START = (
-    r"\b(?:i'?ll|i\s+will|let\s+me(?!\s+know\b)|i'?m\s+going\s+to|allow\s+me|one\s+moment|just\s+a\s+moment)\b"
+    r"\b(?:(?:i'?ll|i\s+will|let\s+me(?!\s+know\b)|(?:i'?m|i\s+am)\s+going\s+to|allow\s+me|one\s+moment|"
+    r"just\s+a\s+moment)\b"
     r"[^.!?;:\n]{0,60}?\b(?:look|search|check|go|read|scan|dig|find|pull|review|comb|summari[sz]e|gather|fetch|get|compile|"
-    r"list|sort|sift|run|start)\b")
+    r"list|sort|sift|run|start)\b"
+    # ... or says the work is going on: "I'm looking through the newest mail now."
+    r"|(?:i'?m|i\s+am)\s+(?:(?:now|just|currently)\s+)?(?:looking|searching|checking|going(?!\s+to\b)|reading|scanning|"
+    r"digging|pulling|reviewing|combing|summari[sz]ing|gathering|fetching|getting|compiling|listing|sorting|sifting|"
+    r"running|starting)\b)")
 _PROMISE_RE = re.compile(_PROMISE_START + r"[^.!?;:\n]{0,80}?\b" + _MAIL_WORD + r"\b", re.IGNORECASE)
 _ANY_PROMISE_RE = re.compile(_PROMISE_START, re.IGNORECASE)     # "Let me look.": only where a search was asked for
 _BARE_PROMISE_RE = re.compile(
@@ -1913,6 +1927,11 @@ class AskPlanner:
             return heard
 
         searchable = {account.alias for account in ctx.accounts if account.read_mail == "yes"}
+        # "List my 10 newest emails": read and listed by Jarvis himself, never the planner's to search or filter. An
+        # account he can't read goes the usual way, which says why.
+        newest = newest_request(command, [account.alias for account in ctx.accounts])
+        if newest is not None and searchable and (not newest[1] or newest[1] in searchable):
+            return self._list_newest(newest, ctx, searchable, on_stage, cancel, live, shown)
         search_caps = self.usage.check(runs=2) if searchable else None
         allow_search = search_caps is not None and search_caps.allowed
         limit_text = ""      # the Ask count is why mail search is off: the plain words, and when it frees up
@@ -3610,6 +3629,80 @@ class AskPlanner:
         step.done(STATUS_OK, summary=f"{_count_words(len(found), 'thread')} kept")
         return "", found, RECENT_QUERY
 
+    def _list_newest(self, wanted: tuple[int, str], ctx: AskContext, searchable: set[str],
+                     on_stage: Callable[[str], None], cancel: threading.Event | None, live: LiveTask,
+                     threads_shown: dict[tuple[str, str], LiveStep]) -> AskOutcome:
+        """The answer to "list my N newest emails" (``wanted``: mail.newest_request's), with no planner run: each
+        account's newest inbox threads (mail.NEWEST_QUERY: newsletters and automatic mail too), the newest N of them
+        all (at most NEWEST_MAX) by when their mail came. Jarvis writes the list from the headers, so none is filtered
+        out, no email reaches a model and no promise can come before a search. An account-security or payment thread is
+        listed without its subject."""
+        asked, account = wanted
+        count = min(asked, NEWEST_MAX)
+        aliases = [account] if account else [item.alias for item in ctx.accounts if item.alias in searchable]
+        unread = [] if account else [item for item in ctx.accounts if item.alias not in searchable]
+        step = live.step(MAIL_SEARCH, "Your newest emails", fields=[("Account", account or ALL_ACCOUNTS)])
+        step.field("Gmail query (exact)", NEWEST_QUERY, mono=True)
+        step.field("Rules", f"read only - never spam or trash - newsletters and automatic mail included - "
+                            f"at most {count} listed")
+        on_stage(STAGE_MAIL)
+        problems: list[str] = []      # a search or a thread that could not be read
+        found: list[MailThread] = []
+        ran = False
+        for alias in aliases:
+            reader = self.sources.reader(alias)
+            if reader is None:
+                problems.append(f"Jarvis can't read the {alias} account's mail")
+                continue
+            ids: list[str] = []
+            if cancel is None or not cancel.is_set():
+                try:
+                    ids = reader.search(NEWEST_QUERY, max_threads=count)
+                    ran = True
+                except GmailError as exc:
+                    problems.append(f"Jarvis couldn't search your {alias} mail ({exc})")
+            for thread_id in ids[:count]:
+                if cancel is not None and cancel.is_set():
+                    break
+                thread = self._read_thread(alias, thread_id, problems, live, WHY_NEWEST, threads_shown)
+                if thread is not None and thread.messages:
+                    found.append(thread)
+                elif not problems:
+                    problems.append(f"Jarvis couldn't read a {alias} thread")
+            if cancel is not None and cancel.is_set():
+                step.done(STATUS_CANCELLED, summary="Cancel clicked - the rest was not read")
+                return AskOutcome(False, CANCELLED, "Cancelled; nothing was proposed", mail=report(found))
+        found.sort(key=_inbox_sent, reverse=True)
+        found = found[:count]
+        step.done(STATUS_OK if found else STATUS_WARN, summary=f"{_count_words(len(found), 'thread')} listed")
+        if found:
+            lead = f"The most I list is {NEWEST_MAX}, {{sir}}. " if asked > NEWEST_MAX else ""
+            end = "" if lead else ", {sir}"
+            if len(found) == count:
+                lead += (f"Here is your newest inbox email{end}." if count == 1
+                         else f"Here are your {count} newest inbox emails{end}, newest first.")
+                if problems:
+                    lead += " Some of your mail couldn't be read, so these may not all be the newest."
+            elif problems:
+                lead += f"I could only list {len(found)} of the {count}{end}: some of your mail couldn't be read."
+            else:
+                lead += f"I found only {_count_words(len(found), 'email')} in your inbox{end}."
+            for item in unread:
+                lead += f" Your {item.alias} mail isn't included."
+            lines = [newest_line(number, thread, ctx.now, self._hour24(), thread.account if len(aliases) > 1 else "")
+                     for number, thread in enumerate(found, 1)]
+            say = "\n".join([with_address(lead, self._owner()), *lines])
+        elif problems:
+            say = not_searched_words(problems[0])
+        else:
+            say = with_address("I found nothing in your inbox, {sir}.", self._owner())
+        logger.info("Ask: newest mail listed by Jarvis (%d of %d asked, %d problem(s))", len(found), asked,
+                    len(problems))
+        notes = [unreadable_note(item.alias, item) for item in unread] + problems
+        needed = next(filter(None, (needs_mail_sign_in(item.alias, ctx) for item in unread)), "")
+        return AskOutcome(True, "ok", "; ".join(notes), say=say, mail=report(found), mail_needed=needed,
+                          search=NEWEST_QUERY if ran else "", search_account=account or ALL_ACCOUNTS)
+
     def _finish(self, plan: Plan, index: ContextIndex, *, now: datetime, page_ids: Sequence[str], notes: list[str],
                 runs: int, stats: tuple[RunStats, ...], init: InitSummary | None, mail: MailReport, search: str,
                 search_account: str, live: LiveTask = NO_TASK, suggested: tuple[str, str] = ("", "")) -> AskOutcome:
@@ -3680,6 +3773,7 @@ BUSY_MESSAGE = "Jarvis is already planning; wait or Cancel it"
 EMPTY_MESSAGE = "Type what you'd like Jarvis to do"
 WHY_BRIEFING = "your request names this briefing reply"
 WHY_SEARCH = "found by the planner's search"
+WHY_NEWEST = "one of your newest"
 MAX_PEOPLE_SHOWN = 20
 STOPPED_KINDS = frozenset({"guard", "limit", "not_signed_in"})
 HANDOVER_WORDS = "asked for web research"   # planner run 1's summary when it hands the request over
@@ -3713,6 +3807,31 @@ def _bulk_thread(thread: MailThread) -> bool:
 
 
 _OLDEST = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _inbox_message(thread: MailThread) -> MailMessage:
+    """The newest message of ``thread`` that came to the inbox (not the owner's own reply after it), else the newest."""
+    return next((message for message in reversed(thread.messages) if "INBOX" in message.labels), thread.messages[-1])
+
+
+def _inbox_sent(thread: MailThread) -> datetime:
+    return _inbox_message(thread).sent_at or _OLDEST
+
+
+def newest_line(number: int, thread: MailThread, now: datetime, hour24: bool, account: str = "") -> str:
+    """One row of the newest-mail list, from headers only: who, the subject (never a security or payment thread's),
+    the account (``account``, when more than one is listed) and when it came."""
+    message = _inbox_message(thread)
+    sender = message.sender
+    who = clean_line((sender.name or sender.email) if sender else "", 60) or "Unknown sender"
+    subject = ("(account, security or payment mail: subject not shown)" if sensitive_thread(thread)
+               else clean_line(message.subject or thread.subject, 90) or "(no subject)")
+    when = ""
+    if message.sent_at is not None:
+        local = message.sent_at.astimezone(now.tzinfo)
+        when = f"{_day(local)} {' '.join(part for part in _clock(local, hour24) if part)}"
+    about = ", ".join(part for part in (account, when) if part)
+    return f"{number}) {who}: {subject}" + (f" - {about}." if about else ".")
 
 
 def _newest_sent(thread: MailThread) -> datetime:
