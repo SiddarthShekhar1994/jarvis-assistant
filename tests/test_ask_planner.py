@@ -3449,6 +3449,11 @@ class ClaudeDownTests(PlannerTestCase):
         self.assertEqual(self.ask_at(ask, 0).kind, "timeout")           # Claude Code's own retries, as before
         self.assertEqual(self.ask_at(ask, 1).kind, "error")
         self.assertEqual(len(self.runner.started), 2)
+        for why in (local_llm.ERR_MODEL, local_llm.ERR_NOT_RUNNING):     # there, but it can't answer: the same
+            with self.subTest(why=why):
+                ask = self.make(FakeProcess(stuck + [api_retry(4)], clock=self.clock, hang=True))
+                ask.local = Backup(why=why)
+                self.assertEqual(self.ask_at(ask, 0).kind, "timeout")
 
     def test_offline_stops_early_and_is_answered_on_this_pc(self) -> None:
         stuck = [stream("success")[0], api_retry(1), api_retry(2), api_retry(3)]

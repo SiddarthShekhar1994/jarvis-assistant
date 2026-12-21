@@ -396,7 +396,7 @@ def _today(events: Mapping[str, Sequence[Any]], now: datetime) -> tuple[list[_Ev
             first, last = getattr(brief, "all_day_start", None), getattr(brief, "all_day_end", None)
             if isinstance(first, date) and not isinstance(first, datetime):
                 if first <= today <= (last or first):
-                    found.append(_Event(True, day, day, name, False))
+                    found.append(_Event(True, day, day, name, not getattr(brief, "free", False)))
                 continue
             start = _wall(getattr(brief, "start", None), now.tzinfo)
             if start is None:
@@ -424,7 +424,8 @@ def timeline_lines(events: Mapping[str, Sequence[Any]], now: datetime, hour24: b
     """Today's events (gcal.EventBrief, by account) as a free/busy timeline worked out here, so the model reads the
     answer off a line instead of working out times: all-day and not-busy events first, then every free gap and BUSY
     event in order, marked (over), (now) and (the next event). Each free gap still to come says how long it is, counted
-    from now when it has begun: the model gets such sums wrong."""
+    from now when it has begun: the model gets such sums wrong. With a busy all-day event no gap is called free, only
+    without another event."""
     found, more = _today(events, now)
     day = datetime.combine(now.date(), datetime.min.time())
     tomorrow = day + timedelta(days=1)
@@ -433,22 +434,25 @@ def timeline_lines(events: Mapping[str, Sequence[Any]], now: datetime, hour24: b
     def at_clock(moment: datetime) -> str:
         return "midnight" if moment in (day, tomorrow) else _clock(moment, hour24)
 
+    away = any(event.all_day and event.busy for event in found)
+    word = "no other event" if away else "free"
+
     def free(start: datetime, end: datetime) -> list[str]:
         first = "before " if start == day else f"{at_clock(start)} to "
         if end <= current:
-            return [f"{first}{at_clock(end)}: free (over)"]
+            return [f"{first}{at_clock(end)}: {word} (over)"]
         if start < current:
-            return [f"{first}{at_clock(current)}: free (over)",
-                    f"now ({at_clock(current)}) to {at_clock(end)}: free for {_span(end - current)}"]
-        return [f"{first}{at_clock(end)}: free for {_span(end - start)}"]
+            return [f"{first}{at_clock(current)}: {word} (over)",
+                    f"now ({at_clock(current)}) to {at_clock(end)}: {word} for {_span(end - current)}"]
+        return [f"{first}{at_clock(end)}: {word} for {_span(end - start)}"]
 
-    lines = [f"All day: {event.name}" for event in found if event.all_day]
+    lines = [f"All day: {'BUSY, ' if event.busy else ''}{event.name}" for event in found if event.all_day]
     for event in found:
         if not event.all_day and not event.busy:
             when = f"{at_clock(max(event.start, day))} to {at_clock(min(event.end, tomorrow))}" \
                 if event.end > event.start else at_clock(event.start)
             lines.append(f"{when}: {event.name} (not busy)")
-    busy = [event for event in found if event.busy]
+    busy = [event for event in found if event.busy and not event.all_day]
     upcoming = min((event.start for event in busy if event.start > current), default=None)
     reached: datetime | None = None              # busy (or listed as free) up to here
     for event in busy:
@@ -467,9 +471,9 @@ def timeline_lines(events: Mapping[str, Sequence[Any]], now: datetime, hour24: b
     if more:                                     # the rest of the day is not known free
         lines.append(f"{more} more of today's events are not listed")
     elif reached is None:
-        lines.append("free all day")
+        lines.append("no other events today" if away else "free all day")
     elif reached < tomorrow:
-        lines.append(f"after {at_clock(reached)}: free" + (" (now)" if current >= reached else ""))
+        lines.append(f"after {at_clock(reached)}: {word}" + (" (now)" if current >= reached else ""))
     return lines
 
 
@@ -844,8 +848,9 @@ class LocalModel:
         """The same for every call with one model, or Ollama reloads it."""
         return {"num_ctx": NUM_CTX, **({"num_gpu": 0} if pick.on_card is False else {})}
 
-    def _keep_alive(self) -> str:
-        return f"{int(self.idle_s)}s"
+    def _keep_alive(self, pick: _Pick) -> dict[str, str]:
+        """How long Ollama keeps it: nothing said for one another program loaded, so its own time stands."""
+        return {} if pick.name in pick.theirs else {"keep_alive": f"{int(self.idle_s)}s"}
 
     def _used(self, name: str, on_card: bool | None, *, loading: bool) -> None:
         """Note that this app loads ``name`` (``loading``), or has just used one it loaded."""
@@ -896,7 +901,7 @@ class LocalModel:
             warm.pick = pick
             began = time.monotonic()
             self._json("POST", "/api/chat", {"model": pick.name, "messages": [], "stream": False,
-                                             "keep_alive": self._keep_alive(), "options": self._load_options(pick)},
+                                             **self._keep_alive(pick), "options": self._load_options(pick)},
                        until, stops)
             warm.load_ms = 0 if pick.loaded else int((time.monotonic() - began) * 1000)
             warm.loaded = True
@@ -966,7 +971,7 @@ class LocalModel:
         if len(system) + len(user) > MAX_PROMPT_CHARS + 200:
             raise LocalModelError(ERR_TOO_LONG)
         check = checks_first(pick.name)
-        body = {"model": pick.name, "stream": True, "think": False, "keep_alive": self._keep_alive(),
+        body = {"model": pick.name, "stream": True, "think": False, **self._keep_alive(pick),
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                 "options": {**self._load_options(pick), "num_predict": self.max_tokens, "temperature": 0}}
         if check:

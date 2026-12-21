@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 from ..live import NO_STEP, LiveStep, LiveTask
 from ..local_llm import TEST_GUARD_ENV
 from .stream import (ERROR, GARBLED, GUARD, LIMIT, MAX_TURNS, NO_INIT, NOT_SIGNED_IN, OFFLINE, SCHEMA_RETRIES,
-                     SERVER_BUSY, TIMEOUT, RunResult, clock_words)
+                     SERVER_BUSY, TIMEOUT, TIMEOUT_WORKING, RunResult, clock_words)
 from .usage import LIMIT_DAY, LIMIT_HOUR, CapCheck
 
 logger = logging.getLogger(__name__)
@@ -41,9 +41,20 @@ CALENDAR_CAP_S = 2.5
 _ANSWERED = (GARBLED, SCHEMA_RETRIES, MAX_TURNS)
 
 
+def _same_proxy(env: Mapping[str, str]) -> bool:
+    """HTTPS_PROXY is set and nothing else says otherwise (HTTP_PROXY the same, no ALL_PROXY or NO_PROXY)."""
+    found = {name.upper(): value.strip() for name, value in env.items() if value.strip()}
+    return bool(found.get("HTTPS_PROXY")) and found.get("HTTP_PROXY", found["HTTPS_PROXY"]) == found["HTTPS_PROXY"] \
+        and "ALL_PROXY" not in found and "NO_PROXY" not in found
+
+
 def reach_address(env: Mapping[str, str]) -> tuple[str, int] | None:
-    """Where the check connects: the child environment's HTTPS proxy when it has one, else Claude's server. None for a
-    proxy setting that can't be read (then nothing is said to be unreachable)."""
+    """Where the check connects: the child environment's HTTPS proxy when it has one, else Claude's server. None when
+    Claude Code may go another way than this can tell (another proxy setting, or one that can't be read): then nothing
+    is said to be unreachable."""
+    if any(value.strip() for name, value in env.items() if name.upper() in ("HTTP_PROXY", "ALL_PROXY", "NO_PROXY")) \
+            and not _same_proxy(env):
+        return None
     proxy = next((value.strip() for name, value in env.items() if name.upper() == "HTTPS_PROXY" and value.strip()), "")
     if not proxy:
         return REACH_HOST, REACH_PORT
@@ -59,13 +70,15 @@ class Reach:
     """``begin()`` before a run; calling it then says whether Claude can't be reached: False until the check it starts
     on the first call has failed REACH_TRIES times, or nothing connected in REACH_GIVE_UP_S. ``answered(result)`` after
     the run: an answer from a server the check called unreachable means the check is wrong on this network, and it is
-    not trusted again this session. ``connect`` (tests) replaces socket.create_connection; without it, under the test
+    not trusted again this session. ``may_stop()``: ``ready`` says the model on this PC can answer (asked only when a
+    run is about to be stopped: it connects to Ollama). ``connect`` (tests) replaces socket.create_connection; without it, under the test
     guard, nothing is connected to."""
 
-    def __init__(self, environ: Callable[[], Mapping[str, str]], *, connect: Callable[..., Any] | None = None,
+    def __init__(self, environ: Callable[[], Mapping[str, str]], *, ready: Callable[[], bool] = lambda: True, connect: Callable[..., Any] | None = None,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self._environ = environ
         self._connect = connect
+        self._ready = ready
         self._clock = clock
         self.trusted = True
         self.begin()
@@ -75,7 +88,13 @@ class Reach:
         self._connected = threading.Event()
         self._failed = threading.Event()
         self._said = False
+        self._may: bool | None = None
         return self
+
+    def may_stop(self) -> bool:
+        if self._may is None:            # once a run: with Ollama closed each look takes half a second
+            self._may = bool(self._ready())
+        return self._may
 
     def __call__(self) -> bool:
         if not self.trusted:
@@ -130,6 +149,8 @@ class DownMemory:
             self.clear()
             return
         if not mark or not result.started:
+            return
+        if failure.detail == TIMEOUT_WORKING:       # Claude was answering: slow, not down
             return
         now = self._clock()
         if failure.kind == LIMIT:

@@ -44,6 +44,25 @@ class AddressTests(unittest.TestCase):
                                ("http://proxy.example", ("proxy.example", 80))):
             self.assertEqual(backup.reach_address({"https_proxy": proxy}), address)
         self.assertIsNone(backup.reach_address({"HTTPS_PROXY": "http://proxy.example:notaport"}))
+        same = "http://proxy.example:3128"
+        self.assertEqual(backup.reach_address({"HTTPS_PROXY": same, "HTTP_PROXY": same}), ("proxy.example", 3128))
+        for other in ({"HTTP_PROXY": same}, {"ALL_PROXY": same}, {"HTTPS_PROXY": same, "NO_PROXY": "anthropic.com"},
+                      {"HTTPS_PROXY": same, "HTTP_PROXY": "http://other.example:1"}):
+            self.assertIsNone(backup.reach_address(other))           # another way out: nothing is said to be down
+
+    def test_the_backup_is_asked_once_a_run(self) -> None:
+        asked: list[int] = []
+        reach = backup.Reach(lambda: {}, ready=lambda: bool(asked.append(1)))
+        self.assertEqual((reach.may_stop(), reach.may_stop(), len(asked)), (False, False, 1))
+        reach.begin().may_stop()
+        self.assertEqual(len(asked), 2)
+
+    def test_a_timeout_while_claude_was_answering_is_not_down(self) -> None:
+        down = backup.DownMemory(lambda: NOW)
+        down.note(st.RunResult(failure=st.failure(st.TIMEOUT, st.TIMEOUT_WORKING)))
+        self.assertIsNone(down.active())
+        down.note(st.RunResult(failure=st.failure(st.TIMEOUT, "timeout")))
+        self.assertIsNotNone(down.active())
 
 
 class ReachTests(unittest.TestCase):

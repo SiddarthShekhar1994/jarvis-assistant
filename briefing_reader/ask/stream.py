@@ -88,6 +88,7 @@ BUSY_ATTEMPTS = 5
 # ... or, with no try reported either, from REACH_FROM_S ``unreachable()`` is asked and at REACH_STOP_S a yes stops it.
 REACH_FROM_S = 2.0
 REACH_STOP_S = 6.0
+TIMEOUT_WORKING = "timeout_working"   # AskFailure.detail: out of time while Claude was answering
 BUSY_STOPPED_MESSAGE = "Claude's server is busy; nothing was proposed"
 
 STRUCTURED_TOOL = "StructuredOutput"
@@ -1127,6 +1128,18 @@ def _retry_stop(event: Mapping[str, Any]) -> AskFailure | None:
     return None
 
 
+def _may_stop(unreachable: Callable[[], bool]) -> bool:
+    """Asked only when a run is about to be stopped early: can the model on this PC answer instead? (``unreachable.
+    may_stop``; without one, yes.) If it can't, Claude Code goes on trying, as it does without ``unreachable``."""
+    check = getattr(unreachable, "may_stop", None)
+    if check is None:
+        return True
+    try:
+        return check() is True
+    except Exception:  # noqa: BLE001 - unknown: the run goes on
+        return False
+
+
 def _cannot_reach(unreachable: Callable[[], bool]) -> bool:
     try:
         return unreachable() is True
@@ -1197,13 +1210,14 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
                 break
             elapsed = clock() - started
             if elapsed >= timeout_s:
-                stop = failure(TIMEOUT, "timeout")
+                stop = failure(TIMEOUT, TIMEOUT_WORKING if output else "timeout")
                 break
             if init is None and elapsed >= init_timeout_s:
                 stop = failure(GUARD, NO_INIT)
                 break
             if unreachable is not None and init is not None and not output and not retried \
-                    and elapsed >= REACH_FROM_S and _cannot_reach(unreachable) and elapsed >= REACH_STOP_S:
+                    and elapsed >= REACH_FROM_S and _cannot_reach(unreachable) and elapsed >= REACH_STOP_S \
+                    and _may_stop(unreachable):
                 stop = failure(OFFLINE, "unreachable")
                 break
             wait = min(poll_s, max(0.0, timeout_s - elapsed))
@@ -1252,8 +1266,9 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
             elif unreachable is not None and not output and event.get("subtype") == "api_retry":
                 retried = True
                 stop = _retry_stop(event)
-                if stop is not None:
+                if stop is not None and _may_stop(unreachable):
                     break
+                stop = None
             if event.get("type") == "stream_event":
                 if watch is not None:
                     try:

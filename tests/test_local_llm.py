@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -413,7 +414,7 @@ class TimelineTests(unittest.TestCase):
     def test_all_day_declined_and_free(self) -> None:
         events = {"work": (event("Sync", at(13), at(14)), event("Skipped", at(9), at(10), self_response="declined"),
                            event("Office hours", at(15), at(16), transparent=True)),
-                  "personal": (all_day("h", "Holiday", date(2026, 10, 6), date(2026, 10, 8)),
+                  "personal": (replace(all_day("h", "Holiday", date(2026, 10, 6), date(2026, 10, 8)), transparent=True),
                                all_day("p", "Past", date(2026, 10, 1)))}
         self.assertEqual(local_llm.timeline_lines(events, at(9, 30)), [
             "All day: Holiday (personal)",
@@ -423,9 +424,18 @@ class TimelineTests(unittest.TestCase):
             "1:00 PM to 2:00 PM: BUSY, Sync (work) (the next event)",
             "after 2:00 PM: free"])
 
+    def test_a_busy_all_day_event_leaves_nothing_free(self) -> None:
+        trip = all_day("t", "Trip", NOW.date())
+        self.assertEqual(local_llm.timeline_lines({"work": (trip,)}, NOW), ["All day: BUSY, Trip", "no other events today"])
+        lines = local_llm.timeline_lines({"work": (trip, event("Sync", at(13), at(14)))}, at(9, 30))
+        self.assertEqual(lines, ["All day: BUSY, Trip", "before 9:30 AM: no other event (over)",
+                                 "now (9:30 AM) to 1:00 PM: no other event for 3 hours 30 minutes",
+                                 "1:00 PM to 2:00 PM: BUSY, Sync (the next event)", "after 2:00 PM: no other event"])
+        self.assertNotIn("free", " ".join(lines))
+
     def test_nothing_and_too_much(self) -> None:
         self.assertEqual(local_llm.timeline_lines({}, NOW), ["free all day"])
-        self.assertEqual(local_llm.timeline_lines({"work": (all_day("h", "Holiday", NOW.date()),)}, NOW),
+        self.assertEqual(local_llm.timeline_lines({"work": (replace(all_day("h", "Holiday", NOW.date()), transparent=True),)}, NOW),
                          ["All day: Holiday", "free all day"])
         many = {"work": tuple(event(f"E{number}", at(1) + timedelta(minutes=20 * number),
                                     at(1) + timedelta(minutes=20 * number + 10)) for number in range(40))}
@@ -631,6 +641,7 @@ class ClientTests(ClientCase):
         model = self.model()
         answer = model.answer(Prompts())
         self.assertEqual((answer.model, answer.device, answer.load_ms), (SMALL, "cpu", 0))
+        self.assertNotIn("keep_alive", self.ollama.sent()[-1])         # its own time to stay stands
         model.close()
         self.assertEqual(self.ollama.unloaded(), [])                   # never one it did not load
 
@@ -1041,11 +1052,13 @@ class FallbackTests(PlannerTestCase):
         self.assertEqual((outcome.kind, ask.local.calls), ("cancelled", []))
 
     def test_a_calendar_that_errored_is_unknown_not_free(self) -> None:
-        self.sources.event_briefs = lambda alias, *args: ([], "error" if alias == "work" else "yes")
-        ask = make_failing(self, "cli_missing")
-        ask.local = FakeLocal()
-        self.assertEqual(ask.plan(COMMAND).local.agenda, -1)
-        self.assertNotIn("free", ask.local.calls[0][0].split("Now:")[1])
+        for status in ("error", "not signed in"):
+            with self.subTest(status=status):
+                self.sources.event_briefs = lambda alias, *args: ([], status if alias == "work" else "yes")
+                ask = make_failing(self, "cli_missing")
+                ask.local = FakeLocal()
+                self.assertEqual(ask.plan(COMMAND).local.agenda, -1)
+                self.assertNotIn("free", ask.local.calls[0][0].split("Now:")[1])
 
     def test_the_smaller_model_is_not_given_the_calendar(self) -> None:
         ask = make_failing(self, "cli_missing")

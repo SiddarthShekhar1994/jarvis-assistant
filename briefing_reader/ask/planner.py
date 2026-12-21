@@ -1451,7 +1451,8 @@ class AskPlanner:
         self._busy = threading.Lock()
         self._reads = threading.local()   # .calendar: this thread's last calendar read (plan() hands it on)
         self._down = backup.DownMemory(lambda: self.clock())
-        self._reach = backup.Reach(lambda: cli.clean_env(self.engine._env_source()))
+        self._reach = backup.Reach(lambda: cli.clean_env(self.engine._env_source()),
+                                   ready=lambda: not self._backup_reason())
 
     # ---- context ------------------------------------------------------------------------------
 
@@ -2290,7 +2291,9 @@ class AskPlanner:
         zone = self._research_zone()
         if ctx is not None:
             read = {account.calendar for account in ctx.accounts}
-            if "yes" in read and "error" not in read:     # a calendar missing: no line could say "free"
+            missing = any(account.calendar == "error" or account.calendar == "not signed in" and account.address
+                          for account in ctx.accounts)
+            if "yes" in read and not missing:             # one of his calendars missing: no line could say "free"
                 agenda = local_llm.timeline_lines(ctx.events, ctx.now, self._hour24())
                 events = local_llm.event_count(ctx.events, ctx.now)
             notes, zone, now = ctx.memory, ctx.time_zone or zone, ctx.now
