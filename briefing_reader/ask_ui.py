@@ -1250,7 +1250,8 @@ class AskController(QObject):
         if told and sentence and told in note and say.endswith(sentence):
             say, note = say[:-len(sentence)].strip(), note.replace(told, sentence.rstrip("."), 1)
         # The question is asked once: a say that already ends with one stands alone (persona.say_asks).
-        parts = [part for part in (say, "" if say_asks(say) else outcome.question) if part]
+        asked = say_asks(outcome.say) or (say_asks(say) and bool(outcome.question) and outcome.question in say)
+        parts = [part for part in (say, "" if asked else outcome.question) if part]
         if not parts and getattr(outcome, "research", None) is not None:
             parts.append(NO_ANSWER)
         if not parts and not outcome.cards and not sentence:

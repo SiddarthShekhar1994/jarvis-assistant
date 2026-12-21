@@ -421,7 +421,7 @@ def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent:
             _check_value(operator, value)
             kind = _OPERATORS[operator]
             if operator == "in":
-                folders.append((value.casefold(), negated))
+                folders.append((value.lower(), negated))     # lower: a long s never folds into "sent"
             elif operator == "after" and not negated:
                 dated = True
             if kind == "who":

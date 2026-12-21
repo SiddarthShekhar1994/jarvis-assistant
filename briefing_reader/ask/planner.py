@@ -912,18 +912,31 @@ _BARE_PROMISE_RE = re.compile(
     r"(?:going|looking|checking|searching|reading|scanning|gathering|fetching|pulling|reviewing|summari[sz]ing)\b"
     r"(?:(?!\b(?:is|are|was|were|shows?|says?|said)\b)[^,.!?;:\n]){0,60}\b" + _MAIL_WORD + r"(?:\s+now)?\W*$", re.IGNORECASE)
 _BESIDE_RE = re.compile(r"[;:]|\bbut\b", re.IGNORECASE)   # the sentence also says something else: it is kept
+# A later clause that states something ("..., and Ana's reply says Friday works", "Let me check - your sync is at three"),
+# not one that goes on with the work ("..., then see who is waiting", "..., and list what is due").
+_CLAUSE_RE = re.compile(r",|\u2014|\u2013|\s-+\s")
+_STATES_RE = re.compile(r"\b(?:is|are|was|were|has|have|had|says?|said|shows?|works?|means?|wants?|asked|starts?|ends?)\b|"
+                        r"\b\w+'(?:s|re)\s+(?:at|on|due|not|from|in|already)\b", re.IGNORECASE)
+_GOES_ON_RE = re.compile(
+    r"^\W*(?:(?:and|then|so|also|to|first|next|afterwards)\W+)*(?:i'?ll|i\s+will|let\s+me|if|once|when|as|until|to|see|tell|"
+    r"look|search|check|go|read|scan|dig|find|pull|review|comb|summari[sz]e|gather|fetch|get|compile|list|sort|sift|run|start|"
+    r"give|show|let|work|note|pick|flag|report|work\s+out|who|what|whether)\b", re.IGNORECASE)
 # A sentence ends at . ! ? before a space or the end, never inside "2.30" or after "Dr." / "e.g.".
 _SENTENCE_RE = re.compile(r"(?:\b(?:dr|mr|mrs|ms|prof|st|jr|sr|vs|no|e\.g|i\.e|u\.s)\.(?=\s+\S)|[^.!?\n]|[.!?](?=[^\s.!?]))+[.!?]*",
                           re.IGNORECASE)
 _FILLER = frozenset("certainly sir sure thing right away of course okay ok absolutely yes on it very well good one just a "
-                    "moment please understood at once gladly happily with pleasure my".split())
+                    "moment please understood at once gladly happily with pleasure my alright great perfect thanks "
+                    "hello hi hey so now".split())
+_FILLER_PHRASES_RE = re.compile(r"\b(?:no\s+problem|not\s+a\s+problem|got\s+it|all\s+right|sounds\s+good|will\s+do|"
+                                r"thank\s+you|noted)\b", re.IGNORECASE)
 
 PROMISE_ONLY, PROMISE_MIXED = "only", "mixed"
 
 
 def _said(text: str) -> list[str]:
     """The words of ``text`` that say something (none for "Certainly, sir.")."""
-    return [word for word in re.findall(r"[a-z0-9']+", text.replace("\u2019", "'").casefold()) if word not in _FILLER]
+    plain = _FILLER_PHRASES_RE.sub(" ", text.replace("\u2019", "'")).casefold()
+    return [word for word in re.findall(r"[a-z0-9']+", plain) if word not in _FILLER]
 
 
 def _is_promise(sentence: str, any_work: bool = False) -> bool:
@@ -934,7 +947,18 @@ def _is_promise(sentence: str, any_work: bool = False) -> bool:
     if _BARE_PROMISE_RE.search(plain):
         return True
     found = (_ANY_PROMISE_RE if any_work else _PROMISE_RE).search(plain)
-    return found is not None and not _said(plain[:found.start()]) and not _BESIDE_RE.search(plain)
+    if found is None or _said(plain[:found.start()]) or _BESIDE_RE.search(plain):
+        return False
+    return not any(_STATES_RE.search(clause) and not _GOES_ON_RE.search(clause)
+                   for clause in _CLAUSE_RE.split(plain[found.start():])[1:])
+
+
+def _hands_on(plan: Plan, ctx: AskContext) -> bool:
+    """Run 1 gave more than words (a proposal, a question, frames, work handed on) or was given mail or the follow-up
+    list to answer from: what it says it will do may be about that, so it is never taken for an empty promise."""
+    return bool(ctx.mail or ctx.followups is not None or plan.lines or plan.question or plan.web is not None
+                or plan.agent is not None or plan.standing or plan.doc
+                or (getattr(plan.frames, "given", False) and getattr(plan.frames, "frames", ())))
 
 
 def _mail_promise(say: str) -> str:
@@ -1935,14 +1959,13 @@ class AskPlanner:
         limited, note_said = "", ("", "")
         if limit_text:   # mail search is off because of the Ask count: never leave a promise of work that can't be done
             plan, limited = self._capped_say(plan, command, ctx, limit_text, search_caps)
-        elif not allow_search and (plan.search is not None or (not ctx.mail and ctx.followups is None)):
+        elif not allow_search and (plan.search is not None or not _hands_on(plan, ctx)):
             # Run 1 asked for (or only promised) a mail search that cannot run (no account's mail can be read, or another
             # hold): never leave its promise standing.
             plan = self._unsearched_say(plan, "Jarvis didn't search your mail: " + (
                 search_caps.message if search_caps is not None and search_caps.message
                 else "no account's mail can be read right now"), asked=plan.search is not None)
-        elif plan.search is None and not (ctx.mail or ctx.followups is not None or plan.lines or plan.question or plan.web
-                                          or plan.agent or plan.standing or plan.doc):
+        elif plan.search is None and not _hands_on(plan, ctx):
             # Run 1 promised to go through the mail but asked for no search and handed nothing on: nothing would follow.
             plan = self._unsearched_say(plan, "Jarvis didn't search your mail: ask again with a name, a word or a period "
                                               '("from the last week") to look for', asked=False)
@@ -1996,8 +2019,9 @@ class AskPlanner:
                 return AskOutcome(False, CANCELLED, "Cancelled; nothing was proposed", runs=1, init=first.init,
                                   stats=tuple(stats), mail=report(ctx.mail))
             if not found and mail_note:   # nothing ran (refused, unreadable) or nothing matched: run 1's promise is empty
-                plan = self._unsearched_say(plan, mail_note, ran=bool(ran))
-                note_said = (mail_note, nothing_found_words(mail_note) if ran else not_searched_words(mail_note))
+                searched = counted is not None or ran == RECENT_QUERY   # a search Gmail failed did not run
+                plan = self._unsearched_say(plan, mail_note, ran=searched)
+                note_said = (mail_note, nothing_found_words(mail_note) if searched else not_searched_words(mail_note))
             if ran:
                 search_text, search_account = ran, search.account
             if mail_note:
@@ -2074,12 +2098,7 @@ class AskPlanner:
         already given - whose words only promise mail work ("Certainly, I'll look through your emails ...") says the
         plain limit words instead, with when it frees up. An answer that says anything else, or that the follow-up list
         answered, stays. Such a run is recorded as limited, not ok (usage file, traces)."""
-        if ctx.mail or ctx.followups is not None or plan.lines or plan.question or plan.web is not None \
-                or plan.agent is not None or plan.standing or plan.doc or plan.search is not None:
-            return plan, ""
-        if getattr(plan.frames, "given", False) and getattr(plan.frames, "frames", ()):
-            return plan, ""
-        if not _promises_mail_work(plan.say):
+        if plan.search is not None or _hands_on(plan, ctx) or not _promises_mail_work(plan.say):
             return plan, ""
         kind = caps.limit if caps is not None and caps.limit else "limit"
         self._limited(kind)
@@ -3514,6 +3533,12 @@ class AskPlanner:
             return (problems[0] if problems else ""), found, "; ".join(ran), counted
         if problems or read_problems:
             return (problems + read_problems)[0], [], "; ".join(ran), counted
+        if guarded:   # never say there was none: they matched and Jarvis keeps them back
+            return ("Jarvis left out the emails that matched (account, security or payment mail); nothing was read", [],
+                    "; ".join(ran), counted)
+        if any(listing.skipped for listing in listings):
+            return ("Jarvis found nothing new: the emails that match were already read for this request", [],
+                    "; ".join(ran), counted)
         return ("Jarvis found no email matching that search; nothing was read", [], "; ".join(ran), counted)
 
     def _search_recent(self, account: str, ctx: AskContext, searchable: set[str], step: LiveStep,

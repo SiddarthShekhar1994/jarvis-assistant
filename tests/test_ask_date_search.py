@@ -365,6 +365,30 @@ class AskDateSearchTests(PlannerTestCase):
         self.assertTrue(outcome.say.startswith("I didn't search your mail"), outcome.say)
         self.assertEqual(self.entries()[-1]["outcome"], "refused")
 
+    def test_a_card_with_no_readable_account_keeps_its_words(self) -> None:
+        self.sources.accounts_list = [replace(account, read_mail="no (not set up)") for account in self.sources.accounts_list]
+        briefing = BriefingContext(pending=(parse_action_line(BRIEFING_REPLY),))
+        say = "I'll go ahead and draft the reply to Ana."
+        run_one = {"say": say, "lines": [BRIEFING_REPLY]}
+        outcome = self.make(plan_stream(run_one)).plan("reply to Ana's briefing item", briefing=briefing)
+        self.assertEqual(outcome.say, say)
+        self.assertEqual(self.entries()[-1]["outcome"], "ok")
+
+    def test_matches_kept_back_are_never_told_as_no_email(self) -> None:
+        self.stock(1)
+        self.reader.threads["thr10000"] = mail_thread(0, sender="Google <no-reply@accounts.google.com>")
+        outcome = self.make(plan_stream(self.first("in:inbox"))).plan(INBOX_TODAY)
+        self.assertEqual(outcome.say, "I left out the emails that matched (account, security or payment mail).")
+
+    def test_one_refused_and_one_failed_search_does_not_say_nothing_was_found(self) -> None:
+        from briefing_reader.gmail import MailReadError
+
+        self.reader.error = MailReadError("Gmail is limiting requests right now; try again later", status=429)
+        outcome = self.make(plan_stream(self.first("in:spam", "in:inbox"))).plan(INBOX_TODAY)
+        self.assertTrue(outcome.say.startswith("I didn't search your mail: "), outcome.say)
+        self.assertNotIn("found nothing", outcome.say)
+        self.assertEqual(self.entries()[-1]["outcome"], "refused")
+
     def test_the_sentence_is_worded_for_the_owner(self) -> None:
         self.assertEqual(not_searched_words("Jarvis didn't search your mail: the search is too broad (it needs a word)"),
                          "I didn't search your mail: the search is too broad (it needs a word).")
@@ -399,6 +423,32 @@ class AgentsAndRulesStayWithoutDateSearchesTests(unittest.TestCase):
                 filters.check_filter(query, "tell me about my inbox from today")
 
 
+class SecondReviewTests(unittest.TestCase):
+    """The second cold review's sentences: a promise after any lead-in goes, a stated fact beside one stays."""
+
+    def test_a_promise_after_a_lead_in(self) -> None:
+        for say in ("Alright, I'll look through your emails.", "Got it, I'll go through your inbox.",
+                    "No problem, I'll check your mail.", "Thank you, sir. Let me go through your inbox.",
+                    "I'll go through your inbox, and list what is due.",
+                    "I'll go through the mail you've sent, then see who is still waiting.",
+                    "I'll check your inbox, sir, to see which are unread."):
+            with self.subTest(say=say):
+                self.assertEqual(planner._mail_promise(say), planner.PROMISE_ONLY)
+                self.assertEqual(planner._without_promise(say).replace("Thank you, sir.", ""), "")
+
+    def test_a_fact_in_a_later_clause_stays(self) -> None:
+        for say in ("I'll go through your inbox, and Ana's reply says Friday works.",
+                    "Let me check \u2014 your sync is at three.", "Let me check - the sync's at three.",
+                    "I'll start with the Ana email, which says the budget is approved.",
+                    "No, I'll check your inbox for it."):
+            with self.subTest(say=say):
+                self.assertEqual(planner._without_promise(say, any_work=True), say)
+
+    def test_a_folder_word_in_odd_letters_is_not_sent_mail(self) -> None:
+        with self.assertRaises(QueryRefused):
+            check_query("in:\u017fent after:2026/10/07", SearchGrounding(words=frozenset()), date_only=True)
+
+
 class ToldOnceTests(unittest.TestCase):
     """The window joins Jarvis's note and the answer: a search that gave nothing is told once, in the answer's words."""
 
@@ -418,6 +468,11 @@ class ToldOnceTests(unittest.TestCase):
 
     def test_a_question_is_still_asked(self) -> None:
         self.assertEqual(self.answer(self.SAID, question="Which week?"), self.SAID + " Which week?")
+
+    def test_a_question_after_an_answer_that_asks_another_is_kept_and_the_same_one_is_asked_once(self) -> None:
+        self.assertEqual(self.answer("Is it Ana? " + self.SAID, question="Which week?"),
+                         self.SAID + " Is it Ana? Which week?")
+        self.assertEqual(self.answer("Which week? " + self.SAID, question="Which week?"), self.SAID + " Which week?")
 
     def test_an_answer_without_the_sentence_keeps_the_note(self) -> None:
         self.assertEqual(self.answer("The sync is at three."), self.NOTE + ". The sync is at three.")
