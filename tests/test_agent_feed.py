@@ -28,6 +28,7 @@ from briefing_reader.agent import runner as ar
 from briefing_reader.agent import web
 from briefing_reader.agent_feed import TaskFeed, spoken_summary
 from briefing_reader.prefs import PREFS_FILE, AssistantPrefs
+from tests import agent_fakes
 from tests.agent_fakes import FAST, FakeBrowser, FakeEngine, FakePage
 from tests.ask_fakes import plan_stream
 from tests.desktop_fakes import FakeStopKeys, desktop_disk
@@ -44,6 +45,7 @@ LONG = "Compared all three and the Quiet Two wins. " + " ".join(f"Sentence numbe
 
 
 def setUpModule() -> None:
+    agent_fakes.take_done_at_its_word()
     global _app
     _app = QApplication.instance() or QApplication(["test_agent_feed", "-platform", "offscreen"])
     fonts()

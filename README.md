@@ -3561,6 +3561,16 @@ reached him the bar says "He has your message, sir." (shown, not said) and LIVE 
 reached him"; while a card waits for a click, only LIVE does, and the bar keeps saying the card
 needs a click.
 
+**It never goes round in circles.** The same step with the same result, or a loop of a few steps, is noticed: Jarvis
+tells it once to try something else or to finish honestly, and if it carries on the task ends as partly done, with "I
+stopped this because it kept repeating the same step" on its card. Clicks, typing and cards are held to less than reading:
+the same one is not made a third time when nothing came of it. Reading on, and a page that really changes, never count.
+
+**"Done" needs proof.** When a task says it is done, Jarvis checks his own records: the file it names is there and is
+about what you asked, the reply is on a card, your click moved the file, the page you named was opened. What they don't
+show goes back to the task once; after that it ends as partly done and says what is missing. It matches words and kinds,
+so it can't tell a wrong answer from a right one. "Partly done" and "failed" are taken at their word.
+
 **Its budget.** After `[agent] max_turns` turns or `max_minutes` minutes of work he asks
 "Keep going?" (the clock rests while he waits for you and while the PC sleeps). Reached while a card is up or a batch is at
 work, his calls are held and he asks when that has ended. No, or no answer, and he reports
@@ -7853,7 +7863,7 @@ briefing_reader/coder/        the coder's parts: argv, policy, git (checkpoint a
 briefing_reader/desk_cue.py   the lit frame and its cue line while Jarvis speaks
 briefing_reader/desk_big.py   open big
 briefing_reader/second_screen.py  the second-screen display, when it hides, and the broker of "the other screen"
-briefing_reader/agent/        Tasks (no Qt): the tool registry (tools), the task's own folder (workspace), the local MCP endpoint (endpoint), budgets and what is offered (policy), one run (runner), its prompt and settings (assets)
+briefing_reader/agent/        Tasks (no Qt): the tool registry (tools), the task's own folder (workspace), the local MCP endpoint (endpoint), budgets and what is offered (policy), one run (runner), the no-repeat guard (repeats), proof of a "done" (proof), its prompt and settings (assets)
 briefing_reader/agent_ui.py   Tasks in the app: the controller of the one task that may run, its LIVE task, its words on the caption and in the voice
 briefing_reader/ask_ui.py     Ask Jarvis in the app: the command bar's controller and its "ask" thread (web: requests too)
 briefing_reader/standing/     Standing agents and rules (no Qt): definitions checked on every read (model), their files and

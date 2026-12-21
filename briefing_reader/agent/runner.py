@@ -64,6 +64,11 @@ The guard (R2): anything but this run's tools in a tool_use, a stream chunk or a
 is cli.build_agent_argv's; the bearer token goes only into the MCP config file in the run's own folder under the data
 folder, which is deleted when the run ends. While the test guard is on, the real runner is refused before anything runs.
 
+Repeats and proof. A call made over and over is told so once and then stopped (agent.repeats): the task wraps up as when
+the owner says stop, and ends as partial (C_REPEATED) with Jarvis's words before the report's. While a wait is on it is
+only refused. A finish with outcome done is held against what this run recorded (agent.proof): what is not borne out goes
+back to the model once, and after that ends as partial (C_UNPROVEN). Partial and failed pass as they are.
+
 on_event hears AgentEvents on the run's threads and must not block: the controller (agent_ui) moves them to the GUI
 thread. Logs: ids, kinds, counts, states, reason codes and durations only. Nothing is written but the workspace's files
 and, for the length of the run, the MCP config (D11).
@@ -94,12 +99,13 @@ from ..ask.stream import (CLI_UNSUPPORTED, ERROR, GUARD, LIMIT, NOT_SIGNED_IN, S
 from ..desktop import guard
 from ..desktop.backend import real_backend_blocked
 from ..gcal import local_timezone
-from . import policy
+from . import policy, repeats
 from .endpoint import TOOL_TIMEOUT_S, TOO_LONG_CODE, TOO_LONG_TEXT, Call, Endpoint
 from . import drive
-from .tools import (OUTCOME_DONE, OUTCOME_FAILED, OUTCOME_PARTIAL, TIER_DRIVE, TIER_WEB, TOO_LONG_ADDRESS,
-                    TOO_LONG_ADDRESS_TEXT, PlanStep, Registry, RunContext, ToolResult, address_too_long, doing_words,
-                    error, submit_message)
+from .proof import MARKED_PARTIAL, SENT_BACK, Proof, what_is_missing
+from .tools import (OUTCOME_DONE, OUTCOME_FAILED, OUTCOME_PARTIAL, REPEATED, TIER_DRIVE, TIER_WEB, TOO_LONG_ADDRESS,
+                    TOO_LONG_ADDRESS_TEXT, UNPROVEN, PlanStep, Registry, RunContext, ToolResult, address_too_long, doing_words,
+                    Tool, error, submit_message)
 from .workspace import TaskFolder
 
 logger = logging.getLogger(__name__)
@@ -119,9 +125,12 @@ Q_SUBMIT = "submit"                    # a Send card (agent.drive.SendPlan): onl
 C_FINISHED, C_STOPPED, C_NO_FINISH, C_NO_ANSWER, C_OWNER_NO, C_MAX_TURNS, C_OVERAGE = (
     "finished", "stopped", "no_finish", "no_answer", "owner_no", "max_turns", "overage")
 C_NO_CLICK, C_LIMIT_WAIT = "no_click", "limit_wait"     # words came but no click; the limit held, with no word
+C_REPEATED, C_UNPROVEN = REPEATED, UNPROVEN     # the same step over and over; "done" that the records don't show
 C_TEST_GUARD, C_INTERNAL, C_EXIT, C_GARBLED = "test_guard", "internal", "exit", "garbled"
 C_SERVER_BUSY = SERVER_BUSY            # Claude's server was limiting requests: not the plan's limit
 C_BATCH_QUIET = "batch_quiet"          # E_NOTICE's code: a batch at work has gone quiet
+WAITING, CARD_BUSY = "waiting", "card_busy"            # ... it waits for a click (agent.firewall's words)
+WAITING_IS_MADE = frozenset({"propose_action", "open_thing", "press", "click"})    # ... but these did what they do: a card
 HELD = "held"                          # a tool result's code: the call was not made, the model is told to end its turn
 WEB_ALLOW_WORD = "Allow"               # the word on the firewall's card that allows anything ...
 # ... and the two words of its card that asks only where a call goes (agent.firewall.WEB_SITE_CHOICES): each allows the
@@ -159,6 +168,8 @@ WRAP_UP_TOOL_TEXT = "The task is stopping. Call finish now, and nothing else."
 WRAP_UP_NO_CLICK = ("Jarvis: the owner's words came in, but only a click answers that card and none came, so the task "
                     "stops here. Call finish now with outcome partial: what you did, what you produced and what is "
                     "left. Call nothing else.")
+WRAP_UP_REPEATED = ("Jarvis: the task kept repeating the same step, so it stops here. Call finish now with outcome partial: "
+                    "what you did, what you produced and what is left. Call nothing else.")
 WEB_ALLOWED_TEXT = "Jarvis: the owner allowed that one call. Make it again now, exactly as it was."
 WEB_SITE_ALLOWED_TEXT = ("Jarvis: the owner allowed that call and that site. Make the call again now, exactly as it was; "
                          "later calls to the same site need no card.")
@@ -211,6 +222,9 @@ LIMIT_WAITED_WORDS = (f"The plan's limit held this task for {LIMIT_WAIT_HOURS} h
 STOPPED_WORDS = "Stopped, {sir}. Files already written stay in the workspace."
 NO_FINISH_WORDS = "The task ended without a report, {sir}. Live has its steps, and any files are in the workspace."
 OWNER_NO_WORDS = "Stopped there, as you said, {sir}. Live has its steps, and any files are in the workspace."
+REPEATED_WORDS = ("I stopped this, {sir}, because it kept repeating the same step. Live has its steps, and any files are in "
+                  "the workspace.")
+REPEATED_REPORT = "I stopped this because it kept repeating the same step. Its own report: "   # before the model's words
 NO_ANSWER_WORDS = "No answer came, so I stopped there, {sir}. Live has its steps, and any files are in the workspace."
 NO_CLICK_WORDS = ("You typed while the card waited, {sir}, but only a click answers it and none came, so I stopped "
                   "there. Live has its steps, and any files are in the workspace.")
@@ -520,7 +534,11 @@ class AgentRun:
         self._finished: tuple[str, str, tuple[str, ...]] | None = None
         self._finished_at = 0.0
         self._stdin_closed = False
-        self._wrap_up_code = ""             # told to report and finish (C_OWNER_NO, C_NO_ANSWER)
+        self._repeats = repeats.RepeatGuard()
+        self._proof = Proof(goal)
+        self._sent_back = False             # a "done" went back once with what the records don't show
+        self._finish_code = C_FINISHED
+        self._wrap_up_code = ""             # told to report and finish (C_OWNER_NO, C_NO_ANSWER, C_REPEATED)
         self._wrap_up_deadline = 0.0
         self._paused = False                # the plan's limit holds
         self._paused_until: datetime | None = None
@@ -641,6 +659,8 @@ class AgentRun:
                         or _echoes(flat, self._model_words))
             self._asked_since = False
             self._model_words = set()
+            self._repeats.owner_spoke()
+            self._proof.owner_said(flat)
             self._note_owner(text, answer=answered)
             text = flat
             if wait is not None and wait.question.kind == Q_TASK:   # only ask_owner's: the others are click only
@@ -678,6 +698,7 @@ class AgentRun:
                 return False
             self._wait = None
             self._owner_word = self._owner_word or self._paused     # a click, or words: the owner's word (_let_go)
+            self._repeats.owner_spoke()
             question = wait.question
             self._emit(AgentEvent(E_QUESTION_GONE, question=question, text=_how_answered(question, text)))
             logger.info("Agent %s: question %s answered", self.run_id, question.kind)
@@ -1000,14 +1021,14 @@ class AgentRun:
         self._deliver(message)
 
     def _end_unreported(self, code: str) -> None:
-        words = {C_OWNER_NO: OWNER_NO_WORDS, C_NO_ANSWER: NO_ANSWER_WORDS, C_NO_CLICK: NO_CLICK_WORDS}.get(code,
-                                                                                                           NO_FINISH_WORDS)
+        words = {C_OWNER_NO: OWNER_NO_WORDS, C_NO_ANSWER: NO_ANSWER_WORDS, C_NO_CLICK: NO_CLICK_WORDS,
+                 C_REPEATED: REPEATED_WORDS}.get(code, NO_FINISH_WORDS)
         self._finish_run(OUTCOME_PARTIAL, code, words)
 
     def _end_finished(self) -> None:
         assert self._finished is not None
         outcome, summary, outputs = self._finished
-        self._finish_run(outcome, C_FINISHED, summary, outputs=outputs, own_words=False)
+        self._finish_run(outcome, self._finish_code, summary, outputs=outputs, own_words=False)
 
     # ---- the stream -----------------------------------------------------------------------------------
 
@@ -1310,20 +1331,56 @@ class AgentRun:
             self._emit(AgentEvent(E_TOOL_START, call=number, tool=name, text=doing))
             self._nudged = False
             held = self._held(name)
-        result = held
+        result, gated = held, False
         if result is None and address_too_long(name, args):     # no page's: refused before any check reads it (D3)
             result = error(TOO_LONG_ADDRESS_TEXT, TOO_LONG_ADDRESS)
         if result is None and tool is not None:
             result = policy.gate(tool, args if isinstance(args, Mapping) else {}, self._firewall)
+            gated = result is not None
+        key = ""
+        if held is None and tool is not None:
+            key, verdict = self._repeats.before(tool, args, self._context)
+            if verdict:                                         # a change made too often already: not made again
+                result = self._repeating(tool, verdict)
+                key = ""
         if result is None:
             context = replace(self._context, cancelled=lambda: self._dropped(call))
             result = self.registry.call(name, args, context)
+        if key and tool is not None and not self._dropped(call):
+            result = self._noted(key, tool, args, result, gated)
         if self._dropped(call):
             logger.debug("Agent %s: a late tool result was dropped", self.run_id)
             return error(STOPPED_TOOL_TEXT, STOPPED_CODE)
         logger.info("Agent %s: tool %d %s %s", self.run_id, number, name, result.code or "ok")
         self._emit(AgentEvent(E_TOOL_END, call=number, tool=name, result=result))
         return result
+
+    def _noted(self, key: str, tool: Tool, args: Any, result: ToolResult, gated: bool) -> ToolResult:
+        """What a call came to goes into the run's records (agent.proof), and is held against the calls before it
+        (agent.repeats). One that waits for the owner's click was not made: their click has it made again."""
+        self._proof.ran(tool, args, result, asked=gated)
+        if (result.code == WAITING and (gated or tool.name not in WAITING_IS_MADE)) or result.code == CARD_BUSY:
+            self._repeats.dropped(key)
+            return result
+        verdict = self._repeats.after(key, tool, result)
+        if verdict == repeats.TELL:
+            logger.info("Agent %s: told that it repeats itself", self.run_id)
+            return replace(result, text=f"{result.text}\n{repeats.TELL_TEXT}")
+        return self._repeating(tool, verdict) if verdict else result
+
+    def _repeating(self, tool: Tool, verdict: str) -> ToolResult:
+        """HOLD: the change is not made and the model hears why. STOP: the task wraps up; while a wait is on nothing can
+        (what waits is the owner's), so the call is only refused."""
+        if verdict == repeats.HOLD:
+            logger.info("Agent %s: a repeated change was not made (%s)", self.run_id, tool.name)
+            return error(repeats.HOLD_TEXT, REPEATED)
+        with self._lock:
+            if self._wait is not None:
+                return error(repeats.STOP_AT_A_WAIT_TEXT, REPEATED)
+            if self._end is None and self._finished is None and not self._wrap_up_code:
+                logger.info("Agent %s: it keeps repeating itself (%s); it stops here", self.run_id, tool.name)
+                self._start_wrap_up(C_REPEATED, WRAP_UP_REPEATED)
+        return error(repeats.STOP_TEXT, REPEATED)
 
     def _given_up(self, call: Call) -> None:
         """The endpoint stopped waiting for a tool (past the timeout): the step ends now; its late result is dropped."""
@@ -1450,6 +1507,9 @@ class AgentRun:
             self._wait = None
             self._submit_plan = None
             code = getattr(outcome, "code", "")
+            self._repeats.owner_spoke()
+            if code == drive.S_SENT:
+                self._proof.sent()
             logger.info("Agent %s: an approved send ended (%s)", self.run_id, _plain(code) or "other")
             message = submit_message(outcome) if isinstance(outcome, drive.SendOutcome) else submit_message(
                 drive.SendOutcome(drive.S_UNKNOWN))
@@ -1545,11 +1605,11 @@ class AgentRun:
         self._deliver(BATCH_QUIET_TEXT)
         self._let_go()
 
-    def card_ended(self, card_id: str, message: str, how: str = "", *, clicked: bool = False) -> bool:
+    def card_ended(self, card_id: str, message: str, how: str = "", *, clicked: bool = False, done: int = 0) -> bool:
         """The file card this run waits on ended (the owner's click and what came of it, Not now, its time): ``message``
         goes in as the model's next message; ``how``: Live's words for it; ``clicked``: the owner clicked it (its batch
-        ran, or Not now), which is their word while the plan's limit holds (_let_go). False when nothing waits on that
-        card: nothing happens."""
+        ran, or Not now), which is their word while the plan's limit holds (_let_go); ``done``: the rows its batch
+        carried out (agent.proof). False when nothing waits on that card: nothing happens."""
         with self._lock:
             wait = self._wait
             if wait is None or wait.question.kind != Q_CARD or self._card_id != card_id or self._end is not None:
@@ -1558,14 +1618,32 @@ class AgentRun:
             self._owner_word = self._owner_word or (self._paused and (clicked or wait.at_work))
             self._emit(AgentEvent(E_QUESTION_GONE, question=wait.question, text=how))
             logger.info("Agent %s: a file card ended", self.run_id)
+            self._proof.files_changed(done)
+            if clicked:
+                self._repeats.owner_spoke()
             self._deliver(message)
             self._let_go()
             return True
 
-    def _tool_finish(self, outcome: str, summary: str, outputs: tuple[str, ...]) -> None:
+    def _tool_finish(self, outcome: str, summary: str, outputs: tuple[str, ...]) -> str | None:
+        """The report, taken; or, once, words back to the model: "done" that the run's records don't show (agent.proof).
+        The second time it ends as partly done, in true words. An honest partial or failed is taken as it is."""
         with self._lock:
             if self._wrap_up_code and outcome == OUTCOME_DONE:
                 outcome = OUTCOME_PARTIAL             # the owner stopped it, or never answered: never "all of it"
+            if self._wrap_up_code == C_REPEATED:
+                self._finish_code, summary = C_REPEATED, REPEATED_REPORT + summary
+            if outcome == OUTCOME_DONE:
+                missing = self._unproven(summary, outputs)
+                if missing and not self._sent_back:
+                    self._sent_back = True
+                    logger.info("Agent %s: done was sent back: %d thing(s) not in its records", self.run_id, len(missing))
+                    return SENT_BACK.format(what=what_is_missing(missing))
+                if missing:
+                    logger.info("Agent %s: done taken as partial: %d thing(s) not in its records", self.run_id,
+                                len(missing))
+                    outcome, self._finish_code = OUTCOME_PARTIAL, C_UNPROVEN
+                    summary = MARKED_PARTIAL.format(what=what_is_missing(missing)) + summary
             self._finished = (outcome, summary, outputs)
             self._finished_at = self._clock()
             wait, self._wait = self._wait, None
@@ -1573,6 +1651,15 @@ class AgentRun:
                 self._emit(AgentEvent(E_QUESTION_GONE, question=wait.question, text=HOW_ENDED))
                 if wait.question.kind == Q_SUBMIT and not wait.at_work:
                     self._decide_plan(False)
+            return None
+
+    def _unproven(self, summary: str, outputs: tuple[str, ...]) -> tuple[str, ...]:
+        """What the records don't show. A check that breaks says so in the log and never costs the owner a report."""
+        try:
+            return self._proof.missing(summary, outputs, self.folder)
+        except Exception as exc:  # noqa: BLE001 - the report stands as the model gave it
+            logger.warning("Agent %s: the records could not be checked (%s)", self.run_id, type(exc).__name__)
+            return ()
 
 
 def _how_answered(question: OwnerQuestion, text: str) -> str:
