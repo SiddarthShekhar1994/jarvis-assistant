@@ -20,6 +20,9 @@ of words a page, a mail or a file just gave (RunContext.read_words: agent.firewa
 a line asks for a password, a code or a card number (guard.asks_for_secret, guard.line_asks_for_secret); nor does a plan's
 step, which the owner reads as well. The voice has its own gate after that (agent_ui).
 
+A page's controls go to the model without the codes, card numbers, keys and passwords their names, values and options
+hold (guard.SECRET_MARK; a page's read text is agent.web's to scrub); typing and clicking by ref use them as read.
+
 Jarvis's own words go back to the model; a bad input gets a clear error result (isError), never an exception. A handler
 that raises gives an error result that names only the exception's type. Live may show what ToolResult.fields holds, in
 memory only; the logs never do: nothing here logs anything, and ToolResult's repr holds its code and whether it is an
@@ -970,6 +973,26 @@ def _no_drive() -> ToolResult:
     return error(drive.NO_DRIVE_TEXT, drive.D_NO_DRIVE)
 
 
+def _secretless(controls: drive.Controls) -> drive.Controls:
+    """``controls`` as the model is given them: what guard.scrub_secrets takes out of a title, a name or an option goes,
+    before the caps, and so does a whole value that is a secret, alone or under its control's name ("API key"). The tab
+    keeps them as read."""
+    def held(control: drive.Control) -> str:
+        value = control.whole_value or control.value
+        name = f"{(control.whole_name or control.name).rstrip(' :*')}: "
+        if not guard.scrub_secrets(value)[1] \
+                and guard.scrub_secrets(name + value)[1] <= guard.scrub_secrets(name)[1]:
+            return control.value
+        return guard.SECRET_MARK
+
+    return replace(controls, title=drive.masked(controls.whole_title or controls.title, web.TITLE_CAP), controls=tuple(
+        replace(control, name=drive.masked(control.whole_name or control.name, drive.NAME_CAP),
+                value=held(control) if control.value else "",
+                options=tuple(drive.masked(option, drive.OPTION_CAP)
+                              for option in control.whole_options or control.options))
+        for control in controls.controls))
+
+
 def _list_controls(args: Mapping[str, Any], ctx: RunContext) -> ToolResult:
     session = _drive_session(ctx)
     if session is None:
@@ -979,6 +1002,7 @@ def _list_controls(args: Mapping[str, Any], ctx: RunContext) -> ToolResult:
         number, found = session.list_controls(_web_call(ctx), args.get("tab"))
     except web.WebRefused as refused:
         return _drive_refusal(refused, said)
+    found = _secretless(found)          # the model's copy only
     rows = drive.listing(found)
     _reading(ctx, found.title, rows)
     flag, flagged, warn = _page_flags(found.title, rows)
@@ -1042,7 +1066,8 @@ def _choose(args: Mapping[str, Any], ctx: RunContext) -> ToolResult:
                                taint_hits=ctx.taint_hits)
     except web.WebRefused as refused:
         return _drive_refusal(refused, said)
-    now = f'it now reads "{data(typed.value, drive.VALUE_CAP)}"' if typed.value else "it is now empty or unticked"
+    value = guard.scrub_secrets(typed.value)[0]          # a page's words
+    now = f'it now reads "{data(value, drive.VALUE_CAP)}"' if typed.value else "it is now empty or unticked"
     return ToolResult(f"Done in {args['ref']}: {now}. The window is sealed until the owner's Send card is clicked.",
                       note="chosen", fields=(*said, ("Field", typed.label)))
 

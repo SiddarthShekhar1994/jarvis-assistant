@@ -264,6 +264,7 @@ from .mail import (
     trim_threads,
     with_time_range_counted,
 )
+from .mail_secrets import scrub_thread
 from . import research_live
 from .research import (
     ResearchAnswer,
@@ -1590,7 +1591,8 @@ class AskPlanner:
             logger.warning("Ask: reading a %s thread failed unexpectedly (%s)", logged_alias(alias), type(exc).__name__)
             step.done(STATUS_FAILED, summary=f"unexpected error ({type(exc).__name__})")
             return None
-        _thread_read(step, thread, self._hour24())
+        _thread_read(step, thread, self._hour24())     # LIVE's picture is the owner's: the mail as it is
+        thread = scrub_thread(thread)     # the planner's: no code, card number, key or password
         if thread is not None and threads_shown is not None and step is not NO_STEP:
             threads_shown[(alias, thread.thread_id)] = step
         return thread

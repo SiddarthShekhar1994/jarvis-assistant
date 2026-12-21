@@ -3425,7 +3425,8 @@ online-only file. All of it is data to him, whatever it says.
 mail's subject or text, a part of a file, a note, an earlier turn or an event's title: the value goes
 and the rest stays, so a gas bill still reads with its account number gone. He sees
 `[left out: looks like a key or a password]` in its place and is told it was left out, and LIVE warns
-with how many ("1 value left out: what looks like a key or a password") and no word of it. That means
+with how many ("1 value left out: what looks like a code, a card number, a key or a password") and no
+word of it. That means
 a private key's block, a well-known key's prefix, a password in an address (the rest of the address
 stays), or a label's value such as `Account number: ...`, `Passcode: ...`, `API_KEY=...` or
 `Authorization: Bearer ...`, anywhere along a line, on the next line after a line that ends in the
@@ -3446,8 +3447,25 @@ password" or a "Card PIN code" is a secret) and, under a
 card's or an account's label, a masked number are no secret whatever their label:
 "One-time setup fee: $120.00", "Password policy: https://..." and "Card number: ************4242"
 read whole. That is a rule about plain keys, labels and those sentences: a bare "code" names no
-secret ("Your code: 482913"), and a password written into a longer sentence ("the password for the
+secret ("Code: 482913"), and a password written into a longer sentence ("the password for the
 wifi is ...") can't be told from any other sentence, so those reach him.
+
+**Codes and card numbers, and where else this applies.** With no label before it, these go too: a
+payment card's number (a card network's prefix and length, and its check digit), a one-time code
+named by a sentence ("482913 is your verification code", "Your code is 482913", "Your code: 482913",
+"Use 482913 to sign in") and a code alone on its line under words about a sign-in code. Order, tracking, booking and
+promo codes, phone numbers, dates and postal codes stay. The same is taken out of the mail Ask,
+a meeting brief and a draft read, of the follow-up subjects Ask and the rundown get, and of a web
+page's title, text, link words, search results and listed controls (addresses stay as they are, and
+so do pictures of a page). It is a rule about plain forms, not a promise about everything.
+
+A draft is never sent with that mark in it: a reply or an email whose text, recipients or (for a new
+email) subject still holds it says so on its card and is refused until you edit it, an RSVP or a
+cancel note with it is not sent either, and Jarvis never types it into a page. A reply's subject is
+its thread's, so one with the mark in it is sent with the thread's own subject, read from Gmail at the
+send and never shown to Claude, and the card says so. Nothing is sent if the thread can't be read, if
+the card's subject is no longer the thread's, or if anyone in To or Cc is not on the thread; an Outlook
+reply with such a subject is not sent at all.
 
 **Your private data and the web.** A task starts clean, knowing only your words. Even then, an
 address he was not given that carries a number of 4 digits or more from your own words (not a year:
@@ -6897,8 +6915,10 @@ The app talks to these services, all free:
 - only with [Ask Jarvis](#ask-jarvis-optional) on: your own Claude Code, signed
   in to your claude.ai plan. Each request sends Anthropic what is listed under
   "What Claude Code gets" there: event titles, guests' names and addresses,
-  today's briefing, for a request about an email that email's text, and, with
-  the productivity bundle's memory on, your memory notes. A day plan (see
+  today's briefing, for a request about an email that email's text (with what
+  plainly is a one-time code, a card number, a key or a password taken out:
+  [Keys and passwords in what he reads](#tasks-jarvis-works-it-through)), and,
+  with the productivity bundle's memory on, your memory notes. A day plan (see
   [Plan my day](#plan-my-day)) sends that day's event titles, times and busy
   or free (no guests), your to-dos and deadlines, the briefing's sections, your
   notes and your words, never mail. A meeting brief (see [Meeting

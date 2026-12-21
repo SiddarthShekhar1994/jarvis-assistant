@@ -37,6 +37,7 @@ from briefing_reader.actions import (
     parse_action_line,
 )
 from briefing_reader.config import AccountConfig, load_config
+from briefing_reader.desktop import guard
 from briefing_reader.executor import (
     CALENDAR_SETUP_NOTE,
     COMPOSIO_NOTE,
@@ -1068,6 +1069,126 @@ class MailTestCase(ExecutorTestCase):
             sender.watch = action.id
         return run_action(kwargs.pop("executor", None) or self.mail_executor(), action,
                           on_stage=self.stages.append, **kwargs)
+
+
+CODE_SUBJECT = "Your verification code is 739204"                     # an invented code
+MARKED = f"Re: Your verification code is {guard.SECRET_MARK}"         # as a Reply card has it
+THREAD_PEOPLE = (("From", "Ana Lima <Ana@Example.edu>"), ("To", f"{ME}, Ben <ben@example.edu>"))
+
+
+class FakeThreadReader:
+    """gmail.GmailReader.thread: the one read a Reply with a marked subject makes at the send. A later subject in
+    ``subjects`` is a newer message of the thread."""
+
+    def __init__(self, *subjects: str, people: tuple[tuple[str, str], ...] = THREAD_PEOPLE) -> None:
+        self.subjects = subjects
+        self.people = people
+        self.read: list[str] = []
+
+    def thread(self, thread_id: str) -> dict[str, Any]:
+        self.read.append(thread_id)
+        if not self.subjects:
+            raise GmailError("Gmail could not be reached")
+        messages = [{"id": f"18c0ffee0000000{number}", "threadId": thread_id, "internalDate": str(number),
+                     "payload": {"headers": [{"name": name, "value": value}
+                                             for name, value in (("Subject", subject), *self.people)]}}
+                    for number, subject in enumerate(self.subjects, 2)]
+        return {"id": thread_id, "messages": messages}
+
+
+class LeftOutDraftTests(MailTestCase):
+    """A draft never goes out with the mark of a left-out secret in it, and a Reply's left-out subject goes only to
+    the thread it came from."""
+
+    def backend(self, reader: Any) -> GmailBackend:
+        readers = {"work": reader} if reader is not None else {}
+        return GmailBackend(self.senders, history=self.history, trusted_domains=("example.edu",), readers=readers)
+
+    def refused(self, card: ProposedAction, reader: Any, message: str) -> None:
+        with self.assertRaises(executor.ExecError) as caught:
+            self.backend(reader).execute(card, interactive=False)
+        self.assertEqual(str(caught.exception), message)
+        self.assertEqual(self.senders["work"].calls, [])                     # the sender was never asked
+
+    def test_a_marked_body_is_refused_until_the_owner_edits_it_away(self) -> None:
+        card = example("Reply", body=f"Your code is {guard.SECRET_MARK}")
+        self.assertEqual(self.mail_executor().readiness(card), actions.LEFT_OUT_PROBLEM)
+        outcome = self.run_mail(card)
+        self.assertNotEqual(outcome.status, executor.STATUS_SENT)
+        self.assertEqual(self.senders["work"].sent, [])
+        edited = apply_edit(card, ActionEdit(body="Your code is in the first email"))
+        self.assertEqual(self.mail_executor().readiness(edited), "")
+        self.mail_executor().execute(edited, interactive=False)
+        self.assertEqual([mail.body for mail in self.senders["work"].sent], ["Your code is in the first email"])
+
+    def test_a_marked_reply_subject_is_sent_as_the_threads_own(self) -> None:
+        card = example("Reply", subject=MARKED)
+        for found, sent in ((CODE_SUBJECT, f"Re: {CODE_SUBJECT}"), (f"RE: {CODE_SUBJECT}", f"RE: {CODE_SUBJECT}"),
+                            (f"Re:  Your verification  code is 739204", f"Re: {CODE_SUBJECT}")):
+            with self.subTest(found=found):
+                reader = FakeThreadReader(found)
+                backend = self.backend(reader)
+                shown = backend.preview(card)
+                self.assertIn(executor.THREAD_SUBJECT_SHOWN, [item.value for item in shown.fields])
+                self.assertNotIn("739204", repr([(item.label, item.value) for item in shown.fields]))
+                self.assertEqual(reader.read, [])   # the preview reads nothing
+                backend.execute(card, interactive=False)
+                self.assertEqual(self.senders["work"].sent[-1].subject, sent)
+                self.assertEqual(reader.read, ["18c0ffee00000001"])
+                self.assertIn(guard.SECRET_MARK, card.title)   # the card never holds the real subject
+
+    def test_a_long_subject_the_planner_cut_still_sends(self) -> None:
+        real = f"{CODE_SUBJECT} for the account " + "of the Example Robotics Club " * 4
+        shown = guard.scrub_secrets(real)[0]
+        card = example("Reply", subject=f"Re: {shown[:117].rstrip()}...")
+        self.backend(FakeThreadReader(real)).execute(card, interactive=False)
+        self.assertEqual(self.senders["work"].sent[-1].subject, f"Re: {real.strip()}")
+
+    def test_an_honest_subject_with_the_words_of_the_mark_still_sends(self) -> None:
+        card = example("Reply", subject="Re: [left out] of the picnic list")
+        self.backend(FakeThreadReader("[left out] of the picnic list")).execute(card, interactive=False)
+        self.assertEqual(self.senders["work"].sent[-1].subject, "Re: [left out] of the picnic list")
+
+    def test_a_subject_that_is_not_the_threads_sends_nothing(self) -> None:
+        for subject in ("Re: Lunch [left out", "Re: left out: looks like a key...", "Re: Lunch ...[left o",
+                        f"Re: Lunch {guard.SECRET_MARK}"):
+            with self.subTest(subject=subject):
+                card = example("Reply", subject=subject)
+                self.refused(card, FakeThreadReader(CODE_SUBJECT), executor.OTHER_SUBJECT_MESSAGE)
+
+    def test_a_changed_newest_subject_sends_nothing(self) -> None:
+        card = example("Reply", subject=MARKED)
+        reader = FakeThreadReader(CODE_SUBJECT, "Your verification code is 118204 and password: Hunter22Zq")
+        self.refused(card, reader, executor.OTHER_SUBJECT_MESSAGE)
+
+    def test_a_recipient_who_is_not_on_the_thread_sends_nothing(self) -> None:
+        for changes in ({"to": "ana@example.edu, eve@example.edu"}, {"cc": "eve@example.edu"}):
+            with self.subTest(changes=changes):
+                card = example("Reply", subject=MARKED, **changes)
+                self.refused(card, FakeThreadReader(CODE_SUBJECT), executor.OFF_THREAD_MESSAGE)
+
+    def test_a_marked_reply_subject_that_cannot_be_read_sends_nothing(self) -> None:
+        card = example("Reply", subject=f"Re: {guard.SECRET_MARK}")
+        for reader in (FakeThreadReader(), None):
+            self.refused(card, reader, executor.NO_THREAD_SUBJECT_MESSAGE)
+
+    def test_the_card_says_the_threads_subject_is_sent(self) -> None:
+        card = example("Reply", subject=MARKED)
+        many = dataclasses.replace(card, warnings=("first", "second", "third"))
+        for shown in (card, many, example("Reply", subject="Re: Lunch [left o")):
+            self.assertIn(actions.THREAD_SUBJECT_NOTE, actions.card_view(shown, self.now.date()).note)
+        for plain in (example("Reply"), email_line(subject=f"About {guard.SECRET_MARK}")):
+            self.assertNotIn(actions.THREAD_SUBJECT_NOTE, actions.card_view(plain, self.now.date()).note)
+
+    def test_an_rsvp_note_with_the_mark_is_not_sent(self) -> None:
+        card = example("RSVP", body=f"The door code is {guard.SECRET_MARK}")
+        self.assertIn(actions.LEFT_OUT_PROBLEM, actions.card_view(card, self.now.date()).note)
+        with self.assertRaises(executor.ExecError) as caught:
+            self.executor().execute(self.watch(card), interactive=False)
+        self.assertEqual(str(caught.exception), actions.LEFT_OUT_PROBLEM)
+        self.assertEqual(self.work.changes(), [])
+        self.executor().execute(self.watch(example("RSVP", body="See you there")), interactive=False)
+        self.assertEqual([call[0] for call in self.work.changes()], ["respond"])
 
 
 class MailSelectionTests(MailTestCase):

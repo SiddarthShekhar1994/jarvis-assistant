@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .actions import email_address
-from .ask.mail import MailPerson, auto_submitted, clean_line, is_security_sender, list_mail
+from .ask.mail import MailPerson, auto_submitted, clean_line, is_security_sender, list_mail, subject_line
 from .ask.modes import ThreadRef
 from .followup_window import MAX_WINDOW_DAYS
 from .google_auth import logged_alias
@@ -345,7 +345,7 @@ def facts_from_metadata(data: Any, alias: str, *, now: datetime, days: int) -> T
             continue
         labels = item.get("labelIds") if isinstance(item.get("labelIds"), list) else []
         headers = _headers(item.get("payload"))
-        subject = clean_line(headers.get("subject", ""), 200)
+        subject = subject_line(headers.get("subject", ""), 200)
         senders = _people(headers.get("from", ""), 1)
         sender = senders[0] if senders else None
         calendar = bool(CALENDAR_SUBJECT_RE.match(subject)) or (
@@ -555,7 +555,7 @@ def _classify(facts: ThreadFacts, *, own: Collection[str], own_domains: Collecti
     return FollowupItem(row_id=row_id_of(facts.alias, facts.thread_id),
                         key=hide_key(facts.alias, facts.thread_id, deciding.gmail_id), kind=kind, alias=facts.alias,
                         thread_id=facts.thread_id, last_gmail_id=deciding.gmail_id, auto_ids=auto_ids,
-                        subject=clean_line(facts.subject, 120), who=clean_line(_who(who), 60),
+                        subject=subject_line(facts.subject, 120), who=clean_line(_who(who), 60),
                         who_address=who.email if who is not None else "", who_more=len(more), since=deciding.at,
                         reason=reason)
 

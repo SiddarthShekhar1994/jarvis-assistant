@@ -1048,6 +1048,270 @@ def _key_values(text: str) -> list[tuple[int, int]]:
     return found
 
 
+# Found with no label before it (scrub_secrets and scrub_part): a payment card's number, and a one-time code said the
+# way sign-in mail says it: "482913 is your verification code", "Your code is 482913", "Use 482913 to sign in", or alone
+# on its line under words about a sign-in code. An order's, a tracking, a booking or a promo code stays.
+_GROUP_GAP = r"[ \-\u00a0\u2009\u202f]"                               # a space (mail's unbroken ones too) or a hyphen
+_CARD_RUN_RE = re.compile(rf"(?<![A-Za-z0-9_])\d++(?:{_GROUP_GAP}\d++)*+")   # a whole run of digit groups, never a piece
+_CARD_GROUPINGS = ((4, 4, 4, 4), (4, 6, 5), (4, 6, 4))                   # how a card's digits are grouped
+_DIGITS_RE = re.compile(r"\d++")
+_WEB_ADDRESS_RE = re.compile(r"(?i:https?://|www\.)\S*+")
+_SP, _PAD = r"[^\S\r\n]{1,4}+", r"[^\S\r\n]{0,4}+"                      # spaces on one line: some, or none
+# 4 to 8 digits, maybe split in two halves (never 3-4, a phone number's end, or 5-4, a ZIP), or capitals and digits.
+_CODE = (rf"(?P<code>(?:G-)?(?:\d{{3}}{_GROUP_GAP}\d{{3}}|\d{{4}}{_GROUP_GAP}\d{{4}}|\d{{4,8}}"
+         r"|(?=[0-9-]{0,8}[A-Z])(?=[A-Z-]{0,8}\d)[A-Z0-9]{3,4}-[A-Z0-9]{3,4}"
+         r"|(?=[A-Z]{0,7}\d)[A-Z0-9]{6,8})(?![A-Za-z0-9_]|[-.,/:]\d))")
+_CODE_START = r"(?<![A-Za-z0-9_$\-/.,])"
+_BETWEEN = r"(?P<words>(?:[A-Za-z0-9][A-Za-z0-9'\u2019&.\-]{0,30}+[^\S\r\n]{1,4}+){0,3}?)"   # "Google verification "
+_NOUN = r"(?i:code|passcode|password|pin|otp)\b(?![^\S\r\n]{1,4}+(?i:review|of|base|snippet|freeze)\b)"
+_STRONG = (r"(?i:verification|security|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|access|2fa"   # never
+           r"|two[- ](?:factor|step))")                                        # "confirmation": a booking's code is that
+_CODE_FIRST_RE = re.compile(rf"{_CODE_START}{_CODE}\*{{0,3}}{_SP}(?i:is){_SP}(?P<whose>(?i:your|the|a|an)){_SP}"
+                            rf"{_BETWEEN}(?P<noun>{_NOUN})")
+_CODE_IS_RE = re.compile(rf"\b(?i:your){_SP}{_BETWEEN}(?i:code|passcode|password|otp)\b(?:{_PAD}\((?i:otp)\))?"
+                         rf"(?:{_SP}(?i:is)\b{_PAD}:?|{_PAD}:){_PAD}[*\"']{{0,3}}{_CODE}")     # or "your code: 739204"
+# A sign-in code's own name, ten words at most, then "is": the words end no sentence (an abbreviation's or a sum's
+# point may stand in them).
+_ABBREVIATION_POINT = r"|".join(rf"(?<=\b(?i:{word}))\." for word in ("rs", "inc", "ltd", "co", "no", "st", "mr", "ms",
+                                                                        "mrs", "dr", "approx", "acct"))
+_SENTENCE_WORD = rf"(?:[^.!?:;\s]|\.(?=\S)|{_ABBREVIATION_POINT}){{1,30}}+"
+_CODE_NAMED_RE = re.compile(
+    rf"\b(?:(?i:otp)|(?i:one[- ]?time){_SP}(?i:password|passcode|code|pin)|{_STRONG}{_SP}(?i:code|passcode|otp|pin))\b"
+    rf"(?!{_SP}(?i:review|of)\b)"
+    rf"(?:{_SP}{_SENTENCE_WORD}){{0,10}}?{_SP}(?i:is)\b{_PAD}:?{_PAD}[*\"']{{0,3}}{_CODE}")
+# What a code is used to do.
+_PURPOSE = (rf"(?:(?i:continue|complete|finish){_SP}(?:(?i:with){_SP})?)?"                       # "to continue signing in"
+            rf"(?i:verify(?:ing)?|authenticat(?:e|ing)|sign(?:ing)?[- ]?in(?:to)?|log(?:ging)?[- ]?in(?:to)?"
+            rf"|reset{_SP}your{_SP}password|(?:confirm|complete|finish|secure){_SP}(?:your{_SP})?"
+            rf"(?:identity|e-?mail|account|sign[- ]?in|log[- ]?in|verification|registration))\b")
+_ENTERED = (rf"\b(?i:enter|type|input){_SP}(?:(?i:the|this){_SP}(?:(?i:code){_SP})?)?")
+_CODE_ENTERED_RES = (
+    # "To finish signing in, enter 739204"
+    re.compile(rf"\b(?i:to){_SP}(?:(?i:finish|complete|continue){_SP})?"
+               rf"(?i:sign(?:ing)?[- ]?in|log(?:ging)?[- ]?in|verification|verifying{_SP}your{_SP}"
+               rf"(?:identity|account|e-?mail))\b{_PAD},{_PAD}(?:(?i:please){_SP})?{_ENTERED}{_CODE}"),
+    # "enter 739204 on the sign-in page"
+    re.compile(rf"{_ENTERED}{_CODE}{_SP}(?i:on|in|at|into){_SP}(?:(?i:the|your){_SP})?{_STRONG}{_SP}"
+               rf"(?i:page|screen|form|field|box|window|prompt)\b"))
+# A sign-in code's own name, then a colon or a dash, then the code: "Login code: 482913".
+_CODE_LABEL_RE = re.compile(rf"\b(?:(?i:otp)|{_STRONG}{_SP}(?i:code|passcode|otp|pin))\b(?:{_PAD}:|{_SP}[\-\u2013\u2014])"
+                            rf"{_PAD}[*\"']{{0,3}}{_CODE}")
+# "Enter this code: 482913", "Use this code to sign in: 482913".
+_CODE_GIVEN_RE = re.compile(
+    rf"\b(?i:use|enter|type|input|submit|copy){_SP}(?:(?i:this|the){_SP})(?:(?i:following){_SP})?"
+    rf"(?:{_STRONG}{_SP})?(?i:code|passcode|otp)(?:{_SP}(?i:below))?(?:{_SP}(?i:to){_SP}{_PURPOSE})?{_PAD}:"
+    rf"{_PAD}[*\"']{{0,3}}{_CODE}")
+# "code 482913 to sign in"
+_CODE_BARE_RE = re.compile(rf"\b(?i:code|passcode|otp){_SP}{_CODE}{_SP}(?i:to){_SP}{_PURPOSE}")
+_CODE_USED_RE = re.compile(
+    rf"\b(?i:use|enter|type|input|submit){_SP}(?:(?i:the|this|your){_SP})?"
+    rf"(?:(?:(?:{_STRONG}|(?i:confirmation)){_SP})?(?i:code|passcode|otp){_SP})?{_CODE}\*{{0,3}}{_SP}(?i:to){_SP}"
+    rf"{_PURPOSE}")
+# Words between "your" and "code" that make it another code ("promo code", "zip code"), and ones that make it no code's
+# name at all ("2026 is your year to code").
+_OTHER_CODES = frozenset("""promo promotional promotion discount coupon voucher gift referral reward rewards offer sale
+savings booking reservation confirmation flight ticket order tracking invoice case zip postal post area country dial
+dialing course class room error status product item exit color colour source qr bar meeting conference webinar invite
+invitation dress building store branch sort swift routing tax part model sku reference unit department student
+check-in shipment shipping school employee""".split())
+_NOT_A_CODES_WORDS = frozenset("to for of and or on in with from at is".split())
+_NOT_BESIDE_SIGN_IN = frozenset(("school", "employee"))   # "your school code" is one, "your school login code" is not
+_ACCESS_TO_A_PLACE = frozenset("meeting conference webinar building room class course call dial-in dialin".split())
+_SIGN_IN_TALK_RE = re.compile(
+    rf"(?i)\b(?:{_STRONG}{_SP}(?:code|passcode|password|pin)\b(?!{_SP}(?:review|of)\b)"
+    rf"|(?:code|passcode)(?:{_SP}below)?{_SP}(?:to{_SP}{_PURPOSE}|for{_SP}(?:sign|log)(?:ing)?[- ]?in\b)"
+    rf"|enter{_SP}(?:this|the|the{_SP}following){_SP}(?:[a-z\-]{{1,20}}{_SP})?code\b)")
+_YOUR_CODE_TALK_RE = re.compile(rf"(?i)\byour{_SP}{_BETWEEN}code\b(?:{_SP}is\b)?{_PAD}:?{_PAD}$")
+_SHOP_TALK_RE = re.compile(r"(?i)\b(?:promo|promotional|discount|coupon|voucher|gift)\b|% off\b")
+_CHECKOUT_RE = re.compile(r"(?i)\bcheckout\b")      # a shop's code there has letters; digits alone are a bank's
+_OTHER_NUMBER_RE = re.compile(r"(?i)\b(?:order|tracking|invoice|case|ticket|booking|reservation|reference|meeting|phone"
+                              r"|zip|postal|promo|discount|coupon)\b")
+_ALONE_RE = re.compile(rf"[\s*_>|#\[(]{{0,16}}{_CODE}[\s*_.|<\])]{{0,16}}")
+_ALONE_LINE_CAP = 80                  # a code alone on its line: the line is short
+_LINES_AFTER_TALK = 3                 # lines with anything on them after the words about a code
+_UNLABELLED_REACH = 2_000             # before a part: further than a card, a code's sentence or its lines reach
+_WORD_BEFORE_RE = re.compile(r"(?<![A-Za-z\-])([A-Za-z\-]{1,20})[^\S\r\n]{1,4}$")
+_EXTRAS_AFTER_A_CARD = 3              # short groups after a card in one run: its month, year, own code, a ZIP
+
+
+def _luhn(digits: str) -> bool:
+    total = 0
+    for place, char in enumerate(reversed(digits)):
+        value = int(char) * (2 if place % 2 else 1)
+        total += value - 9 if value > 9 else value
+    return total % 10 == 0
+
+
+def _card_number(digits: str) -> bool:
+    """``digits`` are a payment card's: a network's prefix at its length, and Luhn's check."""
+    size = len(digits)
+    if not 13 <= size <= 19:
+        return False
+    two, three, four = int(digits[:2]), int(digits[:3]), int(digits[:4])
+    known = ((digits[0] == "4" and size in (13, 16, 19))                                  # Visa
+             or ((51 <= two <= 55 or 2221 <= four <= 2720) and size == 16)                # Mastercard
+             or (two in (34, 37) and size == 15)                                          # American Express
+             or ((four == 6011 or 644 <= three <= 649 or two == 65) and size >= 16)       # Discover
+             or (3528 <= four <= 3589 and size == 16)                                     # JCB
+             or ((300 <= three <= 305 or two in (36, 38)) and size == 14))                # Diners
+    return known and _luhn(digits)
+
+
+def _card_at(groups: list[str], at: int) -> int:
+    """How many of ``groups`` from ``at`` are one card's: a whole number, or a card's usual groups; 0 for none."""
+    if _card_number(groups[at]):
+        return 1
+    for sizes in _CARD_GROUPINGS:
+        part = groups[at:at + len(sizes)]
+        if tuple(map(len, part)) == sizes and _card_number("".join(part)):
+            return len(sizes)
+    return 0
+
+
+def _cards_in(groups: list[str]) -> list[tuple[int, int]]:
+    """Which of a run's digit groups are cards, each (first, past last). The whole run as one card; else cards one
+    after another, each with at most a few short groups after it (its expiry, its own code); else (the run is some
+    longer number) only a card written as one group."""
+    if all(len(group) >= 4 for group in groups[:-1]) and _card_number("".join(groups)):
+        return [(0, len(groups))]
+    found: list[tuple[int, int]] = []
+    at = extras = 0
+    while at < len(groups):
+        size = _card_at(groups, at)
+        if size:
+            found.append((at, at + size))
+            at, extras = at + size, 0
+        elif found and len(groups[at]) <= 5 and extras < _EXTRAS_AFTER_A_CARD:
+            at, extras = at + 1, extras + 1
+        else:
+            return [(first, first + 1) for first, group in enumerate(groups) if _card_number(group)]
+    return found
+
+
+def _card_values(text: str) -> list[tuple[int, int]]:
+    """Where the payment card numbers of ``text`` stand: 13 to 19 digits, whole or in groups split by single spaces or
+    hyphens. Never a piece of a longer number, of a longer id or of a web address."""
+    found: list[tuple[int, int]] = []
+    addresses: list[tuple[int, int]] | None = None
+    for run in _CARD_RUN_RE.finditer(text):
+        start, end = run.span()
+        if end - start < 13 or end - start > 200:        # too short, or a list of numbers rather than one
+            continue
+        parts = list(_DIGITS_RE.finditer(run.group()))
+        after = text[end:end + 2]
+        if after[:1].isalnum() or after[:1] in ("_", "/") or (after[:1] in (".", ":") and after[1:].isdigit()):
+            parts.pop()                                  # the last group is something else's ("04/29", "2x")
+        while len(parts) > 1 and len(parts[0].group()) < 4:     # "Dec 21 4111...": no card starts so
+            parts.pop(0)
+        if not parts:
+            continue
+        for first, past in _cards_in([part.group() for part in parts]):
+            begins, ends = start + parts[first].start(), start + parts[past - 1].end()
+            before = text[max(0, begins - 2):begins]
+            if before.endswith("+") or (len(before) == 2 and before[1] in "-_./" and before[0].isalnum()):
+                continue                                 # a phone number, or a longer id
+            if addresses is None:
+                addresses = [address.span() for address in _WEB_ADDRESS_RE.finditer(text)]
+            inside = bisect_right(addresses, (begins, len(text))) - 1
+            if inside >= 0 and begins < addresses[inside][1]:
+                continue
+            found.append((begins, ends))
+    return found
+
+
+def _another_code(words: str) -> bool:
+    """The words between "your" and "code" name another kind of code, or make it no code's name."""
+    signing_in = re.search(_STRONG, words) is not None
+    for word in words.casefold().split():
+        word = word.strip(".'&-\u2019")
+        if signing_in and word in _NOT_BESIDE_SIGN_IN:
+            continue
+        if word in _NOT_A_CODES_WORDS or word in _OTHER_CODES or not _OTHER_CODES.isdisjoint(word.split("-")):
+            return True
+    return False
+
+
+def _a_place_s_code(text: str, start: int) -> bool:
+    """What starts at ``start`` is a place's access code, by the word before it on its line: a "conference access code"
+    is no sign-in's."""
+    if text[start:start + 6].casefold() != "access":
+        return False
+    before = _WORD_BEFORE_RE.search(text[max(0, start - 30):start])
+    return before is not None and before.group(1).casefold() in _ACCESS_TO_A_PLACE
+
+
+def _digits_alone(code: str) -> bool:
+    return not any(char.isalpha() for char in code.removeprefix("G-"))
+
+
+def _said_codes(text: str) -> list[tuple[int, int]]:
+    """Where the codes a sentence of ``text`` names stand: before their label, after "your ... code is", or as what to
+    use to sign in."""
+    found: list[tuple[int, int]] = []
+    for said in _CODE_FIRST_RE.finditer(text):
+        words = said.group("words")
+        if _another_code(words):
+            continue
+        if said.group("whose").casefold() != "your" and said.group("noun").casefold() not in ("passcode", "otp") \
+                and re.search(_STRONG, words) is None:
+            continue                                     # "1204 is the code": not a sign-in's
+        found.append(said.span("code"))
+    for said in _CODE_IS_RE.finditer(text):
+        words = said.group("words")
+        if not _another_code(words) and "pin" not in words.casefold().split():   # a PIN code is _SENTENCE_RE's
+            found.append(said.span("code"))
+    for pattern in (_CODE_NAMED_RE, _CODE_LABEL_RE):
+        found += [said.span("code") for said in pattern.finditer(text) if not _a_place_s_code(text, said.start())]
+    for said in _CODE_GIVEN_RE.finditer(text):
+        lo = max(0, said.start() - 200)                  # never the whole line: a long one would be copied per code
+        line = text[lo:said.start()].rsplit("\n", 1)[-1]
+        if _SHOP_TALK_RE.search(line) is None and (      # "For your discount enter this code: ..."
+                _CHECKOUT_RE.search(line) is None or _digits_alone(said.group("code"))):
+            found.append(said.span("code"))
+    for pattern in (_CODE_BARE_RE, _CODE_USED_RE, *_CODE_ENTERED_RES):
+        found += [said.span("code") for said in pattern.finditer(text)]
+    return found
+
+
+def _codes_alone(text: str) -> list[tuple[int, int]]:
+    """Where the codes alone on their line stand, within _LINES_AFTER_TALK lines of words about a sign-in code (an
+    order's or another number's line between them ends that)."""
+    found: list[tuple[int, int]] = []
+    lines = text.splitlines(keepends=True)
+    if not any(len(line) <= _ALONE_LINE_CAP and _ALONE_RE.fullmatch(line.rstrip("\r\n")) for line in lines[1:]):
+        return found                                     # no line could be one: no need to read for the words
+    here = left = 0
+    checkout = False
+    for line in lines:
+        start, here = here, here + len(line)
+        if not line.strip():
+            continue
+        shown = line.rstrip("\r\n")
+        alone = _ALONE_RE.fullmatch(shown) if left and len(shown) <= _ALONE_LINE_CAP else None
+        if alone is not None:
+            if not checkout or _digits_alone(alone.group("code")):
+                found.append((start + alone.start("code"), start + alone.end("code")))
+            left -= 1
+            continue
+        stripped = shown.rstrip()
+        yours = _YOUR_CODE_TALK_RE.search(stripped)
+        talk = any(not _a_place_s_code(stripped, said.start()) for said in _SIGN_IN_TALK_RE.finditer(stripped))
+        named = yours is not None and not _another_code(yours.group("words"))
+        if talk and _SHOP_TALK_RE.search(stripped) is None or named:
+            left = _LINES_AFTER_TALK
+            checkout = not named and _CHECKOUT_RE.search(stripped) is not None
+        elif _OTHER_NUMBER_RE.search(stripped) is not None:
+            left = 0
+        else:
+            left = max(0, left - 1)
+    return found
+
+
+def _unlabelled_values(text: str) -> list[tuple[int, int]]:
+    """Card numbers and one-time codes that no label before them names."""
+    return [*_card_values(text), *_said_codes(text), *_codes_alone(text)]
+
+
 def _invisible_spots(text: str) -> list[int]:
     """Where the characters a task's reader never sees stand in ``text`` (format_chars.invisible_char): web.clean_text
     drops them, so the words they break up are read as they will arrive."""
@@ -1094,39 +1358,46 @@ def _marked(text: str, spans: list[tuple[int, int]], first: int, last: int) -> t
 
 
 def scrub_secrets(text: Any) -> tuple[str, int]:
-    """``text`` with what plainly is a key or a password taken out, each as ``SECRET_MARK``, and how many: the value
-    goes, never the message. A private key's block whole, from its header to its end or the end of the text; a
-    well-known key's token (sk-ant-, sk-proj-, AKIA, ghp_, xox, a JWT ...); a password in an address, the rest of the
-    address staying; a label's value (``API_KEY=...``, ``"password": "..."``, ``Authorization: Bearer ...``), anywhere
-    along a line, the label staying; after a line ending in a label and its mark, the next line's first word, as on one
-    line. With no mark too: a label at a line's start before a word holding a digit, a line that is only a label before
-    the next line's first word. Under a PIN's, a CVV's, an OTP's or a passcode's label a value of 3 characters holding
-    a digit goes. A sentence saying what a strong secret is ("Your OTP is 483920", "the password is Hunter22Zq") loses
-    its value. In a link's query only ``password=``, ``passwd=``, ``secret=``, ``client_secret=`` and ``api_key=``
-    count. A value that is an http or https address or an amount, or a masked number under a card's or an account's
-    label, is no secret, whatever its label; nor is a postal code. Not a promise about everything: a password in a
-    longer sentence stays what it is. Read as it will arrive, invisible characters aside. Bounded: every pattern looks
-    at a bounded stretch, or a run it then moves past."""
+    """``text`` with what plainly is a key, a password, a one-time code or a card number taken out, each as
+    ``SECRET_MARK``, and how many: the value goes, never the message. A private key's block whole, from its header to
+    its end or the end of the text; a well-known key's token (sk-ant-, sk-proj-, AKIA, ghp_, xox, a JWT ...); a password
+    in an address, the rest of the address staying; a label's value (``API_KEY=...``, ``"password": "..."``,
+    ``Authorization: Bearer ...``), anywhere along a line, the label staying; after a line ending in a label and its
+    mark, the next line's first word, as on one line. With no mark too: a label at a line's start before a word holding
+    a digit, a line that is only a label before the next line's first word. Under a PIN's, a CVV's, an OTP's or a
+    passcode's label a value of 3 characters holding a digit goes. A sentence saying what a strong secret is ("Your OTP
+    is 483920", "the password is Hunter22Zq") loses its value. In a link's query only ``password=``, ``passwd=``,
+    ``secret=``, ``client_secret=`` and ``api_key=`` count. A value that is an http or https address or an amount, or a
+    masked number under a card's or an account's label, is no secret, whatever its label; nor is a postal code. With no
+    label before it: a payment card's number (_card_values: a network's prefix and length, and Luhn's check), a code a
+    sentence names (_said_codes: "482913 is your verification code", "Your code is 482913", "Use 482913 to sign in") and
+    a code alone on its line under words about a sign-in code (_codes_alone). Not a promise about everything: a password
+    in a longer sentence stays what it is. Read as it will arrive, invisible characters aside. Bounded: every pattern
+    looks at a bounded stretch, or a run it then moves past."""
     if not isinstance(text, str) or not text:
         return text if isinstance(text, str) else "", 0
     spots = _invisible_spots(text)
     plain = _without_spots(text, spots)
-    return _marked(text, _on_the_text([*_key_values(plain), *_line_values(plain)], spots), 0, len(text))
+    spans = [*_key_values(plain), *_line_values(plain), *_unlabelled_values(plain)]
+    return _marked(text, _on_the_text(spans, spots), 0, len(text))
 
 
 def scrub_part(text: str, first: int, last: int, margin: int) -> tuple[str, int]:
     """``text[first:last]`` as scrub_secrets would give it read in its place, and how many, for a part of something
     longer. A block or a token is looked for from the text's start, so one that began before the part still goes; a
     line's labels from ``margin`` and a label's reach before ``first``, and the label of the value standing at
-    ``first`` from ``margin`` before that value's start, so a long value's tail goes too; and both ``margin`` past the
-    part's end, so what the end cuts is still seen. ``first`` and ``last`` stay places in ``text``."""
+    ``first`` from ``margin`` before that value's start, so a long value's tail goes too; a card number and a code
+    from ``margin`` and _UNLABELLED_REACH before ``first``; and all of them ``margin`` past the part's end, so what
+    the end cuts is still seen. ``first`` and ``last`` stay places in ``text``."""
     last = min(last, len(text))
     head = text[:last + margin]
     spots = _invisible_spots(head)
     plain = _without_spots(head, spots)
     at = first - bisect_left(spots, first)
     near = max(0, at - margin - _NAME_REACH - _VALUE_REACH)
-    spans = [*_key_values(plain), *_lines_from(plain, near)]
+    far = max(0, at - margin - _UNLABELLED_REACH)
+    spans = [*_key_values(plain), *_lines_from(plain, near),
+             *((far + start, far + end) for start, end in _unlabelled_values(plain[far:]))]
     run = max(plain.rfind(char, 0, at) for char in _VALUE_STOPS) + 1
     back = max(0, run - margin)
     if back < near:                  # that value began before what is read: its own label, and only its own, from there

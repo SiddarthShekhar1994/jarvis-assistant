@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import tempfile
 import threading
 import time
@@ -31,6 +32,7 @@ from briefing_reader.agent.firewall import ReadWords, WebFirewall
 from briefing_reader.agent.tools import Registry, RunContext
 from briefing_reader.agent.workspace import TaskFolder
 from briefing_reader.config import AGENT_PRIVATE
+from briefing_reader.desktop import guard
 from tests.agent_fakes import FAST, FakeChromeExtension, FakeControl, FakeDriveBrowser, FakeEngine, FakePage
 from tests.test_agent_run import RunCase
 
@@ -253,6 +255,71 @@ class ListTests(DriveCase):
         self.assertIn("1 control(s) the owner can't see were left out", result.text)
         self.assertNotIn('"Hidden"', result.text)
         self.assertTrue(result.text.startswith("Tab 1 of 1."))
+
+    def test_a_field_s_secret_never_reaches_the_model_and_refs_still_work(self) -> None:
+        page = self.page()
+        first = len(page.controls) + 1
+        page.controls += [FakeControl("textbox", "API key", value="abcd1234efgh5678"),
+                          FakeControl("textbox", "Backup", value="4111 1111 1111 1111"),
+                          FakeControl("button", "Use 482913 to sign in"),
+                          FakeControl("select", "Saved", value="Card 4111111111111111",
+                                      options=["Card 4111111111111111", "None"]),
+                          FakeControl("textbox", "City", value="Springfield 95112")]
+        self.opened()
+        result = self.listed()
+        for secret in ("abcd1234efgh5678", "4111", "482913"):
+            self.assertNotIn(secret, result.text)
+        self.assertIn(f'e{first} textbox "API key" value "{guard.SECRET_MARK}"', result.text)
+        self.assertIn('textbox "City" value "Springfield 95112"', result.text)
+        found = self.session._lookup(f"e{first}")          # the tab's own controls are as read
+        self.assertEqual(found.value, "abcd1234efgh5678")
+        self.assertEqual(self.session.label_of(f"e{first + 2}"), "Use 482913 to sign in")
+        typed = self.call("type_text", ref="e1", text=NAME)
+        self.assertFalse(typed.is_error, typed.text)
+
+    def test_a_number_a_cap_would_cut_goes_whole(self) -> None:
+        page = self.page()
+        for words, cap, role in (("x", drive.NAME_CAP, "button"), ("v", drive.VALUE_CAP, "textbox"),
+                                 ("o", drive.OPTION_CAP, "select")):
+            long = words * (cap - 14) + " 4111 1111 1111 1111 end"     # the cap would cut inside the number
+            page.controls.append(FakeControl(role, long if role == "button" else "Note",
+                                             value="" if role == "button" else long,
+                                             options=[long] if role == "select" else ()))
+        page.title = "t" * (web.TITLE_CAP - 14) + " 4111 1111 1111 1111 end"
+        self.opened()
+        result = self.listed()
+        self.assertNotIn("4111", result.text)
+
+    def test_the_page_script_cuts_words_far_past_the_caps(self) -> None:
+        source = str(drive.controls_script("g1"))
+        for taken, cap in (("name[0]", drive.NAME_CAP), ("getValue(el)", drive.VALUE_CAP),
+                           ("chosenText(el)", drive.OPTION_CAP), ("value || ''))", drive.OPTION_CAP),
+                           ("gen: ARGS.gen, url: String(location.href), title: title()", web.TITLE_CAP)):
+            with self.subTest(taken=taken):
+                cut = re.search(re.escape(taken) + r"\.slice\(0, (\d+)\)", source)
+                assert cut is not None
+                self.assertGreaterEqual(int(cut.group(1)), 10 * cap)   # the scrub sees past Python's cap
+
+    def test_a_masked_option_can_be_chosen_unless_two_read_alike(self) -> None:
+        page = self.page()
+        first = len(page.controls) + 1
+        cards = ["Visa 4111111111111111", "Visa 4222222222222", "Amex 378282246310005"]
+        page.controls.append(FakeControl("select", "Pay with", options=[*cards, "Cash"]))
+        self.opened()
+        self.assertNotIn("4111", self.listed().text)
+        alike = self.call("choose", ref=f"e{first}", option=f"Visa {guard.SECRET_MARK}")
+        self.assertEqual((alike.code, alike.text), (drive.D_NO_OPTION, drive.SAME_OPTION_TEXT))
+        self.assertEqual(self.browser.seals, [])
+        picked = self.call("choose", ref=f"e{first}", option=f"Amex {guard.SECRET_MARK}")
+        self.assertFalse(picked.is_error, picked.text)
+        self.assertNotIn("3782", picked.text)
+        self.assertEqual(page.controls[-1].value, "Amex 378282246310005")
+
+    def test_the_left_out_mark_is_never_typed(self) -> None:
+        self.ready()
+        refused = self.call("type_text", ref="e1", text=f"my code is {guard.SECRET_MARK}")
+        self.assertEqual((refused.code, refused.text), (drive.D_SECRET_VALUE, drive.LEFT_OUT_VALUE_TEXT))
+        self.assertEqual(self.browser.typed_sealed, [])
 
     def test_a_ref_from_another_page_is_refused(self) -> None:
         self.ready()
