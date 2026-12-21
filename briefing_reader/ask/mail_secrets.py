@@ -28,6 +28,7 @@ from ..recipients import mailbox_key
 from .mail import MailThread
 
 _ADDRESS_HEADERS = frozenset({"from", "reply-to", "to", "cc"})
+_LEFT_ASIDE = frozenset({"DRAFT", "SPAM", "TRASH"})   # messages ask.mail.thread_from_api does not read either
 _CUT_STEM = 90     # a card's subject cut by a cap ("...") is the thread's if this much of it is: caps are 100 and more
 
 LEFT_OUT_NOTE = ("Where it says something was left out, Jarvis took out what looks like a code, a card number or a "
@@ -72,15 +73,18 @@ def same_subject(card: str, real: str) -> bool:
     if wanted == shown:
         return True
     stem = wanted.removesuffix("...").rstrip()
-    return wanted.endswith("...") and len(stem) >= _CUT_STEM and shown.startswith(stem)
+    if not (wanted.endswith("...") and len(stem) >= _CUT_STEM and shown.startswith(stem)):
+        return False
+    mark = _subject_words(guard.SECRET_MARK)
+    return mark not in shown[len(stem) - len(mark) + 1:]   # nothing left out, whole or in part, past what is shown
 
 
 def thread_mailboxes(data: Any) -> frozenset[str]:
     """recipients.mailbox_key of every From, Reply-To, To and Cc address of the Gmail thread ``data``
-    (users.threads.get), drafts aside."""
+    (users.threads.get), drafts, spam and trash aside."""
     found: set[str] = set()
     for message in (data.get("messages") or ()) if isinstance(data, dict) else ():
-        if not isinstance(message, dict) or "DRAFT" in (message.get("labelIds") or ()):
+        if not isinstance(message, dict) or _LEFT_ASIDE.intersection(message.get("labelIds") or ()):
             continue
         for header in (message.get("payload") or {}).get("headers") or ():
             if str(header.get("name", "")).casefold() in _ADDRESS_HEADERS:

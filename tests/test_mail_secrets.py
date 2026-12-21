@@ -14,9 +14,11 @@ from briefing_reader.actions import parse_action_line
 from briefing_reader.ask import mail, planner
 from briefing_reader.ask.context import MAIL_NOTE, BriefingContext, _mail_block, thread_text
 from briefing_reader.ask.mail import RECENT_QUERY, sensitive_thread, thread_from_api
-from briefing_reader.ask.mail_secrets import LEFT_OUT_NOTE, holds_mark, scrub_thread
+from briefing_reader.ask.mail_secrets import (LEFT_OUT_NOTE, holds_mark, same_subject, scrub_thread,
+                                              thread_mailboxes)
 from briefing_reader.ask.modes import ModeInputs, ThreadRef
 from briefing_reader.desktop import guard
+from briefing_reader.recipients import mailbox_key
 from tests.ask_fakes import NOW, FakeReader, gmail_message, gmail_thread, plan_stream, stream
 from tests.test_ask_nudge import REPLY_LINE, SAY, nudge_request
 from tests.test_ask_planner import BRIEFING_REPLY, PREP_CONFIG, PlannerTestCase, prep_meeting, prep_request
@@ -77,6 +79,40 @@ class ScrubThreadTests(unittest.TestCase):
         for redact in (False, True):     # the dry run's block says it too
             self.assertEqual(_mail_block([plain, secret], redact=redact).split("\n")[1], LEFT_OUT_NOTE)
         self.assertNotIn("\n", LEFT_OUT_NOTE)
+
+
+class SubjectTests(unittest.TestCase):
+    def test_a_subject_is_not_cut_inside_a_card_number(self) -> None:
+        subject = "Notes " * 31 + f"card {CARD} end"
+        self.assertLess(subject.index(CARD), 197)                     # the 200 cut falls inside the number
+        self.assertGreater(subject.index(CARD) + len(CARD), 197)
+        made = thread_from_api(secret_thread(subject=subject, body="Hello"), "work")
+        assert made is not None
+        for text in (made.subject, made.messages[0].subject):
+            self.assertNotIn("4111", text)
+        honest = "Notes " * 50
+        long = thread_from_api(secret_thread(subject=honest, body="Hello"), "work")
+        assert long is not None
+        self.assertEqual(long.subject, mail.clean_line(honest, 200))
+        self.assertTrue(same_subject(f"Re: {long.subject}", long.subject))
+
+    def test_a_cut_subject_is_refused_when_the_part_it_does_not_show_left_something_out(self) -> None:
+        stem = "Minutes of the Example Robotics Club " * 3
+        real = f"{stem}and your sign-in code is {CODE}"
+        self.assertTrue(same_subject(f"Re: {guard.scrub_secrets(real)[0]}", real))
+        self.assertTrue(same_subject(f"Re: {stem.strip()}...", f"{stem}and the agenda"))
+        for shown in (stem.strip(), f"{stem}and your sign-in code is [left"):
+            with self.subTest(shown=shown[-20:]):
+                self.assertFalse(same_subject(f"Re: {shown}...", real))
+
+    def test_who_is_on_the_thread_leaves_drafts_spam_and_trash_aside(self) -> None:
+        messages = [gmail_message(f"msg000077{number}", sender=f"{name}@example.edu", to="you@example.edu",
+                                  subject="Budget", body="Hello", msgid=f"<{name}@mail.example.edu>", at_ms=AT,
+                                  labels=(label,))
+                    for number, (name, label) in enumerate((("ana", "INBOX"), ("dan", "DRAFT"), ("eve", "SPAM"),
+                                                            ("mal", "TRASH")))]
+        self.assertEqual(thread_mailboxes(gmail_thread("thr0000777", messages)),
+                         {mailbox_key("ana@example.edu"), mailbox_key("you@example.edu")})
 
 
 class AskPathTests(PlannerTestCase):

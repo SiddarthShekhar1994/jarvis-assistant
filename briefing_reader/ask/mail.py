@@ -73,6 +73,7 @@ from __future__ import annotations
 import base64
 import binascii
 import html
+import os
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -982,6 +983,20 @@ def clean_line(text: Any, cap: int) -> str:
     return text if len(text) <= cap else text[:cap - 3] + "..."
 
 
+def subject_line(subject: Any, cap: int) -> str:
+    """A subject as one line of at most ``cap`` characters. The line ends before a code or a card number that
+    the cut would split: its first half would not be recognised where a row's subject is scrubbed for Claude."""
+    from ..desktop import guard   # here: guard is a large module that a scan seldom needs
+    whole = clean_line(subject, 2_000)
+    line = clean_line(whole, cap)
+    if line == whole:
+        return line
+    scrubbed, count = guard.scrub_secrets(whole)
+    if count <= guard.scrub_secrets(line)[1]:
+        return line
+    return os.path.commonprefix([line, scrubbed])[:cap - 3].rstrip() + "..."
+
+
 def auto_submitted(value: str) -> bool:
     """An Auto-Submitted header that is present and not "no" (RFC 3834: an auto-reply, an RSVP Gmail
     sent from an invitation, a notification)."""
@@ -1045,7 +1060,7 @@ def thread_from_api(data: Any, account: str) -> MailThread | None:
         messages.append(MailMessage(
             gmail_id=item["id"], message_id=msgid.strip("<>") if match else "",
             sender=senders[0] if senders else None, to=to, cc=cc, reply_to=reply_to, sent_at=sent_at,
-            subject=clean_line(_header(headers, "subject"), 200), text=message_text(payload),
+            subject=subject_line(_header(headers, "subject"), 200), text=message_text(payload),
             to_more=to_more, cc_more=cc_more, labels=frozenset(label for label in labels if isinstance(label, str)),
             auto=auto_submitted(_header(headers, "auto-submitted")),
             listy=list_mail(_header(headers, "list-id"), _header(headers, "list-unsubscribe"),

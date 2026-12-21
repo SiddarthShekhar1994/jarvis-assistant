@@ -489,6 +489,8 @@ class ExecutorTests(WriteTestCase):
         outcome = executor.run_action(run, card, store=self.store, writes_running=True)
         self.assertEqual((outcome.status, str(outcome.error)),
                          (STATUS_FAILED, outlook_actions.OUTLOOK_MARKED_SUBJECT_MESSAGE))
+        note = actions.card_view(card, date(2026, 10, 4)).note
+        self.assertIn("If this is sent, it uses the thread's own subject", note)   # Outlook sends nothing here
         declined = parse_action_line(f"RSVP: acct=school | event={EVENT_ID} | answer=no | title=Project sync | body=Use {mark}")
         outcome = executor.run_action(run, declined, store=self.store, writes_running=True)
         self.assertEqual((outcome.status, str(outcome.error)), (STATUS_FAILED, actions.LEFT_OUT_PROBLEM))

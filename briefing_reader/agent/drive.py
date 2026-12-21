@@ -87,6 +87,7 @@ NAME_CAP = 120
 VALUE_CAP = 200                   # of a field's current value in the listing
 OPTION_CAP = 80
 HINT_CAP = 400                    # a field's other words read for the secret check (name, id, placeholder ...)
+_JS_ROOM = 10                     # a page script cuts words at this many times Python's cap: the scrub reads past it
 TYPE_CAP = 2_000                  # characters type_text takes: the card shows them whole
 TYPE_MS_PER_CHAR = 30             # typing the owner can watch ...
 TYPE_MAX_MS = 3_000               # ... at most this long a field
@@ -362,16 +363,16 @@ for (var i = 0; i < found.length; i++) {{
     }}
     number = formIndex.get(form);
   }}
-  var row = {{role: role, kind: role === 'textbox' ? type : '', name: name[0].slice(0, {NAME_CAP * 2}), sr: name[1],
+  var row = {{role: role, kind: role === 'textbox' ? type : '', name: name[0].slice(0, {NAME_CAP * _JS_ROOM}), sr: name[1],
              hints: [attr(el, 'name'), attr(el, 'id'), attr(el, 'placeholder'), attr(el, 'aria-label'),
                      attr(el, 'title')].join(' ').slice(0, {HINT_CAP}),
              auto: attr(el, 'autocomplete').slice(0, 80), required: !!el.required, form: number}};
-  if (role === 'textbox' || role === 'textarea') {{ row.value = getValue(el).slice(0, {VALUE_CAP * 2}); }}
+  if (role === 'textbox' || role === 'textarea') {{ row.value = getValue(el).slice(0, {VALUE_CAP * _JS_ROOM}); }}
   if (role === 'select') {{
-    row.value = chosenText(el).slice(0, {OPTION_CAP * 2});
+    row.value = chosenText(el).slice(0, {OPTION_CAP * _JS_ROOM});
     row.options = [];
     for (var o = 0; o < el.options.length && o < ARGS.options; o++) {{
-      row.options.push((line(el.options[o]) || String(el.options[o].value || '')).slice(0, {OPTION_CAP * 2}));
+      row.options.push((line(el.options[o]) || String(el.options[o].value || '')).slice(0, {OPTION_CAP * _JS_ROOM}));
     }}
   }}
   if (role === 'checkbox' || role === 'radio') {{ row.checked = isChecked(el); }}
@@ -380,7 +381,7 @@ for (var i = 0; i < found.length; i++) {{
   rows.push(row);
 }}
 window['{STORE}'] = {{gen: ARGS.gen, els: els}};
-return JSON.stringify({{gen: ARGS.gen, url: String(location.href), title: title().slice(0, {web.TITLE_CAP * 2}),
+return JSON.stringify({{gen: ARGS.gen, url: String(location.href), title: title().slice(0, {web.TITLE_CAP * _JS_ROOM}),
                        controls: rows, forms: forms, left: left, above: above, more: more}});"""
 
 _TYPE_BODY = """

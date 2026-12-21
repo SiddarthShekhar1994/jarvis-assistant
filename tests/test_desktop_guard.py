@@ -884,7 +884,9 @@ class UnlabelledSecretTests(unittest.TestCase):
             "4111111111111111 123", "4111 1111 1111 1111 04 29", "378282246310005 1234",
             "Card 5555 5555 5555 4444 04 29 123 thanks",
             "App Store verification code is 739204", "Your school login code is 739204",
-            "739204 is your school sign-in code", "Product security code: 739204")
+            "739204 is your school sign-in code", "Product security code: 739204",
+            "To finish checkout, enter this code: 482913", "To finish checkout, enter this code:\n\n482913",
+            "4111 1111 1111 1111 94305", "4111111111111111 94305")
 
     KEEP = ("Your order number is 482913", "Order #112-4829133-1234567 has shipped",
             "Confirmation code: ABC123 for your flight", "Use code SAVE20 at checkout", "Use code 20OFF for 20% off",
@@ -914,7 +916,10 @@ class UnlabelledSecretTests(unittest.TestCase):
             "Meeting access code: 123456", "Login code: see the app", "Security code review: 2026",
             "Enter this code: see section 2026.1", "For your discount enter this code: 482913",
             "Order 4111 1111 1111 1111 9400 1112 0255 5512 3456 is on its way", "Tracking 9400 1118 9956 1234 5678 90",
-            "Your school code: 004590")
+            "Your school code: 004590", "Conference call access code: 123456", "Dial-in access code: 123456",
+            "Enter this code at checkout: SAVE2026", "At checkout, enter this code: SAVE2026",
+            "At checkout, enter the code below:\nSAVE2026", "Use this coupon at checkout: 482913",
+            "Your gift code is 482913")
 
     def test_two_cards_on_one_line_both_go(self) -> None:
         for text in ("4111 1111 1111 1111 5555 5555 5555 4444", "4111111111111111 5555555555554444",
@@ -970,7 +975,8 @@ class UnlabelledSecretTests(unittest.TestCase):
                             ("blank", "\n"), ("otp", "your otp "), ("named", "verification code for x "),
                             ("abbreviations", "otp Rs. "), ("enter", "enter 123456 "), ("colon", "your code: "),
                             ("to sign in", "to sign in, enter "), ("label", "login code "), ("bare", "code 482913 to "),
-                            ("given", "enter this code "), ("dash", "otp - "), ("card runs", "4111 1111 1111 1111 ")):
+                            ("given", "enter this code "), ("dash", "otp - "), ("card runs", "4111 1111 1111 1111 "),
+                            ("given codes", "use this otp:1234 "), ("given, wide", "use this otp:1234 \U0001f600 ")):
             text = (piece * (size // len(piece) + 1))[:size]
             with self.subTest(name):
                 started = time.perf_counter()

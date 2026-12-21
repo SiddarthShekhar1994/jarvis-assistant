@@ -14,6 +14,8 @@ from datetime import date, datetime
 from briefing_reader import batch
 from briefing_reader.actions import (MODE_PLAN, STATUS_CREATED, STATUS_EXISTS, STATUS_FAILED, STATUS_UNKNOWN,
                                      parse_action_line)
+from briefing_reader.desktop import guard
+from tests.test_actions import example
 
 NOW = datetime(2026, 10, 4, 13, 52)
 TODAY = date(2026, 10, 4)
@@ -81,6 +83,13 @@ class EligibleTests(unittest.TestCase):
 
     def test_a_repeated_id_is_listed_once(self) -> None:
         self.assertEqual(pick([self.cal_a, self.cal_a, self.cal_b]), [self.cal_a, self.cal_b])
+
+
+class GroupableTests(unittest.TestCase):
+    def test_a_reply_whose_subject_had_a_part_left_out_goes_by_its_own_card(self) -> None:
+        self.assertTrue(batch.groupable(example("Reply"), decided=(), jobs=()))
+        marked = example("Reply", subject=f"Re: Your code {guard.SECRET_MARK}")
+        self.assertFalse(batch.groupable(marked, decided=(), jobs=()))   # its card says which subject goes
 
 
 class RowsTests(unittest.TestCase):

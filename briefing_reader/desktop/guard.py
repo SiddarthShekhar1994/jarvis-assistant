@@ -1116,13 +1116,14 @@ invitation dress building store branch sort swift routing tax part model sku ref
 check-in shipment shipping school employee""".split())
 _NOT_A_CODES_WORDS = frozenset("to for of and or on in with from at is".split())
 _NOT_BESIDE_SIGN_IN = frozenset(("school", "employee"))   # "your school code" is one, "your school login code" is not
-_ACCESS_TO_A_PLACE = frozenset("meeting conference webinar building room class course".split())
+_ACCESS_TO_A_PLACE = frozenset("meeting conference webinar building room class course call dial-in dialin".split())
 _SIGN_IN_TALK_RE = re.compile(
     rf"(?i)\b(?:{_STRONG}{_SP}(?:code|passcode|password|pin)\b(?!{_SP}(?:review|of)\b)"
     rf"|(?:code|passcode)(?:{_SP}below)?{_SP}(?:to{_SP}{_PURPOSE}|for{_SP}(?:sign|log)(?:ing)?[- ]?in\b)"
     rf"|enter{_SP}(?:this|the|the{_SP}following){_SP}(?:[a-z\-]{{1,20}}{_SP})?code\b)")
 _YOUR_CODE_TALK_RE = re.compile(rf"(?i)\byour{_SP}{_BETWEEN}code\b(?:{_SP}is\b)?{_PAD}:?{_PAD}$")
-_SHOP_TALK_RE = re.compile(r"(?i)\b(?:promo|promotional|discount|coupon|voucher|gift|checkout)\b|% off\b")
+_SHOP_TALK_RE = re.compile(r"(?i)\b(?:promo|promotional|discount|coupon|voucher|gift)\b|% off\b")
+_CHECKOUT_RE = re.compile(r"(?i)\bcheckout\b")      # a shop's code there has letters; digits alone are a bank's
 _OTHER_NUMBER_RE = re.compile(r"(?i)\b(?:order|tracking|invoice|case|ticket|booking|reservation|reference|meeting|phone"
                               r"|zip|postal|promo|discount|coupon)\b")
 _ALONE_RE = re.compile(rf"[\s*_>|#\[(]{{0,16}}{_CODE}[\s*_.|<\])]{{0,16}}")
@@ -1130,7 +1131,7 @@ _ALONE_LINE_CAP = 80                  # a code alone on its line: the line is sh
 _LINES_AFTER_TALK = 3                 # lines with anything on them after the words about a code
 _UNLABELLED_REACH = 2_000             # before a part: further than a card, a code's sentence or its lines reach
 _WORD_BEFORE_RE = re.compile(r"(?<![A-Za-z\-])([A-Za-z\-]{1,20})[^\S\r\n]{1,4}$")
-_EXTRAS_AFTER_A_CARD = 3              # short groups after a card in one run: its month, its year, its own code
+_EXTRAS_AFTER_A_CARD = 3              # short groups after a card in one run: its month, year, own code, a ZIP
 
 
 def _luhn(digits: str) -> bool:
@@ -1180,7 +1181,7 @@ def _cards_in(groups: list[str]) -> list[tuple[int, int]]:
         if size:
             found.append((at, at + size))
             at, extras = at + size, 0
-        elif found and len(groups[at]) <= 4 and extras < _EXTRAS_AFTER_A_CARD:
+        elif found and len(groups[at]) <= 5 and extras < _EXTRAS_AFTER_A_CARD:
             at, extras = at + 1, extras + 1
         else:
             return [(first, first + 1) for first, group in enumerate(groups) if _card_number(group)]
@@ -1239,6 +1240,10 @@ def _a_place_s_code(text: str, start: int) -> bool:
     return before is not None and before.group(1).casefold() in _ACCESS_TO_A_PLACE
 
 
+def _digits_alone(code: str) -> bool:
+    return not any(char.isalpha() for char in code.removeprefix("G-"))
+
+
 def _said_codes(text: str) -> list[tuple[int, int]]:
     """Where the codes a sentence of ``text`` names stand: before their label, after "your ... code is", or as what to
     use to sign in."""
@@ -1258,8 +1263,10 @@ def _said_codes(text: str) -> list[tuple[int, int]]:
     for pattern in (_CODE_NAMED_RE, _CODE_LABEL_RE):
         found += [said.span("code") for said in pattern.finditer(text) if not _a_place_s_code(text, said.start())]
     for said in _CODE_GIVEN_RE.finditer(text):
-        line = text[text.rfind("\n", 0, said.start()) + 1:said.start()][-200:]
-        if _SHOP_TALK_RE.search(line) is None:           # "For your discount enter this code: ..."
+        lo = max(0, said.start() - 200)                  # never the whole line: a long one would be copied per code
+        line = text[lo:said.start()].rsplit("\n", 1)[-1]
+        if _SHOP_TALK_RE.search(line) is None and (      # "For your discount enter this code: ..."
+                _CHECKOUT_RE.search(line) is None or _digits_alone(said.group("code"))):
             found.append(said.span("code"))
     for pattern in (_CODE_BARE_RE, _CODE_USED_RE, *_CODE_ENTERED_RES):
         found += [said.span("code") for said in pattern.finditer(text)]
@@ -1274,6 +1281,7 @@ def _codes_alone(text: str) -> list[tuple[int, int]]:
     if not any(len(line) <= _ALONE_LINE_CAP and _ALONE_RE.fullmatch(line.rstrip("\r\n")) for line in lines[1:]):
         return found                                     # no line could be one: no need to read for the words
     here = left = 0
+    checkout = False
     for line in lines:
         start, here = here, here + len(line)
         if not line.strip():
@@ -1281,15 +1289,17 @@ def _codes_alone(text: str) -> list[tuple[int, int]]:
         shown = line.rstrip("\r\n")
         alone = _ALONE_RE.fullmatch(shown) if left and len(shown) <= _ALONE_LINE_CAP else None
         if alone is not None:
-            found.append((start + alone.start("code"), start + alone.end("code")))
+            if not checkout or _digits_alone(alone.group("code")):
+                found.append((start + alone.start("code"), start + alone.end("code")))
             left -= 1
             continue
         stripped = shown.rstrip()
         yours = _YOUR_CODE_TALK_RE.search(stripped)
         talk = any(not _a_place_s_code(stripped, said.start()) for said in _SIGN_IN_TALK_RE.finditer(stripped))
-        if talk and _SHOP_TALK_RE.search(stripped) is None \
-                or yours is not None and not _another_code(yours.group("words")):
+        named = yours is not None and not _another_code(yours.group("words"))
+        if talk and _SHOP_TALK_RE.search(stripped) is None or named:
             left = _LINES_AFTER_TALK
+            checkout = not named and _CHECKOUT_RE.search(stripped) is not None
         elif _OTHER_NUMBER_RE.search(stripped) is not None:
             left = 0
         else:

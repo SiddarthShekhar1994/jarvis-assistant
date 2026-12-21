@@ -2314,6 +2314,15 @@ class EmailAddressTests(unittest.TestCase):
 
 
 class MailCardTests(unittest.TestCase):
+    def test_only_a_real_trace_of_the_left_out_mark_counts(self) -> None:
+        for subject in ("Re: [Leftovers] potluck", "Re: What we left out:", "Re: agenda [L", "Re: notes [left"):
+            with self.subTest(subject=subject):
+                self.assertFalse(actions.mark_trace(subject))
+        for subject in (f"Re: {guard.SECRET_MARK}", "Re: [left out: loo", "Re: x [left o...", "Re: x left out: l...",
+                        "Re: left out: looks like it", "Re: Lunch [left out"):
+            with self.subTest(subject=subject):
+                self.assertTrue(actions.mark_trace(subject))
+
     """Reply / Email cards Jarvis sends: Send, Edit, a longer preview, link and threading notes."""
 
     def test_notes(self) -> None:

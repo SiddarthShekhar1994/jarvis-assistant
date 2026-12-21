@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import tempfile
 import threading
 import time
@@ -288,6 +289,16 @@ class ListTests(DriveCase):
         self.opened()
         result = self.listed()
         self.assertNotIn("4111", result.text)
+
+    def test_the_page_script_cuts_words_far_past_the_caps(self) -> None:
+        source = str(drive.controls_script("g1"))
+        for taken, cap in (("name[0]", drive.NAME_CAP), ("getValue(el)", drive.VALUE_CAP),
+                           ("chosenText(el)", drive.OPTION_CAP), ("value || ''))", drive.OPTION_CAP),
+                           ("gen: ARGS.gen, url: String(location.href), title: title()", web.TITLE_CAP)):
+            with self.subTest(taken=taken):
+                cut = re.search(re.escape(taken) + r"\.slice\(0, (\d+)\)", source)
+                assert cut is not None
+                self.assertGreaterEqual(int(cut.group(1)), 10 * cap)   # the scrub sees past Python's cap
 
     def test_a_masked_option_can_be_chosen_unless_two_read_alike(self) -> None:
         page = self.page()

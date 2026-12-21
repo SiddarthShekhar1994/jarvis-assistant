@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .actions import email_address
-from .ask.mail import MailPerson, auto_submitted, clean_line, is_security_sender, list_mail
+from .ask.mail import MailPerson, auto_submitted, clean_line, is_security_sender, list_mail, subject_line
 from .ask.modes import ThreadRef
 from .followup_window import MAX_WINDOW_DAYS
 from .google_auth import logged_alias
@@ -317,20 +317,6 @@ def _at(value: Any) -> datetime | None:
         return datetime.fromtimestamp(int(value) / 1000, tz=timezone.utc)
     except (TypeError, ValueError, OverflowError, OSError):
         return None
-
-
-def subject_line(subject: Any, cap: int) -> str:
-    """A subject as one line of at most ``cap`` characters. The line ends before a code or a card number that
-    the cut would split: its first half would not be recognised where a row's subject is scrubbed for Claude."""
-    from .desktop import guard   # here: guard is a large module that a scan seldom needs
-    whole = clean_line(subject, 2_000)
-    line = clean_line(whole, cap)
-    if line == whole:
-        return line
-    scrubbed, count = guard.scrub_secrets(whole)
-    if count <= guard.scrub_secrets(line)[1]:
-        return line
-    return os.path.commonprefix([line, scrubbed])[:cap - 3].rstrip() + "..."
 
 
 def sensitive_subject(subject: str) -> bool:

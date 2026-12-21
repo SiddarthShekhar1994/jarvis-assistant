@@ -2260,7 +2260,7 @@ ENCODED_WORD_PROBLEM = ('The subject contains "=?...?=" (an encoded word that ma
                         "differently), so Jarvis won't send it - Copy it instead")
 LEFT_OUT_PROBLEM = ("This draft holds a spot where Jarvis left out a code, card number or password; "
                     "edit it before sending")
-THREAD_SUBJECT_NOTE = "Send uses the thread's own subject, with any part left out above"
+THREAD_SUBJECT_NOTE = "If this is sent, it uses the thread's own subject, with any part left out above"
 EMPTY_MAIL_PROBLEM = "The message is empty - Edit it first"
 _SENT_TEXTS = {(RSVP, "yes"): "Accepted", (RSVP, "no"): "Declined", (RSVP, "maybe"): "Answered maybe",
                (MOVE, ""): "Moved", (CANCEL, ""): "Cancelled", (REPLY, ""): SENT_TEXT,
@@ -2462,11 +2462,11 @@ def mark_trace(text: str) -> bool:
     mark = guard.SECRET_MARK.casefold()
     words = mark.strip("[]")
     folded = " ".join(drop_format(text).split()).casefold()
-    if "[left" in folded or words[:len("left out: looks")] in folded:
+    if "[left out" in folded or words[:len("left out: looks")] in folded:
         return True
     tail = folded.rstrip(" .\u2026")
-    return any(tail.endswith(mark[:size]) for size in range(2, len(mark))) \
-        or any(tail.endswith(words[:size]) for size in range(len("left out:"), len(words)))
+    return any(tail.endswith(mark[:size]) for size in range(len("[left o"), len(mark))) \
+        or any(tail.endswith(words[:size]) for size in range(len("left out: l"), len(words)))
 
 
 def reply_subject_marked(action: ProposedAction) -> bool:
