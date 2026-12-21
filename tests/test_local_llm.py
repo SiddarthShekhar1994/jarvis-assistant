@@ -574,7 +574,7 @@ def make_failing(case: Any, name: str) -> planner.AskPlanner:
     return case.make(stream(name))                    # a recorded run: limit, overage, api_key (guard), max_turns ...
 
 
-FAILURES = ("not_signed_in", "not_subscription", "cli_missing", "cli_unsupported", "workdir", "caps", "timeout",
+FAILURES = ("not_signed_in", "not_subscription", "cli_missing", "cli_unsupported", "workdir", "timeout",
             "error", "limit", "overage", "api_key", "max_turns", "schema_retries", "auth_error")
 
 
@@ -608,6 +608,22 @@ class FallbackTests(PlannerTestCase):
                 self.assertIn("- 11:00 AM-12:00 PM Standup", system)    # today's line; tomorrow's is not today
                 self.assertNotIn("Project sync", system)
                 self.assertNotIn("ana@example.edu", system)
+
+    def test_an_ask_limit_the_owner_set_says_so_and_never_loads_the_local_model(self) -> None:
+        ask = make_failing(self, "caps")
+        ask.local = FakeLocal()
+        outcome = ask.plan(COMMAND)
+        self.assertEqual((outcome.ok, outcome.kind), (False, planner.CAPS))
+        self.assertIn("Ask limit reached", outcome.message)
+        self.assertEqual(ask.local.calls, [])
+        # The extra-usage hold is not a count: Claude couldn't answer, so the fallback still applies to it.
+        held = self.make()
+        held.usage.hold(NOW + timedelta(hours=3), NOW)
+        held.local = FakeLocal()
+        with self.assertLogs("briefing_reader", level="INFO"):
+            answer = held.plan(COMMAND)
+        self.assertTrue(answer.ok, answer)
+        self.assertEqual(len(held.local.calls), 1)
 
     def test_not_for_a_cancel_ask_off_an_empty_request_or_web_research(self) -> None:
         cancel = threading.Event()

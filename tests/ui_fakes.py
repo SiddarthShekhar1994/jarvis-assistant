@@ -440,7 +440,7 @@ class AskFactory:
                               locate=lambda _env: ask_planner.cli.ClaudeExe(exe, "standalone install"), **engine_kwargs)
         sources = GoogleSources(config, calendars, senders, self.readers)
         usage = UsageLog(config.data_dir / "ask_usage.json", max_per_hour=self.max_per_hour,
-                         max_per_day=config.ask.max_per_day, clock=self.planner_clock)
+                         max_per_day=config.ask.max_per_day or 60, clock=self.planner_clock)   # the capped setup
         self.planner = AskPlanner(config, engine, sources, usage=usage, clock=self.planner_clock)
         return self.planner
 

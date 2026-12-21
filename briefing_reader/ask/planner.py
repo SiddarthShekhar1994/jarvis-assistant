@@ -338,8 +338,10 @@ LOCAL_NOT_READY = "local_not_ready"            # local: while the model is not i
 LOCAL_FAILED = "local_failed"                  # local: and the model gave no answer
 # An Ask that ends with one of these kinds could not use Claude: with [local_model] fallback on and the model ready, the
 # simpler model on this PC answers it instead (plain words only). Claude Code missing, not ready or signed out, a plan
-# limit or the extra-usage pause (LIMIT), Jarvis's own Ask limits (CAPS), and a run that failed - offline included
-# (Claude Code then fails or times out). Never a Cancel, an empty request, Ask off, busy, or web research's own refusals.
+# limit or the extra-usage pause (LIMIT), the extra-usage hold (CAPS with caps.held), and a run that failed - offline
+# included (Claude Code then fails or times out). Never a Cancel, an empty request, Ask off, busy, web research's own
+# refusals, or Jarvis's own counts (an Ask limit the owner set, the bundle's daily cap: CAPS without a hold; see
+# AskPlanner._local_fallback): those say their limit words and load nothing.
 LOCAL_FALLBACK = frozenset({NOT_SIGNED_IN, NOT_SUBSCRIPTION, CLI_MISSING, "cli_unsupported", WORKDIR, NOT_READY,
                             "error", "limit", CAPS, "timeout", "garbled", "schema_retries", "max_turns", GUARD,
                             "server_busy"})
@@ -857,14 +859,14 @@ def chip_state(enabled: bool, ready: Readiness | None, caps: CapCheck | None = N
         return CHIP_LIMIT, caps.message
     left = ""
     if caps is not None:
-        runs = f"{caps.left_hour} planner run(s)"
+        runs = "no limit on planner runs" if caps.no_hour_limit else f"{caps.left_hour} planner run(s) left this hour"
         research_left = min(caps.left_hour, caps.left_research_hour, caps.left_research_day)
         if research and min(caps.left_research_hour, caps.left_research_day) <= 0:
-            left = f"; {runs} left this hour; {RESEARCH_LIMIT_NOTE}"
+            left = f"; {runs}; {RESEARCH_LIMIT_NOTE}"
         elif research:
-            left = f"; {runs} left this hour; {research_left} web research run(s) left"
+            left = f"; {runs}; {research_left} web research run(s) left"
         else:
-            left = f"; {runs} left this hour"
+            left = f"; {runs}"
     return CHIP_OK, f"Ask uses your Claude plan (Claude Code {ready.version or '?'}){left}"
 
 
@@ -2050,6 +2052,8 @@ class AskPlanner:
         local = self.local
         if local is None or outcome.ok or outcome.kind not in LOCAL_FALLBACK or not getattr(local, "fallback", True):
             return False
+        if outcome.kind == CAPS and not getattr(outcome.caps, "held", False):
+            return False       # Jarvis's own count (Ask, bundle) said no: it says so in words; the local model stays unloaded
         if cancel is not None and cancel.is_set():
             return False
         try:
@@ -3945,7 +3949,12 @@ def _checks_caps(step: LiveStep, caps: CapCheck, usage: Any) -> None:
         return
     hour = getattr(usage, "max_per_hour", "?")
     day = getattr(usage, "max_per_day", "?")
-    step.field("Planner runs left", f"{caps.left_hour} of {hour} this hour, {caps.left_day} of {day} today")
+    if caps.no_hour_limit and caps.no_day_limit:
+        step.field("Planner runs left", "no limit")
+        return
+    left_hour = "no limit" if caps.no_hour_limit else f"{caps.left_hour} of {hour}"
+    left_day = "no limit" if caps.no_day_limit else f"{caps.left_day} of {day}"
+    step.field("Planner runs left", f"{left_hour} this hour, {left_day} today")
 
 
 @_quiet()

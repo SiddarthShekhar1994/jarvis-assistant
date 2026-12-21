@@ -309,8 +309,8 @@ class LookConfig:
 # Ask Jarvis ([ask]): the planner is your own signed-in Claude Code CLI on your claude.ai plan.
 # "sonnet", "haiku", "opus" or a full model name; never anything that starts with "-".
 _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,79}")
-ASK_RANGES = {"timeout_seconds": (30, 300), "max_turns": (1, 8), "max_per_hour": (1, 120),
-              "max_per_day": (1, 500), "days_back": (0, 7), "days_ahead": (1, 60), "max_cards": (1, 8)}
+ASK_RANGES = {"timeout_seconds": (30, 300), "max_turns": (1, 8), "max_per_hour": (0, 120),
+              "max_per_day": (0, 500), "days_back": (0, 7), "days_ahead": (1, 60), "max_cards": (1, 8)}
 
 
 @dataclass(frozen=True)
@@ -321,8 +321,8 @@ class AskConfig:
     model: str = "sonnet"          # "haiku" uses less of your plan
     timeout_seconds: int = 90      # one planner run (30..300)
     max_turns: int = 4             # 1..8
-    max_per_hour: int = 20         # planner runs (an Ask that reads mail is two runs), 1..120
-    max_per_day: int = 60          # 1..500
+    max_per_hour: int = 0          # planner runs an hour (an Ask that reads mail is two runs), 0..120; 0 = no limit
+    max_per_day: int = 0           # planner runs a day, 0..500; 0 = no limit
     days_back: int = 1             # calendar context: from this many days back (0..7) ...
     days_ahead: int = 14           # ... to this many days ahead (1..60)
     calendars: tuple[str, ...] = ("primary",)   # the calendar ids read for each account

@@ -2281,7 +2281,8 @@ nothing goes on your calendar until you click **Add block** on a card.
   requests: "Jarvis keeps 3 Ask runs this hour for your own requests; try
   again after 3:00 PM". It keeps at most `[ask] max_per_hour` minus one, so a
   plan can always run in an hour with no runs yet (the log warns once when
-  the setting asks for more).
+  the setting asks for more). With `[ask] max_per_hour = 0` (no limit, the
+  default) nothing is kept back, since there is nothing to run out of.
 
 ### Meeting prep
 
@@ -5297,9 +5298,10 @@ Code themselves (Jarvis never handles Claude credentials).
 mail first) on your Claude plan, from the same allowance as Claude chat and
 Claude Code. Jarvis never uses an API key and refuses to run on any sign-in that
 is not a claude.ai subscription (see [Privacy and cost](#privacy-and-cost)).
-Runs are capped: 20 an hour and 60 a day by default (`[ask] max_per_hour`,
-`max_per_day`), counted in `ask_usage.json` for every Jarvis process together
-(the app and `--ask-text` from a terminal share the count).
+There is no limit on how many requests you make by default (`[ask] max_per_hour`
+and `max_per_day` are `0`); set a number if you want a cap. Runs are counted in
+`ask_usage.json` for every Jarvis process together (the app and `--ask-text`
+from a terminal share the count), cap or not.
 
 **How it answers quickly.** The caption shows Jarvis's words as Claude writes
 them and his voice starts as soon as the answer is written; the proposals follow
@@ -6216,8 +6218,8 @@ file to go back to `config.toml` for all of them.
 | `[ask] model` | `"sonnet"` | The model Claude Code plans with; `"haiku"` uses less of your plan. A name that starts with `-` or has spaces is refused. |
 | `[ask] timeout_seconds` | `90` | One planner run may take this long (30-300); then it is stopped and nothing is proposed. |
 | `[ask] max_turns` | `4` | Turns one planner run may take (1-8). |
-| `[ask] max_per_hour` | `20` | Planner runs per hour (1-120); a request that reads mail is two. The next one is refused with the time it is allowed again. |
-| `[ask] max_per_day` | `60` | Planner runs per 24 hours (1-500). |
+| `[ask] max_per_hour` | `0` | Planner runs per hour (0-120); `0` is no limit. A request that reads mail is two. With a number set, the next one over it is refused with the time it is allowed again. |
+| `[ask] max_per_day` | `0` | Planner runs per 24 hours (0-500); `0` is no limit. |
 | `[ask] days_back` | `1` | The calendar Ask sees starts this many days back (0-7) ... |
 | `[ask] days_ahead` | `14` | ... and ends this many days ahead (1-60). |
 | `[ask] calendars` | `["primary"]` | The calendars of each account Ask sees. |
@@ -7310,7 +7312,9 @@ in a separate Python with a temporary `LOCALAPPDATA` and without reading `.env`.
   `%LOCALAPPDATA%\briefing-reader\ask_usage.json`.
 - **Ask: "Ask limit reached; try again after ..."**: the hourly or daily cap
   (`[ask] max_per_hour`, `max_per_day`), counted for the app and `--ask-text`
-  together.
+  together. Both are `0` (no limit) unless you set a number; when a number you
+  set is reached Jarvis says so and does not hand the request to the model on
+  this PC.
 - **Ask: "Jarvis didn't search your mail: the search uses words you didn't
   type"** (or "names someone you didn't mention"): Jarvis searches mail only
   for what your request says. Name the sender and a word of the subject
