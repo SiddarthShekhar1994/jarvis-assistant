@@ -213,6 +213,10 @@ _NOT_YET_RE = re.compile(r"\b(?:if|once|until|when|whether|unless|not|nothing|ne
                          re.IGNORECASE)
 # Anywhere in its sentence: what it says went is on a card, for the owner's click.
 _ON_A_CARD_RE = re.compile(r"\b(?:cards?|approvals?|approve|your\s+ok|your\s+click|waiting|waits)\b", re.IGNORECASE)
+# The report gives the owner a plain reason why there was nothing to change or put on a card.
+_NOTHING_TO_DO_RE = re.compile(r"\bthere\s+(?:were|was|are|is)(?:n'?t|n\u2019t)?\s+(?:no|none|nothing|any)\b|\bthere\s+(?:were|was|are|is)n[\u2019']t\b"
+                               r"|\bnothing\s+(?:to|needed|needs)\b|\bnone\s+(?:of|were|was|are|is)\b|\balready\s+(?:on|in|there|done|set)\b",
+                               re.IGNORECASE)
 _QUOTED_RE = re.compile(r"\"[^\"\n]{0,400}\"|\u201c[^\u201d\n]{0,400}\u201d")
 
 
@@ -438,7 +442,8 @@ class Proof:
                 found.append(M_EMPTY_FILE)
             made = self._made | ({"file"} if full else set())
             if not self._more:            # (what they typed since may have taken any of it back)
-                found += [words for kinds, words in asks_of(self._goal) if not kinds & made]
+                told = bool(_NOTHING_TO_DO_RE.search((summary or "")[:TEXT_READ_CAP]))
+                found += [words for kinds, words in asks_of(self._goal) if not kinds & made and (words == M_FILE or not told)]
                 if _pc_asks(self._goal) - self._pc:
                     found.append(M_PC)
                 if _sites_asked(self._goal) - self._reached:

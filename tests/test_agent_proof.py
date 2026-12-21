@@ -328,6 +328,14 @@ class RecordsTests(ProofCase):
                 self.missing(text)
                 self.assertLess(time.monotonic() - began, 5.0)
 
+    def test_there_was_nothing_to_change(self) -> None:
+        self.records("Delete the old screenshots from my desktop")
+        self.ran("files_list", "No files.", place="Desktop")
+        for summary in ("There were no screenshots on your desktop.", "Nothing needed deleting."):
+            self.assertEqual(self.missing(summary), ())
+        self.assertEqual(self.missing("Your desktop is tidy."), (proof.M_FILES,))
+        self.assertEqual(self.missing("There were none left. I deleted the old ones."), (proof.M_FILES,))
+
     def test_what_the_owner_typed_since_may_have_changed_it(self) -> None:
         self.records("Compare three quiet laptops and save it in a file")
         self.page()
