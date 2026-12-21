@@ -65,7 +65,7 @@ class SameCallTests(GuardCase):
     def test_what_really_differs_is_another_call(self) -> None:
         self.assertFalse(self.same("web_search", {"query": "quiet laptops"}, {"query": "quiet laptops 2026"}))
         self.assertFalse(self.same("open_page", {"number": 1}, {"number": 2}))
-        self.assertFalse(self.same("read_more", {"offset": 0}, {"offset": 5000}))
+        self.assertTrue(self.same("open_thing", {"ref": "f1"}, {"ref": "f1", "show_in_folder": False}))
         self.assertFalse(self.same("write_file", {"name": "a.yml", "text": "a:\n  b: 1"},
                                    {"name": "a.yml", "text": "a:\nb: 1"}))
 
@@ -116,7 +116,7 @@ class ReadingTests(GuardCase):
         self.assertEqual(said, [GO, GO, TELL, GO, STOP])
 
     def test_reading_on_never_trips_it(self) -> None:
-        said = [self.do("read_more", page_text(f"Part {number}"), offset=number * 5000) for number in range(30)]
+        said = [self.do("read_more", page_text(f"Part {number}")) for number in range(30)]
         self.assertEqual(set(said), {GO})
 
     def test_a_page_that_changes_a_little_each_time_is_news(self) -> None:
@@ -149,6 +149,13 @@ class ReadingTests(GuardCase):
         said = [self.do("web_search", tools.error(f"Too fast: wait {number} s", tools.RATE), query="laptops")
                 for number in range(9, 4, -1)]
         self.assertEqual(said, [GO, GO, TELL, GO, STOP])
+
+    def test_a_report_refused_over_and_over(self) -> None:
+        said = [self.do("finish", tools.error("1 of those outputs is not a file."), summary=f"Done {number}", outcome="done")
+                for number in range(5)]
+        self.assertNotIn(STOP, said[:4])
+        self.assertEqual(self.many(5, "finish", tools.error("not a file"), summary="Done", outcome="done"),
+                         [GO, GO, TELL, GO, STOP])
 
     def test_the_owner_s_word_starts_it_again(self) -> None:
         self.many(4, "web_search", "the same list", query="quiet laptops")
@@ -209,6 +216,40 @@ class ChangingTests(GuardCase):
             said += [self.do("click", "Clicked.", ref="e7") for _ in range(2)]
             self.do("list_controls", page_text("Add" + " Delete" * (number + 1) * 2))
         self.assertEqual(said, [GO, GO, GO, GO, GO, HOLD])
+
+    def test_a_look_elsewhere_is_no_look_at_this_page(self) -> None:
+        """Cards, files and the PC are no page's; and two tabs read in turn are no page that changes."""
+        self.context.web = SimpleNamespace(book=SimpleNamespace(address=lambda _n: ""))
+        for name, args in (("propose_action", {"lines": ["To-do: water plants"]}), ("write_file", {"name": "a", "text": "b"})):
+            self.guard = RepeatGuard()
+            said = []
+            for number in range(4):
+                said.append(self.do(name, "Done.", **args))
+                self.do("read_more", page_text(f"Address: {PAGE}\nabc{'xyz'[number % 3]}q defgh{'ijk'[number % 3]} lmnop{number}"))
+            self.assertEqual(said, [GO, GO, HOLD, STOP])
+        self.guard = RepeatGuard()
+        for number in range(2):
+            self.do("list_controls", page_text(f"Address: {PAGE}/{number}\nContinue"))
+        said = []
+        for number in range(8):
+            said.append(self.do("click", "Clicked.", ref="e7"))
+            self.do("list_controls", page_text(f"Address: {PAGE}/{number % 2}\nContinue"))
+            if said[-1] == STOP:
+                break
+        self.assertEqual(said, [GO, GO, HOLD, STOP])
+
+    def test_a_plain_number_of_the_owner_s(self) -> None:
+        self.guard = RepeatGuard("skip three songs")
+        self.assertEqual(self.many(4, "pc_control", "Skipped.", kind="media", action="next"), [GO, GO, GO, HOLD])
+        self.guard = RepeatGuard("put 8 tickets in the basket on example.org")
+        self.do("list_controls", page_text("Tickets 0"))
+        said = []
+        for number in range(1, 9):
+            said.append(self.do("click", "Clicked.", ref="e7"))
+            self.do("list_controls", page_text(f"Tickets {number}"))
+        self.assertEqual(set(said), {GO})
+        self.assertEqual([repeats.owner_number(words) for words in ("at 9:30", "a 1300 dollar one", "two or 6 of them", "")],
+                         [0, 1, 6, 0])
 
     def test_as_often_as_the_owner_asked(self) -> None:
         for goal, times in (("click Add Element five times", 5), ("Press + 8 times, then stop", 8), ("give it 12 clicks", 12)):

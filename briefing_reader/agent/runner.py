@@ -1338,7 +1338,8 @@ class AgentRun:
             result = policy.gate(tool, args if isinstance(args, Mapping) else {}, self._firewall)
             gated = result is not None
         key = ""
-        if held is None and tool is not None:
+        asking = gated and result is not None and result.code in (WAITING, CARD_BUSY)      # a card of the owner's is up for it
+        if held is None and tool is not None and not asking:
             key, verdict = self._repeats.before(tool, args, self._context)
             if verdict:                                         # a change made too often already: not made again
                 result = self._repeating(tool, verdict)
@@ -1628,13 +1629,13 @@ class AgentRun:
     def _tool_finish(self, outcome: str, summary: str, outputs: tuple[str, ...]) -> str | None:
         """The report, taken; or, once, words back to the model: "done" that the run's records don't show (agent.proof).
         The second time it ends as partly done, in true words. An honest partial or failed is taken as it is."""
+        missing = self._unproven(summary, outputs) if outcome == OUTCOME_DONE else ()     # (reads the folder: no lock held)
         with self._lock:
             if self._wrap_up_code and outcome == OUTCOME_DONE:
                 outcome = OUTCOME_PARTIAL             # the owner stopped it, or never answered: never "all of it"
             if self._wrap_up_code == C_REPEATED:
                 self._finish_code, summary = C_REPEATED, REPEATED_REPORT + summary
             if outcome == OUTCOME_DONE:
-                missing = self._unproven(summary, outputs)
                 if missing and not self._sent_back:
                     self._sent_back = True
                     logger.info("Agent %s: done was sent back: %d thing(s) not in its records", self.run_id, len(missing))

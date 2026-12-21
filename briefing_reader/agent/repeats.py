@@ -23,7 +23,9 @@ CHANGING (a click, typing, a choice, a press, a card, an open, a PC control, a f
 call alone, whatever it came back with, and nothing read elsewhere clears it. Twice is allowed; the third is not made
 until the page has been looked at and showed something else, and then twice more, CHANGED_LIMIT in all. A page where only
 a clock or a counter moves is "something else" but not a new page: only NEW_WORDS new words on it start the count again.
-As often as the owner's own words ask ("click it six times") is always allowed. A control is known by its page, its role
+As often as the owner's own words ask ("click it six times") is always allowed; a plain number of theirs ("8 tickets",
+"skip three songs") lifts CHANGED_LIMIT and counts for the PC's controls. A look counts for the controls of that page
+alone. A control is known by its page, its role
 and its name, so a page that renumbers its controls each time hides nothing; two controls of one name in one list are
 told apart by their ref.
 
@@ -59,6 +61,7 @@ MAX_TELLS = 2                         # a task is told this often in all (one lo
 # Changes by their name; the rest of a drive tool's calls only look or move about.
 _DRIVE_CHANGES = frozenset({"type_text", "choose", "click", "press"})
 _DRIVE_LOOKS = frozenset({"list_controls", "look_at_page", "read_more"})      # what shows whether a click did anything
+_ADDRESS_RE = re.compile(r"^Address: (\S+)", re.MULTILINE)                     # the page a look was of (tools' own row)
 _SEARCHES = {"web_search": "query", "mail_search": "words", "files_find": "words"}    # words in any order
 _MARK_ID_RE = re.compile(r' id="[0-9a-f]{8}"')                                # untrusted()'s random mark
 _BLOCK_RE = re.compile(r'<untrusted source="[^"]*" id="([0-9a-f]{8})">\n(.*?)\n</untrusted id="\1">', re.DOTALL)
@@ -66,6 +69,7 @@ _WORD_RE = re.compile(r"[^\W\d_]{2,}")
 _DIGITS_RE = re.compile(r"\d+")
 _NUMBERS = {word: number for number, word in enumerate(
     "one two three four five six seven eight nine ten eleven twelve".split(), start=1)}
+_NUMBER_RE = re.compile(rf"(?<![:.$\w])(\d{{1,3}}|{'|'.join(_NUMBERS)})\b(?![:.]\d)", re.IGNORECASE)
 _TIMES_RE = re.compile(rf"\b(\d{{1,3}}|{'|'.join(_NUMBERS)})\s*(?:more\s+)?(?:times|clicks|x)\b", re.IGNORECASE)
 
 TELL_TEXT = ("(Jarvis: you have made this same call several times and nothing new came of it. Do not make it again. Try "
@@ -90,6 +94,12 @@ def owner_times(words: str) -> int:
     return min(max(named, default=0), OWNER_TIMES_MAX)
 
 
+def owner_number(words: str) -> int:
+    """The largest plain number of theirs up to OWNER_TIMES_MAX (no time of day, no price): 0 for none."""
+    named = (int(found) if found.isdecimal() else _NUMBERS[found.casefold()] for found in _NUMBER_RE.findall(words or ""))
+    return max((number for number in named if number <= OWNER_TIMES_MAX), default=0)
+
+
 def _changes(tool: Tool) -> bool:
     if tool.tier == TIER_DRIVE:
         return tool.name in _DRIVE_CHANGES
@@ -112,6 +122,14 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8", "replace")).hexdigest()
 
 
+def _page(args: Any, ctx: RunContext) -> str:
+    """The address of the page a drive call's control is on, "" when it is not known."""
+    session = ctx.web if isinstance(ctx.web, drive.DriveSession) else None
+    ref = args.get("ref") if isinstance(args, Mapping) else None
+    address = session.known_as(ref)[0] if session is not None else ""
+    return normalize_url(address) if address else ""
+
+
 def _control(ref: Any, ctx: RunContext) -> list[Any]:
     """The control ``ref`` is, as a person would know it: its page, role and name; and its ref when others there share
     both. The ref alone when it is not in the list."""
@@ -126,7 +144,8 @@ def call_key(tool: Tool, args: Any, ctx: RunContext) -> str:
     """See the module docs. A digest: it holds none of the call's words."""
     if not isinstance(args, Mapping):
         return _digest([tool.name, _plain(args)])
-    rest = {name: value for name, value in args.items() if name != "line"}      # a spoken line is no part of what it does
+    # A spoken line is no part of what it does, and what is left at nothing is as good as not there.
+    rest = {name: value for name, value in args.items() if name != "line" and value not in (None, False, "")}
     field = ADDRESS_FIELDS.get(tool.name)
     if tool.name == "open_page" and "number" in rest and ctx.web is not None:
         rest["url"] = ctx.web.book.address(rest.pop("number")) or args["number"]
@@ -153,7 +172,8 @@ def _outcome(result: ToolResult) -> str:
 class _Change:
     """One change, by its call: how often it was made, and what was seen of it since."""
 
-    def __init__(self) -> None:
+    def __init__(self, page: str | None) -> None:
+        self.page = page                  # the page its control is on; None: it is no page's (a card, a file, the PC)
         self.made = 0
         self.unseen = 0                   # ... since the page was last seen to change
         self.told = False
@@ -164,13 +184,13 @@ class RepeatGuard:
 
     def __init__(self, goal: str = "") -> None:
         self._lock = threading.Lock()
-        self._times = owner_times(goal)
+        self._times, self._number = owner_times(goal), owner_number(goal)
         self._had: set[tuple[str, str]] = set()          # every (call, what it came to) of this run
         self._stale: Counter[tuple[str, str]] = Counter()     # ... had again since the last news
         self._streak_told = False
         self._changes: dict[str, _Change] = {}
         self._page_words: set[str] = set()
-        self._shown: dict[str, str] = {}  # what each way of looking at the page showed last
+        self._shown: dict[tuple[str, str], str] = {}     # what each way of looking at each page showed last
         self._tells = 0
 
     def __repr__(self) -> str:            # counts only
@@ -180,9 +200,11 @@ class RepeatGuard:
         key = call_key(tool, args, ctx)
         if not _changes(tool):
             return key, GO
+        page = _page(args, ctx) if tool.tier == TIER_DRIVE else None
         with self._lock:
-            change = self._changes.setdefault(key, _Change())
-            if change.made < self._times or (change.unseen < CHANGE_LIMIT and change.made < CHANGED_LIMIT):
+            change = self._changes.setdefault(key, _Change(page))
+            asked = max(self._times, self._number if tool.name == "pc_control" else 0)
+            if change.made < asked or (change.unseen < CHANGE_LIMIT and change.made < self._most()):
                 change.made += 1          # taken before it is made: two at once are two
                 change.unseen += 1
                 return key, GO
@@ -192,6 +214,9 @@ class RepeatGuard:
             self._tells += 1
             return key, HOLD
 
+    def _most(self) -> int:
+        return max(CHANGED_LIMIT, self._number + 1)      # (one over: they may count from what is there)
+
     def dropped(self, key: str) -> None:
         with self._lock:
             change = self._changes.get(key)
@@ -200,8 +225,8 @@ class RepeatGuard:
                 change.unseen = max(0, change.unseen - 1)
 
     def after(self, key: str, tool: Tool, result: ToolResult) -> str:
-        if tool.tier in (TIER_WAIT, TIER_END):
-            return GO                     # the owner's answer, or the report, comes next
+        if tool.tier in (TIER_WAIT, TIER_END) and not result.is_error:
+            return GO                     # the owner's answer, or the end, comes next
         # Input that does not fit is one mistake however it is dressed: known by what Jarvis said of it.
         call = _digest([tool.name, BAD_INPUT]) if result.code == BAD_INPUT else key
         this = (call, _outcome(result))
@@ -240,24 +265,29 @@ class RepeatGuard:
         words = {word.casefold() for word in _WORD_RE.findall(untrusted_text(result.text))}
         fresh = len(words - self._page_words) >= NEW_WORDS
         self._page_words |= words
-        if tool.name == "click":
-            return                        # its own answer says it opened, not what came of the click before it
-        now, before = _digest(body), self._shown.get(tool.name)
-        moved = before is not None and now != before
-        self._shown[tool.name] = now
+        found = _ADDRESS_RE.search(result.text)
+        page = normalize_url(found[1]) if found else ""         # "" (a picture): the page on show, whichever that is
+        this = (tool.name, page)
+        now, before = _digest(body), self._shown.get(this)
+        self._shown[this] = now
+        # A click's own page says what it opened, not what came of the click before it: only new words count there.
+        moved = tool.name != "click" and before is not None and now != before
         for change in self._changes.values():
+            if change.page is None or (page and change.page and change.page != page):
+                continue
             if fresh:
                 change.made = 0
             if not (moved or fresh or (before is None and change.told)):      # (a first look is no change, but it looked)
                 continue
             change.unseen = 0
-            if change.told and change.made < CHANGED_LIMIT:       # it looked, as it was told to, and there was something
+            if change.told and change.made < self._most():        # it looked, as it was told to, and there was something
                 change.told = False
                 self._tells -= 1
 
     def owner_spoke(self, words: str = "") -> None:
         with self._lock:
             self._times = max(self._times, owner_times(words))
+            self._number = max(self._number, owner_number(words))
             self._had.clear()
             self._stale.clear()
             self._streak_told = False
@@ -265,4 +295,4 @@ class RepeatGuard:
 
 
 __all__ = ["GO", "HOLD", "HOLD_TEXT", "RepeatGuard", "STOP", "STOP_AT_A_WAIT_TEXT", "STOP_TEXT", "TELL", "TELL_TEXT",
-           "call_key", "owner_times", "untrusted_text"]
+           "call_key", "owner_number", "owner_times", "untrusted_text"]

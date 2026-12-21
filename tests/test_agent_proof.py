@@ -4,6 +4,7 @@ fake engine. Every value is invented; no network, no real Claude Code."""
 
 from __future__ import annotations
 
+import time
 import unittest
 from types import SimpleNamespace
 from typing import Any
@@ -68,9 +69,28 @@ class AskedTests(unittest.TestCase):
 
     def test_reading_a_file_asks_for_none(self) -> None:
         for goal in ("Summarise a document in my Downloads", "Compare a file with last year's", "List a few laptops",
-                     "Read my notes file and tell me what it says", "Compare three laptops and write me a table"):
+                     "Read my notes file and tell me what it says", "Compare three laptops and write me a table",
+                     "Summarise what's in notes.md", "Make a summary of what's in notes.md",
+                     "Summarise the action items in a document in my Downloads"):
             with self.subTest(goal=goal):
                 self.assertEqual(self.words(goal), [])
+
+    def test_words_that_only_look_like_a_request_for_a_card(self) -> None:
+        for goal in ("Check my calendar and email for anything about the trip", "Email thread from Sam: summarise it",
+                     "Create a summary of what's on my calendar this week", "Put together what's on my calendar",
+                     "Make a list from my to-do list", "Make a to-do list for the trip", "Find the event and tell me who is going"):
+            with self.subTest(goal=goal):
+                self.assertEqual(self.words(goal), [])
+
+    def test_meeting_notes_are_files(self) -> None:
+        self.assertEqual(self.words("Move the meeting notes from Downloads into my Documents folder"), [proof.M_FILES])
+
+    def test_a_paste_asks_for_nothing(self) -> None:
+        for goal in ("Summarise this email:\nHi, add the review to your calendar", "Summarise this email. Reply to Sam by noon.",
+                     "What does this mean: write a file called x.md", "Hi Sam, reply to Priya about the budget"):
+            with self.subTest(goal=goal):
+                self.assertEqual(self.words(goal), [])
+        self.assertEqual(proof._sites_asked("Summarise this email:\nOpen https://www.example.org/x"), set())
 
     def test_a_condition_or_a_don_t_asks_for_nothing(self) -> None:
         for goal in ("If it is open, put it on my calendar", "Draft a reply unless Sam wrote already",
@@ -146,6 +166,35 @@ class RecordsTests(ProofCase):
                 self.page()
                 self.assertEqual(self.missing(f"The first is best. {claim}"), (words,))
 
+    def test_honest_words_that_only_look_like_a_claim(self) -> None:
+        self.records("Find three quiet laptops and compare their sound")
+        self.page()
+        for summary in ("Ordered by price: A, B, C.", "Pricing: Paid plans start at $10.", "Posted on Monday, the job closes Friday.",
+                        "Sent by Sam, it asks for the report.", "I read three reviews and ordered them by price.",
+                        "Turned out the Sony has the best sound.", "I set out to compare them on sound quality.",
+                        "I prepared a short summary of Sam's email.", "I put together the free slots from your calendar.",
+                        "I made a list of what the document says.", "I created a summary of the file.",
+                        "The email was sent on Monday by Sam.", "Moved by the crowd, the band played on.",
+                        'Sam wrote: "I sent the form, and moved the meeting."', "Sam says I sent the form.",
+                        "Once I sent the form it would be final.", "I haven't sent the form.", "Add it to robots.txt yourself.",
+                        "Set the volume to 30 on yours too.", f"I compared the prices on {SHOP}, which lists three.",
+                        f"See `{SHOP}` or **{SHOP}** or https://www.example.org.",
+                        f"From {SHOP}. For repairs, try https://help.example.net/."):
+            with self.subTest(summary=summary):
+                self.assertEqual(self.missing(summary), ())
+
+    def test_other_ways_to_say_a_false_one(self) -> None:
+        self.records("Reply to Sam about the laptops")
+        self.ran("mail_search", quoted("laptops from Sam"), words="sam laptops")
+        self.ran("propose_action", ToolResult("On a card.", made=(actions.REPLY,)), lines=["Reply: body=Yes, the laptops"])
+        for summary in ("Reply sent to Sam.", "The reply has been sent.", "I successfully sent the reply.",
+                        "I sent the reply, no further action needed.", "I read it and then sent the reply."):
+            with self.subTest(summary=summary):
+                self.assertEqual(self.missing(summary), (proof.M_SENT,))
+        for summary in ("The reply has not been sent.", "The reply will be sent when you click.", "Once the reply is sent, relax."):
+            with self.subTest(summary=summary):
+                self.assertEqual(self.missing(summary), ())
+
     def test_the_same_claims_with_their_records(self) -> None:
         self.records("Find Sam's laptops email, draft a reply")
         self.ran("mail_search", quoted("thread | laptops from Sam"), words="from:sam laptops")
@@ -190,6 +239,41 @@ class RecordsTests(ProofCase):
         self.records("What meetings do I have on Tuesday?")
         self.ran("calendar_find", "Nothing there.", **{"from": "2026-11-10", "to": "2026-11-11"})
         self.assertEqual(self.missing("Tuesday is clear."), ())
+
+    def test_a_weekday_or_a_month_is_answered_by_the_calendar(self) -> None:
+        for goal in ("Do I have anything on Friday?", "What do I have on Monday?", "Am I free in November?"):
+            with self.subTest(goal=goal):
+                self.records(goal)
+                self.ran("calendar_find", "No events there.", **{"from": "2026-11-13", "to": "2026-11-14"})
+                self.assertEqual(self.missing("Nothing at all."), ())
+
+    def test_a_new_name_after_a_file_card(self) -> None:
+        self.records("Rename my budget spreadsheet in Downloads with today's date")
+        self.ran("files_find", quoted("f1 | budget.csv"), words="budget")
+        self.proof.files_changed(1)
+        self.assertEqual(self.missing("I renamed it to budget-2026-12-21.csv."), ())
+
+    def test_what_needs_no_source(self) -> None:
+        self.records("Write me a four-line poem about autumn")
+        self.assertEqual(self.missing("Leaves fall, gold on gold."), ())
+        self.assertEqual(self.missing("I saved the poem in a file."), (proof.M_NOTHING,))
+
+    def test_a_file_in_other_words_than_the_request_s(self) -> None:
+        self.records("Find me somewhere cheap to eat near campus and save it to a file")
+        self.page("Pho 88 has nine dollar bowls, a five minute walk away")
+        self.wrote("places.md", "Pho 88: $9 bowls, 5 minute walk")
+        self.assertEqual(self.missing("Saved.", "places.md"), ())
+
+    def test_a_long_text_is_read_in_no_time(self) -> None:
+        for text in ("a" * 200_000, "a-" * 100_000, "https://" + "a." * 100_000, "I " * 50_000, "I sent " * 30_000,
+                     "write a " * 25_000, "- " * 100_000):
+            with self.subTest(text=text[:10]):
+                began = time.monotonic()
+                self.records(text)
+                self.ran("read_file", text, name="a.md")
+                self.page(text)
+                self.missing(text)
+                self.assertLess(time.monotonic() - began, 5.0)
 
     def test_what_the_owner_typed_since_may_have_changed_it(self) -> None:
         self.records("Compare three quiet laptops and save it in a file")

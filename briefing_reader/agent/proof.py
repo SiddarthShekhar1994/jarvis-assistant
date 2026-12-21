@@ -18,15 +18,18 @@ not a spoken line, not a question. The model's report is read only for what it c
     1. Something was done at all.
     2. What the owner's request plainly asks for was made: a file; a reply, an event, a to-do, an answer to an
        invitation or a moved meeting on a card; files moved; the PC's volume, timer and so on; a page at each address
-       they typed. Read from the request alone, a clause at a time, and only when it opens with the verb: a clause with a
-       condition or a "don't" in its sentence asks for nothing here, and neither does any once the owner typed more.
-    3. What the report says was done has a record of its kind ("I sent ...", "I moved ...", "I saved it in x.md"), but in
-       a sentence that says it was not, or that it waits for the owner. A file or an address it names was seen.
-    4. What was read or written is about what they asked: some of the request's own words stand in it. A real file about
-       something else proves nothing.
+       they typed. Read from the request alone, a clause at a time, and only when it opens with the verb and names where
+       it goes ("on my calendar"). A clause with a condition or a "don't" in its sentence asks for nothing here, nor does
+       anything they pasted (_spoken), nor any of it once the owner typed more.
+    3. What the report says Jarvis did has a record of its kind: "I sent the reply", "Moved the letter to Documents",
+       "I saved it in x.md". Only a deed of his own with its object right after it: "Ordered by price", "Sent by Sam" and
+       "I haven't sent it" say no such thing. Its links: one of them at least was seen or opened.
+    4. What was read or written is about what they asked: a word of the request stands in it. A file may share its words
+       with what was read instead. A real file about something else proves nothing.
 
 The honest limit: this matches words and kinds, not meaning. It can't tell a wrong answer from a right one, nor two of
-three things done from three. It errs to letting an honest report by: a rule that isn't sure asks for nothing.
+three things done from three. It errs to letting an honest report by: a rule that isn't sure asks for nothing, and what
+can be written with no source (a poem, a translation) needs none.
 """
 
 from __future__ import annotations
@@ -77,7 +80,8 @@ _PC, _OPENED, _FILES, _SENT = "pc", "opened", "files", "sent"       # records th
 
 # The words of a request that say where to look: that place was looked in, whatever it held ("Nothing on Tuesday").
 _PLACES = {
-    "calendar_find": "calendar meeting event schedule agenda diary appointment free busy tomorrow today week",
+    "calendar_find": "calendar meeting event schedule agenda diary appointment free busy tomorrow today week"
+                     " have doing anything something plan",
     "contacts_find": "contact address who person people",
     "memory_read": "note remember memory preference",
     "conversation_read": "said discussed conversation talked that earlier",
@@ -96,13 +100,16 @@ table short brief quick simple nice good best top new latest recent current one 
 ten first second third few several number name names named word words line lines thing things something anything everything
 website site www com org net web online internet link links source sources fact facts info information detail details result results answer
 question let know help work working task job done finish open close start stop turn keep into called format section html
+monday tuesday wednesday thursday friday saturday sunday weekend january february march april may june july august
+september october november december morning afternoon evening night tonight yesterday week month year hour minute date
 markdown text csv json folder sure able way ways time times day days today tomorrow well known include including plus
 """.split())
 _WORD_RE = re.compile(r"[^\W_]+(?:['\u2019][^\W_]+)?")
 _LINK_RE = re.compile(r"https?://[^\s<>\"'|)\]]+", re.IGNORECASE)
 _KINDS = r"(?:md|txt|csv|tsv|json|html?|css|svg|xml|ya?ml|log)"
-_NAME_RE = re.compile(rf"[\w-]+\.{_KINDS}\b(?!\.\w)", re.IGNORECASE)
-TEXT_READ_CAP = 200_000               # characters of one result looked at
+_NAME_RE = re.compile(rf"(?<![\w-])[\w-]{{1,100}}\.{_KINDS}\b(?!\.\w)", re.IGNORECASE)      # (bounded: a long run costs no time)
+_LINK_TAIL = ".,;:!?*`_'\"\u2019\u201d"
+TEXT_READ_CAP = 100_000               # characters of one result looked at
 STEM_CAP = 7
 
 _SENTENCE_RE = re.compile(r"(?<=[.!?;:])\s+|\n+")
@@ -112,47 +119,86 @@ _LEAD_RE = re.compile(r"^(?:(?:please|then|and|also|next|finally|now|jarvis|ok|o
 _UNSURE_RE = re.compile(r"\b(?:if|unless|otherwise|in case|maybe|perhaps|don'?t|do not|never|without|instead|except|avoid|"
                         r"rather than|or)\b", re.IGNORECASE)
 
-_THING = r"(?:(?:an?|the|my|our|his|her|their|him|them|me|us|back|to|short|quick|polite|new|[\w-]+'s)\s+){0,4}"
 _FILE_NOUN = r"(?:file|csv|html|markdown|spreadsheet|document|web\s?page|webpage)"
-_GAP = r"(?:(?!(?:and|or|of|for|from|about|to|with|in|copy|zip)\b)[\w-]+\s+){0,4}"
+_PREPS = r"(?:and|or|of|for|from|about|to|with|in|on|copy|zip|what|that|which)"
+_GAP = rf"(?:(?!{_PREPS}\b)[\w'\u2019-]+\s+){{0,4}}"             # up to four words of a noun's own: "a short polite"
+_BETWEEN = r"(?:(?!\b(?:of|about|from|what|what's|is|are)\b).)*?"      # ... the file named after these is one to read
 _WRITES = r"(?:write|create|make|save|build|export|produce|generate|compile)"      # ("Summarise a file" reads one)
-_MAKES = r"(?:write|create|make|save|build|put|export|produce|generate|compile|compare|summari[sz]e|list|collect|turn)"
-_FILE_ASK_RE = re.compile(rf"^{_WRITES}\s+(?:me\s+|us\s+|up\s+)*an?\s+{_GAP}{_FILE_NOUN}\b"
-                          rf"|^{_MAKES}\b.*\b(?:in|as|into|to)\s+an?\s+{_GAP}{_FILE_NOUN}\b"
-                          rf"|^{_MAKES}\b.*\b(?:in|as|into|to|called|named)\s+[\w-]+\.{_KINDS}\b", re.IGNORECASE)
+_PUTS = r"(?:write|save|put|store|export|compile|collect)"
+_FILE_ASK_RE = re.compile(rf"^{_WRITES}\s+(?:me\s+|us\s+|up\s+)*an?\s+{_GAP}{_FILE_NOUN}\b(?!\s+(?:summary|list|review)\b)"
+                          rf"|^(?:{_WRITES}|{_PUTS})\b.*\b(?:in|as|into|to)\s+an?\s+{_GAP}{_FILE_NOUN}(?=$|\s+(?:called|named|with|for)\b)"
+                          rf"|^{_PUTS}\b{_BETWEEN}\b(?:in|as|into|to)\s+(?:an?\s+{_GAP}{_FILE_NOUN}\b|[\w-]+\.{_KINDS}\b)"
+                          rf"|^(?:{_WRITES}|compare|summari[sz]e|list|turn)\b{_BETWEEN}\b(?:as|into|to|called|named)\s+"
+                          rf"(?:an?\s+{_GAP}{_FILE_NOUN}\b|[\w-]+\.{_KINDS}\b)", re.IGNORECASE)
+_MINE = r"(?:my|the|our|your)\s+(?:[\w-]+\s+)?"
+_MEETING = r"(?:meeting|call|appointment|event)\b(?!\s+(?:notes?|minutes|files?|agenda|recordings?|documents?|slides)\b)"
 _ASKS = (          # (a draft may be a file of the task's own)
-    (re.compile(rf"^(?:draft|write|send|compose|prepare)\s+{_THING}(?:reply|response|e-?mail|mail)\b"
-                r"|^(?:reply|respond)\s+to\b|^e-?mail\s+[\w.+-]+", re.IGNORECASE), _MAIL | {_SENT, "file"}, M_MAIL),
-    (re.compile(r"^(?:add|put|create|schedule|block)\b.*\b(?:calendar|diary)\b", re.IGNORECASE), _EVENT, M_EVENT),
-    (re.compile(r"^(?:add|put|create|make)\b.*\b(?:to-?do|reminder)\b|^remind\s+me\b", re.IGNORECASE), _TODO | {_PC}, M_TODO),
-    (re.compile(r"^(?:(?:accept|decline)\b.*\b(?:invite|invitation|meeting|event)|rsvp)\b", re.IGNORECASE), _RSVP, M_RSVP),
-    (re.compile(r"^(?:move|reschedule|cancel|postpone)\b.*\b(?:meeting|event|call|appointment)\b", re.IGNORECASE), _MOVE,
-     M_MOVE),
-    (re.compile(r"^(?:move|copy|rename|zip|delete|bin|recycle)\b.*\b(?:files?|folders?|downloads|documents|desktop)\b",
+    (re.compile(rf"^(?:draft|write|send|compose|prepare)\s+{_GAP}(?:reply|response|e-?mail|mail)\b"
+                rf"(?!\s+(?:summary|list|report)\b)|^(?:reply|respond)\s+to\b", re.IGNORECASE), _MAIL | {_SENT, "file"},
+     M_MAIL),
+    (re.compile(r"^(?:move|rename|zip|delete|bin|recycle)\b.*\b(?:files?|folders?|downloads|documents|desktop)\b",
                 re.IGNORECASE), frozenset({_FILES}), M_FILES),
+    (re.compile(rf"^(?:add|put|schedule|block)\b(?!\s+(?:together|what)\b)(?!.*\b(?:table|list|file|summary|report)\b).*"
+                rf"\b(?:to|on|in|into)\s+{_MINE}(?:calendar|diary)\b", re.IGNORECASE), _EVENT, M_EVENT),
+    (re.compile(rf"^(?:add|put)\b.*\b(?:to|on)\s+{_MINE}to-?dos?\b|^(?:add|create|make|set)\s+(?:me\s+)?(?:an?|the)\s+"
+                rf"{_GAP}(?:to-?do|reminder)\b(?!\s+list)|^remind\s+me\b", re.IGNORECASE), _TODO | {_PC}, M_TODO),
+    (re.compile(r"^(?:(?:accept|decline)\b.*\b(?:invite|invitation|meeting|event)|rsvp)\b", re.IGNORECASE), _RSVP, M_RSVP),
+    (re.compile(rf"^(?:move|reschedule|cancel|postpone)\s+{_GAP}{_MEETING}", re.IGNORECASE), _MOVE, M_MOVE),
 )
-# What a report says the task did: the first person, or a sentence that opens with the deed ("Sent the reply.").
-_DID = r"(?:^|\bi(?:'ve|\u2019ve| have)?\s+(?:also\s+|then\s+|just\s+|now\s+|already\s+)*|^i\b.*\band\s+)"
+# What needs no source: it is made up, or worked out from the words themselves.
+_FROM_ITSELF_RE = re.compile(r"\b(?:poem|story|song|haiku|limerick|joke|toast|speech|slogan|caption|lyrics|riddle|essay|ideas?|"
+                             r"translat\w+|rewrit\w+|rephras\w+|proofread\w*|brainstorm\w*|calculat\w+)\b", re.IGNORECASE)
+_READS_RE = re.compile(r"\b(?:open|read|visit|go|check|look|see|summari[sz]e|compare|find|get|tell|what|use)\b", re.IGNORECASE)
+_PASTE_RE = re.compile(r"\n|:(?=\s)|\b(?:this|the following|below)\s+(?:e-?mail|mail|message|text|note|letter|post)\b"
+                       r"|\b(?:hi|hello|dear)\s+(?!jarvis\b)\w+\s*,", re.IGNORECASE)
+# What a report says Jarvis did: "I sent the reply", "I read it and sent the reply", or a sentence that opens so ("Sent the
+# reply to Sam."). Its object comes right after the verb, so what only looks like one ("Ordered by price") is none.
+_ADVERB = r"(?:(?:also|then|just|now|already|successfully|finally|even|since)\s+)*"
+_I = rf"\bI(?:'ve|\u2019ve|\s+have)?\s+(?:[^.!?;\n]{{1,120}}?\band\s+)?{_ADVERB}"
+_DID = rf"(?:^|{_I})"
+_OBJECT = r"(?:the|your|a|an|it|them|him|her|this|that|these|those|both|all|\d+|one|two|three|four|five)\b"
 _CLAIMS = (
-    (re.compile(rf"{_DID}(?:sent|e-?mailed|submitted|posted|booked|ordered|paid)\b", re.IGNORECASE), frozenset({_SENT}),
-     M_SENT),
-    (re.compile(rf"{_DID}(?:moved|renamed|deleted|recycled|binned|zipped)\b", re.IGNORECASE), frozenset({_FILES}), M_FILES),
-    (re.compile(rf"{_DID}(?:set|turned|muted|unmuted|paused|started|lowered|raised)\b.*\b(?:volume|sound|timer|music|focus mode)\b",
-                re.IGNORECASE), frozenset({_PC}), M_PC),
-    (re.compile(rf"{_DID}(?:drafted|prepared|proposed)\b.*\b(?:reply|response|e-?mail)\b", re.IGNORECASE),
-     _MAIL | {"file"}, M_MAIL),
-    (re.compile(rf"{_DID}(?:added|put|created|proposed)\b.*\b(?:to-?do|reminder)\b", re.IGNORECASE),
+    (re.compile(rf"{_DID}(?:sent|e-?mailed|submitted)\s+(?:off\s+)?{_OBJECT}|{_I}(?:booked|bought|posted)\s+{_OBJECT}",
+                re.IGNORECASE), frozenset({_SENT}), M_SENT),
+    (re.compile(rf"{_DID}(?:moved|renamed|deleted|recycled|binned|zipped)\s+{_OBJECT}", re.IGNORECASE),
+     frozenset({_FILES, "file"}) | _MOVE, M_FILES),
+    (re.compile(rf"{_I}(?:set|turned|muted|unmuted|paused|started|lowered|raised)\s+(?:up\s+|down\s+|off\s+|on\s+)?"
+                rf"(?:the|your|a)\s+{_GAP}(?:volume|sound|timer|music|focus mode)\b(?!\s+quality)", re.IGNORECASE),
+     frozenset({_PC}), M_PC),
+    (re.compile(rf"{_DID}(?:drafted|prepared|proposed|written|wrote)\s+(?:an?|the|your|him|her|them)\s+{_GAP}"
+                r"(?:reply|response|e-?mail)\b(?!\s+(?:summary|list|report)\b)", re.IGNORECASE), _MAIL | {"file", _SENT}, M_MAIL),
+    (re.compile(rf"{_DID}(?:added|created|set|made)\s+(?:an?|the|your)\s+{_GAP}(?:to-?do|reminder)\b(?!\s+list)"
+                rf"|{_DID}(?:added|put)\s+{_OBJECT}[^.!?\n]{{0,80}}?\b(?:to|on)\s+{_MINE}to-?dos?\b", re.IGNORECASE),
      _TODO | {_PC, "file"}, M_TODO),
-    (re.compile(rf"{_DID}(?:added|put|created|proposed)\b.*\bcalendar\b", re.IGNORECASE), _EVENT | {"file"}, M_EVENT),
-    (re.compile(rf"{_DID}(?:saved|wrote|written|created|made)\b.*\b(?:file|spreadsheet|document)\b", re.IGNORECASE),
-     frozenset({"file", _FILES}), M_FILE),
-    (re.compile(rf"{_DID}opened\b.*\b(?:your|the owner's)\s+(?:own\s+)?(?:browser|chrome)\b", re.IGNORECASE),
+    (re.compile(rf"{_DID}(?:added|put)\s+{_OBJECT}[^.!?\n]{{0,80}}?\b(?:to|on|in)\s+{_MINE}calendar\b(?!.*\b(?:table|list)\b)",
+                re.IGNORECASE), _EVENT | {"file"}, M_EVENT),
+    (re.compile(rf"{_DID}(?:saved|wrote|written|created|made)\s+(?:an?|the|your)\s+{_GAP}(?:file|spreadsheet|document)\b"
+                rf"|{_DID}(?:saved|put)\s+{_OBJECT}[^.!?\n]{{0,60}}?\b(?:in|as|to|into)\s+an?\s+{_GAP}(?:file|spreadsheet|document)\b",
+                re.IGNORECASE), frozenset({"file", _FILES}), M_FILE),
+    (re.compile(rf"{_DID}opened\s+[^.!?\n]{{1,80}}?\bin\s+your\s+(?:own\s+)?(?:browser|chrome)\b", re.IGNORECASE),
      frozenset({_OPENED}), M_OPEN),
 )
-# A sentence that says it was not done, or not yet: it claims nothing.
-_NOT_DONE_RE = re.compile(r"\b(?:not|never|nothing|no|none|can'?t|cannot|couldn'?t|didn'?t|wasn'?t|weren'?t|hasn'?t|haven'?t|"
-                          r"isn'?t|won'?t|unable|failed|declined|refused|wait|waits|waiting|approve|approval|approvals|"
-                          r"card|cards|your ok|your click|would|if|once|until)\b", re.IGNORECASE)
+# "The reply has been sent": said of a mail someone else wrote as often, so it counts only where a reply was asked or made.
+_REPLY_SENT_RE = re.compile(r"\b(?:reply|response|e-?mail)\s+(?:(?:is|was|has been)\s+)?(?:now\s+|already\s+|successfully\s+)?sent\b"
+                            r"(?!\s+(?:on|at|from|in|last|this|by)\b)", re.IGNORECASE)
+_WROTE_RE = re.compile(rf"{_DID}(?:saved|wrote|written|created|made|put)\b", re.IGNORECASE)
+# Before the deed in its sentence: it is no deed yet, or someone else's words.
+_NOT_YET_RE = re.compile(r"\b(?:if|once|until|when|whether|unless|after|before|not|nothing|never|no|say|says|said|as though|would)\b",
+                         re.IGNORECASE)
+_QUOTED_RE = re.compile(r"\"[^\"\n]{0,400}\"|\u201c[^\u201d\n]{0,400}\u201d")
+
+
+def _claims(pattern: re.Pattern[str], sentence: str) -> bool:
+    found = pattern.search(sentence)
+    return found is not None and not _NOT_YET_RE.search(sentence[:found.end()])
+
+
+def _spoken(goal: str) -> str:
+    """The request without what the owner pasted under it: to its first line break, or a ':' or a greeting that brings a
+    text in. What is cut asks for nothing, so a request cut too short only asks for less."""
+    text = (goal or "").strip()
+    found = _PASTE_RE.search(text)
+    return text[:found.start()] if found else text
 
 
 def _stem(word: str) -> str:
@@ -191,15 +237,15 @@ def _said(value: Any) -> Iterable[str]:
 def _hosts(text: str) -> set[str]:
     found = set()
     for link in _LINK_RE.findall(text or ""):
-        host = link_host(link)
+        host = link_host(link.rstrip(_LINK_TAIL))
         if host:
             found.add(site_of(host) or host.casefold())
     return found
 
 
-def _enough(asked: set[str], held: set[str]) -> bool:
-    """Some of the request's own words stand in what was read or written: one of up to three, two of more."""
-    return len(asked & held) >= (0 if not asked else 1 if len(asked) <= 3 else 2)
+def _near(words: set[str], others: set[str], least: int = 1) -> bool:
+    """``least`` of ``words`` stand in ``others`` too, or as many as there are."""
+    return len(words & others) >= min(least, len(words))
 
 
 def _latin(text: str) -> bool:
@@ -211,7 +257,7 @@ def _latin(text: str) -> bool:
 def asks_of(goal: str) -> list[tuple[frozenset[str], str]]:
     """What the request plainly asks to be made or changed: (the records any one of which shows it, its words)."""
     found: list[tuple[frozenset[str], str]] = []
-    for sentence in _SENTENCE_RE.split(goal or ""):
+    for sentence in _SENTENCE_RE.split(_spoken(goal)):
         if _UNSURE_RE.search(sentence):
             continue
         for clause in _CLAUSE_RE.split(sentence):
@@ -234,8 +280,8 @@ def _pc_asks(goal: str) -> set[str]:
 def _sites_asked(goal: str) -> set[str]:
     """The sites whose addresses the owner typed, but in a sentence that may leave them out."""
     found = set()
-    for sentence in re.split(r"(?<=[.!?;])\s+|\n+", goal or ""):
-        if not _UNSURE_RE.search(sentence):
+    for sentence in re.split(r"(?<=[.!?;])\s+", _spoken(goal)):
+        if _READS_RE.search(sentence) and not _UNSURE_RE.search(sentence):
             for address in owner_addresses(sentence):
                 found |= _hosts(address)
     return found
@@ -293,15 +339,17 @@ class Proof:
             return                        # a captcha or a consent wall is no page that was reached
         body = untrusted_text(result.text)
         said = " ".join(_said({key: value for key, value in args.items() if key != "line"}))
+        read, seen = _stems(body) | _stems(said), _hosts(body[:TEXT_READ_CAP])
+        names = {found.casefold() for found in _NAME_RE.findall(body[:TEXT_READ_CAP])}
         with self._lock:
             self._worked += 1
             if name == "pc_control":
                 self._made.add(_PC)
                 self._pc.add(str(args.get("kind", "")))
                 return
-            self._read |= _stems(body) | _stems(said)
-            self._seen |= _hosts(body)
-            self._names |= {found.casefold() for found in _NAME_RE.findall(body)}
+            self._read |= read
+            self._seen |= seen
+            self._names |= names
             self._places.add(name)
             if name == "propose_action":
                 self._made |= set(result.made)
@@ -316,9 +364,10 @@ class Proof:
     def _wrote(self, args: Mapping[str, Any], result: ToolResult) -> None:
         name = next((value for label, value in result.fields if label == "File"), str(args.get("name", ""))).casefold()
         text = args.get("text")
+        stems = _stems(name) | _stems(text)
         with self._lock:
             self._worked += 1
-            self._written[name] = _stems(name) | _stems(text)
+            self._written[name] = stems
             self._empty.discard(name)
             if not (isinstance(text, str) and text.strip()):
                 self._empty.add(name)
@@ -332,7 +381,7 @@ class Proof:
             full = files - self._empty
             found: list[str] = []
             if not self._worked:
-                return (M_NOTHING,)
+                return () if self._needs_none() and not self._claimed(summary, set(), set()) else (M_NOTHING,)
             if any(str(name).replace("\\", "/").casefold() in self._empty for name in outputs):
                 found.append(M_EMPTY_FILE)
             made = self._made | ({"file"} if full else set())
@@ -346,20 +395,27 @@ class Proof:
             found += self._about(outputs, full)
             return tuple(dict.fromkeys(found))[:MISSING_MAX]
 
+    def _needs_none(self) -> bool:
+        """A poem, a translation: the answer is the whole work, and nothing else was asked for."""
+        words = self._words()
+        return bool(_FROM_ITSELF_RE.search(words)) and not asks_of(self._goal) and not _sites_asked(self._goal)
+
     def _claimed(self, summary: str, made: set[str], files: set[str]) -> list[str]:
         found = []
         known = files | self._names | {name.casefold() for name in _NAME_RE.findall(self._words())}
-        theirs = self._seen | self._reached | _hosts(self._words())
-        for sentence in _SENTENCE_RE.split(summary or ""):
-            sentence = sentence.strip(" -*\"'\u201c\u201d")
-            if _NOT_DONE_RE.search(sentence):
-                continue
-            found += [words for pattern, kinds, words in _CLAIMS if pattern.search(sentence) and not kinds & made]
-            for name in _NAME_RE.findall(_LINK_RE.sub(" ", sentence)):
-                if not any(whole.endswith(name.casefold()) for whole in known):
-                    found.append(M_NAMED_FILE)
-            if _hosts(sentence) - theirs:
-                found.append(M_SOURCE)
+        text = _QUOTED_RE.sub(" ", (summary or "")[:TEXT_READ_CAP])
+        a_reply = bool(made & _MAIL) or any(words == M_MAIL for _kinds, words in asks_of(self._goal))
+        for sentence in _SENTENCE_RE.split(text):
+            sentence = sentence.strip(" -*'\u2022")
+            found += [words for pattern, kinds, words in _CLAIMS if not kinds & made and _claims(pattern, sentence)]
+            if a_reply and _SENT not in made and _claims(_REPLY_SENT_RE, sentence):
+                found.append(M_SENT)
+            if _FILES not in made and _claims(_WROTE_RE, sentence):      # (a file card's new names are its own)
+                found += [M_NAMED_FILE for name in _NAME_RE.findall(_LINK_RE.sub(" ", sentence))
+                          if not any(whole.endswith(name.casefold()) for whole in known)]
+        named = _hosts(text)
+        if named and not named & (self._seen | self._reached | _hosts(self._words())):
+            found.append(M_SOURCE)
         return found
 
     def _about(self, outputs: Sequence[str], full: set[str]) -> list[str]:
@@ -367,15 +423,19 @@ class Proof:
         an open, their files, a Send) and the places they named are about it already."""
         words = self._words()
         asked = _stems(words) if _latin(words) else set()
-        if outputs or any(kinds >= {"file"} for kinds, _words in asks_of(self._goal)):
+        if not asked or _FROM_ITSELF_RE.search(words):
+            return []
+        if outputs or any("file" in kinds for kinds, needed in asks_of(self._goal) if needed == M_FILE):
             held = set().union(*(self._written[name] for name in full)) if full else set()
-            return [] if not full or _enough(asked, held) else [M_ABOUT]
-        if self._made & {_PC, _OPENED, _FILES, _SENT}:
+            if not full or _near(asked, held) or (self._read and _near(held, self._read, 3)):
+                return []
+            return [M_ABOUT]
+        if self._made:
             return []
         plain = {_stem(word) for word in _WORD_RE.findall(words)}
         if any(plain & {_stem(word) for word in _PLACES.get(name, "").split()} for name in self._places):
             return []
-        return [] if _enough(asked, self._read.union(*self._written.values())) else [M_ABOUT]
+        return [] if _near(asked, self._read.union(*self._written.values())) else [M_ABOUT]
 
     def _words(self) -> str:
         return " ".join([self._goal, *self._more])
