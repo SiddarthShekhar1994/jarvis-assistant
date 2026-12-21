@@ -930,11 +930,10 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
     for item in followups:
         kind = str(getattr(item, "kind", "") or "").casefold()
         who = _one_line(getattr(item, "who", "") or "")
-        subject = _one_line(getattr(item, "subject", "") or "")
+        subject = _one_line(guard.scrub_secrets(getattr(item, "subject", "") or "")[0])   # no code or card goes out
         hours = getattr(item, "hours", 0)
         waiting = "they wait for his reply" if kind == "owed" else "he waits for their reply"
-        shown = _one_line(guard.scrub_secrets(getattr(item, "subject", ""))[0])   # no code or card goes to the run
-        followup_rows.append(f"{who or 'someone'} | {shown or '(no subject)'} | {waiting} | {hours} h")
+        followup_rows.append(f"{who or 'someone'} | {subject or '(no subject)'} | {waiting} | {hours} h")
         followup_ids.append(repr((kind, who.casefold(), subject.casefold())))
     note_rows = [_one_line(note) for note in notes if isinstance(note, str) and note.strip()]
     career_rows = career.actions(todos, today)

@@ -11,11 +11,11 @@ from types import SimpleNamespace
 
 from PySide6.QtWidgets import QApplication
 
+from briefing_reader.desktop import guard
 from briefing_reader.ask.context import SOURCE_MAIL, AccountInfo, AskContext, build_prompt
 from briefing_reader.ask.followup_block import (MAX_ROWS, NOT_AVAILABLE, FollowupRow, FollowupsContext,
                                                 about_followups, followups_context, followups_text,
                                                 readable_followups)
-from briefing_reader.desktop import guard
 from briefing_reader.followups import OWED, WAITING, FollowupItem, make_view
 from briefing_reader.gmail import MailReadError  # noqa: F401 - keeps the import graph the app's
 from tests.ask_fakes import FakeScanReader, NOW as ASK_NOW, gmail_message, gmail_thread, plan_stream

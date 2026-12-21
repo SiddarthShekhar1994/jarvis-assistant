@@ -169,6 +169,13 @@ class RequestTests(unittest.TestCase):
         self.assertIn("Limits: at most 5 items and at most 3 questions.", self.prompt)
         self.assertIn("This is the AM briefing", self.prompt)
 
+    def test_saved_answers_given(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            prefs = BriefingPrefs(Path(tmp) / "briefing_prefs.json")
+            prefs.answer("acme hackathon", "Acme Hackathon", VERDICT_DONE)
+            prompt = request(prefs=prefs).prompt
+        self.assertIn("done: acme hackathon", prompt)
+
     def test_a_follow_up_s_subject_loses_its_code_and_card(self) -> None:
         item = SimpleNamespace(kind="OWED", who="Jordan", subject="Your code is 482913, card 4111 1111 1111 1111",
                                hours=20)
@@ -177,13 +184,6 @@ class RequestTests(unittest.TestCase):
         self.assertNotIn("4111", made.prompt)
         self.assertIn(f"Jordan | Your code is {guard.SECRET_MARK}, card {guard.SECRET_MARK} |", made.prompt)
         self.assertIn("482913", item.subject)
-
-    def test_saved_answers_given(self) -> None:
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            prefs = BriefingPrefs(Path(tmp) / "briefing_prefs.json")
-            prefs.answer("acme hackathon", "Acme Hackathon", VERDICT_DONE)
-            prompt = request(prefs=prefs).prompt
-        self.assertIn("done: acme hackathon", prompt)
 
     def test_only_a_short_parsed_stamp_is_outside_the_fences(self) -> None:
         self.assertIn("(page updated 2026-11-29 07:02 PST).", self.prompt)
