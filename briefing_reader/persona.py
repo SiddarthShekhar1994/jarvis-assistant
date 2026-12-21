@@ -841,6 +841,8 @@ _SIGN_IN_AGAIN = "{Sir}, Claude Code needs you to sign in again. The details are
 _LIMIT_REACHED = "{Sir}, we've reached the Ask limit for now."
 _FAILURE_SPEECH = {
     "timeout": "Sorry, {sir} - that took too long. Nothing was proposed.",
+    "offline": "Sorry, {sir} - I can't reach Claude right now. Nothing was proposed.",
+    "server_busy": "Sorry, {sir} - Claude's server is busy right now. Nothing was proposed.",
     "not_signed_in": _SIGN_IN_AGAIN,
     "not_subscription": _SIGN_IN_AGAIN,
     "caps": _LIMIT_REACHED,

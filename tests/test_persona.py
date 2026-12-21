@@ -611,6 +611,9 @@ class AskSpeechTests(unittest.TestCase):
 
     def test_failures(self) -> None:
         self.assertEqual(persona.ask_failure_speech("timeout"), "Sorry, sir - that took too long. Nothing was proposed.")
+        self.assertEqual(persona.ask_failure_speech("offline"),
+                         "Sorry, sir - I can't reach Claude right now. Nothing was proposed.")
+        self.assertIn("server is busy", persona.ask_failure_speech("server_busy"))
         self.assertEqual(persona.ask_failure_speech("not_signed_in"),
                          "Sir, Claude Code needs you to sign in again. The details are under the bar.")
         self.assertEqual(persona.ask_failure_speech("not_subscription"), persona.ask_failure_speech("not_signed_in"))

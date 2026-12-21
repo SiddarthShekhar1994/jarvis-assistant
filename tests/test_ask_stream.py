@@ -652,6 +652,84 @@ class RememberTests(Engine):
         self.assertEqual(st._fallback_plan(text, allow_search=False).remember, ())
 
 
+def api_retry(attempt: int, status: int | None = None) -> str:
+    """What Claude Code says when it tries its server again."""
+    return json.dumps({"type": "system", "subtype": "api_retry", "attempt": attempt, "max_retries": 10,
+                       "retry_delay_ms": 500, "error_status": status, "error": "unknown"})
+
+
+class UnreachableTests(Engine):
+    """run_cli's early stop (``unreachable``: only Ask's own runs pass it)."""
+
+    def run_until(self, lines: list[str], unreachable: object = None, *, down: bool = False) -> st.RunResult:
+        self.asked: list[float] = []
+        began = self.clock()
+
+        def check() -> bool:
+            self.asked.append(self.clock() - began)
+            return down
+
+        self.stuck = FakeProcess(lines, clock=self.clock, hang=True)
+        runner = FakeRunner(self.stuck, clock=self.clock)
+        result = run_planner(runner, ARGV, "the prompt", env={"PATH": "x"}, cwd=Path("."), timeout_s=30.0,
+                             allow_search=False, clock=self.clock, now=lambda: NOW,
+                             unreachable=check if unreachable is None else unreachable)
+        self.took = self.clock() - began
+        return result
+
+    def lines(self, *after_init: str) -> list[str]:
+        return [stream("success")[0], *after_init]
+
+    def test_three_tries_with_no_answer_are_offline(self) -> None:
+        result = self.run_until(self.lines(api_retry(1), api_retry(2), api_retry(3)))
+        self.assertEqual((result.failure.kind, result.failure.detail), (st.OFFLINE, "api_retry"))
+        self.assertEqual(result.failure.message, "Can't reach Claude; nothing was proposed")
+        self.assertTrue(self.stuck.killed)
+        self.assertLess(self.took, 1)
+
+    def test_two_tries_are_left_to_claude_code(self) -> None:
+        result = self.run_until(self.lines(api_retry(1), api_retry(2)), down=True)
+        self.assertEqual((result.failure.kind, self.asked), (TIMEOUT, []))   # a try was reported: not asked
+
+    def test_a_server_that_fails_five_times_is_busy(self) -> None:
+        result = self.run_until(self.lines(*(api_retry(number, 529) for number in range(1, 5))))
+        self.assertEqual(result.failure.kind, TIMEOUT)
+        result = self.run_until(self.lines(*(api_retry(number, 503) for number in range(1, 6))))
+        self.assertEqual((result.failure.kind, result.failure.detail), (st.SERVER_BUSY, "api_retry"))
+
+    def test_a_sign_in_or_a_limit_is_left_to_claude_code(self) -> None:
+        for status in (401, 429):
+            result = self.run_until(self.lines(*(api_retry(number, status) for number in range(1, 9))), down=True)
+            self.assertEqual(result.failure.kind, TIMEOUT, status)
+
+    def test_nothing_at_all_and_no_server_stops_at_six_seconds(self) -> None:
+        result = self.run_until(self.lines(), down=True)
+        self.assertEqual((result.failure.kind, result.failure.detail), (st.OFFLINE, "unreachable"))
+        self.assertTrue(2.0 <= self.asked[0] < 2.5, self.asked[0])
+        self.assertTrue(6.0 <= self.took < 6.5, self.took)
+
+    def test_nothing_at_all_but_a_server_waits(self) -> None:
+        self.assertEqual(self.run_until(self.lines()).failure.kind, TIMEOUT)
+        self.assertTrue(self.asked)
+
+    def test_never_once_claude_answered(self) -> None:
+        answered = self.lines(stream("success")[1], api_retry(3), api_retry(4))
+        self.assertEqual(self.run_until(answered, down=True).failure.kind, TIMEOUT)
+        self.assertEqual(self.asked, [])
+        self.assertIsNone(self.run_until(stream("success"), down=True).failure)
+
+    def test_without_it_a_run_is_as_before(self) -> None:
+        self.stuck = FakeProcess(self.lines(api_retry(1), api_retry(2), api_retry(3)), clock=self.clock, hang=True)
+        result = self.run_with(self.stuck, timeout_s=20.0)
+        self.assertEqual(result.failure.kind, TIMEOUT)
+
+    def test_a_check_that_raises_changes_nothing(self) -> None:
+        def broken() -> bool:
+            raise RuntimeError("no")
+
+        self.assertEqual(self.run_until(self.lines(), broken).failure.kind, TIMEOUT)
+
+
 class MessagesTests(unittest.TestCase):
     def test_every_kind_has_plain_words(self) -> None:
         for kind in st.FAILURE_KINDS:
