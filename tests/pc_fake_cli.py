@@ -15,7 +15,8 @@ Steps: {"say": text}, {"sleep": seconds}, {"parallel": [step with "delay", ...]}
    "error"? (an allowed command whose result is an error),
    "announce"? (false: the tool_use event is never printed), "approve"? (false: Jarvis is never asked), "forced"? (the result is
    a success whatever Jarvis answered)}
-  {"look": "folder", "id"?}                a call of Jarvis's own look tool (pre-allowed: source config, never asked)
+  {"look": "folder", "path"?, "id"?, "call"?}   a call of Jarvis's own look tool (pre-allowed: source config, never asked); with
+                                           "call" the endpoint's look tool is really asked and its text is the result
   {"other": "Bash", "input": {...}, "id"?}  a call of another tool, answered with an error
   {"result_first": id}                     a result for an id never announced
   {"emit": event}                          one event printed as it is (any shape: the tests make their own)
@@ -83,8 +84,14 @@ class Fake:
         elif "ps" in step:
             self.powershell(step, tool_id)
         elif "look" in step:
-            assistant({"type": "tool_use", "id": tool_id, "name": "mcp__jarvis__look", "input": {"kind": step["look"]}}, None)
-            user_result(tool_id, "[]", error=False, decision="accept", source="config")
+            given = {"kind": step["look"], **({"path": step["path"]} if "path" in step else {})}
+            assistant({"type": "tool_use", "id": tool_id, "name": "mcp__jarvis__look", "input": given}, None)
+            text = "[]"
+            if step.get("call"):                         # really ask the endpoint's look tool (a job that has one)
+                answer = post(self.url, self.token, "tools/call", {"name": "look", "arguments": given})
+                text = answer["result"]["content"][0]["text"]
+                note({"look": step["look"], "text": text})
+            user_result(tool_id, text, error=False, decision="accept", source="config")
         elif "other" in step:
             assistant({"type": "tool_use", "id": tool_id, "name": step["other"], "input": step.get("input", {})}, None)
             user_result(tool_id, "No such tool is available.", error=True, decision="reject", source="config", meta="none")

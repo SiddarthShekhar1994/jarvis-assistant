@@ -376,6 +376,28 @@ def _is_python_folder(part: str) -> bool:
     return part.startswith("python") and (part[6:] == "" or part[6:].isdigit())
 
 
+_OWN_STARTS = ("claude-", "claude_", "claude.", "anthropic", "jarvis-", "jarvis_")
+_OWN_NAMES = frozenset({"claude", ".claude", "anthropic", "jarvis", "claude code"})
+
+
+def own_name(part: str, *, in_appdata: bool = False) -> bool:
+    """A (casefolded) part of a path that is Claude's, Anthropic's or Jarvis's own folder or file: its exact name, a name that
+    starts as theirs do ("claude-data", "claude_x", "jarvis-move"), and under AppData any name that holds claude or anthropic. An
+    ordinary name with a space ("claude projects") is the owner's own."""
+    return (part in JARVIS_PARTS or part in _OWN_NAMES or part.startswith(".claude") or part.startswith(_OWN_STARTS)
+            or (in_appdata and ("claude" in part or "anthropic" in part)))
+
+
+def own_parts(parts: Sequence[str]) -> bool:
+    """Any part of the (casefolded) path is one of their own names (``own_name``)."""
+    seen_appdata = False
+    for part in parts:
+        if own_name(part, in_appdata=seen_appdata):
+            return True
+        seen_appdata = seen_appdata or part == "appdata"
+    return False
+
+
 def _lower_parts(parts: Iterable[str]) -> tuple[str, ...]:
     return tuple(part.casefold() for part in parts)
 
@@ -461,8 +483,7 @@ class Places:
         found: set[str] = set()
         for drive, parts in ((fs.drive, _lower_parts(fs.parts)), (fs.real_drive or fs.drive, _lower_parts(fs.real_parts))):
             own_job = self._folder is not None and drive == self._folder[0] and _starts(parts, self._folder[1])
-            if self._in(drive, parts, self._jarvis) or any(
-                    part in JARVIS_PARTS or part.startswith(".claude") for part in parts):
+            if self._in(drive, parts, self._jarvis) or own_parts(parts):
                 if not (own_job and not write):
                     found.add("jarvis")
             if own_job and write:

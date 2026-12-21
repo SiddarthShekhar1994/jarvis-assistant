@@ -113,6 +113,21 @@ class CardTests(unittest.TestCase):
                                                                                                    None, True))
 
 
+class LookTests(unittest.TestCase):
+    def test_a_look_leaves_a_count_and_the_latest_kind_only(self) -> None:
+        state = new()
+        self.assertEqual((state.looks, state.last_look, state.look_line), (0, "", ""))
+        state.looked("folder")
+        self.assertEqual(state.look_line, "Looked at 1 thing")
+        for kind in ("registry", "services", "display"):
+            state.looked(kind)
+        self.assertEqual((state.looks, state.last_look, state.look_line), (4, "display", "Looked at 4 things"))
+        state.looked("C:\\not a word")                                # only a fixed word is kept
+        self.assertEqual((state.looks, state.last_look), (5, ""))
+        self.assertNotIn("display", repr(state))
+        self.assertEqual(copy.deepcopy(state).looks, 5)
+
+
 class NoContentsTests(unittest.TestCase):
     def test_no_repr_shows_a_command_a_path_or_words(self) -> None:
         state = new()

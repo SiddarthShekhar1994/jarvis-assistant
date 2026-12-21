@@ -2,7 +2,7 @@
 and every command goes through ``policy.decide``: refused, or a card the owner clicks. A ClaudeJob (briefing_reader/claude_job.py):
 the one-job slot (shared with the coding job), the process, the endpoint, the clocks and the card queue are the base's.
 
-    PcJob(words, runner, exe, parser, *, job_dir, jarvis_dirs, disk, security, on_change=..., ...)
+    PcJob(words, runner, exe, parser, *, job_dir, jarvis_dirs, disk, security, look_reader=None, on_change=..., ...)
         start()                     the job's thread; raises JobBusy while any Claude job runs
         answer(ask_id, choice)      the owner's click on the card that is SHOWN: "allow", "deny" or "stop". The only way a card is
                                     answered; any other word, or a card that is not shown, is False. No "allow for this job"
@@ -37,7 +37,14 @@ FAILED "tripwire" (also when it had ended some other way already), with ``state.
 a "lower" or "off" trips at once, but when all that got weaker is "unknown" (a read that was slow, failed or hung) the security is
 read once more ~0.5 s later and only that second answer counts. Reading never happens under the job's lock, and nothing is killed
 under it either. A check that itself breaks is a trip, and never skips the clean-up. Jarvis puts nothing back.
-Logs: the job's id, decision kinds, counts, durations and fixed reason words only; never a command, a path or any words.
+The look tool (look.py): with a ``look_reader`` the job's own tool ``mcp__jarvis__look`` is listed by the endpoint, pre-allowed on the
+command line and expected in the init event. A look is answered on the endpoint's thread: no card, no wait for one (also while a card
+waits), never under the job's lock, bounded, and a stop ends the job at once. Its result never touches the one-command slot
+(``_holding`` / ``_settling``). The state keeps a count and the latest kind. Its security_state answers through a bounded reader
+of its own over the same security reader (never the tripwire's, so a look can never make the owner's allow wait) and changes
+nothing in the tripwire's baseline.
+Logs: the job's id, decision kinds, counts, durations and fixed reason words only (a look: its kind, how many entries, a fixed
+outcome word); never a command, a path, a key, a name, a text or any words.
 """
 
 from __future__ import annotations
@@ -52,12 +59,13 @@ from pathlib import Path
 from typing import Any
 
 from ..agent.endpoint import Call
-from ..agent.tools import ToolResult
-from ..claude_job import ENDED_TEXT, ClaudeJob, _allow, _deny, _Pending
+from ..agent.tools import ToolResult, error
+from ..claude_job import APPROVE, ENDED_TEXT, ClaudeJob, _allow, _deny, _Pending
 from ..coder import state as cstate
 from ..desktop.backend import RealBackendInTests, real_backend_blocked
 from . import argv as pc_argv
 from . import decision as dec
+from . import look as plook
 from . import policy
 from . import security as sec
 from . import state as pstate
@@ -131,7 +139,8 @@ class PcJob(ClaudeJob):
     NAME = "PC"
 
     def __init__(self, words: str, runner: Any, exe: Path | str, parser: Any, *, job_dir: Path | str,
-                 jarvis_dirs: tuple[str, ...], disk: Disk, security: Any, job_id: str = "", model: str = pc_argv.DEFAULT_MODEL,
+                 jarvis_dirs: tuple[str, ...], disk: Disk, security: Any, look_reader: Any = None, job_id: str = "",
+                 model: str = pc_argv.DEFAULT_MODEL,
                  own_tools: tuple[str, ...] = (), max_turns: int = pc_argv.DEFAULT_MAX_TURNS, wall_s: float = WALL_S,
                  card_wait_s: float = float(pc_argv.CARD_WAIT_S), connect_s: float = 8.0, init_s: float = 60.0,
                  poll_s: float = 0.5, exit_grace_s: float = 5.0, settle_s: float = 1.0,
@@ -142,7 +151,8 @@ class PcJob(ClaudeJob):
                          exit_grace_s=exit_grace_s, settle_s=settle_s, on_change=on_change, clock=clock)
         self._words = words
         self._model = model
-        self._own = pc_argv.own_tool_names(own_tools)
+        self._own = pc_argv.own_tool_names((*own_tools, *((plook.TOOL,) if look_reader is not None and plook.TOOL not in own_tools
+                                                          else ())))
         self._max_turns = int(max_turns)
         self._work = self._job_dir / WORK_DIR
         self._environ = pc_argv.pc_env(environ)
@@ -151,6 +161,8 @@ class PcJob(ClaudeJob):
         self._elevated = elevated if elevated is not None else _is_elevated
         self._ledger = Ledger(self._own)
         self._check = sec.BoundedReader(security)         # the reader, bounded: it never raises and never takes long
+        self._looker = (plook.Look(look_reader, environ=self._environ, jarvis_dirs=tuple(jarvis_dirs), folder=str(self._work),
+                                 disk=disk, security=sec.BoundedReader(security)) if look_reader is not None else None)
         self._baseline: sec.SecurityState | None = None   # the state when the job started
         self._last_read = 0.0
         self._settling = ""                               # the allowed command whose result came and is being checked
@@ -172,6 +184,29 @@ class PcJob(ClaudeJob):
     def _env(self) -> dict[str, str]:
         """The PC job's own environment (the same one the policy reads)."""
         return dict(self._environ)
+
+    def _listing(self) -> list[dict[str, Any]]:
+        """The approve tool, and the look tool when the job has one."""
+        return [*super()._listing(), *([self._looker.listing()] if self._looker is not None else [])]
+
+    def _known(self, name: Any) -> bool:
+        return name == APPROVE or (self._looker is not None and name == plook.TOOL_NAME)
+
+    def _tool(self, name: str, args: Any, call: Call) -> ToolResult:
+        """A look: answered here, on the endpoint's thread, never under the job's lock and with no card. A stop (or a call Claude Code
+        gave up on) ends the wait at once. The state keeps the count and the kind; the log the kind, the number of entries and a
+        fixed outcome word."""
+        look = self._looker
+        if look is None or name != plook.TOOL_NAME:
+            return error("Unknown tool.", "unknown")
+        if self._end is not None:
+            return ToolResult(plook.ENDED_TEXT)
+        answer = look.answer_full(args, lambda: self._end is not None or call.abandoned.is_set())
+        with self._lock:
+            if answer.ok:
+                self.state.looked(answer.kind)
+        logger.info("PC %s: look %s (%d entries, %s)", self.job_id, answer.kind or "none", answer.entries, answer.outcome)
+        return ToolResult(answer.text)
 
     def _first_message(self) -> str:
         """The owner's words only, capped."""

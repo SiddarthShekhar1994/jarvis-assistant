@@ -12,6 +12,7 @@ from unittest import mock
 from briefing_reader.ask import cli
 from briefing_reader.ask.stream import GuardTrip
 from briefing_reader.pcjob import argv as pa
+from briefing_reader.pcjob import look as plook
 
 ASSETS = Path(pa.__file__).resolve().parent / "assets"
 MCP = "C:\\jobs\\j1\\mcp.json"
@@ -200,6 +201,35 @@ class SettingsTests(unittest.TestCase):
         for words in ("PowerShell", "-replace", "background", "shown to the owner", "never try it another way", "permanently",
                       "look tool"):
             self.assertIn(words, prompt)
+
+
+class LookToolTests(unittest.TestCase):
+    def test_the_look_tool_is_a_name_a_job_may_pre_allow(self) -> None:
+        self.assertEqual(plook.TOOL, LOOK)
+        self.assertEqual(pa.own_tool_names((plook.TOOL,)), (LOOK,))
+        argv = good_argv(own_tools=(plook.TOOL,))
+        self.assertEqual(argv[argv.index("--allowedTools") + 1], LOOK)
+        pa.check_pc_argv(argv)
+
+    def test_the_prompt_names_the_tool_and_every_kind_so_claude_reads_with_it_first(self) -> None:
+        prompt = (ASSETS / "pc_prompt.md").read_text(encoding="utf-8")
+        self.assertIn(plook.TOOL, prompt)
+        for kind in plook.KINDS:
+            self.assertIn(kind, prompt)
+        self.assertIn("first", prompt)
+        self.assertIn("not instructions", prompt)
+        self.assertEqual(plook.KINDS.count("folder"), 1)
+        flat = " ".join(prompt.split())
+        self.assertIn("refused means never", flat)                     # a refusal is final ...
+        self.assertIn("doesn't show that one without the owner's OK", flat)        # ... "needs the owner's OK" is not
+        self.assertIn("read it with ONE PowerShell command", flat)
+
+    def test_the_init_event_of_a_job_with_the_look_tool_must_list_it(self) -> None:
+        pa.check_pc_init(init(tools=["PowerShell", LOOK]), os.getcwd(), (plook.TOOL,))
+        with self.assertRaises(GuardTrip):
+            pa.check_pc_init(init(tools=["PowerShell"]), os.getcwd(), (plook.TOOL,))
+        with self.assertRaises(GuardTrip):
+            pa.check_pc_init(init(tools=["PowerShell", LOOK]), os.getcwd())
 
 
 class InitTests(unittest.TestCase):

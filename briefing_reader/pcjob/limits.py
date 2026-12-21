@@ -519,6 +519,8 @@ def path_limit(parts: Sequence[str], *, changes: bool) -> int:
         return LIMIT1
     if any(part in LIMIT1_BROWSER_FILES for part in low) and any(part in LIMIT1_BROWSER_FOLDERS for part in low):
         return LIMIT1
+    if "appdata" in low and any(part in LIMIT1_BROWSER_FOLDERS for part in low[:-1]):
+        return LIMIT1                                         # anything inside a browser's profile (local storage, sessions ...)
     if any(_contains_run(low, pair) for pair in LIMIT1_PATH_PAIRS):
         return LIMIT1
     if "." in low[-1] and low[-1].rpartition(".")[2] in LIMIT1_SUFFIXES:
