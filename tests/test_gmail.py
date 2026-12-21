@@ -882,6 +882,25 @@ class ReaderTests(SenderTestCase):
             reader.thread("not a thread id")
         self.assertFalse(hasattr(reader, "send"))
 
+    def test_a_day_is_sent_as_the_second_it_starts_on_this_pc(self) -> None:
+        """Gmail starts a date at midnight UTC: "yesterday" ended at 4 pm in California (live, 2026-12-21)."""
+        def start(year: int, month: int, day: int) -> int:
+            return int(datetime(year, month, day).astimezone().timestamp())
+
+        first, last = start(2026, 12, 20), start(2026, 12, 21)
+        reader = self.ready_reader()
+        self.read_service.outcomes = [{"threads": []}, {"threads": []}]
+        reader.search_counted("in:inbox after:2026/12/20 before:2026/12/21")
+        reader.search("in:sent after:2026-12-20")
+        self.assertEqual([call[1]["q"] for call in self.read_service.calls],
+                         [f"in:inbox after:{first} before:{last}", f"in:sent after:{first}"])
+        self.assertEqual(start(2026, 7, 1), int(gmail.local_days("after:2026/7/1").partition(":")[2]))   # summer time too
+        for kept in ('subject:"after:2026/12/20 plan"', "after:2026/02/31", "newer_than:7d", "after:1791200000",
+                     "after:2026/12/201", "from:ana", ""):
+            with self.subTest(query=kept):
+                self.assertEqual(gmail.local_days(kept), kept)
+        self.assertEqual(gmail.local_days("(budget OR plan) -before:2026/12/20"), f"(budget OR plan) -before:{first}")
+
     def test_search_counted_follows_the_pages_read_only(self) -> None:
         reader = self.ready_reader()
 

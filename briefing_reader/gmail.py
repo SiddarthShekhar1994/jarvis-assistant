@@ -68,6 +68,7 @@ import threading
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from email.message import EmailMessage
 from email.parser import BytesParser
 from typing import Any
@@ -754,6 +755,25 @@ class MailReadError(GmailError):
     """Reading for Ask failed; nothing was changed (the message names no address or text)."""
 
 
+_QUERY_DAY_RE = re.compile(r'"[^"]*"|(?<![\w:])(after|before):(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?![\w/-])', re.IGNORECASE)
+
+
+def local_days(query: str) -> str:
+    """``query`` with each day of an after: / before: as the second that day starts on this PC. Gmail starts a date at
+    midnight UTC (measured 2026-12-21), so in California "yesterday" ended at 4 pm. Quoted text and a day that does not
+    exist are left as they are; nothing else changes."""
+    def second(match: re.Match[str]) -> str:
+        if not match.group(1):
+            return match.group()
+        try:
+            start = datetime(int(match.group(2)), int(match.group(3)), int(match.group(4))).astimezone()
+            return f"{match.group(1)}:{max(0, int(start.timestamp()))}"
+        except (ValueError, OverflowError, OSError):
+            return match.group()
+
+    return _QUERY_DAY_RE.sub(second, query)
+
+
 class GmailReader:
     """Reading the threads an Ask is about, for one account alias (the "gmail_read" feature:
     gmail.readonly). It shares the alias's GoogleAccount (one sign-in) but never its Gmail client:
@@ -805,7 +825,8 @@ class GmailReader:
         ask.mail.check_query), newest first; never spam or trash."""
         with self._lock:
             service = self._get_service()
-            request = service.users().threads().list(userId="me", q=query, maxResults=max(1, min(max_threads, 10)),
+            request = service.users().threads().list(userId="me", q=local_days(query),
+                                                     maxResults=max(1, min(max_threads, 10)),
                                                      includeSpamTrash=False, fields="threads(id)")
             answer = self._execute(request, "searching")
         found = []
@@ -829,7 +850,7 @@ class GmailReader:
         with self._lock:
             service = self._get_service()
             for _page in range(SEARCH_COUNT_PAGES):
-                kwargs: dict[str, Any] = {"userId": "me", "q": query, "includeSpamTrash": False,
+                kwargs: dict[str, Any] = {"userId": "me", "q": local_days(query), "includeSpamTrash": False,
                                           "maxResults": min(SEARCH_PAGE, count_to + 1 - len(found)),
                                           "fields": SEARCH_LIST_FIELDS}
                 if token:
@@ -923,7 +944,7 @@ class GmailReader:
         in all. Ids only (the field mask); never spam or trash."""
         with self._lock:
             service = self._get_service()
-            request = service.users().messages().list(userId="me", q=query,
+            request = service.users().messages().list(userId="me", q=local_days(query),
                                                       maxResults=max(1, min(WATCH_PAGE_MAX, int(max_results))),
                                                       includeSpamTrash=False, fields=WATCH_LIST_FIELDS)
             answer = self._execute(request, "listing new mail")

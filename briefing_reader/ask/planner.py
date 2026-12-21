@@ -3449,7 +3449,8 @@ class AskPlanner:
                 on_stage(STAGE_MAIL)
                 staged = True
             step.field("Gmail query (exact)", query, mono=True)
-            step.field("Rules", f"read only - never spam or trash - up to {MAX_READ_THREADS} threads read in all")
+            step.field("Rules", f"read only - never spam or trash - up to {MAX_READ_THREADS} threads read in all - "
+                                "days start at midnight on this PC")
             step.note("Sent to Gmail (read only)")
             try:
                 ids, more = reader.search_counted(query, count_to=SEARCH_COUNT_MAX)
