@@ -23,8 +23,9 @@ from briefing_reader.actions import parse_action_line
 from briefing_reader.agent import owner
 from briefing_reader.ask import mail, planner
 from briefing_reader.ask.context import AccountInfo, BriefingContext
-from briefing_reader.ask.mail import (ALL_ACCOUNTS, MAX_DATE_ONLY_DAYS, RECENT_QUERY, QueryRefused, SearchGrounding,
-                                      TimeRange, check_query, date_search_allowed, mail_time_range, only_dates)
+from briefing_reader.ask.mail import (ALL_ACCOUNTS, MAX_DATE_ONLY_DAYS, RECENT_MAX_IDS, RECENT_QUERY, QueryRefused,
+                                      SearchGrounding, TimeRange, check_query, date_search_allowed, mail_time_range,
+                                      newest_request, only_dates, says_mail)
 from briefing_reader.ask.planner import not_searched_words
 from briefing_reader.ask_ui import AskController
 from briefing_reader.gmail import local_days
@@ -495,7 +496,6 @@ class StatedRangeWordTests(unittest.TestCase):
         cases = {
             T1_LEADING: two_weeks,
             "Jarvis, last 2 weeks, who wrote about jobs": two_weeks,
-            "find job emails, last 2 weeks": two_weeks,
             "who emailed me in the last 2 weeks about jobs": two_weeks,
             "emails about jobs from the last 2 weeks": two_weeks,
             "past 3 days, what came in about jobs": "after:2026/10/04",
@@ -504,14 +504,26 @@ class StatedRangeWordTests(unittest.TestCase):
             "find emails about jobs since Monday please": "after:2026/10/05",
             "this week, emails about jobs": "after:2026/10/05",
             "who sent me something about jobs this week": "after:2026/10/05",
-            "emails about jobs and internships this week": "after:2026/10/05",
             "who emailed me about interviews this week": "after:2026/10/05",
             "yesterday, emails about jobs": yesterday,
-            "yesterday who emailed me about jobs": yesterday,
             "who emailed me about jobs yesterday": yesterday,
-            "what did Ana say about the budget yesterday": yesterday,
             "in the last month who emailed me about jobs": "after:2026/09/07",
             "who emailed me about jobs in the last month": "after:2026/09/07",
+            "who emailed me about jobs since yesterday": "after:2026/10/06",   # open-ended: today is in it
+            "since yesterday, who wrote about jobs": "after:2026/10/06",
+            "any job news since today": "after:2026/10/07",
+            "past 3 days: who wrote about jobs": "after:2026/10/04",
+            "emails from the last 2 weeks about the event": two_weeks,
+            "what did I miss for the last 3 days": "after:2026/10/04",
+            "job emails I got this week": "after:2026/10/05",
+            "this week, who emailed me about jobs": "after:2026/10/05",
+            "find job emails, last 2 weeks": two_weeks,
+            "show me job emails, in the last 2 weeks please": two_weeks,
+            "emails about jobs and internships this week": "after:2026/10/05",
+            "any messages about the sale this week?": "after:2026/10/05",
+            "yesterday who emailed me about jobs": yesterday,
+            "last 2 weeks who emailed me about internships": two_weeks,
+            "today any news about jobs": "after:2026/10/07",
         }
         for command, expected in cases.items():
             with self.subTest(command=command):
@@ -522,6 +534,54 @@ class StatedRangeWordTests(unittest.TestCase):
         for command in ("find the notes from last week's meeting", "what do I have to reply to today",
                         "is there an email about the plan for this week", "emails older than the last month about jobs"):
             with self.subTest(command=command):
+                self.assertIsNone(mail_time_range(command, NOW))
+
+    def test_nothing_to_write_to_someone_narrows_a_search(self) -> None:
+        for command in ("reply to Ana and tell her I can't make it today", "tell him I was sick last week",
+                        "draft a note to Ana saying I was away in the last week",
+                        "forward Ana's email and tell him I got it yesterday", "email Ana that I am sick today",
+                        "email Ana about lunch today", "can you message Ben about the shift today",
+                        "send Ana an email about lunch today", "write Ana a note about the trip this week",
+                        "make a draft of an email to Ana today"):
+            with self.subTest(command=command):
+                self.assertIsNone(mail_time_range(command, NOW))
+
+    def test_a_date_of_what_the_mail_talks_about_is_not_the_mails(self) -> None:
+        for command in ("the event last week", "find the email about the event last week",
+                        "the last day to drop a class", "emails about the last day to apply",
+                        "who emailed me about the last day to register", "the email about the last day to RSVP",
+                        "my flight last month", "did I get anything about my flight last month",
+                        "my final round interview today", "who emailed me about my final round interview today",
+                        "the career fair today", "did anyone email me about the career fair today",
+                        "emails excluding today", "excluding today, who emailed me about jobs",
+                        "emails other than this week's", "this week, what's due?",
+                        "this week, which assignment deadlines were sent", "what did Ana say about the budget yesterday",
+                        "emails about the event this week", "any emails about my interview this week",
+                        "find the email about the deadline, today", "what's due, this week",
+                        "this week what's due", "is there an email about the plan for this week"):
+            with self.subTest(command=command):
+                self.assertIsNone(mail_time_range(command, NOW))
+
+    def test_a_bare_inbox_search_needs_mail_to_be_spoken_of(self) -> None:
+        for command in ("yesterday, what came in", "summarise my inbox from today", "since Monday, any mail",
+                        "over the past 2 weeks, who wrote about jobs", "anything in the last 3 days"):
+            with self.subTest(command=command):
+                self.assertTrue(says_mail(command, NOW))
+        for command in ("since Monday, what changed", "past 3 days: how much did I study"):
+            with self.subTest(command=command):
+                self.assertFalse(says_mail(command, NOW))
+
+    def test_the_newest_list_takes_a_period_by_the_same_rule(self) -> None:
+        for command in ("list my 5 newest emails from last week", "list my 5 newest emails since yesterday",
+                        "list my 5 newest emails since last week", "list my 4 newest emails I got today",
+                        "list my 5 newest emails, last 2 weeks", "yesterday show me my 3 newest emails"):
+            with self.subTest(command=command):
+                self.assertIsNotNone(newest_request(command))
+                self.assertIsNotNone(mail_time_range(command, NOW))
+        for command in ("list my 5 newest emails excluding today", "list my 5 newest emails about the event last week",
+                        "list my 5 newest emails other than this week's"):
+            with self.subTest(command=command):
+                self.assertIsNone(newest_request(command))
                 self.assertIsNone(mail_time_range(command, NOW))
 
     def test_a_search_of_dates_alone_is_seen_as_one(self) -> None:
@@ -594,6 +654,31 @@ class StatedRangeSearchTests(PlannerTestCase):
         self.assertIn("in that period", self.outcome.message)
         self.assertNotIn("7 days", self.outcome.say + self.outcome.message)
         self.assertEqual(self.outcome.runs, 1)
+
+    def test_words_for_someone_else_leave_the_planners_search_alone(self) -> None:
+        self.assertEqual(self.searched("reply to Ana and tell her I can't make it today", ("work", "from:ana")),
+                         ["from:ana"])
+        self.assertEqual(self.searched("who emailed me about the last day to apply", ("work", "apply newer_than:2m")),
+                         ["apply newer_than:2m"])
+
+    def test_since_yesterday_keeps_today(self) -> None:
+        self.assertEqual(self.searched("who emailed me about jobs since yesterday", ("work", "jobs")),
+                         ["jobs after:2026/10/06"])
+
+    def test_no_new_search_of_the_whole_inbox_without_mail_words(self) -> None:
+        self.assertEqual(self.searched("since Monday, what changed", ("work", "newer_than:3d")), [])
+        self.assertIn("too broad", self.outcome.message)
+
+    def test_a_long_period_of_latest_mail_says_how_many_it_read(self) -> None:
+        for number in range(8):
+            self.reader.threads[f"thr{10000 + number}"] = mail_thread(number)
+        self.reader.found = list(self.reader.threads)
+        command = "since Sept 1, pull the to-dos out of my latest email that asks me to do something"
+        self.searched(command, ("work", RECENT_QUERY))
+        self.assertEqual(self.outcome.runs, 2)
+        self.assertIn(f"Jarvis read {RECENT_MAX_IDS} of 8 matching threads.", self.stdin(1))
+        self.searched("my latest email that asks me to do something", ("work", RECENT_QUERY))   # no period: no note
+        self.assertNotIn("matching thread", self.stdin(1))
 
     def test_no_stated_range_changes_nothing(self) -> None:
         self.assertEqual(self.searched("who emailed me about a job", ("work", "job newer_than:2m")),

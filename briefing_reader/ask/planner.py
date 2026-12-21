@@ -44,9 +44,10 @@ signed-in account, the briefing, and the text of briefing threads the request cl
 accounts with "gmail_read"). The first run may ask to search mail instead of planning
 ({account, query, why}, or up to 3 of them as "gmail_searches"); Jarvis checks each search on its own
 (ask.mail.check_query: only words the owner typed, an address they typed or a person they named, plus what
-Jarvis computes from the command in code: the Gmail dates of its time words (ask.mail.mail_time_range: a period the command states for the mail, not one about what the mail says, put on
-every search, the latest-email one too, in place of whatever dates the planner wrote) and the fixed related words of a group the command typed a
-word of (ask.mail.SYNONYM_GROUPS)), runs each read-only on its account (up to 100 ids listed, to count the
+Jarvis computes from the command in code: the Gmail dates of its time words (ask.mail.mail_time_range: only a period
+that clearly scopes the mail, put on every search, the latest-email one too, in place of whatever dates the planner
+wrote; else its search stays as written) and the fixed related words of a group the command typed a word of
+(ask.mail.SYNONYM_GROUPS)), runs each read-only on its account (up to 100 ids listed, to count the
 matches), merges the threads without repeats and reads at most 25 in all, taking turns between the searches.
 The first 3 threads go to run 2 in full text, the others as a digest (ask.mail.digest_threads: headers, who wrote
 the earlier messages and the start of the newest message, at most 40 KB in all; mail from people before automatic
@@ -54,15 +55,16 @@ mail; a thread of a security or payment sender is never kept); run 2's <mail> op
 threads", which the prompt tells it to say in its answer when N is less than M. Run 2 never searches (both
 runs count against the caps). The one search that names nothing (ask.mail.RECENT_QUERY,
 "my latest email that asks me to do something") may run on every readable account ("all"): each one's 5
-newest inbox threads of the week, mailing-list, automatic and security mail left out, the newest 5 kept.
+newest inbox threads of the week (or of the stated period: the matches are then counted and run 2 is told "read N of
+M"), mailing-list, automatic and security mail left out, the newest 5 kept.
 "List my 10 newest emails" (ask.mail.newest_request, read from the command alone) asks the planner nothing:
 AskPlanner._list_newest reads the headers of each account's newest inbox messages (ask.mail.NEWEST_QUERY, with the
 dates of a period the command states), newsletters and automatic mail included, keeps the newest of them all (at most
 10; two replies of one thread are two rows) and writes the list; a security or payment message is listed without its
 subject. No model runs, so neither the Ask limit nor Claude Code holds it back.
 A search of only a folder (in:inbox / in:sent) and dates ("summarise my inbox from today", "my sent emails from the
-last 3 weeks") runs when Jarvis added the dates of a period the command ties to the mail, at most 31 days back
-(ask.mail.date_search_allowed; check_query's ``date_only``); a search the planner dated itself is "too broad". When
+last 3 weeks") runs when Jarvis added the dates of a period the command states for the mail, the command speaks of mail
+(ask.mail.says_mail), at most 31 days back (ask.mail.date_search_allowed; check_query's ``date_only``); a search the planner dated itself is "too broad". When
 run 1 asked for a search and none ran (all refused, or no mail can be read) its promise ("Certainly, I'll go through
 your mail ...") is not the answer: AskPlanner._unsearched_say says plainly that the mail was not searched and why, keeps
 run 1's cards, question and frames (and any real answer beside the promise), and records the run as refused.
@@ -272,7 +274,7 @@ from .mail import (
     select_threads,
     sensitive_thread,
     thread_from_api,
-    time_range,
+    says_mail,
     trim_threads,
     with_time_range,
     with_time_range_counted,
@@ -2051,7 +2053,7 @@ class AskPlanner:
             # command's time words, and the fixed related words of a group the command typed a word of.
             span = mail_time_range(command, now)
             grounding = replace(index.search_grounding(), synonyms=True, time=span,
-                                date_only=date_search_allowed(span, now.date()))
+                                date_only=date_search_allowed(span, now.date()) and says_mail(command, now))
             latest = with_time_range(RECENT_QUERY, span)   # the latest-mail search as it runs: with the period stated
             mail_note, found, ran, counted = self._search(searches, ctx, searchable, on_stage, cancel, grounding, live,
                                                           shown)
@@ -3476,9 +3478,8 @@ class AskPlanner:
                 problems.append(f"Jarvis didn't search your mail: {reason[:1].lower()}{reason[1:]}")
                 continue
             if recent:
-                note, found, ran_query = self._search_recent(account, ctx, searchable, step, on_stage, cancel, live,
-                                                             threads_shown, grounding.time)
-                return note, found, ran_query, None
+                return self._search_recent(account, ctx, searchable, step, on_stage, cancel, live, threads_shown,
+                                           grounding.time)
             reader = self.sources.reader(account)
             if reader is None:
                 note = f"Jarvis can't read the {account} account's mail"
@@ -3590,21 +3591,23 @@ class AskPlanner:
     def _search_recent(self, account: str, ctx: AskContext, searchable: set[str], step: LiveStep,
                        on_stage: Callable[[str], None], cancel: threading.Event | None, live: LiveTask,
                        threads_shown: dict[tuple[str, str], LiveStep] | None,
-                       span: TimeRange | None = None) -> tuple[str, list[MailThread], str]:
+                       span: TimeRange | None = None,
+                       ) -> tuple[str, list[MailThread], str, tuple[int, bool] | None]:
         """The fixed latest-mail search (mail.RECENT_QUERY) on ``account`` or, for ALL_ACCOUNTS, on every
         account Jarvis may read: each account's RECENT_MAX_IDS newest matches are read, mailing-list and
         automatic mail is left out, and the newest RECENT_KEEP of the rest go to the planner. ``span``: the period the
-        command states, in place of the search's own last 7 days."""
+        command states, in place of the search's own last 7 days; it may hold more than are read, so the matches are
+        counted and returned last, as _search does (None without one)."""
         query = with_time_range(RECENT_QUERY, span)
         aliases = ([item.alias for item in ctx.accounts if item.alias in searchable]
                    if account == ALL_ACCOUNTS else [account])
         if not aliases:
             note = "Jarvis didn't search your mail: it can't read any account's mail right now"
             step.done(STATUS_BLOCKED, summary=note)
-            return note, [], ""
+            return note, [], "", None
         if cancel is not None and cancel.is_set():
             step.done(STATUS_CANCELLED, summary="Cancel clicked - nothing was searched")
-            return "", [], ""
+            return "", [], "", None
         on_stage(STAGE_MAIL)
         seen = {(thread.account, thread.thread_id) for thread in ctx.mail}
         step.field("Gmail query (exact)", query, mono=True)
@@ -3613,15 +3616,20 @@ class AskPlanner:
         step.note("Sent to Gmail (read only)")
         notes: list[str] = []
         candidates: list[MailThread] = []
-        listed = guarded = 0
-        ran = False
+        listed = guarded = matched = 0
+        ran = more = False
         for alias in aliases:
             reader = self.sources.reader(alias)
             if reader is None:
                 notes.append(f"Jarvis can't read the {alias} account's mail")
                 continue
             try:
-                ids = reader.search(query, max_threads=RECENT_MAX_IDS)
+                if span is None:
+                    ids = reader.search(query, max_threads=RECENT_MAX_IDS)
+                else:
+                    ids, over = reader.search_counted(query, count_to=SEARCH_COUNT_MAX)
+                    matched += sum(1 for thread_id in ids if (alias, thread_id) not in seen)
+                    more = more or over
             except GmailError as exc:
                 notes.append(f"Jarvis couldn't search your {alias} mail ({exc})")
                 continue
@@ -3629,7 +3637,7 @@ class AskPlanner:
             for thread_id in ids[:RECENT_MAX_IDS]:
                 if cancel is not None and cancel.is_set():
                     step.done(STATUS_CANCELLED, summary="Cancel clicked - the rest was not read")
-                    return "", [], query
+                    return "", [], query, None
                 if (alias, thread_id) in seen:
                     continue
                 thread = self._read_thread(alias, thread_id, notes, live, WHY_SEARCH, threads_shown)
@@ -3655,9 +3663,9 @@ class AskPlanner:
                     else "Jarvis found no email from a person in your inbox in "
                          + ("the last 7 days" if span is None else "that period"))
             step.done(STATUS_WARN, status_text="NOTHING FOUND" if ran else "", summary=note)
-            return note, [], query if ran else ""
+            return note, [], query if ran else "", None
         step.done(STATUS_OK, summary=f"{_count_words(len(found), 'thread')} kept")
-        return "", found, query
+        return "", found, query, (matched - guarded, more) if span is not None else None
 
     def _newest(self, command: str, on_stage: Callable[[str], None], cancel: threading.Event | None,
                 live: LiveTask) -> AskOutcome | None:
@@ -3684,7 +3692,7 @@ class AskPlanner:
         without its subject."""
         asked, account = wanted
         count = min(asked, NEWEST_MAX)
-        span = time_range(ctx.command, ctx.now)
+        span = mail_time_range(ctx.command, ctx.now)
         query = f"{NEWEST_QUERY} {span.operators()}" if span else NEWEST_QUERY
         when = ""
         if span and span.after:
