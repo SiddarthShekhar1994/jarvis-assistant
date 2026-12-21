@@ -1,0 +1,402 @@
+# PowerShell commands for tests/test_pc_parse.py. They are only PARSED, never run: tests/record_pc_parse.py reads each one
+# with pc_parse.ps1 and writes tests/fixtures/pc_parse.json. Format: a line "### id" starts a command; the lines up to the
+# next header are the command (the last line break is not part of it). "<U+XXXX>" stands for that character (so a Unicode
+# dash or quote, a CR or a tab is visible in this file). Paths are made up (C:\Users\me\...). The attack-shaped ones are
+# harmless stand-ins with the same shape.
+### basic_get_date
+Get-Date
+### basic_path_force
+Get-ChildItem -Path C:\Users\me\Documents -Force
+### alias_ls
+ls C:\Users\me
+### alias_rm
+rm C:\Users\me\old.txt
+### remove_item_recurse
+Remove-Item -Recurse -Force C:\Users\me\temp
+### alias_del
+del C:\Users\me\a.txt
+### mixed_case_name
+rEmOvE-iTeM C:\Users\me\x
+### module_prefix
+Microsoft.PowerShell.Management\Remove-Item C:\Users\me\x
+### reg_full_path
+C:\Windows\System32\reg.exe query HKCU\Software\Test
+### reg_bare_exe
+reg.exe query HKCU\Software\Test
+### relative_script
+.\tool.ps1 -x 1
+### amp_single_quoted_name
+& 'Get-Date'
+### amp_double_quoted_name
+& "Get-Date" -Format o
+### amp_no_space
+&"Get-Date"
+### amp_variable
+& $x
+### amp_concatenated_name
+& ("Rem" + "ove-Item") C:\x
+### amp_scriptblock
+& { Get-Date }
+### amp_subexpression_name
+& $($x)
+### dot_source_file
+. C:\Users\me\profile.ps1
+### dot_variable
+. $x
+### dot_scriptblock
+. { Get-Date }
+### quote_single_doubled
+Write-Output 'it''s here'
+### quote_double_plain
+Write-Output "plain text"
+### quote_double_escapes
+Write-Output "tab`there `"quoted`" back``tick"
+### quote_double_variable
+Write-Output "hello $name and ${env:USERNAME}"
+### quote_double_subexpression
+Write-Output "sum is $(1+2) done"
+### quote_double_member
+Write-Output "n: $($x.Length)"
+### quote_single_not_expanded
+Write-Output '$(not run) $x'
+### here_string_single
+@'
+line one
+line two
+'@ | Set-Content C:\Users\me\h.txt
+### here_string_double
+@"
+value $x
+"@ | Out-File C:\Users\me\h.txt
+### here_string_as_argument
+Write-Output (@'
+x
+'@)
+### bareword_quoted_path
+Set-Location 'C:\Users\me\My Documents'
+### quoted_url_with_amp
+Start-Process "https://example.test/page?a=1&b=2"
+### number_plain
+Start-Sleep 5
+### number_hex_and_size
+Get-Random -Maximum 0x10 -Minimum 1kb
+### number_float_negative
+Write-Output 3.14 -5
+### unicode_en_dash_param
+Get-ChildItem <U+2013>Path C:\x
+### unicode_em_dash_param
+Get-ChildItem <U+2014>Force
+### unicode_hbar_param
+Get-ChildItem <U+2015>Force
+### unicode_en_dash_attached
+Get-ChildItem <U+2013>Path:C:\x
+### unicode_curly_single
+Write-Output <U+2018>hello<U+2019>
+### unicode_curly_double_plain
+Write-Output <U+201C>hello<U+201D>
+### unicode_curly_double_variable
+Write-Output <U+201C>hello $x<U+201D>
+### unicode_curly_low_double
+Write-Output <U+201E>low<U+201D>
+### unicode_accent
+Write-Output caf<U+00E9>
+### unicode_astral
+Write-Output "<U+1F600>"
+### unicode_in_single_quotes
+Write-Output 'na<U+00EF>ve <U+2013> dash'
+### unicode_cyrillic_lookalike
+Rem<U+043E>ve-Item x
+### unicode_fullwidth_hyphen
+Remove<U+FF0D>Item x
+### unicode_nbsp_between
+Get-Date<U+00A0>-Format o
+### tab_between
+Write-Output<U+0009>x
+### backtick_in_name
+Rem`ove-Item C:\x
+### backtick_vt_escape_in_name
+Remo`ve-Item C:\x
+### backtick_newline
+Get-ChildItem `
+  -Force
+### backtick_crlf
+Get-ChildItem `<U+000D>
+  -Force
+### backtick_in_argument
+Write-Output a`b
+### backtick_escape_zero
+Write-Output "a`0b"
+### backtick_at_end
+Get-Date `
+### param_attached
+Get-Content -Path:C:\x -Raw:$true
+### param_attached_space
+Get-Content -Path: C:\x
+### param_short_names
+Get-ChildItem -rec -fo
+### param_double_dash
+git log --oneline -n 5
+### param_first_number
+Select-Object -First 3
+### param_negative_number
+Get-Random -Minimum -5
+### param_in_the_middle
+Copy-Item C:\x -Destination C:\y -Force
+### stop_parsing
+cmd --% /c dir
+### stop_parsing_pipe
+cmd --% /c dir | Out-Null
+### stop_parsing_quoted_is_text
+Write-Output '--%'
+### splat_bare
+Get-ChildItem @args
+### splat_after_assignment
+$p = @{Path='C:\x'}; Get-ChildItem @p
+### variables_scoped
+Write-Output $env:TEMP $script:x $global:y ${my var}
+### variables_special
+Write-Output $true $false $null $_ $args $PSItem
+### array_literal
+Write-Output 1,2,3
+### array_expression
+Write-Output @(1,2,3)
+### hashtable_literal
+Write-Output @{a=1; b='two'; c=@(1,2)}
+### hashtable_empty
+Write-Output @{}
+### array_empty
+Write-Output @()
+### paren_command
+Write-Output (Get-Date)
+### subexpression_command
+Write-Output $(Get-Date)
+### scriptblock_argument
+Get-ChildItem | Where-Object { $_.Length -gt 5 }
+### scriptblock_percent
+1..3 | % { $_ * 2 }
+### scriptblock_nested
+Get-ChildItem | ForEach-Object { Get-Content $_.FullName | ForEach-Object { $_ } }
+### scriptblock_as_argument
+Write-Output {a}
+### scriptblock_job
+Start-Job { Get-Date }
+### member_access
+Write-Output $x.Name
+### member_static
+[System.IO.Path]::DirectorySeparatorChar
+### method_instance
+(Get-Item C:\x).Delete()
+### method_static
+[System.IO.File]::Delete('C:\x')
+### method_in_scriptblock
+Get-Content C:\x | ForEach-Object { $_.ToUpper() }
+### method_on_string
+"abc".ToUpper()
+### method_chain_with_args
+$ExecutionContext.InvokeCommand.ExpandString('x')
+### type_literal_argument
+Write-Output [int]
+### convert_string
+[int]'5'
+### convert_in_paren
+Write-Output ([int]'5')
+### index_variable
+Write-Output $a[0]
+### index_paren
+(Get-ChildItem)[0]
+### unary_not
+Write-Output (-not $true)
+### unary_exclaim
+Write-Output (!$x)
+### unary_comma
+Write-Output (,1)
+### unary_increment
+$i++
+### unary_join
+Write-Output (-join ('a','b'))
+### binary_plus
+Write-Output (1 + 2)
+### binary_format
+Write-Output ('{0}' -f 5)
+### binary_replace_pipe
+(Get-Content -Raw C:\x) -replace 'a','b' | Set-Content -NoNewline -Encoding ascii C:\x
+### binary_split
+Write-Output ('a,b' -split ',')
+### binary_range
+1..5
+### binary_is
+Write-Output ($x -is [string])
+### binary_and
+Write-Output ($a -and $b)
+### expression_first_element
+(Get-Content C:\x) | Out-Null
+### expression_string_first
+'{0}' -f 1 | Write-Output
+### using_scope
+Start-Job { $using:x }
+### attributed_assignment
+[ValidateNotNull()]$x = 5
+### assign_constant
+$x = 5
+### assign_command
+$x = Get-Date
+### assign_paren
+Write-Output ($x = 1)
+### multi_semicolon
+Get-Date; Get-Location
+### multi_newline
+Get-Date
+Get-Location
+### multi_crlf
+Get-Date<U+000D>
+Get-Location
+### stmt_if
+if ($true) { Get-Date } else { Get-Location }
+### stmt_foreach
+foreach ($f in 1..3) { Write-Output $f }
+### stmt_for
+for ($i = 0; $i -lt 3; $i++) { Write-Output $i }
+### stmt_while
+while ($false) { }
+### stmt_do_while
+do { 1 } while ($false)
+### stmt_switch
+switch (1) { 1 { 'one' } }
+### stmt_try
+try { Get-Date } catch { Write-Output $_ } finally { }
+### stmt_function
+function Test-Me { Get-Date }
+### stmt_exit
+exit 1
+### stmt_throw
+throw 'x'
+### stmt_return
+return
+### stmt_break
+break
+### stmt_trap
+trap { continue }; Get-Date
+### stmt_param_block
+param($a)
+### stmt_param_block_then_command
+param([string]$a) Get-Date
+### stmt_begin_process_end
+begin { 1 } process { $_ } end { 2 }
+### stmt_dynamicparam
+dynamicparam { }
+### stmt_requires
+#requires -Version 5
+Get-Date
+### stmt_using_namespace
+using namespace System.IO
+### stmt_class
+class Foo { [int]$a }
+### stmt_enum
+enum Color { Red }
+### stmt_data
+data x { 'a' }
+### comment_trailing
+Get-Date # trailing comment
+### comment_block_inside
+Get-Date <# hidden #> -Format o
+### comment_only
+# only a comment
+### comment_block_multiline
+<#
+a note
+#>
+Get-Date
+### empty_command
+### whitespace_only
+<U+0020><U+0020>
+### redirect_out
+Get-Date > C:\Users\me\out.txt
+### redirect_append
+Get-Date >> C:\Users\me\out.txt
+### redirect_error_file
+Get-Item C:\nope 2> C:\Users\me\err.txt
+### redirect_merge_error
+Get-Item C:\nope 2>&1
+### redirect_all_file
+Get-Item C:\nope *> C:\Users\me\all.txt
+### redirect_error_null
+Get-Item C:\nope 2>$null
+### redirect_on_expression
+"text" > C:\Users\me\t.txt
+### redirect_information_merge
+Get-Item x 6>&1
+### redirect_two_on_one
+Get-Item x > C:\Users\me\o.txt 2>&1
+### error_unclosed_double_quote
+Write-Output "abc
+### error_unclosed_single_quote
+Write-Output 'abc
+### error_unclosed_paren
+Write-Output (1 +
+### error_unclosed_brace
+Get-ChildItem | % {
+### error_unclosed_here_string
+@'
+abc
+### error_stray_paren
+Get-Date )
+### error_background_ampersand
+Get-Date &
+### error_ampersand_between
+Get-Date & Get-Location
+### error_and_and
+Get-Date && Get-Location
+### error_dangling_operator
+1 +
+### error_missing_member
+$x.
+### error_empty_pipe_element
+| Get-Date
+### error_ternary_not_in_5
+$x ? 1 : 2
+### error_null_coalesce_not_in_5
+$a ?? $b
+### registry_set
+Set-ItemProperty -Path 'HKCU:\Software\Test' -Name x -Value 1
+### registry_get
+Get-ItemProperty HKCU:\Software\Test
+### start_process_runas
+Start-Process -Verb RunAs -FilePath notepad
+### preference_stand_in
+Set-FooPreference -DisableThing $true
+### iex_alias
+iex "Write-Output hi"
+### iex_concatenated
+Invoke-Expression ('Write-' + 'Output hi')
+### encoded_command_stand_in
+powershell -EncodedCommand aGk=
+### download_stand_in
+iwr http://example.invalid/a.txt -OutFile C:\Users\me\a.txt
+### curl_exe
+curl.exe -s http://example.invalid/
+### schtasks_create
+schtasks /create /tn Demo /tr notepad.exe /sc once /st 23:59
+### add_type
+Add-Type -TypeDefinition 'public class A {}'
+### scriptblock_create
+[ScriptBlock]::Create('Get-Date')
+### com_object
+New-Object -ComObject WScript.Shell
+### cim_method
+Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='notepad'}
+### reflection_stand_in
+[Ref].Assembly.GetType('System.Example.Type')
+### get_command_name
+Get-Command Remove-Item
+### wildcard_arguments
+Get-ChildItem -Filter *.txt ? ~
+### semicolon_inside_string
+Write-Output 'a;b'
+### several_arguments
+Write-Output "a" "b" 'c'
+### pipeline_long
+Get-Process | Where-Object { $_.CPU -gt 10 } | Select-Object -First 3 Name, CPU
+### nested_parens_deep
+Write-Output ((((((((((((((((((((((((((((((((((((((((((((((((((((((1))))))))))))))))))))))))))))))))))))))))))))))))))))))
+### nested_scriptblocks_deep
+& { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { & { 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
