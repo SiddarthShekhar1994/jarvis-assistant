@@ -16,7 +16,7 @@ nothing here reads mail, a file or the network, and nothing is logged.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -142,10 +142,10 @@ def followups_text(context: FollowupsContext) -> str:
     if context.note:
         lines.append(_text(context.note, 300))
     for row in context.rows:
+        row = replace(row, subject=guard.scrub_secrets(row.subject)[0])
         who = _text(row.who, NAME_CAP)
-        subject = _text(guard.scrub_secrets(row.subject)[0], SUBJECT_CAP) or "(no subject)"
         lines.append(" | ".join((f"kind={row.kind}", f"who={who}" + (f" ({row.address})" if row.address else ""),
-                                 f"subject={subject}", f"days={row.days}")))
+                                 f"subject={_text(row.subject, SUBJECT_CAP) or '(no subject)'}", f"days={row.days}")))
     if not context.rows and not context.note:
         lines.append("none: nobody is waiting and the owner owes nobody a reply in that time.")
     if context.left_out > 0:

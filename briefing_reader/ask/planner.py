@@ -261,6 +261,7 @@ from .mail import (
     trim_threads,
     with_time_range_counted,
 )
+from .mail_secrets import scrub_thread
 from . import research_live
 from .research import (
     ResearchAnswer,
@@ -303,7 +304,7 @@ from .usage import (KIND_RESEARCH, LIMIT_DAY, LIMIT_HOUR, LIMIT_READ_PREFIX, OUT
                     CapCheck, UsageLog, limit_read_text, limit_words)
 from .validate import (LINE_CARD, LINE_OVER_CAP, LINE_REFUSED, LINE_REPEAT, PLAIN_ASK_KINDS, Cards, keep_valid,
                        to_cards)
-from . import capture_read, dayplan, desktop_mode, docs_mode, mail_secrets, meeting_summary, modes, prep, revise
+from . import capture_read, dayplan, desktop_mode, docs_mode, meeting_summary, modes, prep, revise
 from ..desktop import executor as desktop_executor
 from ..desktop import validate as desktop_validate
 from .modes import (MODE_CAPTURE, MODE_DESKTOP, MODE_DOC, MODE_KINDS, MODE_MAX_LINES, MODE_MEETING, MODE_NUDGE,
@@ -1567,7 +1568,7 @@ class AskPlanner:
             step.done(STATUS_FAILED, summary=f"unexpected error ({type(exc).__name__})")
             return None
         _thread_read(step, thread, self._hour24())     # LIVE's picture is the owner's: the mail as it is
-        thread = mail_secrets.scrub_thread(thread)     # the planner's: no code, card number, key or password
+        thread = scrub_thread(thread)     # the planner's: no code, card number, key or password
         if thread is not None and threads_shown is not None and step is not NO_STEP:
             threads_shown[(alias, thread.thread_id)] = step
         return thread
