@@ -256,6 +256,7 @@ class _Frame:
     changed: bool = False          # it was built again and said something else: CHANGED stays
     passing: bool = False          # canvas part 5A: a resting frame kept current - its light plays, no tag stays
     held: bool = False             # closed, and its row has the pointer or the focus: it does not leave meanwhile
+    listed: tuple[str, int] | None = None   # while a quiet redraw's state shows: (status, substance hash) of the frame before
 
     def shown(self) -> tuple[dict[str, Any], dict[str, Any] | None, str]:
         """(the frame message, its picture message or None, the card go_approvals opens): a merged frame is the mail as
@@ -364,6 +365,20 @@ class BoardFeed:
             if frame.key == key and not frame.closed and not frame.cleared:
                 return frame.id
         return None
+
+    def keyed(self, key: str) -> list[str]:
+        """Every frame built from ``key``, a closed one and one a Clear took away too (Bring back shows it again)."""
+        return [frame.id for frame in self._frames.values() if key and frame.key == key]
+
+    def redraw(self, frame_id: str, message: dict[str, Any], *, quiet: bool = False) -> list[dict[str, Any]]:
+        """A keyed frame built again where it is from its source as it is now: no answer and no group of its own.
+        ``quiet``: the new words are a state ("off", "scanning..."), no change to light up; what is built next is
+        compared with what the frame showed before the state."""
+        frame = self._frames.get(frame_id)
+        if frame is None or not frame.parts:
+            return []
+        source = max(frame.parts.values(), key=lambda part: part.seq).source
+        return self._rebuild(frame, source, dict(message), None, "", quiet=quiet)
 
     def holds(self, key: str) -> bool:
         """A frame built from ``key`` is on the board (not closed, not taken away by a Clear): a later answer about it
@@ -653,7 +668,7 @@ class BoardFeed:
         return group is not None and not group.parked and not frame.closed and not frame.cleared
 
     def _rebuild(self, frame: _Frame, source: str, message: dict[str, Any], picture: dict[str, Any] | None,
-                 approvals: str, not_ready: bool = False) -> list[dict[str, Any]]:
+                 approvals: str, not_ready: bool = False, quiet: bool = False) -> list[dict[str, Any]]:
         """A frame on the board built again from its key by another answer (see the module doc): in its own place;
         "changed" when what it says differs and the owner has seen it as it was (never for a frame parked, closed or
         taken by a Clear: it is only brought up to date), nothing at all when it says the same. A frame that shows
@@ -676,11 +691,16 @@ class BoardFeed:
                 else:
                     frame.parts[source] = old
                 return []
-        elif before.get("status", "ok") == "ok" and not not_ready and self._seen(frame):
-            frame.changed = True                   # (also to a final "empty": the list was emptied)
-            frame.passing = False                  # an answer built it again: its tag stays
-            self._just_changed.append(frame.id)
-            self._counts["changed"] += 1
+        else:
+            was = frame.listed or (str(before.get("status", "ok")), hash(substance(before)))
+            frame.listed = was if quiet else None
+            if quiet:
+                frame.changed = frame.passing = False
+            elif was[0] == "ok" and not not_ready and self._seen(frame) and hash(substance(after)) != was[1]:
+                frame.changed = True               # (also to a final "empty": the list was emptied)
+                frame.passing = False              # an answer built it again: its tag stays
+                self._just_changed.append(frame.id)
+                self._counts["changed"] += 1
         self._counts["rebuilt"] += 1
         frame.trim()                               # the builds shown() can no longer use go
         out: list[dict[str, Any]] = []

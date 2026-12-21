@@ -396,5 +396,30 @@ class PassingChangedTests(unittest.TestCase):
         self.assertEqual(feed.pass_changed(), [])                         # its tag stays, as before
 
 
+class RedrawTests(unittest.TestCase):
+    """2026-12-21: a keyed frame built again in place (the follow-ups): no answer, no group; a state lights nothing."""
+
+    def test_a_state_lights_nothing_and_the_next_list_is_judged_against_the_one_before_it(self) -> None:
+        feed = BoardFeed()
+        feed.put(1, "followups", [frame("f1", "Follow-ups", text="Ana")], key="followups")
+        groups = feed.groups()
+
+        def redraw(words: str, *, quiet: bool = False) -> list:
+            return feed.redraw("f1", frame("f1", "Follow-ups", text=words), quiet=quiet)
+
+        self.assertEqual(feed.keyed("followups"), ["f1"])
+        self.assertTrue(redraw("scanning", quiet=True))
+        redraw("Ana")                                               # the same list as before the state
+        self.assertFalse(feed.frame_message("f1")["changed"])
+        redraw("off", quiet=True)
+        redraw("scanning", quiet=True)
+        redraw("Ben")                                               # another one: it lights
+        self.assertTrue(feed.frame_message("f1")["changed"])
+        redraw("off", quiet=True)
+        self.assertFalse(feed.frame_message("f1")["changed"])
+        self.assertEqual(feed.groups(), groups)
+        self.assertEqual(feed.redraw("f9", frame("f9"), quiet=True), [])
+
+
 if __name__ == "__main__":
     unittest.main()

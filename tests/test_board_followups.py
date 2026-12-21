@@ -94,6 +94,12 @@ class FollowupRowsPageTests(unittest.TestCase):
                 self.assertEqual(report[name], [first])                        # once each, never twice
         self.assertEqual((report["plain_click"], report["letter"], report["opened_big"]), ([], [], []))
 
+    def test_the_keyboard_stays_on_its_row_across_a_redraw(self) -> None:
+        report = self.report()
+        self.assertEqual(report["kept"], ["Ben", "Ben", "Ben"])                # the same row, wherever it is now
+        self.assertEqual((report["next"], report["before"]), ("Cleo", "Cleo"))
+        self.assertEqual(report["none_left"], "ARTICLE")                       # no row left: the frame, never the body
+
     def test_the_page_refuses_hostile_refs(self) -> None:
         report = self.report()
         self.assertEqual(report["page_refused"], {"short": False, "upper": False, "number": False, "empty": False,

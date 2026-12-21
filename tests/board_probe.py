@@ -5244,6 +5244,31 @@ def followup_rows_case(make: Any, wait_until: Any, pump: Any, main_world: Any, s
     report["shift_f10"] = key(Qt.Key.Key_F10, Qt.KeyboardModifier.ShiftModifier)
     report["letter"] = key(Qt.Key.Key_A)
     report["opened_big"] = list(opened)
+
+    def focused() -> str:
+        return main_world(board, "(function () { var a = document.activeElement; if (!a || a === document.body) "
+                                 "{ return 'body'; } var s = a.querySelector('.ml-sender'); return a.classList.contains("
+                                 "'ml-row') ? s.textContent : a.tagName; })()")
+
+    def redraw(*names: str) -> str:
+        rows = [FollowupItem("%016x" % (ord(name[0]) * 7), "k", WAITING, "work", thread_id="t", last_gmail_id="g",
+                             who=name, subject="x") for name in names]
+        built = board_frames.from_followups(rows, frame_id="m1", empty="" if rows else "scanning...").messages[0]
+        board.apply(dict(built, group="g1"))
+        pump(0.3)
+        return focused()
+
+    def focus_row(index: int) -> None:
+        main_world(board, "document.querySelectorAll('#board .ml-row.opens')[%d].focus(); 1" % index)
+        pump(0.1)
+
+    redraw("Ana", "Ben", "Cleo", "Dev")
+    focus_row(1)
+    report["kept"] = [redraw("Ana", "Ben", "Cleo", "Dev", "Eve"), redraw("Cleo", "Ben", "Ana"), redraw("Ben", "Cleo")]
+    report["next"] = redraw("Cleo", "Dev")                                   # Ben left: the row after it
+    focus_row(1)
+    report["before"] = redraw("Cleo", "Eve")                                 # Dev left, nothing after: the one before
+    report["none_left"] = redraw()
     base = dict(follow, id="m9", changed=False, pinned=False, closed=False)
     row = {"sender": "x", "time": "", "subject": "y", "meta": "", "unread": False}
     tries = {"short": "0123", "upper": "0123456789ABCDEF", "number": 7, "empty": "", "ok": "0123456789abcdef"}

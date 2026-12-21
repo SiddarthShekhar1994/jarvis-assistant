@@ -15995,11 +15995,11 @@ class AppController(QObject):
                                               empty_text=empty, waiting_label=FOLLOWUPS_WAITING_LABEL,
                                               owed_label=FOLLOWUPS_OWED_LABEL))
 
-    def _board_followups(self, put: bool = False) -> None:
+    def _board_followups(self, put: bool = False, first: str = "") -> None:
         """The board's FOLLOW-UPS frame (desk_ui.on_followups), while the new look's board is there."""
         desk = getattr(getattr(self, "look", None), "desk", None)
         if desk is not None:
-            desk.on_followups(put)
+            desk.on_followups(put, first)
 
     def on_board_followup(self, row_id: str) -> None:
         """A row of the board's FOLLOW-UPS frame was pressed (desk_ui, after the page's "followup" request and its
@@ -16026,8 +16026,8 @@ class AppController(QObject):
         Tell Jarvis what to say..., Open in Gmail, Hide. Off while the row is being checked."""
         controller = self.productivity
         item = controller.item(row_id) if controller is not None else None
-        if item is None or self.state == STATE_QUITTING:
-            logger.info("Follow-ups: that row is gone")
+        if item is None or self.state == STATE_QUITTING or not controller.listed(row_id):
+            logger.info("Follow-ups: that row is gone")     # (hidden or aged out too: a stale press does nothing)
             return
         if controller.checking(row_id):
             return
@@ -16588,7 +16588,9 @@ class AppController(QObject):
         self._jarvis(answer, tone=hud.TONE_DONE, link=link)
         if self.ask is not None:
             self.ask.show_note(answer)
-        self._board_followups(put=True)
+        from .ask.routes import followups_asked
+
+        self._board_followups(put=True, first=followups_asked(text))
         logger.info("Follow-ups: answered a typed request (no run)")
 
     # ---- Memory (the productivity bundle) -------------------------------------------------------

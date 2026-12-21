@@ -512,6 +512,33 @@
     }
   };
 
+  var followupRefs = new WeakMap();            // a follow-up row's node -> its ref (never in an attribute)
+
+  function followupFocus(within) {             // where the keyboard is on a follow-up row inside this: its place, and the
+    var rows = Array.prototype.slice.call(within.querySelectorAll('.ml-row.opens'));    // refs to look for after a redraw -
+    var at = rows.indexOf(document.activeElement);                                     // its own, those after it, then before
+    if (at < 0) {
+      return null;
+    }
+    var refs = rows.map(function (row) { return followupRefs.get(row); });
+    return {at: at, refs: refs.slice(at).concat(refs.slice(0, at).reverse())};
+  }
+
+  function refocusFollowup(within, held) {     // a rebuilt body: the same row takes the keyboard back, else the next one
+    var rows = Array.prototype.slice.call(within.querySelectorAll('.ml-row.opens'));
+    var found = null;
+    held.refs.some(function (ref) {
+      found = rows.find(function (row) { return followupRefs.get(row) === ref; }) || null;
+      return !!found;
+    });
+    found = found || rows[Math.min(held.at, rows.length - 1)];
+    if (!found) {
+      return false;
+    }
+    found.focus({preventScroll: true});
+    return document.activeElement === found;
+  }
+
   function followupRow(line, frameId, ref) {   // a follow-up's row: a click, Enter, Space or the menu key asks the app for
     function ask(event) {                      // its menu; only the frame and the row's ref go back
       event.preventDefault();
@@ -520,6 +547,7 @@
         post('followup', {id: frameId, ref: ref});
       }
     }
+    followupRefs.set(line, ref);
     line.tabIndex = 0;
     line.setAttribute('role', 'button');
     line.addEventListener('click', ask);
@@ -3121,6 +3149,7 @@
     } else {
       var held = boxFocus(rec.body);
       var heldSetting = settingFocus(rec.body);
+      var heldRow = followupFocus(rec.body);
       rec.body.replaceWith(body);
       rec.body = body;
       if (held) {
@@ -3128,6 +3157,9 @@
       }
       if (heldSetting) {
         refocusSetting(body, heldSetting);     // ... and on a settings box or button
+      }
+      if (heldRow && !refocusFollowup(body, heldRow)) {
+        rec.el.focus({preventScroll: true});   // no follow-up row is left: the frame has it (never <body>)
       }
       if (drawn !== null) {
         joinBoot(body, drawn);                 // the new body takes the old one's place in the draw-in: never blank
@@ -5025,12 +5057,14 @@
     var inside = card.contains(document.activeElement) && document.activeElement !== card;
     var held = boxFocus(card);
     var heldSetting = settingFocus(card);
+    var heldRow = followupFocus(card);
     var oldBody = card.querySelector(':scope > .f-body');
     var scrolled = oldBody ? oldBody.scrollTop : 0;      // the frame again (the app read its list again): the list stays where it was
     card.replaceChildren.apply(card, parts);
     body.addEventListener('scroll', function () { cutCue(body); }, {passive: true});
-    if ((held && refocusBox(body, held)) || (heldSetting && refocusSetting(body, heldSetting))) {
-      inside = false;                          // a to-do or settings box had it: the same box has it again
+    if ((held && refocusBox(body, held)) || (heldSetting && refocusSetting(body, heldSetting))
+        || (heldRow && refocusFollowup(body, heldRow))) {
+      inside = false;                          // a to-do or settings box had it (or a follow-up row): it has it again
     }
     if (inside) {
       card.focus({preventScroll: true});       // a control of it had the focus: it stays in the big frame

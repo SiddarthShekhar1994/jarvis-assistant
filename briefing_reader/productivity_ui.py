@@ -1006,7 +1006,8 @@ class ProductivityController(QObject):
     def _run_pending_wide(self) -> None:
         days, self._pending_wide = self._pending_wide, None
         if days is not None and self._window_days() == days and not self._wide_covered(days):
-            self.request_scan("typed_window", days)
+            if not self.request_scan("typed_window", days):
+                self._changed()                  # it can't start: the list no longer says one is coming
 
     def _drop_alias(self, alias: str, *, keep_report: bool = False) -> None:
         self._items.pop(alias, None)
@@ -1024,26 +1025,23 @@ class ProductivityController(QObject):
             return 14
 
     def _window_days(self) -> int | None:
-        """The typed question's window while it is still valid (WINDOW_KEEP after the question), else None."""
+        """The typed question's window while it is still valid (WINDOW_KEEP after the question), else None. A read
+        only: _end_window takes a window away, so its end is always told."""
         window = self._window
-        if window is None:
-            return None
-        if self._now() >= window[1]:
-            self._window = None
+        if window is None or self._now() >= window[1]:
             return None
         return window[0]
 
     def typed_window(self) -> tuple[int, datetime] | None:
         """The typed question's window while it holds, as (days, valid until): one question's own; None without one."""
-        self._window_days()
-        return self._window
+        return self._window if self._window_days() is not None else None
 
     def _end_window(self) -> None:
         """WINDOW_KEEP after the question: the window goes and whoever shows the list hears of it."""
-        if self._closed:
-            return
         window = self._window
-        if window is not None and self._now() < window[1]:
+        if self._closed or window is None:
+            return                                       # no window, or its end was told already
+        if self._now() < window[1]:
             self._start_window_timer(window[1])          # early: the rest of the time
             return
         self._window = self._pending_wide = None
@@ -1100,8 +1098,10 @@ class ProductivityController(QObject):
             days = self._window_days() if windowed else None
         wide = days is not None and days > self._base_days()
         limit = days if days is not None else self._base_days()
+        scanning = self._scan_job is not None
         if wide:
             covered = self._wide_covers >= days
+            scanning = scanning or (not covered and self._pending_wide == days)   # its scan follows the one that runs
             items = [item for alias in sorted(self._wide_items) for item in self._wide_items[alias]
                      if covered and not self._is_hidden(item.key)]
             hidden: list[FollowupItem] = []
@@ -1119,7 +1119,7 @@ class ProductivityController(QObject):
                            PROBLEM_STOPPED):
                 notes.append((alias, problem))
         return make_view(items, hidden, reports=tuple(self._reports[alias] for alias in sorted(self._reports)),
-                         notes=notes, scanned_at=scanned_at, scanning=self._scan_job is not None,
+                         notes=notes, scanned_at=scanned_at, scanning=scanning,
                          off=self.followups_off(), not_before=now - timedelta(days=limit))
 
     def followup_counts(self) -> tuple[int, int] | None:
@@ -1148,6 +1148,10 @@ class ProductivityController(QObject):
                 if item.row_id == row_id:
                     return item
         return None
+
+    def listed(self, row_id: str) -> bool:
+        """The row is in the list shown now (a typed question's window included): not hidden, not aged out, not gone."""
+        return any(item.row_id == row_id for item in self.followups(windowed=True).rows)
 
     def checking(self, row_id: str) -> bool:
         """The row's headers are being read again (its menu is off meanwhile)."""
@@ -1240,7 +1244,7 @@ class ProductivityController(QObject):
     def refetch_thread(self, alias: str, thread_id: str, reason: str) -> bool:
         """refetch() for the listed row of that thread (a reply sent there); nothing for a thread that is
         not listed (no read)."""
-        for rows in self._items.values():
+        for rows in (*self._items.values(), *self._wide_items.values()):
             for item in rows:
                 if item.alias == alias and item.thread_id == thread_id:
                     return self.refetch(item.row_id, reason)
@@ -1260,14 +1264,21 @@ class ProductivityController(QObject):
         self._checking.discard(job.row_id)
         rows = self._items.get(job.alias, [])
         old = next((item for item in rows if item.row_id == job.row_id), None)
+        wide = self._wide_items.get(job.alias, [])          # a typed window's list holds its own rows
+        old_wide = next((item for item in wide if item.row_id == job.row_id), None)
         if isinstance(result, FollowupItem):
+            if old_wide is not None:
+                wide[wide.index(old_wide)] = result
             if old is not None:
                 rows[rows.index(old)] = result
-            else:
+            elif old_wide is None:                          # (a row of the wider list alone stays there)
                 rows.append(result)
-            self._items[job.alias] = rows
-        elif isinstance(result, str) and old is not None:   # not listed any more (answered, hidden, gone ...)
-            rows.remove(old)
+                self._items[job.alias] = rows
+        elif isinstance(result, str):                       # not listed any more (answered, hidden, gone ...)
+            if old is not None:
+                rows.remove(old)
+            if old_wide is not None:
+                wide.remove(old_wide)
         self._changed()
 
     def _changed(self) -> None:
@@ -1393,6 +1404,7 @@ class ProductivityController(QObject):
                 for step in job.steps.values():
                     self._live_step_failed(step)
                 self._changed()
+                self._run_pending_wide()         # a typed question's wider scan still follows
             return
         if kind == JOB_REFETCH:
             refetch = self._refetches.pop(seq, None)

@@ -1433,18 +1433,16 @@ def from_capture(summary: Any, *, frame_id: str) -> Built:
                          body={"rows": _capped(shown, _capture_more), "note": note}),))
 
 
-def from_followups(items: Iterable[Any], *, frame_id: str, now: datetime | None = None) -> Built:
-    """Follow-ups as a mail list (see the module doc), in the order given (the app gives the waiting ones first)."""
+def from_followups(items: Iterable[Any], *, frame_id: str, now: datetime | None = None, first: str = "",
+                   empty: str = "") -> Built:
+    """Follow-ups as a mail list (see the module doc): the ``first`` kind's rows ahead (the waiting ones by default),
+    each kind in the order given. More than the frame holds: its rows are split so both kinds stay in sight.
+    ``empty``: why there is no row, in place of "Nothing waits on you" (a list not known to be empty)."""
     frame_id = _check_id(frame_id)
-    rows: list[dict[str, Any]] = []
-    waiting = owed = 0
+    kinds: dict[str, list[dict[str, Any]]] = {WAITING: [], OWED: []}
     for item in items or ():
         kind = getattr(item, "kind", "")
-        if kind == WAITING:
-            waiting += 1
-        elif kind == OWED:
-            owed += 1
-        else:
+        if kind not in kinds:
             continue
         age = ""
         since = getattr(item, "since", None)
@@ -1460,12 +1458,20 @@ def from_followups(items: Iterable[Any], *, frame_id: str, now: datetime | None 
         ref = getattr(item, "row_id", "")
         if protocol.is_followup_ref(ref):        # the name a press on the row asks by
             row["ref"] = ref
-        rows.append(row)
+        kinds[kind].append(row)
+    ahead, behind = (kinds[OWED], kinds[WAITING]) if first == OWED else (kinds[WAITING], kinds[OWED])
+    rows = ahead + behind
     if not rows:
         return Built((_frame(frame_id, "mail_list", FOLLOWUPS_TITLE, status="empty",
-                             status_text=persona.FOLLOWUPS_EMPTY),))
-    return Built((_frame(frame_id, "mail_list", FOLLOWUPS_TITLE, meta=persona.followups_meta(waiting, owed),
-                         body={"rows": _capped(rows, _mail_more)}),))
+                             status_text=clean(empty, protocol.WORDS_CAP) or persona.FOLLOWUPS_EMPTY),))
+    shown = rows
+    if len(rows) > protocol.ROWS_CAP:
+        slots = protocol.ROWS_CAP - 1                       # the last row says "+N MORE"
+        take = min(len(ahead), max((slots + 1) // 2, slots - len(behind)))
+        shown = ahead[:take] + behind[:slots - take]
+    meta = persona.followups_meta(len(kinds[WAITING]), len(kinds[OWED]))
+    return Built((_frame(frame_id, "mail_list", FOLLOWUPS_TITLE, meta=meta,
+                         body={"rows": _capped(shown, _mail_more, len(rows) - len(shown))}),))
 
 
 UNREAD_TITLE = "Unread · {alias}"

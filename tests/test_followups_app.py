@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QApplication
 
 from briefing_reader import hud, live, persona, ui
 from briefing_reader.ask.modes import MODE_NUDGE, ThreadTarget
-from briefing_reader.followups import row_id_of
+from briefing_reader.followups import ScanReport, row_id_of
 from briefing_reader.gmail import MailReadError
 from tests import board_fakes
 from tests.ask_fakes import FakeScanReader, gmail_message, gmail_thread, plan_stream
@@ -156,15 +156,101 @@ class BoardFollowupTests(FollowupsAppCase):
         self.c.productivity._window_timer.timeout.emit()
         settle()
 
+    def last(self, frame_id: str) -> dict:
+        return self.boards[0].frames_sent()[frame_id]
+
+    def assert_refused(self, frame_id: str, ref: str) -> None:
+        """A press that is late: nothing opens, from the board (the frame has no such ref) or from the menu itself."""
+        with mock.patch.object(self.c, "_popup") as popup:
+            self.boards[0].request("followup", id=frame_id, ref=ref)
+            self.c._on_followup_activated(ref)
+        popup.assert_not_called()
+
+    def assert_no_rows(self, frame_id: str, words: str, refs: list) -> None:
+        frame = self.last(frame_id)
+        self.assertEqual((frame["status"], frame["status_text"], frame["body"]["rows"], frame["meta"], frame["changed"]),
+                         ("empty", words, [], "", False))
+        for ref in refs:
+            self.assert_refused(frame_id, ref)
+
+    def up(self, question: str = "any follow-ups?") -> tuple:
+        """The frame up: (its id, its rows' refs)."""
+        self.typed(question)
+        (frame,) = self.lists()
+        return frame["id"], [row["ref"] for row in frame["body"]["rows"]]
+
+    def test_the_side_the_question_asks_about_goes_first(self) -> None:
+        self.board_app()
+        self.typed("who am I still waiting on a reply from?")
+        self.assertEqual(self.who(), ["Ben Fu", "Ana Fu"])
+        self.typed("who do I owe a reply?")
+        self.assertEqual(self.who(), ["Ana Fu", "Ben Fu"])
+
+    def test_the_last_row_hidden_while_an_account_needs_a_sign_in(self) -> None:
+        self.board_app()
+        frame_id, refs = self.up()
+        self.c.productivity._reports["school"] = ScanReport("school", problem="unreadable")
+        for ref in refs:
+            self.assertTrue(self.c.productivity.hide(ref, days=None))
+        settle()
+        self.assert_no_rows(frame_id, persona.FOLLOWUPS_FIX_SIGN_IN.replace("{alias}", "school"), refs)
+
+    def test_turned_off_takes_the_names_off_the_board_a_closed_frame_too(self) -> None:
+        self.board_app()
+        frame_id, refs = self.up()
+        self.assertTrue(self.boards[0].request("close", id=frame_id))
+        self.c.productivity.set_off(True)
+        settle()
+        self.assertTrue(self.boards[0].request("bring_back", id=frame_id))
+        settle()
+        self.assertFalse(self.c.look.desk.feed.flags(frame_id)["closed"])     # (the page opens it again itself)
+        self.assert_no_rows(frame_id, persona.FOLLOWUPS_OFF_LINE, refs)
+
+    def test_a_window_that_ends_on_an_empty_list_leaves_no_old_row(self) -> None:
+        self.boards = []
+        threads = {"throld0001": window_threads()["throld0001"]}
+        self.make(reader=FakeScanReader("work", threads, meta=dict(threads), own=(OWN,), confirmed=OWN),
+                  board_factory=board_fakes.stand_in_factory(self.boards))
+        self.reading.set_tab(ui.SCREEN_HOME)
+        self.scan()
+        frame_id, refs = self.up(self.QUESTION)
+        self.assertEqual(self.who(), ["Cleo Fu"])
+        self.end_window()
+        frame = self.last(frame_id)
+        self.assertEqual((frame["status_text"], frame["body"]["rows"]), (persona.FOLLOWUPS_EMPTY, []))
+        self.assert_refused(frame_id, refs[0])
+
+    def test_a_narrower_window_takes_the_older_rows_off(self) -> None:
+        self.board_app()
+        frame_id, refs = self.up()
+        self.typed("my follow-ups today")
+        self.assertEqual(self.last(frame_id)["body"]["rows"], [])
+        for ref in refs:
+            self.assert_refused(frame_id, ref)
+
+    def test_many_redraws_make_no_answer_and_no_group(self) -> None:
+        self.board_app()
+        frame_id, refs = self.up()
+        desk = self.c.look.desk
+        desk.on_answer_started(7, "an Ask on its way")
+        answers, groups = list(desk._answers), desk.feed.groups()
+        sent = len(self.boards[0].of_type("frame"))
+        for turn in range(50):
+            done = (self.c.productivity.unhide if turn % 2 else self.c.productivity.hide)
+            self.assertTrue(done(refs[0], **({} if turn % 2 else {"days": None})))
+        settle()
+        self.assertGreaterEqual(len(self.boards[0].of_type("frame")) - sent, 50)
+        self.assertEqual((list(desk._answers), desk.feed.groups()), (answers, groups))
+
     def test_the_typed_question_puts_the_window_s_list_up_and_its_end_takes_it_back(self) -> None:
         self.board_app()
         self.assertEqual(self.lists(), [])                          # a scan alone never puts a frame up
         self.typed(self.QUESTION)
-        self.assertEqual(self.who(), ["Cleo Fu", "Ana Fu", "Ben Fu"])
+        self.assertEqual(self.who(), ["Ben Fu", "Cleo Fu", "Ana Fu"])      # asked: who owes him a reply - that side first
         (frame,) = self.lists()
         self.assertEqual((frame["title"], frame["meta"]), ("Follow-ups", persona.followups_meta(2, 1)))
         self.end_window()
-        self.assertEqual(self.who(), ["Ana Fu", "Ben Fu"])          # the same frame, today's list
+        self.assertEqual(self.who(), ["Ben Fu", "Ana Fu"])          # the same frame, today's list
         self.assertEqual(self.lists()[0]["id"], frame["id"])
         self.assertEqual([info.who for info in self.rows()], ["Ana Fu", "Ben Fu"])
 
@@ -177,7 +263,7 @@ class BoardFollowupTests(FollowupsAppCase):
         for job in held:
             worker.put(job)
         settle()
-        self.assertEqual(self.who(), ["Cleo Fu", "Ana Fu", "Ben Fu"])
+        self.assertEqual(self.who(), ["Ben Fu", "Cleo Fu", "Ana Fu"])
 
     def test_a_frame_already_up_is_drawn_again_when_the_wider_scan_lands(self) -> None:
         self.board_app()
@@ -185,14 +271,16 @@ class BoardFollowupTests(FollowupsAppCase):
         (frame,) = self.lists()
         self.assertEqual(self.who(), ["Ana Fu", "Ben Fu"])
         worker, held = self.c.productivity._worker, []
+        old = [row["ref"] for row in frame["body"]["rows"]]
         with mock.patch.object(worker, "put", side_effect=held.append):
             self.typed(self.QUESTION)
-        self.assertEqual(self.who(), ["Ana Fu", "Ben Fu"])
+        self.assert_no_rows(frame["id"], persona.FOLLOWUPS_SCANNING_META, old)
         for job in held:
             worker.put(job)
         settle()
-        self.assertEqual(self.who(), ["Cleo Fu", "Ana Fu", "Ben Fu"])
+        self.assertEqual(self.who(), ["Ben Fu", "Cleo Fu", "Ana Fu"])
         self.assertEqual(self.lists()[0]["id"], frame["id"])
+        self.assertTrue(self.lists()[0]["changed"])                 # another list than the one before the scan
 
     def test_a_question_whose_window_ended_before_the_scan_landed_puts_nothing_up(self) -> None:
         self.board_app()
@@ -209,7 +297,8 @@ class BoardFollowupTests(FollowupsAppCase):
         self.board_app()
         self.typed(self.QUESTION)
         (frame,) = self.lists()
-        row = frame["body"]["rows"][0]                              # the older one: only the wider list has it
+        row = frame["body"]["rows"][1]                              # the older one: only the wider list has it
+        self.assertEqual(row["sender"], "Cleo Fu")
         board = self.boards[0]
         with mock.patch.object(self.c, "_popup", wraps=self.c._popup) as popup:
             self.assertTrue(board.request("followup", id=frame["id"], ref=row["ref"]))
@@ -221,7 +310,8 @@ class BoardFollowupTests(FollowupsAppCase):
                                        "Hide for 3 days", "Hide until something new arrives"])
         found["Hide until something new arrives"].trigger()      # (the harness time is past: 3 days expire at once)
         settle()
-        self.assertEqual(self.who(), ["Ana Fu", "Ben Fu"])          # hidden: the frame follows
+        self.assertEqual(self.who(), ["Ben Fu", "Ana Fu"])          # hidden: the frame follows
+        self.assert_refused(frame["id"], row["ref"])
 
     def test_a_ref_the_frame_was_not_sent_opens_nothing(self) -> None:
         self.board_app()
