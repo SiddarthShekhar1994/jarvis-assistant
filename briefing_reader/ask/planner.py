@@ -56,15 +56,14 @@ threads", which the prompt tells it to say in its answer when N is less than M. 
 runs count against the caps). The one search that names nothing (ask.mail.RECENT_QUERY,
 "my latest email that asks me to do something") may run on every readable account ("all"): each one's 5
 newest inbox threads of the week (or of the stated period: the matches are then counted and run 2 is told "read N of
-M"), mailing-list, automatic and security mail left out, the newest 5 kept.
+M; K more were automatic"), mailing-list, automatic and security mail left out, the newest 5 kept.
 "List my 10 newest emails" (ask.mail.newest_request, read from the command alone) asks the planner nothing:
 AskPlanner._list_newest reads the headers of each account's newest inbox messages (ask.mail.NEWEST_QUERY, with the
 dates of a period the command states), newsletters and automatic mail included, keeps the newest of them all (at most
 10; two replies of one thread are two rows) and writes the list; a security or payment message is listed without its
 subject. No model runs, so neither the Ask limit nor Claude Code holds it back.
 A search of only a folder (in:inbox / in:sent) and dates ("summarise my inbox from today", "my sent emails from the
-last 3 weeks") runs when Jarvis added the dates of a period the command states for the mail, the command speaks of mail
-(ask.mail.says_mail), at most 31 days back (ask.mail.date_search_allowed; check_query's ``date_only``); a search the planner dated itself is "too broad". When
+last 3 weeks") runs when Jarvis added the dates of a period the command states for the mail, at most 31 days back (ask.mail.date_search_allowed; check_query's ``date_only``); a search the planner dated itself is "too broad". When
 run 1 asked for a search and none ran (all refused, or no mail can be read) its promise ("Certainly, I'll go through
 your mail ...") is not the answer: AskPlanner._unsearched_say says plainly that the mail was not searched and why, keeps
 run 1's cards, question and frames (and any real answer beside the promise), and records the run as refused.
@@ -274,7 +273,6 @@ from .mail import (
     select_threads,
     sensitive_thread,
     thread_from_api,
-    says_mail,
     trim_threads,
     with_time_range,
     with_time_range_counted,
@@ -2053,7 +2051,7 @@ class AskPlanner:
             # command's time words, and the fixed related words of a group the command typed a word of.
             span = mail_time_range(command, now)
             grounding = replace(index.search_grounding(), synonyms=True, time=span,
-                                date_only=date_search_allowed(span, now.date()) and says_mail(command, now))
+                                date_only=date_search_allowed(span, now.date()))
             latest = with_time_range(RECENT_QUERY, span)   # the latest-mail search as it runs: with the period stated
             mail_note, found, ran, counted = self._search(searches, ctx, searchable, on_stage, cancel, grounding, live,
                                                           shown)
@@ -3433,7 +3431,7 @@ class AskPlanner:
                 on_stage: Callable[[str], None], cancel: threading.Event | None,
                 grounding: SearchGrounding, live: LiveTask = NO_TASK,
                 threads_shown: dict[tuple[str, str], LiveStep] | None = None,
-                ) -> tuple[str, list[MailThread], str, tuple[int, bool] | None]:
+                ) -> tuple[str, list[MailThread], str, tuple[Any, ...] | None]:
         """(a note when a search was refused or failed or nothing could be read, the new threads, the searches as they
         ran ("; " between them; "" when none ran), (how many threads matched, whether Gmail had more) or None for the
         latest-mail search). At most MAX_SEARCHES searches, each checked on its own (``grounding``: only what the owner
@@ -3592,12 +3590,13 @@ class AskPlanner:
                        on_stage: Callable[[str], None], cancel: threading.Event | None, live: LiveTask,
                        threads_shown: dict[tuple[str, str], LiveStep] | None,
                        span: TimeRange | None = None,
-                       ) -> tuple[str, list[MailThread], str, tuple[int, bool] | None]:
+                       ) -> tuple[str, list[MailThread], str, tuple[int, bool, int] | None]:
         """The fixed latest-mail search (mail.RECENT_QUERY) on ``account`` or, for ALL_ACCOUNTS, on every
         account Jarvis may read: each account's RECENT_MAX_IDS newest matches are read, mailing-list and
         automatic mail is left out, and the newest RECENT_KEEP of the rest go to the planner. ``span``: the period the
         command states, in place of the search's own last 7 days; it may hold more than are read, so the matches are
-        counted and returned last, as _search does (None without one)."""
+        counted and returned last (None without one): (the matches but for the mailing-list and automatic threads left
+        out on purpose, whether Gmail had more, how many were left out so)."""
         query = with_time_range(RECENT_QUERY, span)
         aliases = ([item.alias for item in ctx.accounts if item.alias in searchable]
                    if account == ALL_ACCOUNTS else [account])
@@ -3665,7 +3664,7 @@ class AskPlanner:
             step.done(STATUS_WARN, status_text="NOTHING FOUND" if ran else "", summary=note)
             return note, [], query if ran else "", None
         step.done(STATUS_OK, summary=f"{_count_words(len(found), 'thread')} kept")
-        return "", found, query, (matched - guarded, more) if span is not None else None
+        return "", found, query, (matched - guarded - listed, more, listed) if span is not None else None
 
     def _newest(self, command: str, on_stage: Callable[[str], None], cancel: threading.Event | None,
                 live: LiveTask) -> AskOutcome | None:
@@ -3911,13 +3910,15 @@ class _Listing:
     guarded: int = 0
 
 
-def read_note(read: int, matched: int, more: bool) -> str:
+def read_note(read: int, matched: int, more: bool, automatic: int = 0) -> str:
     """The line at the top of run 2's <mail> that says how much of what matched it has: "Jarvis read 25 of 41 matching
     threads" ("100+" when Gmail had more than were counted), or that it has them all. Counts only. It says nothing
-    about which ones: the searches are taken in turn, mail from people comes before automatic mail."""
+    about which ones: the searches are taken in turn, mail from people comes before automatic mail. ``automatic``: the
+    mailing-list and automatic threads the latest-mail search left out on purpose (not part of ``matched``)."""
+    left = f"; {automatic} more {'was' if automatic == 1 else 'were'} automatic" if automatic else ""
     if read >= matched and not more:
-        return f"Jarvis read all {read} matching thread{'s' if read != 1 else ''}."
-    return f"Jarvis read {read} of {matched}{'+' if more else ''} matching threads."
+        return f"Jarvis read all {read} matching thread{'s' if read != 1 else ''}{left}."
+    return f"Jarvis read {read} of {matched}{'+' if more else ''} matching threads{left}."
 
 
 def _count_words(count: int, noun: str, plural: str = "") -> str:
