@@ -15,7 +15,7 @@ nothing here reads mail, a file or the network, and nothing is logged.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -47,6 +47,8 @@ FOLLOWUPS_NOTE = ("Jarvis's follow-up list: the same rows the board shows, heade
                   "kind=owed: the owner wrote last and they owe the owner a reply. "
                   "days is the days since the deciding message. Use it for questions about replies, "
                   "follow-ups, who is waiting and who owes a reply, and do not contradict it.")
+INCOMPLETE_NOTE = ("This list is incomplete: not all of the mail could be read (the scan was partial or failed). Say so. "
+                   "Never say that nobody is waiting or that the owner owes nobody a reply.")
 
 
 def about_followups(command: str) -> bool:
@@ -74,6 +76,7 @@ class FollowupsContext:
     days: int = 0             # the window the rows cover (days)
     left_out: int = 0         # rows past MAX_ROWS
     note: str = ""            # why there are no rows / a limit ("" when none)
+    incomplete: bool = False  # part of the mail was not read (a partial or failed scan): never "nobody"
 
     def __repr__(self) -> str:
         return f"FollowupsContext({len(self.rows)} row(s), {self.days} d, {self.left_out} left out)"
@@ -108,7 +111,7 @@ def followups_context(view: Any, days: int, *, note: str = "", now: datetime | N
     with more rows gives up the rest, each keeps up to half), oldest first as the board has them. ``days``: the
     window the rows cover. ``note``: a line to say first (a window wider than the rows ...). ``now``: the app's
     clock (the days since each row's deciding message, as the board counts them). A list that is off or has
-    no scan yet has no rows and says so."""
+    no scan yet has no rows and says so; one whose scan reports say partial or not scanned is ``incomplete``."""
     if view is None or getattr(view, "off", False):
         return FollowupsContext(days=days, note=NOT_AVAILABLE)
     waiting, owed = tuple(getattr(view, "waiting", ())), tuple(getattr(view, "owed", ()))
@@ -118,7 +121,9 @@ def followups_context(view: Any, days: int, *, note: str = "", now: datetime | N
     left_out = len(waiting) + len(owed) - len(rows)
     if getattr(view, "scanned_at", None) is None and not rows:
         note = note or NOT_AVAILABLE
-    return FollowupsContext(rows, days, left_out, note)
+    incomplete = any(getattr(report, "partial", False) or not getattr(report, "scanned", True)
+                     for report in getattr(view, "reports", ()))
+    return FollowupsContext(rows, days, left_out, note, incomplete)
 
 
 def readable_followups(context: FollowupsContext | None, accounts: Any) -> FollowupsContext | None:
@@ -136,7 +141,7 @@ def readable_followups(context: FollowupsContext | None, accounts: Any) -> Follo
     if not dropped:
         return context
     note = (context.note + " " if context.note else "") + "Some accounts' mail can't be read now; their rows are left out."
-    return FollowupsContext(rows, context.days, context.left_out, note)
+    return replace(context, rows=rows, note=note)
 
 
 def followups_text(context: FollowupsContext) -> str:
@@ -144,11 +149,13 @@ def followups_text(context: FollowupsContext) -> str:
     lines = ["<followups>", FOLLOWUPS_NOTE, f"Rows from the last {max(0, int(context.days))} day(s)."]
     if context.note:
         lines.append(_text(context.note, 300))
+    if context.incomplete:
+        lines.append(INCOMPLETE_NOTE)
     for row in context.rows:
         who = _text(row.who, NAME_CAP)
         lines.append(" | ".join((f"kind={row.kind}", f"who={who}" + (f" ({row.address})" if row.address else ""),
                                  f"subject={_text(row.subject, SUBJECT_CAP) or '(no subject)'}", f"days={row.days}")))
-    if not context.rows and not context.note:
+    if not context.rows and not context.note and not context.incomplete:
         lines.append("none: nobody is waiting and the owner owes nobody a reply in that time.")
     if context.left_out > 0:
         lines.append(f"[{context.left_out} more row(s) left out]")
