@@ -59,6 +59,7 @@ class AskedTests(unittest.TestCase):
                             ("Create an html page about owls", proof.M_FILE),
                             ("Find Sam's email and draft a reply", proof.M_MAIL),
                             ("Reply to Sam about Friday", proof.M_MAIL),
+                            ("Email Sam that I'm running late", proof.M_MAIL),
                             ("Put the dentist on my calendar for Friday at 3", proof.M_EVENT),
                             ("Add a to-do to water the plants", proof.M_TODO),
                             ("Accept the invitation from Sam", proof.M_RSVP),
@@ -76,7 +77,7 @@ class AskedTests(unittest.TestCase):
                 self.assertEqual(self.words(goal), [])
 
     def test_words_that_only_look_like_a_request_for_a_card(self) -> None:
-        for goal in ("Check my calendar and email for anything about the trip", "Email thread from Sam: summarise it",
+        for goal in ("Check my calendar and email for anything about the trip", "Email thread from Sam: summarise it", "Email Sam sent me: what is it about",
                      "Create a summary of what's on my calendar this week", "Put together what's on my calendar",
                      "Make a list from my to-do list", "Make a to-do list for the trip", "Find the event and tell me who is going"):
             with self.subTest(goal=goal):
@@ -257,6 +258,17 @@ class RecordsTests(ProofCase):
         self.records("Write me a four-line poem about autumn")
         self.assertEqual(self.missing("Leaves fall, gold on gold."), ())
         self.assertEqual(self.missing("I saved the poem in a file."), (proof.M_NOTHING,))
+
+    def test_a_text_the_owner_gave_with_the_request(self) -> None:
+        for goal in ("Summarise this email: Hi, please add the review to your calendar for Tuesday. Thanks, Sam",
+                     "Shorten this for me:\nThe quick brown fox jumped over the lazy dog", "Explain how a heat pump works"):
+            with self.subTest(goal=goal):
+                self.records(goal)
+                self.assertEqual(self.missing("Sam asks for one thing."), ())
+        for goal in ("Find these: three quiet laptops", "Summarise this email.", "Find the best of the laptops: quiet ones, cheap ones too"):
+            with self.subTest(goal=goal):
+                self.records(goal)
+                self.assertEqual(self.missing("There are three."), (proof.M_NOTHING,))
 
     def test_a_file_in_other_words_than_the_request_s(self) -> None:
         self.records("Find me somewhere cheap to eat near campus and save it to a file")

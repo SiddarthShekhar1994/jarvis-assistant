@@ -29,7 +29,7 @@ not a spoken line, not a question. The model's report is read only for what it c
 
 The honest limit: this matches words and kinds, not meaning. It can't tell a wrong answer from a right one, nor two of
 three things done from three. It errs to letting an honest report by: a rule that isn't sure asks for nothing, and what
-can be written with no source (a poem, a translation) needs none.
+can be written with no source (a poem, an explanation, a summary of a text they pasted) needs none.
 """
 
 from __future__ import annotations
@@ -145,9 +145,15 @@ _ASKS = (          # (a draft may be a file of the task's own)
     (re.compile(r"^(?:(?:accept|decline)\b.*\b(?:invite|invitation|meeting|event)|rsvp)\b", re.IGNORECASE), _RSVP, M_RSVP),
     (re.compile(rf"^(?:move|reschedule|cancel|postpone)\s+{_GAP}{_MEETING}", re.IGNORECASE), _MOVE, M_MOVE),
 )
+# "Email Sam that ...": a verb only where a sentence opens with it ("check my calendar and email for ..." does not).
+_EMAIL_THEM_RE = re.compile(r"^e-?mail\s+(?!(?:threads?|from|about|for|to|in|on|with|inbox|summary|address\w*)\b)[\w.@+'\u2019-]+\s+"
+                            r"(?:that|about|to|saying|asking|the|an?|my)\b(?!.*\bsent\b)", re.IGNORECASE)
 # What needs no source: it is made up, or worked out from the words themselves.
 _FROM_ITSELF_RE = re.compile(r"\b(?:poem|story|song|haiku|limerick|joke|toast|speech|slogan|caption|lyrics|riddle|essay|ideas?|"
-                             r"translat\w+|rewrit\w+|rephras\w+|proofread\w*|brainstorm\w*|calculat\w+)\b", re.IGNORECASE)
+                             r"translat\w+|rewrit\w+|rephras\w+|proofread\w*|brainstorm\w*|calculat\w+|explain|why|"
+                             r"how\s+(?:do|does|to)|difference\s+between|tips|advice)\b", re.IGNORECASE)
+_POINTS_AT_RE = re.compile(r"\b(?:this|these|the\s+following|below)\b", re.IGNORECASE)
+PASTE_WORDS = 5                       # a text they gave with the request is this long at least
 _READS_RE = re.compile(r"\b(?:open|read|visit|go|check|look|see|summari[sz]e|compare|find|get|tell|what|use)\b", re.IGNORECASE)
 _PASTE_RE = re.compile(r"\n|:(?=\s)|\b(?:this|the following|below)\s+(?:e-?mail|mail|message|text|note|letter|post)\b"
                        r"|\b(?:hi|hello|dear)\s+(?!jarvis\b)\w+\s*,", re.IGNORECASE)
@@ -260,8 +266,11 @@ def asks_of(goal: str) -> list[tuple[frozenset[str], str]]:
     for sentence in _SENTENCE_RE.split(_spoken(goal)):
         if _UNSURE_RE.search(sentence):
             continue
-        for clause in _CLAUSE_RE.split(sentence):
+        for place, clause in enumerate(_CLAUSE_RE.split(sentence)):
             clause = _LEAD_RE.sub("", clause.strip()).strip(" .!?;:")
+            if place == 0 and _EMAIL_THEM_RE.search(clause):
+                found.append((_MAIL | {_SENT, "file"}, M_MAIL))
+                continue
             if _FILE_ASK_RE.search(clause):
                 found.append((frozenset({"file", _FILES}), M_FILE))
                 continue
@@ -285,6 +294,13 @@ def _sites_asked(goal: str) -> set[str]:
             for address in owner_addresses(sentence):
                 found |= _hosts(address)
     return found
+
+
+def _brings_its_text(goal: str) -> bool:
+    """"Summarise this email: ...": what the request is about came with it."""
+    text = (goal or "").strip()
+    found = _PASTE_RE.search(text)
+    return bool(found and _POINTS_AT_RE.search(text[:found.end()]) and len(text[found.end():].split()) >= PASTE_WORDS)
 
 
 class Proof:
@@ -396,9 +412,10 @@ class Proof:
             return tuple(dict.fromkeys(found))[:MISSING_MAX]
 
     def _needs_none(self) -> bool:
-        """A poem, a translation: the answer is the whole work, and nothing else was asked for."""
+        """A poem, an explanation, a text they gave to sum up: the answer is the whole work, and nothing else was asked
+        for."""
         words = self._words()
-        return bool(_FROM_ITSELF_RE.search(words)) and not asks_of(self._goal) and not _sites_asked(self._goal)
+        return (bool(_FROM_ITSELF_RE.search(words)) or _brings_its_text(self._goal)) and not asks_of(self._goal) and not _sites_asked(self._goal)
 
     def _claimed(self, summary: str, made: set[str], files: set[str]) -> list[str]:
         found = []
@@ -423,7 +440,7 @@ class Proof:
         an open, their files, a Send) and the places they named are about it already."""
         words = self._words()
         asked = _stems(words) if _latin(words) else set()
-        if not asked or _FROM_ITSELF_RE.search(words):
+        if not asked or _FROM_ITSELF_RE.search(words) or _brings_its_text(self._goal):
             return []
         if outputs or any("file" in kinds for kinds, needed in asks_of(self._goal) if needed == M_FILE):
             held = set().union(*(self._written[name] for name in full)) if full else set()
