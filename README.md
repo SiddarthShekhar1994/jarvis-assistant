@@ -3460,9 +3460,12 @@ page's title, text, link words, search results and listed controls (addresses st
 so do pictures of a page). It is a rule about plain forms, not a promise about everything.
 
 A draft is never sent with that mark in it: a reply or an email whose text, recipients or (for a new
-email) subject still holds it says so on its card and is refused until you edit it. A reply's subject
-is its thread's, so one with the mark in it is sent with the thread's own subject (read from Gmail at
-the send; Outlook writes its own), which Claude never sees.
+email) subject still holds it says so on its card and is refused until you edit it, an RSVP or a
+cancel note with it is not sent either, and Jarvis never types it into a page. A reply's subject is
+its thread's, so one with the mark in it is sent with the thread's own subject, read from Gmail at the
+send and never shown to Claude, and the card says so. Nothing is sent if the thread can't be read, if
+the card's subject is no longer the thread's, or if anyone in To or Cc is not on the thread; an Outlook
+reply with such a subject is not sent at all.
 
 **Your private data and the web.** A task starts clean, knowing only your words. Even then, an
 address he was not given that carries a number of 4 digits or more from your own words (not a year:

@@ -138,12 +138,14 @@ class AskPathTests(PlannerTestCase):
         ask = self.make(plan_stream({"say": "Drafted.", "lines": [BRIEFING_REPLY]}))
         outcome = ask.plan("reply to Ana's email: yes, Friday works", briefing=briefing)
         self.assertTrue(outcome.ok, outcome)
-        self.assertNotIn(CARD, self.stdin())
-        self.check(self.stdin().replace(f"code {CODE} to sign in", ""))   # (the words before the card, not a code)
+        self.check(self.stdin())
 
     def test_a_secret_where_the_trim_falls_goes_whole(self) -> None:
-        filler = "word " * 1198                                    # the newest message keeps 6,000 characters
-        self.reader.threads["thr0000777"] = secret_thread(body=f"{filler}\ncard {CARD} and more. " + "x " * 500)
+        filler = "word " * 1195 + "word"      # the newest message keeps 6,000 characters: the cut falls inside the number
+        body = f"{filler}\ncard {CARD} and more. " + "x " * 500
+        self.assertLessEqual(body.index(CARD) + len("4111 1111"), 6000 - len(mail.CUT_MARK))
+        self.assertGreater(body.index(CARD) + len(CARD), 6000)
+        self.reader.threads["thr0000777"] = secret_thread(body=body)
         self.reader.found = ["thr0000777"]
         ask = self.make(plan_stream(self.search("from:ana subject:budget")),
                         plan_stream({"say": "Read.", "lines": []}))

@@ -2260,6 +2260,7 @@ ENCODED_WORD_PROBLEM = ('The subject contains "=?...?=" (an encoded word that ma
                         "differently), so Jarvis won't send it - Copy it instead")
 LEFT_OUT_PROBLEM = ("This draft holds a spot where Jarvis left out a code, card number or password; "
                     "edit it before sending")
+THREAD_SUBJECT_NOTE = "Send uses the thread's own subject, with any part left out above"
 EMPTY_MAIL_PROBLEM = "The message is empty - Edit it first"
 _SENT_TEXTS = {(RSVP, "yes"): "Accepted", (RSVP, "no"): "Declined", (RSVP, "maybe"): "Answered maybe",
                (MOVE, ""): "Moved", (CANCEL, ""): "Cancelled", (REPLY, ""): SENT_TEXT,
@@ -2413,8 +2414,11 @@ def card_view(action: ProposedAction, today: date) -> CardView:
     if action.kind in (MOVE, CANCEL) and action.body and action.changes_event:
         notes.append(NOTE_NOT_SENT)
     if action.sends_mail:
-        notes += [mail_problem(action), NO_MSGID_NOTE if action.kind == REPLY and not action.field("msgid") else "",
+        notes += [mail_problem(action), THREAD_SUBJECT_NOTE if reply_subject_marked(action) else "",
+                  NO_MSGID_NOTE if action.kind == REPLY and not action.field("msgid") else "",
                   links_note(action.body)]
+    if action.kind == RSVP and action.changes_event and holds_left_out(action.body):
+        notes.append(LEFT_OUT_PROBLEM)
     body = action.body
     if action.kind == RSVP and body and action.changes_event:
         body = RSVP_NOTE_PREFIX + body
@@ -2449,6 +2453,25 @@ def holds_left_out(text: str) -> bool:
     from .desktop import guard   # here: guard imports this module
     words = guard.SECRET_MARK.strip("[]").casefold()
     return words in " ".join(drop_format(text).split()).casefold()
+
+
+def mark_trace(text: str) -> bool:
+    """``text`` shows any trace of guard.SECRET_MARK: its words with or without brackets, its opening, or a part of
+    it that a length cap left at the end."""
+    from .desktop import guard   # here: guard imports this module
+    mark = guard.SECRET_MARK.casefold()
+    words = mark.strip("[]")
+    folded = " ".join(drop_format(text).split()).casefold()
+    if "[left" in folded or words[:len("left out: looks")] in folded:
+        return True
+    tail = folded.rstrip(" .\u2026")
+    return any(tail.endswith(mark[:size]) for size in range(2, len(mark))) \
+        or any(tail.endswith(words[:size]) for size in range(len("left out:"), len(words)))
+
+
+def reply_subject_marked(action: ProposedAction) -> bool:
+    """A Reply whose subject shows a trace of the mark: executor sends its thread's own subject, or nothing."""
+    return action.kind == REPLY and mark_trace(action.field("subject") or action.title)
 
 
 def mail_problem(action: ProposedAction) -> str:

@@ -90,6 +90,7 @@ from .actions import (
     CALENDAR,
     CANCEL,
     EVENT_KINDS,
+    LEFT_OUT_PROBLEM,
     MAIL_KINDS,
     MOVE,
     REPLY,
@@ -107,11 +108,13 @@ from .actions import (
     ProposedAction,
     edit_action,
     edit_mail,
+    holds_left_out,
     is_gmail_id,
     is_google_event_id,
     link_host,
     mail_problem,
     open_text,
+    reply_subject_marked,
     sent_text,
     stated_when,
     when_text,
@@ -182,6 +185,7 @@ from .recipients import (
     RecipientReview,
     address_key,
     check_sent,
+    mailbox_key,
     own_recipients,
     review,
 )
@@ -528,6 +532,8 @@ class CalendarBackend:
         elif not self.signed_in(action):
             raise ExecError(_not_signed_in_text(account_of(action)), problem=PROBLEM_SIGNED_OUT)
         self._require_confirmed(action, calendar)
+        if action.kind == RSVP and holds_left_out(action.body):        # the only note Google sends
+            raise ExecError(LEFT_OUT_PROBLEM)
         on_stage(STAGE_WORKING)
         task = live or NO_TASK
         payload = _show_payload(task, self._preview_quietly(action) if live is not None else None)
@@ -857,8 +863,8 @@ class GmailBackend:
             raise ExecError(HOLD_ONLY_MESSAGE)
         mail = self._message(action)
         sender = self._senders[action.account]
-        if action.kind == REPLY and "[left out" in mail.subject.casefold():   # a mark, whole or cut short
-            mail = replace(mail, subject=self._thread_subject(action))
+        if reply_subject_marked(action):                 # a secret was left out of it, or it looks so
+            mail = replace(mail, subject=self._thread_subject(action, mail))
         # Once more right before the send, against the message itself and the account as it is
         # now: never without a known sender, never to the sending account's own mailbox.
         if not mail.from_addr:
@@ -901,7 +907,7 @@ class GmailBackend:
         """The message execute() would send for ``action``, exactly as built (no network, never a
         sign-in); ExecError when it may not go out as it stands."""
         mail = self._message(action)
-        if action.kind == REPLY and "[left out" in mail.subject.casefold():
+        if reply_subject_marked(action):
             mail = replace(mail, subject=THREAD_SUBJECT_SHOWN)
         try:
             view = mail_view(mail)
@@ -925,19 +931,26 @@ class GmailBackend:
                             status=exc.status) from None
         on_stage(STAGE_SIGNED_IN)
 
-    def _thread_subject(self, action: ProposedAction) -> str:
+    def _thread_subject(self, action: ProposedAction, mail: OutgoingMail) -> str:
         """The "Re: ..." subject of a Reply's thread, for a card whose subject had a secret taken out before the
         planner saw it: read from Gmail at the send and never put on the card, so it never goes back to Claude.
-        ExecError (nothing was sent) when it can't be read."""
+        ExecError (nothing was sent) when the thread can't be read, when the card's subject is not that thread's as
+        the planner had it, or when ``mail`` goes to anyone who is not on the thread."""
         from .ask.mail import thread_from_api
+        from .ask.mail_secrets import same_subject, thread_mailboxes
         try:
             found = self._reader(action.account).thread(action.field("thread"))
             subject = thread_from_api(found, action.account).subject
+            known = thread_mailboxes(found)
         except Exception as exc:  # noqa: BLE001 - no reader, no sign-in, no network, no such thread
             logger.info("Action %s: its thread's subject was not read (%s)", action.id, type(exc).__name__)
-            subject = ""
+            subject, known = "", frozenset()
         if not subject:
             raise ExecError(NO_THREAD_SUBJECT_MESSAGE)
+        if not same_subject(mail.subject, subject):
+            raise ExecError(OTHER_SUBJECT_MESSAGE)
+        if any(mailbox_key(address) not in known for address in mail.to + mail.cc):
+            raise ExecError(OFF_THREAD_MESSAGE)
         return subject if subject.casefold().startswith("re:") else f"Re: {subject}"
 
     def _message(self, action: ProposedAction) -> OutgoingMail:
@@ -970,9 +983,13 @@ class GmailBackend:
 
 
 NEW_RECIPIENT_NOTE = "New recipient: tick it on the card before Send"
-THREAD_SUBJECT_SHOWN = "Re: (the thread's own subject, unchanged)"
-NO_THREAD_SUBJECT_MESSAGE = ("Jarvis left something out of this reply's subject and couldn't read the thread to put it "
-                             "back; nothing was sent. Reply from Gmail instead")
+THREAD_SUBJECT_SHOWN = "Re: (the thread's own subject, with any part left out on the card)"
+NO_THREAD_SUBJECT_MESSAGE = ("This reply's subject looks as if Jarvis left a part out of it, and the thread couldn't be "
+                             "read to check; nothing was sent. Reply from Gmail instead")
+OTHER_SUBJECT_MESSAGE = ("This card's subject isn't the thread's, as Jarvis reads it now; nothing was sent. Reply from "
+                         "Gmail instead")
+OFF_THREAD_MESSAGE = ("Jarvis didn't find every recipient among the thread's addresses, so it won't send them the "
+                      "thread's subject; nothing was sent. Edit the recipients, or reply from Gmail")
 
 
 def _run_in_thread(task: Callable[[], None]) -> None:

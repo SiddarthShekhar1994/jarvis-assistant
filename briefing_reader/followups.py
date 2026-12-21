@@ -319,6 +319,20 @@ def _at(value: Any) -> datetime | None:
         return None
 
 
+def subject_line(subject: Any, cap: int) -> str:
+    """A subject as one line of at most ``cap`` characters. The line ends before a code or a card number that
+    the cut would split: its first half would not be recognised where a row's subject is scrubbed for Claude."""
+    from .desktop import guard   # here: guard is a large module that a scan seldom needs
+    whole = clean_line(subject, 2_000)
+    line = clean_line(whole, cap)
+    if line == whole:
+        return line
+    scrubbed, count = guard.scrub_secrets(whole)
+    if count <= guard.scrub_secrets(line)[1]:
+        return line
+    return os.path.commonprefix([line, scrubbed])[:cap - 3].rstrip() + "..."
+
+
 def sensitive_subject(subject: str) -> bool:
     return bool(_SUBJECT_SKIP_RE.search(str(subject or "")))
 
@@ -345,7 +359,7 @@ def facts_from_metadata(data: Any, alias: str, *, now: datetime, days: int) -> T
             continue
         labels = item.get("labelIds") if isinstance(item.get("labelIds"), list) else []
         headers = _headers(item.get("payload"))
-        subject = clean_line(headers.get("subject", ""), 200)
+        subject = subject_line(headers.get("subject", ""), 200)
         senders = _people(headers.get("from", ""), 1)
         sender = senders[0] if senders else None
         calendar = bool(CALENDAR_SUBJECT_RE.match(subject)) or (
@@ -555,7 +569,7 @@ def _classify(facts: ThreadFacts, *, own: Collection[str], own_domains: Collecti
     return FollowupItem(row_id=row_id_of(facts.alias, facts.thread_id),
                         key=hide_key(facts.alias, facts.thread_id, deciding.gmail_id), kind=kind, alias=facts.alias,
                         thread_id=facts.thread_id, last_gmail_id=deciding.gmail_id, auto_ids=auto_ids,
-                        subject=clean_line(facts.subject, 120), who=clean_line(_who(who), 60),
+                        subject=subject_line(facts.subject, 120), who=clean_line(_who(who), 60),
                         who_address=who.email if who is not None else "", who_more=len(more), since=deciding.at,
                         reason=reason)
 

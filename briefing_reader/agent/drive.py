@@ -71,7 +71,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from .. import site_signins, snapshots
-from ..actions import link_host, web_link_problem
+from ..actions import holds_left_out, link_host, web_link_problem
 from ..desktop import guard
 from ..snapshots import LOCAL_BASE_URL
 from ..format_chars import drop_invisible, invisible_char
@@ -146,6 +146,8 @@ SECRET_FIELD_TEXT = ("Jarvis never types into a password, code, card, account or
 FILE_FIELD_TEXT = "Jarvis doesn't upload files. Leave it for the owner and say so in your report."
 PAYMENT_TEXT = "Jarvis doesn't fill in or send payment pages. Leave it for the owner and say so in your report."
 SECRET_VALUE_TEXT = "That looks like a password or a key, which Jarvis never types into a page. Leave it for the owner."
+LEFT_OUT_VALUE_TEXT = ("That holds a spot where something was left out of what you read, which Jarvis never types into a "
+                       "page. Leave it for the owner.")
 CARD_NUMBER_TEXT = "That looks like a card number, which Jarvis never types into a page. Leave it for the owner."
 IBAN_TEXT = "That looks like a bank account number, which Jarvis never types into a page. Leave it for the owner."
 NATIONAL_ID_TEXT = "That looks like an ID number, which Jarvis never types into a page. Leave it for the owner."
@@ -162,6 +164,8 @@ WRONG_KIND_TEXT = {
     "press": "That is a link: use click for it.",
 }
 NO_OPTION_TEXT = "That list has no such option. Use one of the options list_controls named."
+SAME_OPTION_TEXT = ("More than one option of that list reads so once what Jarvis leaves out is gone, so none is chosen. "
+                    "Leave it for the owner.")
 CHOOSE_INPUT_TEXT = 'Give "option" for a list, or "checked" for a box, one of them.'
 NO_LINK_TEXT = "That link has no public https address, so Jarvis did not open it."
 TYPED_ONCE_TEXT = ("Jarvis typed into that field on this page already, and each field takes one value: the page may "
@@ -585,6 +589,9 @@ class Control:
     form: int = 0
     href: str = field(default="", repr=False)
     blank: bool = False               # a link that opens a new window: it opens in a new tab
+    whole_name: str = field(default="", repr=False)     # the page's words before the caps above: what is scrubbed
+    whole_value: str = field(default="", repr=False)    # for the model (masked), so no cap leaves half a number
+    whole_options: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def ref(self) -> str:
@@ -601,6 +608,7 @@ class Controls:
     left_out: int = 0                 # controls the owner can't see: never listed
     more: bool = False                # there were more than MAX_CONTROLS
     above: int = 0                    # controls above where the page stands: listed after a scroll up
+    whole_title: str = field(default="", repr=False)    # as Control.whole_name
 
     def get(self, n: int) -> Control | None:
         """The control whose ref is e<n>: the n-th element the controls script kept, as it kept them."""
@@ -631,17 +639,38 @@ def read_controls(raw: Any, gen: str) -> Controls | None:
         role = item["role"]
         href = _text(item.get("href"), web.URL_CAP + 1) if role == R_LINK else ""
         form = item.get("form") if isinstance(item.get("form"), int) and not isinstance(item.get("form"), bool) else 0
-        options = tuple(web.one_line(_text(option), OPTION_CAP) for option in item.get("options", ())[:MAX_OPTIONS]
-                        if isinstance(option, str)) if isinstance(item.get("options"), list) else ()
+        whole = tuple(option for option in item.get("options", ())[:MAX_OPTIONS]
+                      if isinstance(option, str)) if isinstance(item.get("options"), list) else ()
+        options = tuple(web.one_line(option, OPTION_CAP) for option in whole)
         controls.append(Control(place, role, web.one_line(_text(item.get("kind")), 20).casefold(),
                                 web.one_line(_text(item.get("name")), NAME_CAP), item.get("sr") in (1, True),
                                 _text(item.get("hints"), HINT_CAP), web.one_line(_text(item.get("auto")), 80).casefold(),
                                 item.get("required") is True, web.one_line(_text(item.get("value")), VALUE_CAP),
                                 options, item.get("checked") is True, form if 0 <= form <= len(forms) else 0,
-                                "" if web_link_problem(href) else href, item.get("blank") is True))
+                                "" if web_link_problem(href) else href, item.get("blank") is True,
+                                _text(item.get("name")), _text(item.get("value")), whole))
     return Controls(gen, _text(found.get("url"), web.URL_CAP * 2), web.one_line(_text(found.get("title")), web.TITLE_CAP),
                     tuple(controls), tuple(forms), _count(found.get("left")),
-                    found.get("more") is True or len(found["controls"]) > MAX_CONTROLS, _count(found.get("above")))
+                    found.get("more") is True or len(found["controls"]) > MAX_CONTROLS, _count(found.get("above")),
+                    _text(found.get("title")))
+
+
+def masked(whole: str, cap: int) -> str:
+    """The model's copy of a page's words: what guard.scrub_secrets takes out goes first, then the cap."""
+    return web._secretless_line(whole, cap)
+
+
+def _picked(control: Control, option: str) -> str:
+    """The option of a list the model named, as the page has it: by its words, or by the masked words list_controls
+    gave for it; two that read alike once masked are neither."""
+    wanted = option.strip().casefold()
+    if any(wanted == known.casefold() for known in control.options):
+        return option
+    found = [whole for whole in control.whole_options or control.options
+             if masked(whole, OPTION_CAP).casefold() == wanted]
+    if len(found) != 1:
+        raise WebRefused(D_NO_OPTION, SAME_OPTION_TEXT if found else NO_OPTION_TEXT)
+    return found[0]
 
 
 def _quoted(text: str) -> str:
@@ -721,10 +750,12 @@ def _luhn(digits: str) -> bool:
 
 
 def value_refused(text: str) -> tuple[str, str] | None:
-    """(code, Jarvis's words) when ``text`` holds what is never typed into a page: a Luhn-valid number of 13 to 19 digits
-    (spaces and dashes aside; asked first, so a card is named as one), what guard.scrub_secrets takes out, an IBAN's
-    shape, an ID number's shape."""
+    """(code, Jarvis's words) when ``text`` holds what is never typed into a page: guard.SECRET_MARK's words, a
+    Luhn-valid number of 13 to 19 digits (spaces and dashes aside; asked next, so a card is named as one), what
+    guard.scrub_secrets takes out, an IBAN's shape, an ID number's shape."""
     plain = unicodedata.normalize("NFKC", drop_invisible(text or ""))
+    if holds_left_out(plain):
+        return D_SECRET_VALUE, LEFT_OUT_VALUE_TEXT
     for found in _DIGIT_RUN_RE.findall(plain):
         digits = re.sub(r"\D", "", found)
         if 13 <= len(digits) <= 19 and _luhn(digits):
@@ -1444,9 +1475,8 @@ class DriveSession(WebSession):
                 raise WebRefused(D_WRONG_KIND, WRONG_KIND_TEXT["choose"])
             if (control.role == R_SELECT) != (option is not None):
                 raise WebRefused(D_BAD_INPUT, CHOOSE_INPUT_TEXT)
-            if control.role == R_SELECT and not any(option.strip().casefold() == known.casefold()
-                                                    for known in control.options):
-                raise WebRefused(D_NO_OPTION, NO_OPTION_TEXT)
+            if control.role == R_SELECT:
+                option = _picked(control, option)
             book = tab.book
             assert book is not None
             self._may_hold(tab)
@@ -1474,7 +1504,7 @@ class DriveSession(WebSession):
                 self._unrecord(tab, key, "")
                 tab.typed.setdefault(kept, (control.name, True))
             self.caps.action()
-            return Typed(self._number(tab), control.name, 0, web.one_line(_text(answer.get("value")), VALUE_CAP))
+            return Typed(self._number(tab), control.name, 0, masked(_text(answer.get("value")), VALUE_CAP))
 
     def scroll(self, call: Call, *, where: str = "", ref: Any = None) -> tuple[int, int]:
         """(where the tab shown stands, its height), after a scroll up, down, to the top or to a control."""
@@ -1771,5 +1801,5 @@ def keep_going_words(kind: str, caps: DriveCaps | None) -> str:
 
 __all__ = ["ActResult", "CardLine", "Clicked", "Control", "Controls", "DriveBrowser", "DriveCaps", "DriveSession", "Form",
            "PageValue", "SendOutcome", "SendPlan", "SendRow", "Typed", "choose_script", "click_script", "commits", "controls_script",
-           "field_refused", "form_script", "listing", "parse_ref", "payment", "press_script", "read_controls",
+           "field_refused", "form_script", "listing", "masked", "parse_ref", "payment", "press_script", "read_controls",
            "scroll_script", "type_script", "value_refused"]

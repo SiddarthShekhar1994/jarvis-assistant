@@ -877,7 +877,15 @@ class UnlabelledSecretTests(unittest.TestCase):
             "Your one-time password for the payment at Contoso Inc. is 739204.",
             "To finish signing in, enter 739204 on the sign-in page.",
             "To finish signing in, please enter 739204.", "Enter 739204 on the verification screen.",
-            "Your code: 739204", "Your Contoso code: 739204", "Here is your code: 739204")
+            "Your code: 739204", "Your Contoso code: 739204", "Here is your code: 739204",
+            "Login code: 739204", "Sign-in code: 739204", "Authentication code: 739204", "2FA code: 739204",
+            "Verification code - 739204", "One-time passcode: 73920418", "Use this code to sign in: 739204",
+            "Enter this code: 739204", "Enter the code 739204 to continue signing in", "code 739204 to sign in",
+            "4111111111111111 123", "4111 1111 1111 1111 04 29", "378282246310005 1234",
+            "Card 5555 5555 5555 4444 04 29 123 thanks",
+            "App Store verification code is 739204", "Your school login code is 739204",
+            "739204 is your school sign-in code", "Product security code: 739204")
+
     KEEP = ("Your order number is 482913", "Order #112-4829133-1234567 has shipped",
             "Confirmation code: ABC123 for your flight", "Use code SAVE20 at checkout", "Use code 20OFF for 20% off",
             "Tracking 9400 1112 0255 5512 3456 78", "Meeting ID: 845 1234 5678", "Call 408-555-0142",
@@ -901,7 +909,22 @@ class UnlabelledSecretTests(unittest.TestCase):
             "Your verification code for Contoso is on its way. Order 739204 is ready.",
             "Your sign-in was blocked. The ticket number is 739204.", "Enter 739204 students on the roster page.",
             "Your login code is valid for 1000 seconds", "Copy this code to the repository\n\n739204",
-            "Use the code below to get 20% off:\nSAVE2026", "Our security code of conduct is 2026 edition.")
+            "Use the code below to get 20% off:\nSAVE2026", "Our security code of conduct is 2026 edition.",
+            "Your school code is 004590", "Your employee code: 48213", "Conference access code:\n123456",
+            "Meeting access code: 123456", "Login code: see the app", "Security code review: 2026",
+            "Enter this code: see section 2026.1", "For your discount enter this code: 482913",
+            "Order 4111 1111 1111 1111 9400 1112 0255 5512 3456 is on its way", "Tracking 9400 1118 9956 1234 5678 90",
+            "Your school code: 004590")
+
+    def test_two_cards_on_one_line_both_go(self) -> None:
+        for text in ("4111 1111 1111 1111 5555 5555 5555 4444", "4111111111111111 5555555555554444",
+                     "4111 1111 1111 1111 123 378282246310005"):
+            with self.subTest(text=text):
+                shown, count = guard.scrub_secrets(text)
+                self.assertEqual(count, 2, shown)
+                for piece in ("1111", "5555", "8224"):
+                    self.assertNotIn(piece, shown)
+
 
     def test_hidden(self) -> None:
         for text in self.HIDE:
@@ -946,7 +969,8 @@ class UnlabelledSecretTests(unittest.TestCase):
                             ("spaces", "your verification code is" + " " * 1000), ("capitals", "AAAA-"),
                             ("blank", "\n"), ("otp", "your otp "), ("named", "verification code for x "),
                             ("abbreviations", "otp Rs. "), ("enter", "enter 123456 "), ("colon", "your code: "),
-                            ("to sign in", "to sign in, enter ")):
+                            ("to sign in", "to sign in, enter "), ("label", "login code "), ("bare", "code 482913 to "),
+                            ("given", "enter this code "), ("dash", "otp - "), ("card runs", "4111 1111 1111 1111 ")):
             text = (piece * (size // len(piece) + 1))[:size]
             with self.subTest(name):
                 started = time.perf_counter()

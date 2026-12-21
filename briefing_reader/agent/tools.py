@@ -975,21 +975,21 @@ def _no_drive() -> ToolResult:
 
 def _secretless(controls: drive.Controls) -> drive.Controls:
     """``controls`` as the model is given them: what guard.scrub_secrets takes out of a title, a name or an option goes,
-    and so does a whole value that is a secret, alone or under its control's name ("API key"). The tab keeps them as
-    read."""
-    def plain(text: str) -> str:
-        return guard.scrub_secrets(text)[0]
-
+    before the caps, and so does a whole value that is a secret, alone or under its control's name ("API key"). The tab
+    keeps them as read."""
     def held(control: drive.Control) -> str:
-        name = f"{control.name.rstrip(' :*')}: "
-        if plain(control.value) == control.value \
-                and guard.scrub_secrets(name + control.value)[1] <= guard.scrub_secrets(name)[1]:
+        value = control.whole_value or control.value
+        name = f"{(control.whole_name or control.name).rstrip(' :*')}: "
+        if not guard.scrub_secrets(value)[1] \
+                and guard.scrub_secrets(name + value)[1] <= guard.scrub_secrets(name)[1]:
             return control.value
         return guard.SECRET_MARK
 
-    return replace(controls, title=plain(controls.title), controls=tuple(
-        replace(control, name=plain(control.name), value=held(control) if control.value else "",
-                options=tuple(plain(option) for option in control.options))
+    return replace(controls, title=drive.masked(controls.whole_title or controls.title, web.TITLE_CAP), controls=tuple(
+        replace(control, name=drive.masked(control.whole_name or control.name, drive.NAME_CAP),
+                value=held(control) if control.value else "",
+                options=tuple(drive.masked(option, drive.OPTION_CAP)
+                              for option in control.whole_options or control.options))
         for control in controls.controls))
 
 

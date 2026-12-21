@@ -1053,7 +1053,8 @@ def _key_values(text: str) -> list[tuple[int, int]]:
 # on its line under words about a sign-in code. An order's, a tracking, a booking or a promo code stays.
 _GROUP_GAP = r"[ \-\u00a0\u2009\u202f]"                               # a space (mail's unbroken ones too) or a hyphen
 _CARD_RUN_RE = re.compile(rf"(?<![A-Za-z0-9_])\d++(?:{_GROUP_GAP}\d++)*+")   # a whole run of digit groups, never a piece
-_CARD_GROUPINGS = ((4, 4, 4, 4), (4, 6, 5), (4, 6, 4))                   # a card a 3-digit code may follow
+_CARD_GROUPINGS = ((4, 4, 4, 4), (4, 6, 5), (4, 6, 4))                   # how a card's digits are grouped
+_DIGITS_RE = re.compile(r"\d++")
 _WEB_ADDRESS_RE = re.compile(r"(?i:https?://|www\.)\S*+")
 _SP, _PAD = r"[^\S\r\n]{1,4}+", r"[^\S\r\n]{0,4}+"                      # spaces on one line: some, or none
 # 4 to 8 digits, maybe split in two halves (never 3-4, a phone number's end, or 5-4, a ZIP), or capitals and digits.
@@ -1079,8 +1080,9 @@ _CODE_NAMED_RE = re.compile(
     rf"(?!{_SP}(?i:review|of)\b)"
     rf"(?:{_SP}{_SENTENCE_WORD}){{0,10}}?{_SP}(?i:is)\b{_PAD}:?{_PAD}[*\"']{{0,3}}{_CODE}")
 # What a code is used to do.
-_PURPOSE = (rf"(?i:verify|authenticate|sign[- ]?in(?:to)?|log[- ]?in(?:to)?|reset{_SP}your{_SP}password"
-            rf"|(?:confirm|complete|finish|secure){_SP}(?:your{_SP})?"
+_PURPOSE = (rf"(?:(?i:continue|complete|finish){_SP}(?:(?i:with){_SP})?)?"                       # "to continue signing in"
+            rf"(?i:verify(?:ing)?|authenticat(?:e|ing)|sign(?:ing)?[- ]?in(?:to)?|log(?:ging)?[- ]?in(?:to)?"
+            rf"|reset{_SP}your{_SP}password|(?:confirm|complete|finish|secure){_SP}(?:your{_SP})?"
             rf"(?:identity|e-?mail|account|sign[- ]?in|log[- ]?in|verification|registration))\b")
 _ENTERED = (rf"\b(?i:enter|type|input){_SP}(?:(?i:the|this){_SP}(?:(?i:code){_SP})?)?")
 _CODE_ENTERED_RES = (
@@ -1091,6 +1093,16 @@ _CODE_ENTERED_RES = (
     # "enter 739204 on the sign-in page"
     re.compile(rf"{_ENTERED}{_CODE}{_SP}(?i:on|in|at|into){_SP}(?:(?i:the|your){_SP})?{_STRONG}{_SP}"
                rf"(?i:page|screen|form|field|box|window|prompt)\b"))
+# A sign-in code's own name, then a colon or a dash, then the code: "Login code: 482913".
+_CODE_LABEL_RE = re.compile(rf"\b(?:(?i:otp)|{_STRONG}{_SP}(?i:code|passcode|otp|pin))\b(?:{_PAD}:|{_SP}[\-\u2013\u2014])"
+                            rf"{_PAD}[*\"']{{0,3}}{_CODE}")
+# "Enter this code: 482913", "Use this code to sign in: 482913".
+_CODE_GIVEN_RE = re.compile(
+    rf"\b(?i:use|enter|type|input|submit|copy){_SP}(?:(?i:this|the){_SP})(?:(?i:following){_SP})?"
+    rf"(?:{_STRONG}{_SP})?(?i:code|passcode|otp)(?:{_SP}(?i:below))?(?:{_SP}(?i:to){_SP}{_PURPOSE})?{_PAD}:"
+    rf"{_PAD}[*\"']{{0,3}}{_CODE}")
+# "code 482913 to sign in"
+_CODE_BARE_RE = re.compile(rf"\b(?i:code|passcode|otp){_SP}{_CODE}{_SP}(?i:to){_SP}{_PURPOSE}")
 _CODE_USED_RE = re.compile(
     rf"\b(?i:use|enter|type|input|submit){_SP}(?:(?i:the|this|your){_SP})?"
     rf"(?:(?:(?:{_STRONG}|(?i:confirmation)){_SP})?(?i:code|passcode|otp){_SP})?{_CODE}\*{{0,3}}{_SP}(?i:to){_SP}"
@@ -1101,8 +1113,10 @@ _OTHER_CODES = frozenset("""promo promotional promotion discount coupon voucher 
 savings booking reservation confirmation flight ticket order tracking invoice case zip postal post area country dial
 dialing course class room error status product item exit color colour source qr bar meeting conference webinar invite
 invitation dress building store branch sort swift routing tax part model sku reference unit department student
-check-in shipment shipping""".split())
+check-in shipment shipping school employee""".split())
 _NOT_A_CODES_WORDS = frozenset("to for of and or on in with from at is".split())
+_NOT_BESIDE_SIGN_IN = frozenset(("school", "employee"))   # "your school code" is one, "your school login code" is not
+_ACCESS_TO_A_PLACE = frozenset("meeting conference webinar building room class course".split())
 _SIGN_IN_TALK_RE = re.compile(
     rf"(?i)\b(?:{_STRONG}{_SP}(?:code|passcode|password|pin)\b(?!{_SP}(?:review|of)\b)"
     rf"|(?:code|passcode)(?:{_SP}below)?{_SP}(?:to{_SP}{_PURPOSE}|for{_SP}(?:sign|log)(?:ing)?[- ]?in\b)"
@@ -1115,6 +1129,8 @@ _ALONE_RE = re.compile(rf"[\s*_>|#\[(]{{0,16}}{_CODE}[\s*_.|<\])]{{0,16}}")
 _ALONE_LINE_CAP = 80                  # a code alone on its line: the line is short
 _LINES_AFTER_TALK = 3                 # lines with anything on them after the words about a code
 _UNLABELLED_REACH = 2_000             # before a part: further than a card, a code's sentence or its lines reach
+_WORD_BEFORE_RE = re.compile(r"(?<![A-Za-z\-])([A-Za-z\-]{1,20})[^\S\r\n]{1,4}$")
+_EXTRAS_AFTER_A_CARD = 3              # short groups after a card in one run: its month, its year, its own code
 
 
 def _luhn(digits: str) -> bool:
@@ -1140,6 +1156,37 @@ def _card_number(digits: str) -> bool:
     return known and _luhn(digits)
 
 
+def _card_at(groups: list[str], at: int) -> int:
+    """How many of ``groups`` from ``at`` are one card's: a whole number, or a card's usual groups; 0 for none."""
+    if _card_number(groups[at]):
+        return 1
+    for sizes in _CARD_GROUPINGS:
+        part = groups[at:at + len(sizes)]
+        if tuple(map(len, part)) == sizes and _card_number("".join(part)):
+            return len(sizes)
+    return 0
+
+
+def _cards_in(groups: list[str]) -> list[tuple[int, int]]:
+    """Which of a run's digit groups are cards, each (first, past last). The whole run as one card; else cards one
+    after another, each with at most a few short groups after it (its expiry, its own code); else (the run is some
+    longer number) only a card written as one group."""
+    if all(len(group) >= 4 for group in groups[:-1]) and _card_number("".join(groups)):
+        return [(0, len(groups))]
+    found: list[tuple[int, int]] = []
+    at = extras = 0
+    while at < len(groups):
+        size = _card_at(groups, at)
+        if size:
+            found.append((at, at + size))
+            at, extras = at + size, 0
+        elif found and len(groups[at]) <= 4 and extras < _EXTRAS_AFTER_A_CARD:
+            at, extras = at + 1, extras + 1
+        else:
+            return [(first, first + 1) for first, group in enumerate(groups) if _card_number(group)]
+    return found
+
+
 def _card_values(text: str) -> list[tuple[int, int]]:
     """Where the payment card numbers of ``text`` stand: 13 to 19 digits, whole or in groups split by single spaces or
     hyphens. Never a piece of a longer number, of a longer id or of a web address."""
@@ -1149,38 +1196,47 @@ def _card_values(text: str) -> list[tuple[int, int]]:
         start, end = run.span()
         if end - start < 13 or end - start > 200:        # too short, or a list of numbers rather than one
             continue
-        groups = re.split(_GROUP_GAP, run.group())
+        parts = list(_DIGITS_RE.finditer(run.group()))
         after = text[end:end + 2]
         if after[:1].isalnum() or after[:1] in ("_", "/") or (after[:1] in (".", ":") and after[1:].isdigit()):
-            end -= len(groups.pop()) + 1                 # the last group is something else's ("04/29", "2x")
-        while groups and len(groups) > 1 and len(groups[0]) < 4:     # "Dec 21 4111...": no card starts so
-            start += len(groups.pop(0)) + 1
-        if not groups or any(len(group) < 4 for group in groups[:-1]):
+            parts.pop()                                  # the last group is something else's ("04/29", "2x")
+        while len(parts) > 1 and len(parts[0].group()) < 4:     # "Dec 21 4111...": no card starts so
+            parts.pop(0)
+        if not parts:
             continue
-        if not _card_number("".join(groups)):
-            if len(groups) < 2 or len(groups[-1]) not in (3, 4) \
-                    or tuple(map(len, groups[:-1])) not in _CARD_GROUPINGS or not _card_number("".join(groups[:-1])):
+        for first, past in _cards_in([part.group() for part in parts]):
+            begins, ends = start + parts[first].start(), start + parts[past - 1].end()
+            before = text[max(0, begins - 2):begins]
+            if before.endswith("+") or (len(before) == 2 and before[1] in "-_./" and before[0].isalnum()):
+                continue                                 # a phone number, or a longer id
+            if addresses is None:
+                addresses = [address.span() for address in _WEB_ADDRESS_RE.finditer(text)]
+            inside = bisect_right(addresses, (begins, len(text))) - 1
+            if inside >= 0 and begins < addresses[inside][1]:
                 continue
-            end -= len(groups.pop()) + 1                 # the card's own code after it
-        before = text[max(0, start - 2):start]
-        if before.endswith("+") or (len(before) == 2 and before[1] in "-_./" and before[0].isalnum()):
-            continue                                     # a phone number, or a longer id
-        if addresses is None:
-            addresses = [address.span() for address in _WEB_ADDRESS_RE.finditer(text)]
-        inside = bisect_right(addresses, (start, len(text))) - 1
-        if inside >= 0 and start < addresses[inside][1]:
-            continue
-        found.append((start, end))
+            found.append((begins, ends))
     return found
 
 
 def _another_code(words: str) -> bool:
     """The words between "your" and "code" name another kind of code, or make it no code's name."""
+    signing_in = re.search(_STRONG, words) is not None
     for word in words.casefold().split():
         word = word.strip(".'&-\u2019")
+        if signing_in and word in _NOT_BESIDE_SIGN_IN:
+            continue
         if word in _NOT_A_CODES_WORDS or word in _OTHER_CODES or not _OTHER_CODES.isdisjoint(word.split("-")):
             return True
     return False
+
+
+def _a_place_s_code(text: str, start: int) -> bool:
+    """What starts at ``start`` is a place's access code, by the word before it on its line: a "conference access code"
+    is no sign-in's."""
+    if text[start:start + 6].casefold() != "access":
+        return False
+    before = _WORD_BEFORE_RE.search(text[max(0, start - 30):start])
+    return before is not None and before.group(1).casefold() in _ACCESS_TO_A_PLACE
 
 
 def _said_codes(text: str) -> list[tuple[int, int]]:
@@ -1199,7 +1255,13 @@ def _said_codes(text: str) -> list[tuple[int, int]]:
         words = said.group("words")
         if not _another_code(words) and "pin" not in words.casefold().split():   # a PIN code is _SENTENCE_RE's
             found.append(said.span("code"))
-    for pattern in (_CODE_NAMED_RE, _CODE_USED_RE, *_CODE_ENTERED_RES):
+    for pattern in (_CODE_NAMED_RE, _CODE_LABEL_RE):
+        found += [said.span("code") for said in pattern.finditer(text) if not _a_place_s_code(text, said.start())]
+    for said in _CODE_GIVEN_RE.finditer(text):
+        line = text[text.rfind("\n", 0, said.start()) + 1:said.start()][-200:]
+        if _SHOP_TALK_RE.search(line) is None:           # "For your discount enter this code: ..."
+            found.append(said.span("code"))
+    for pattern in (_CODE_BARE_RE, _CODE_USED_RE, *_CODE_ENTERED_RES):
         found += [said.span("code") for said in pattern.finditer(text)]
     return found
 
@@ -1224,7 +1286,8 @@ def _codes_alone(text: str) -> list[tuple[int, int]]:
             continue
         stripped = shown.rstrip()
         yours = _YOUR_CODE_TALK_RE.search(stripped)
-        if _SIGN_IN_TALK_RE.search(stripped) is not None and _SHOP_TALK_RE.search(stripped) is None \
+        talk = any(not _a_place_s_code(stripped, said.start()) for said in _SIGN_IN_TALK_RE.finditer(stripped))
+        if talk and _SHOP_TALK_RE.search(stripped) is None \
                 or yours is not None and not _another_code(yours.group("words")):
             left = _LINES_AFTER_TALK
         elif _OTHER_NUMBER_RE.search(stripped) is not None:

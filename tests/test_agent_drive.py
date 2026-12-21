@@ -276,6 +276,40 @@ class ListTests(DriveCase):
         typed = self.call("type_text", ref="e1", text=NAME)
         self.assertFalse(typed.is_error, typed.text)
 
+    def test_a_number_a_cap_would_cut_goes_whole(self) -> None:
+        page = self.page()
+        for words, cap, role in (("x", drive.NAME_CAP, "button"), ("v", drive.VALUE_CAP, "textbox"),
+                                 ("o", drive.OPTION_CAP, "select")):
+            long = words * (cap - 14) + " 4111 1111 1111 1111 end"     # the cap would cut inside the number
+            page.controls.append(FakeControl(role, long if role == "button" else "Note",
+                                             value="" if role == "button" else long,
+                                             options=[long] if role == "select" else ()))
+        page.title = "t" * (web.TITLE_CAP - 14) + " 4111 1111 1111 1111 end"
+        self.opened()
+        result = self.listed()
+        self.assertNotIn("4111", result.text)
+
+    def test_a_masked_option_can_be_chosen_unless_two_read_alike(self) -> None:
+        page = self.page()
+        first = len(page.controls) + 1
+        cards = ["Visa 4111111111111111", "Visa 4222222222222", "Amex 378282246310005"]
+        page.controls.append(FakeControl("select", "Pay with", options=[*cards, "Cash"]))
+        self.opened()
+        self.assertNotIn("4111", self.listed().text)
+        alike = self.call("choose", ref=f"e{first}", option=f"Visa {guard.SECRET_MARK}")
+        self.assertEqual((alike.code, alike.text), (drive.D_NO_OPTION, drive.SAME_OPTION_TEXT))
+        self.assertEqual(self.browser.seals, [])
+        picked = self.call("choose", ref=f"e{first}", option=f"Amex {guard.SECRET_MARK}")
+        self.assertFalse(picked.is_error, picked.text)
+        self.assertNotIn("3782", picked.text)
+        self.assertEqual(page.controls[-1].value, "Amex 378282246310005")
+
+    def test_the_left_out_mark_is_never_typed(self) -> None:
+        self.ready()
+        refused = self.call("type_text", ref="e1", text=f"my code is {guard.SECRET_MARK}")
+        self.assertEqual((refused.code, refused.text), (drive.D_SECRET_VALUE, drive.LEFT_OUT_VALUE_TEXT))
+        self.assertEqual(self.browser.typed_sealed, [])
+
     def test_a_ref_from_another_page_is_refused(self) -> None:
         self.ready()
         self.opened(OTHER_URL)
