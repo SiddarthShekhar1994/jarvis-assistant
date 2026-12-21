@@ -108,6 +108,9 @@ CACHE_MAX = 600              # thread facts kept in memory, all accounts togethe
 SHOWN_MAX = 20               # rows per kind the list holds ("+N more" expands up to this)
 INDEX_PER_PERSON = 3
 GET_PAUSE_S = 0.1            # between two header reads (the reader's lock is free for an Ask meanwhile)
+BATCH_SIZE = 20              # header reads per Gmail batch request (a reader with thread_metadata_many)
+BATCH_PAUSE_S = 1.0          # between two batches (20 x 10 units a second is under Gmail's 250 units/s per user)
+RATE_RETRY_WAITS = (2.0, 5.0)   # a rate-limited batch waits this long, then tries again, before the scan stops partial
 HIDE_DAYS = 3
 PRUNE_DAYS = 30
 MAX_HIDDEN = 1000
@@ -163,6 +166,8 @@ class ThreadFacts:
     subject: str                                   # the newest subject ("" when sensitive)
     messages: tuple[MetaMessage, ...]              # oldest first, only the last ``days`` days
     sensitive: bool = False                        # a subject looked like account security (never listed)
+    cut: bool = False                              # a message older than the window was dropped (R9): not complete
+                                                   # for a wider window; False = this is the whole thread (no content)
 
     def __repr__(self) -> str:
         return f"ThreadFacts({self.alias}, {len(self.messages)} message(s))"
@@ -328,12 +333,15 @@ def facts_from_metadata(data: Any, alias: str, *, now: datetime, days: int) -> T
     history = str(history) if isinstance(history, (str, int)) and not isinstance(history, bool) else ""
     cutoff = _aware(now) - timedelta(days=max(1, int(days)))
     messages: list[MetaMessage] = []
-    sensitive = False
+    sensitive = cut = False
     for item in data.get("messages") or ():
         if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not _GMAIL_ID_RE.fullmatch(item["id"]):
             continue
         at = _at(item.get("internalDate"))
-        if at is None or at < cutoff:
+        if at is None:
+            continue
+        if at < cutoff:
+            cut = True
             continue
         labels = item.get("labelIds") if isinstance(item.get("labelIds"), list) else []
         headers = _headers(item.get("payload"))
@@ -354,14 +362,14 @@ def facts_from_metadata(data: Any, alias: str, *, now: datetime, days: int) -> T
     messages.sort(key=lambda message: message.at)
     subject = "" if sensitive else next((message.subject for message in reversed(messages) if message.subject), "")
     return ThreadFacts(alias, data["id"], history if _HISTORY_RE.fullmatch(history) else "", subject,
-                       tuple(messages), sensitive)
+                       tuple(messages), sensitive, cut)
 
 
 def within(facts: ThreadFacts, now: datetime, days: int) -> ThreadFacts:
     """``facts`` with only the messages of the last ``days`` days (a cached thread ages too, R9)."""
     cutoff = _aware(now) - timedelta(days=max(1, int(days)))
     kept = tuple(message for message in facts.messages if message.at >= cutoff)
-    return facts if len(kept) == len(facts.messages) else replace(facts, messages=kept)
+    return facts if len(kept) == len(facts.messages) else replace(facts, messages=kept, cut=True)
 
 
 def _aware(moment: datetime) -> datetime:
@@ -684,11 +692,14 @@ class MailScanner:
     a token refresh, R19) and the owner's own addresses per account."""
 
     def __init__(self, *, clock: Callable[[], datetime] | None = None, sleep: Callable[[float], None] = time.sleep,
-                 monotonic: Callable[[], float] = time.monotonic, pause: float = GET_PAUSE_S) -> None:
+                 monotonic: Callable[[], float] = time.monotonic, pause: float = GET_PAUSE_S,
+                 batch_pause: float = BATCH_PAUSE_S, rate_waits: Sequence[float] = RATE_RETRY_WAITS) -> None:
         self._clock = clock or (lambda: datetime.now().astimezone())
         self._sleep = sleep
         self._monotonic = monotonic
         self._pause = pause
+        self._batch_pause = batch_pause
+        self._rate_waits = tuple(rate_waits)
         self._lock = threading.RLock()
         self._cache: dict[str, dict[str, tuple[str, ThreadFacts]]] = {}
         self._identity: dict[str, str] = {}
@@ -756,10 +767,12 @@ class MailScanner:
                 self._own.pop(alias, None)
                 self._sent_to.pop(alias, None)
                 self._identity[alias] = identity
+            base = dict(self._cache.get(alias, {}))
             if wide:    # only facts cut to at least as many days can be reused
                 cache = dict(self._wide_cache.get(alias, {})) if self._wide_days.get(alias, 0) >= days else {}
             else:
-                cache = dict(self._cache.get(alias, {}))
+                cache = base
+                base = {}   # (a wide scan alone reads the 14-day cache, and only for threads it cut nothing from)
         own = frozenset({own_address.casefold()})
         _step_fields(step, days, budget)
         listed: list[tuple[str, str]] = []
@@ -781,38 +794,32 @@ class MailScanner:
         except GmailError as exc:
             partial, stop = True, _read_error(exc)
         fetched = reused = 0
-        facts: dict[str, ThreadFacts] = {}
-        first = True
+        got: dict[str, ThreadFacts] = {}
+        todo: list[tuple[str, str]] = []
+        if listed and not stop and cancel.is_set():
+            partial, stop = True, PROBLEM_CANCELLED
         for thread_id, history in listed if not stop else ():
-            if cancel.is_set():
-                partial, stop = True, PROBLEM_CANCELLED
-                break
             entry = cache.get(thread_id)
-            if entry is not None and history and entry[0] == history:
-                facts[thread_id] = entry[1]
-                reused += 1
-                continue
-            if not first:
-                self._sleep(self._pause)
-                if cancel.is_set():          # a sign-in opened meanwhile: no further read (R19)
-                    partial, stop = True, PROBLEM_CANCELLED
-                    break
-            first = False
-            try:
-                data = reader.thread_metadata(thread_id)
-            except GmailError as exc:
-                if getattr(exc, "status", None) == 404:
-                    cache.pop(thread_id, None)
+            if entry is None or not history or entry[0] != history:
+                # A wide scan can take the 14-day cache's entry when it is the same version of the thread and
+                # nothing was cut from it for age: its facts then hold the whole thread, whatever the window.
+                entry = base.get(thread_id)
+                if entry is None or not history or entry[0] != history or entry[1].cut:
+                    todo.append((thread_id, history))
                     continue
-                partial, stop = True, _read_error(exc)
-                break
-            fetched += 1
-            self.gets += 1
-            found = facts_from_metadata(data, alias, now=now, days=days)
-            if found is None:
-                continue
-            cache[thread_id] = (history, found)
-            facts[thread_id] = found
+                cache[thread_id] = entry
+            got[thread_id] = entry[1]
+            reused += 1
+        if todo:
+            many = getattr(reader, "thread_metadata_many", None)
+            read = self._read_batched if callable(many) else self._read_single
+            fetched, word = read(many if callable(many) else reader, todo, alias=alias, now=now, days=days,
+                                 cache=cache, got=got, cancel=cancel)
+            if word:
+                partial, stop = True, word
+        # In the listed order, whatever read first (the cache or Gmail).
+        facts: dict[str, ThreadFacts] = {thread_id: got[thread_id] for thread_id, _history in listed
+                                         if thread_id in got}
         listed_ids = [thread_id for thread_id, _history in listed]
         if partial:
             # Stopped early: the earlier facts stay with this partial set (threads not reached or not
@@ -846,6 +853,91 @@ class MailScanner:
         self._log(reader, report, per_label)
         _step_done(step, report, per_label)
         return ScanResult(items, hidden_items, report, participants)
+
+    def _take(self, data: Any, alias: str, thread_id: str, history: str, *, now: datetime, days: int,
+              cache: dict[str, tuple[str, ThreadFacts]], got: dict[str, ThreadFacts]) -> None:
+        """One thread's metadata answer, kept in ``cache`` and ``got`` (nothing when it is not a thread)."""
+        self.gets += 1
+        found = facts_from_metadata(data, alias, now=now, days=days)
+        if found is not None:
+            cache[thread_id] = (history, found)
+            got[thread_id] = found
+
+    def _read_single(self, reader: Any, todo: Sequence[tuple[str, str]], *, alias: str, now: datetime, days: int,
+                     cache: dict[str, tuple[str, ThreadFacts]], got: dict[str, ThreadFacts],
+                     cancel: threading.Event) -> tuple[int, str]:
+        """(headers read, "" or the PROBLEM_* the reads stopped for): one request per thread, a pause between
+        two (a reader without thread_metadata_many)."""
+        from .gmail import GmailError
+
+        fetched = 0
+        for index, (thread_id, history) in enumerate(todo):
+            if cancel.is_set():
+                return fetched, PROBLEM_CANCELLED
+            if index:
+                self._sleep(self._pause)
+                if cancel.is_set():          # a sign-in opened meanwhile: no further read (R19)
+                    return fetched, PROBLEM_CANCELLED
+            try:
+                data = reader.thread_metadata(thread_id)
+            except GmailError as exc:
+                if getattr(exc, "status", None) == 404:
+                    cache.pop(thread_id, None)
+                    continue
+                return fetched, _read_error(exc)
+            fetched += 1
+            self._take(data, alias, thread_id, history, now=now, days=days, cache=cache, got=got)
+        return fetched, ""
+
+    def _read_batched(self, many: Callable[[list[str]], Sequence[Any]], todo: Sequence[tuple[str, str]], *,
+                      alias: str, now: datetime, days: int, cache: dict[str, tuple[str, ThreadFacts]],
+                      got: dict[str, ThreadFacts], cancel: threading.Event) -> tuple[int, str]:
+        """(headers read, "" or the PROBLEM_*): BATCH_SIZE threads per request with BATCH_PAUSE_S between two
+        requests. A rate-limited thread, a 5xx or a dropped answer waits (RATE_RETRY_WAITS) and is asked again, then
+        stops partial as the error it still is; a refusal or a 401 stops at once. Cancel is checked before each request and after each wait."""
+        from .gmail import GmailError, MailNoAnswer, is_rate_limited
+
+        fetched = 0
+        for start in range(0, len(todo), BATCH_SIZE):
+            if start:
+                self._sleep(self._batch_pause)
+            if cancel.is_set():              # a sign-in opened meanwhile: no further read (R19)
+                return fetched, PROBLEM_CANCELLED
+            batch = list(todo[start:start + BATCH_SIZE])
+            tries = 0
+            while True:
+                ids = [thread_id for thread_id, _history in batch]
+                try:
+                    answers = list(many(ids))
+                except GmailError as exc:
+                    answers = [exc] * len(ids)
+                answers += [MailNoAnswer("Gmail gave no answer")] * (len(ids) - len(answers))
+                limited: list[tuple[str, str]] = []
+                refusals: list[Exception] = []
+                for (thread_id, history), answer in zip(batch, answers):
+                    if not isinstance(answer, GmailError):
+                        fetched += 1
+                        self._take(answer, alias, thread_id, history, now=now, days=days, cache=cache, got=got)
+                    elif getattr(answer, "status", None) == 404:
+                        cache.pop(thread_id, None)
+                    elif is_rate_limited(answer) or (getattr(answer, "status", None) or 0) >= 500 \
+                            or (isinstance(answer, MailNoAnswer) and not answer.problem):
+                        limited.append((thread_id, history))    # Gmail busy, or no answer: asked again after a wait
+                    else:
+                        refusals.append(answer)  # a refusal, or an error asking again cannot mend
+                if refusals:                 # never retried; a refusal outranks any other error
+                    return fetched, _read_error(min(refusals, key=lambda exc: _read_error(exc) != PROBLEM_REFUSED))
+                if not limited:
+                    break
+                if tries >= len(self._rate_waits):
+                    return fetched, min((_read_error(answer) for (thread_id, _h), answer in zip(batch, answers)
+                                         if (thread_id, _h) in limited), key=lambda word: word != PROBLEM_RATE_LIMIT)
+                self._sleep(self._rate_waits[tries])
+                tries += 1
+                if cancel.is_set():
+                    return fetched, PROBLEM_CANCELLED
+                batch = limited
+        return fetched, ""
 
     def refetch(self, alias: str, thread_id: str, reader: Any, *, now: datetime, settings: Any,
                 known: Callable[[str], bool], hidden: Callable[[str], bool], step: Any = None
