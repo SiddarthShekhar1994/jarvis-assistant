@@ -319,12 +319,41 @@ class ScanAndDraftTests(FollowupsAppCase):
 
 
 class TypedAndMenuTests(FollowupsAppCase):
-    def typed(self) -> object:
+    def typed(self, text: str = "any follow-ups?") -> object:
         bar = self.reading.command_bar
-        bar.set_text("any follow-ups?")
+        bar.set_text(text)
         bar.input.returnPressed.emit()
         settle()
         return self.entries()[-1]
+
+    def test_a_typed_time_window_scans_wider_and_never_shows_older_rows(self) -> None:
+        """2026-12-20: "who am I waiting on ... last 3 weeks" ignored the words and listed old rows."""
+        older = gmail_thread("throld0001", [gmail_message(
+            "msgold0001", sender="Cleo Fu <cleo.fu@example.org>", to=OWN, subject="Zq7subj Poster draft",
+            body="Any news?", msgid="<CAC1@mail.example.org>", at_ms=at_ms(18))])
+        ancient = gmail_thread("throld0002", [gmail_message(
+            "msgold0002", sender="Dev Fu <dev.fu@example.org>", to=OWN, subject="Zq7subj Ancient thing",
+            body="Old.", msgid="<CAD1@mail.example.org>", at_ms=at_ms(60))])
+        threads = {"thrwait001": waiting_thread(), "throwed001": owed_thread(), "throld0001": older,
+                   "throld0002": ancient}
+        self.make(reader=FakeScanReader("work", threads, meta=dict(threads), own=(OWN,), confirmed=OWN))
+        self.scan()
+        self.assertEqual([info.who for info in self.rows()], ["Ana Fu", "Ben Fu"])     # today's 14 days: no Cleo, no Dev
+        question = "who am I still waiting on a reply from? check my sent emails from the last 3 weeks"
+        entry = self.typed(question)           # the wider scan runs (inline here); the answer comes from its rows
+        self.assertEqual(max(days for _label, days, _max in self.reader.lists), 21)
+        self.assertEqual(self.app.factory.runner.started, [])                         # never a planner run
+        self.assertTrue(entry.entry[2].startswith("2 threads wait on your answer and 1 on someone else's (checked "),
+                        entry.entry[2])
+        self.assertIn("(last 21 days)", entry.entry[2])
+        self.assertEqual([info.who for info in self.rows()], ["Cleo Fu", "Ana Fu", "Ben Fu"])   # 18 d, 3 d, 5 d; not Dev
+        self.assertEqual([item.who for item in self.c.productivity.followups().waiting], ["Ana Fu"])   # today's list alone
+        entry = self.typed("any follow-ups?")                                          # no time words: today's default
+        self.assertTrue(entry.entry[2].startswith("1 thread waits on your answer and 1 on someone else's (checked "))
+        self.assertNotIn("(last", entry.entry[2])
+        self.assertEqual([info.who for info in self.rows()], ["Ana Fu", "Ben Fu"])
+        entry = self.typed("my follow-ups since Monday")
+        self.assertIn("(last ", entry.entry[2])
 
     def test_typed_followups_for_every_state(self) -> None:
         self.make()

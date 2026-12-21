@@ -1041,7 +1041,7 @@ class ScanReaderTests(SenderTestCase):
             {"threads": [{"id": "18c0ffee00000004", "historyId": "904"}]}]
         with self.assertLogs(GMAIL_LOGGER, level="INFO") as logs:
             sent = reader.scan_ids(label="SENT", days=14, max_threads=50)
-            inbox = reader.scan_ids(label="INBOX", days=30, max_threads=100)
+            inbox = reader.scan_ids(label="INBOX", days=200, max_threads=100)
         self.assertEqual(sent, [("18c0ffee00000001", "901"), ("18c0ffee00000002", ""), ("18c0ffee00000003", "903")])
         self.assertEqual(inbox, [("18c0ffee00000004", "904")])
         (_n1, first, retries), (_n2, second, _r2), (_n3, third, _r3) = self.read_service.calls
@@ -1049,8 +1049,8 @@ class ScanReaderTests(SenderTestCase):
                                  "includeSpamTrash": False, "fields": "threads(id,historyId),nextPageToken"})
         self.assertEqual(retries, gmail.READ_RETRIES)
         self.assertEqual((second["pageToken"], second["maxResults"]), ("page2", 48))
-        self.assertEqual(third["q"], "newer_than:14d -category:promotions -category:social -category:forums")
-        self.assertEqual(third["labelIds"], ["INBOX"])   # days clamped to 14
+        self.assertEqual(third["q"], "newer_than:90d -category:promotions -category:social -category:forums")
+        self.assertEqual(third["labelIds"], ["INBOX"])   # days clamped to 90 (a typed question's window)
         for _name, kwargs, _retries in self.read_service.calls:
             self.assertNotIn("snippet", kwargs["fields"])
         text = "\n".join(logs.output)

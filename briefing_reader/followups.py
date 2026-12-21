@@ -48,6 +48,7 @@ from typing import Any, NamedTuple
 from .actions import email_address
 from .ask.mail import MailPerson, auto_submitted, clean_line, is_security_sender, list_mail
 from .ask.modes import ThreadRef
+from .followup_window import MAX_WINDOW_DAYS
 from .google_auth import logged_alias
 from .recipients import mailbox_key, same_mailbox
 
@@ -59,7 +60,31 @@ FOLLOWUPS_FILE = "followups.json"
 # Senders whose mail is never a person waiting on an answer (the local part, before any "+tag").
 NOREPLY_LOCALS = frozenset({"noreply", "no-reply", "no_reply", "donotreply", "do-not-reply", "do_not_reply",
                             "notification", "notifications", "notify", "mailer-daemon", "postmaster", "bounce",
-                            "bounces", "newsletter", "digest", "calendar-notification"})
+                            "bounces", "newsletter", "digest", "calendar-notification", "alert", "alerts", "updates",
+                            "automated", "system", "mailer", "booking", "bookings", "reservation", "reservations",
+                            "order", "orders", "receipt", "receipts", "billing", "confirmation", "confirmations",
+                            "reminder", "reminders"})
+# "messages-noreply", "no.reply", "do_not_reply_xyz": a no-reply word anywhere in the name before the "@".
+_NOREPLY_NAME_RE = re.compile(r"no[-_.]?repl(?:y|ies)|do[-_.]?not[-_.]?repl(?:y|ies)|mailer[-_.]?daemon", re.IGNORECASE)
+# Platform notifications and transactional mail (a booking, a reservation, a receipt, an order): subject words only.
+# A person's casual "can you confirm Tuesday?" is not one ("confirm" alone is not listed).
+_NOTIFICATION_SUBJECT_RE = re.compile(
+    r"\b(?:sent you a new message|sent you a message|new messages? from|you have (?:a|\d+|new) (?:new )?messages?|"
+    r"notifications?)\b", re.IGNORECASE)
+_TRANSACTIONAL_SUBJECT_RE = re.compile(
+    # Bare "confirmation", "reservation" or "receipt" is NOT enough: a recruiter's "Interview confirmation" or a
+    # professor's "room reservation for Friday" is a person (orchestrator check, 2026-12-20).
+    r"\b(?:itinerary|e-?tickets?|your tickets?|your (?:booking|order|reservation|receipt)|"
+    r"(?:booking|reservation|order|payment|purchase|registration)\s+confirm\w*|"
+    r"confirmation\s*(?:#|no\b|number|code)|"
+    r"reservations?\s+(?:at|request|#|no\b|number|details|reminder)|"
+    r"receipts?\s+(?:for your|#|no\b)|payment receipt|"
+    r"bookings?\s*(?:#|no\b|number|id\b|ref\w*|details|receipt|reminder)|"
+    r"(?:booking|reservation) (?:is|has been) confirmed|"
+    r"orders?\s*(?:#|no\b|number|shipped|status|update|has|is|was)|"
+    r"order\s*\d)", re.IGNORECASE)
+_SUBJECT_PREFIX_RE = re.compile(r"^(?:\s*(?:re|fwd?|aw|sv|tr)\s*:)+\s*", re.IGNORECASE)
+MAX_WINDOW = MAX_WINDOW_DAYS     # a typed question's window: at most this many days (followup_window)
 # Google Calendar's own subjects. An organizer the owner never wrote to gets "Invitation from an unknown sender: ..."
 # with the organizer (a person) as sender: those topped "Waiting on you" (bug hunt L-B6).
 CALENDAR_SUBJECT_RE = re.compile(r"^(?:(?:updated )?invitation(?: from an unknown sender)?(?: with note)?|accepted|"
@@ -94,6 +119,7 @@ _HISTORY_RE = re.compile(r"\d{1,30}")
 TOO_OLD, TOO_NEW, AUTOMATED, SENSITIVE, ARCHIVED, CC_ONLY, NOT_DIRECT, GROUP, TO_SELF, HIDDEN = (
     "too_old", "too_new", "automated", "sensitive", "archived", "cc_only", "not_direct", "group", "to_self",
     "hidden")
+DUPLICATE = "duplicate"          # the same person and subject as a newer row (fold_repeats)
 # ScanReport.problem: why an account was not scanned, or why its scan stopped early.
 PROBLEM_UNCONFIRMED, PROBLEM_IDENTITY, PROBLEM_UNREADABLE, PROBLEM_REFUSED, PROBLEM_STOPPED = (
     "unconfirmed", "identity", "unreadable", "refused", "stopped")
@@ -368,7 +394,9 @@ def automated(message: Any, known: Callable[[str], bool]) -> bool:
         return True
     sender = getattr(message, "sender", None)
     address = sender.email if sender is not None else ""
-    if address and _local(address) in NOREPLY_LOCALS:
+    if address and _noreply(_local(address)):
+        return True
+    if machine_subject(getattr(message, "subject", "")):
         return True
     labels = getattr(message, "labels", frozenset())
     if labels & AUTOMATED_LABELS:
@@ -376,6 +404,18 @@ def automated(message: Any, known: Callable[[str], bool]) -> bool:
     if UPDATES_LABEL in labels:
         return not (address and _safe_known(known, address))
     return False
+
+
+def _noreply(local: str) -> bool:
+    """A sender name no person answers from: the NOREPLY_LOCALS words or a no-reply word inside the name."""
+    return local in NOREPLY_LOCALS or bool(_NOREPLY_NAME_RE.search(local))
+
+
+def machine_subject(subject: Any) -> bool:
+    """A subject of platform notification mail ("<Platform> sent you a new message") or transactional mail (a
+    booking, reservation, confirmation, receipt, order, itinerary or ticket): never a person waiting on an answer."""
+    words = str(subject or "")
+    return bool(_NOTIFICATION_SUBJECT_RE.search(words) or _TRANSACTIONAL_SUBJECT_RE.search(words))
 
 
 def _calendar(message: Any) -> bool:
@@ -447,14 +487,23 @@ def _who(person: MailPerson | None) -> str:
     return person.name or person.email.rpartition("@")[0] or person.email
 
 
+def _window(settings: Any, days: int | None) -> int:
+    """The days a row may be old: a question's own window (1..MAX_WINDOW), else the scan_days setting."""
+    if days is not None:
+        return max(1, min(MAX_WINDOW, int(days)))
+    return _setting(settings, "scan_days", 14, 3, 14)
+
+
 def _classify(facts: ThreadFacts, *, own: Collection[str], own_domains: Collection[str], now: datetime,
-              settings: Any, known: Callable[[str], bool]) -> FollowupItem | str:
-    days = _setting(settings, "scan_days", 14, 3, 14)
+              settings: Any, known: Callable[[str], bool], days: int | None = None) -> FollowupItem | str:
+    days = _window(settings, days)
     if not facts.messages:
         return TOO_OLD
     deciding, auto_ids = deciding_message(facts.messages, own, known)
     if deciding is None:
         return AUTOMATED
+    if machine_subject(facts.subject) or machine_subject(getattr(deciding, "subject", "")):
+        return AUTOMATED       # a notification or a booking / reservation / receipt thread, whoever wrote last
     mine = from_owner(deciding, own)
     others = ([deciding.sender] if not mine and deciding.sender is not None else
               [person for person in deciding.to if not is_own(person.email, own)])
@@ -479,7 +528,7 @@ def _classify(facts: ThreadFacts, *, own: Collection[str], own_domains: Collecti
         reason = f"They wrote last, to you directly, {_age_long(deciding.at, now)}"
     else:
         direct = [person for person in deciding.to if not is_own(person.email, own)
-                  and _local(person.email) not in NOREPLY_LOCALS]
+                  and not _noreply(_local(person.email))]
         if not direct:
             return TO_SELF
         if len(deciding.to) > MAX_DIRECT or any(_local(person.email) in GROUP_LOCALS for person in deciding.to):
@@ -500,9 +549,10 @@ def _classify(facts: ThreadFacts, *, own: Collection[str], own_domains: Collecti
 
 def classify(facts: ThreadFacts, *, own: Collection[str], own_domains: Collection[str] = (), now: datetime,
              settings: Any, known: Callable[[str], bool] = lambda _address: False,
-             hidden: Callable[[str], bool] = lambda _key: False) -> FollowupItem | str:
-    """The row of one thread (5.4), or the reason word it is not listed (HIDDEN when its key is hidden)."""
-    found = _classify(facts, own=own, own_domains=own_domains, now=now, settings=settings, known=known)
+             hidden: Callable[[str], bool] = lambda _key: False, days: int | None = None) -> FollowupItem | str:
+    """The row of one thread (5.4), or the reason word it is not listed (HIDDEN when its key is hidden).
+    ``days``: the window of a typed question (1..90), else the scan_days setting."""
+    found = _classify(facts, own=own, own_domains=own_domains, now=now, settings=settings, known=known, days=days)
     if isinstance(found, FollowupItem) and _safe_known(hidden, found.key):
         return HIDDEN
     return found
@@ -544,11 +594,49 @@ def participants_index(facts: Iterable[ThreadFacts], own: Collection[str],
             for key, found in refs.items()}
 
 
+def normal_subject(subject: str) -> str:
+    """A subject as the same thread's replies and forwards share it: no "Re:" / "Fwd:" prefixes, one case, single
+    spaces, no trailing punctuation."""
+    words = " ".join(_SUBJECT_PREFIX_RE.sub("", str(subject or "")).split()).casefold()
+    return words.strip(" .!?-:")
+
+
+def _since_of(item: FollowupItem) -> datetime:
+    return _aware(item.since) if item.since is not None else datetime.min.replace(tzinfo=timezone.utc)
+
+
+def fold_repeats(items: Sequence[FollowupItem]) -> tuple[list[FollowupItem], int]:
+    """(the rows with every repeat folded, how many were folded): one row per thread, and one row per (person,
+    normalised subject) - the same reservation or the same exchange can sit in two threads - keeping the newest.
+    Rows without a person or without a subject only fold by thread. The order of the kept rows is the input's."""
+    best: dict[tuple[str, ...], int] = {}
+    for index, item in enumerate(items):
+        for key in _fold_keys(item):
+            seen = best.get(key)
+            if seen is None or _since_of(items[seen]) < _since_of(item):
+                best[key] = index
+    kept = [item for index, item in enumerate(items)
+            if all(best[key] == index for key in _fold_keys(item))]       # the newest of both keys
+    return kept, len(items) - len(kept)
+
+
+def _fold_keys(item: FollowupItem) -> tuple[tuple[str, ...], ...]:
+    who = mailbox_key(item.who_address) or " ".join(item.who.split()).casefold()
+    subject = normal_subject(item.subject)
+    thread = ("thread", item.alias, item.thread_id)
+    return (("person", who, subject), thread) if who and subject else (thread,)
+
+
 def make_view(items: Iterable[FollowupItem], hidden: Iterable[FollowupItem] = (), *,
               reports: Sequence[ScanReport] = (), notes: Sequence[tuple[str, str]] = (),
-              scanned_at: datetime | None = None, scanning: bool = False, off: bool = False) -> FollowupView:
-    """The rows by kind, each kind oldest first, at most SHOWN_MAX per kind."""
-    rows = list(items)
+              scanned_at: datetime | None = None, scanning: bool = False, off: bool = False,
+              not_before: datetime | None = None) -> FollowupView:
+    """The rows by kind, each kind oldest first, at most SHOWN_MAX per kind. Repeats are folded (fold_repeats); a
+    row whose deciding message is older than ``not_before`` is not shown (a stored row ages out of the window)."""
+    rows, _folded = fold_repeats(list(items))
+    if not_before is not None:
+        edge = _aware(not_before)
+        rows = [item for item in rows if item.since is None or _aware(item.since) >= edge]
 
     def kind(name: str) -> tuple[FollowupItem, ...]:
         found = [item for item in rows if item.kind == name]
@@ -602,6 +690,10 @@ class MailScanner:
         self._stopped: dict[str, str] = {}
         self._own: dict[str, frozenset[str]] = {}
         self._sent_to: dict[str, frozenset[str]] = {}
+        # A typed question's wider scan (more than scan_days, at most MAX_WINDOW): its own cache and the days its
+        # facts were cut to, so the 14-day cache is never reused for it (it holds nothing older) nor fed by it.
+        self._wide_cache: dict[str, dict[str, tuple[str, ThreadFacts]]] = {}
+        self._wide_days: dict[str, int] = {}
         self.gets = 0                       # header reads since start (tests, the quota probe)
 
     def stopped(self, alias: str) -> bool:
@@ -610,7 +702,8 @@ class MailScanner:
 
     def forget(self, alias: str | None = None) -> None:
         with self._lock:
-            for table in (self._cache, self._identity, self._stopped, self._own, self._sent_to):
+            for table in (self._cache, self._identity, self._stopped, self._own, self._sent_to, self._wide_cache,
+                          self._wide_days):
                 if alias is None:
                     table.clear()
                 else:
@@ -624,15 +717,20 @@ class MailScanner:
 
     def scan(self, alias: str, reader: Any, *, now: datetime, settings: Any, known: Callable[[str], bool],
              hidden: Callable[[str], bool], cancel: threading.Event, step: Any = None,
-             stop_key: str = "") -> ScanResult:
+             stop_key: str = "", days: int | None = None) -> ScanResult:
         """One account's scan (spec 5.3): its rows, its hidden rows, the report (counts only) and its
         part of the participants index. Gmail errors never raise (a partial or stopped report);
-        anything else does (the prod job logs its type only, R8)."""
+        anything else does (the prod job logs its type only, R8). ``days``: a typed question's window, used
+        only when it is longer than scan_days (at most MAX_WINDOW): a wide scan, with its own cache."""
         from .gmail import SCAN_LABELS, GmailError
 
         started = self._monotonic()
-        days = _setting(settings, "scan_days", 14, 3, 14)
+        base_days = _setting(settings, "scan_days", 14, 3, 14)
+        wide = days is not None and int(days) > base_days
+        days = _window(settings, int(days)) if wide else base_days
         budget = _setting(settings, "scan_max_threads", 150, 20, 300)
+        if wide:
+            budget = min(300, max(budget, budget * days // base_days))   # more days: more threads to list
         with self._lock:
             held = self._stopped.get(alias)
             if held is not None and held == stop_key:
@@ -648,10 +746,15 @@ class MailScanner:
         with self._lock:
             if self._identity.get(alias) != identity:
                 self._cache.pop(alias, None)        # another Google account: nothing of the old one is kept
+                self._wide_cache.pop(alias, None)
+                self._wide_days.pop(alias, None)
                 self._own.pop(alias, None)
                 self._sent_to.pop(alias, None)
                 self._identity[alias] = identity
-            cache = dict(self._cache.get(alias, {}))
+            if wide:    # only facts cut to at least as many days can be reused
+                cache = dict(self._wide_cache.get(alias, {})) if self._wide_days.get(alias, 0) >= days else {}
+            else:
+                cache = dict(self._cache.get(alias, {}))
         own = frozenset({own_address.casefold()})
         _step_fields(step, days, budget)
         listed: list[tuple[str, str]] = []
@@ -717,13 +820,18 @@ class MailScanner:
         with self._lock:
             if stop == PROBLEM_REFUSED:
                 self._stopped[alias] = stop_key
-            self._cache[alias] = cache
-            self._trim_locked(alias)
+            if wide:
+                self._wide_cache[alias] = cache
+                self._wide_days[alias] = days     # every fact in it is cut to at least this many days
+            else:
+                self._cache[alias] = cache
+                self._trim_locked(alias)
             self._own[alias] = own
             sent = sent_to(facts.values(), own)
             self._sent_to[alias] = sent
         known_fn = _known_with(known, sent)
-        items, hidden_items, skipped = self._classify_all(facts.values(), own, now, settings, known_fn, hidden)
+        items, hidden_items, skipped = self._classify_all(facts.values(), own, now, settings, known_fn, hidden,
+                                                          days=days)
         participants = participants_index(facts.values(), own, known_fn)
         report = ScanReport(alias, listed=len(listed), fetched=fetched, cached=reused,
                             waiting=sum(1 for item in items if item.kind == WAITING),
@@ -772,14 +880,15 @@ class MailScanner:
         return result
 
     def _classify_all(self, facts: Iterable[ThreadFacts], own: frozenset[str], now: datetime, settings: Any,
-                      known: Callable[[str], bool], hidden: Callable[[str], bool]
+                      known: Callable[[str], bool], hidden: Callable[[str], bool], days: int | None = None
                       ) -> tuple[list[FollowupItem], list[FollowupItem], dict[str, int]]:
         own_domains = domains_of(own)
         items: list[FollowupItem] = []
         hidden_items: list[FollowupItem] = []
         skipped: dict[str, int] = {}
         for one in facts:
-            found = _classify(one, own=own, own_domains=own_domains, now=now, settings=settings, known=known)
+            found = _classify(one, own=own, own_domains=own_domains, now=now, settings=settings, known=known,
+                              days=days)
             if isinstance(found, str):
                 skipped[found] = skipped.get(found, 0) + 1
             elif _safe_known(hidden, found.key):
@@ -787,6 +896,9 @@ class MailScanner:
                 hidden_items.append(found)
             else:
                 items.append(found)
+        items, folded = fold_repeats(items)          # one row per thread and per (person, subject)
+        if folded:
+            skipped[DUPLICATE] = folded
         return items, hidden_items, skipped
 
     def _trim_locked(self, alias: str) -> None:

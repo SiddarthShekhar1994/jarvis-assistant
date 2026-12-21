@@ -75,6 +75,7 @@ from .ask.offers import QuietFacts
 from .ask.planner import _day_bounds as day_bounds
 from .ask.prep import find_event, other_guests
 from .config import DEFAULT_ACCOUNT
+from .followup_window import MAX_WINDOW_DAYS
 from .followups import (NOT_SCANNED, PROBLEM_IDENTITY, PROBLEM_REFUSED, PROBLEM_STOPPED, PROBLEM_UNCONFIRMED,
                         PROBLEM_UNREADABLE, FollowupItem, FollowupView, MailScanner, ScanReport, make_view)
 from .gcal import EventBrief, wall_in_zone
@@ -97,6 +98,8 @@ JOB_DAY, JOB_SCAN, JOB_REFETCH = "day", "scan", "refetch"
 FIRST_SCAN_AFTER = timedelta(seconds=20)    # the first header scan waits this long after the screen came up
 FIRST_SCAN_MS = 20_500
 READ_OFF_NOTE = "read_off"                  # FollowupView.notes: [ask] read_mail is off
+WINDOW_KEEP = timedelta(minutes=30)         # a typed question's time window ("last 3 weeks") holds this long
+WIDE_FRESH = timedelta(minutes=10)          # a wider scan's rows are used again for this long
 _LIVE_PLAN_KEY = "plan-offer"
 RECORD_LEAD = timedelta(minutes=5)          # a record offer from this long before a meeting's start ...
 RECORD_LATE = timedelta(minutes=10)         # ... until this long after it (a late start)
@@ -150,6 +153,7 @@ class _ScanJob:
     counters: Mapping[str, int] = field(default_factory=dict, repr=False, compare=False)
     steps: Mapping[str, Any] = field(default_factory=dict, repr=False, compare=False)
     reason: str = ""
+    days: int | None = None      # a typed question's wider window (more than scan_days): its own scan and rows
 
     def __repr__(self) -> str:
         return f"_ScanJob({self.seq}, {len(self.aliases)} account(s))"
@@ -257,7 +261,7 @@ class _ProdWorker:
             key = f"{_identity(reader)}|{int(job.counters.get(alias, 0))}"
             results[alias] = scanner.scan(alias, reader, now=self._now(), settings=self.settings, known=self.known,
                                           hidden=self.hidden, cancel=job.cancel, step=job.steps.get(alias),
-                                          stop_key=key)
+                                          stop_key=key, days=job.days)
         self._emit("scanned", job.seq, results)
 
     def _refetch(self, job: _RefetchJob) -> None:
@@ -505,6 +509,13 @@ class ProductivityController(QObject):
         self._participants: dict[str, dict[str, tuple[Any, ...]]] = {}
         self._checking: set[str] = set()
         self._refetches: dict[int, _RefetchJob] = {}
+        # A typed question's window ("last 3 weeks"): (days, valid until); its wider scan's rows are kept apart so
+        # today's list (scan_days, 14 at most) is never changed by it.
+        self._window: tuple[int, datetime] | None = None
+        self._pending_wide: int | None = None
+        self._wide_items: dict[str, list[FollowupItem]] = {}
+        self._wide_covers = 0
+        self._wide_at: datetime | None = None
         logger.info("Productivity: on (plan offer %s, prep offers %s, follow-ups %s)",
                     "on" if self._plan_on else "off", "on" if self._prep_on else "off",
                     "on" if getattr(settings, "followups", False) else "off")
@@ -909,16 +920,18 @@ class ProductivityController(QObject):
         if self._scan_due(now):
             self.request_scan(READ_SHOWN)
 
-    def request_scan(self, reason: str) -> bool:
+    def request_scan(self, reason: str, days: int | None = None) -> bool:
         """Read every readable account's mail headers on the prod thread (never during a sign-in,
-        never twice at once). False when it did not start."""
+        never twice at once). False when it did not start. ``days``: a typed question's window longer than
+        scan_days (a wide scan: its rows are kept apart, today's list and its timer are not touched)."""
         if self._closed or self._scan_job is not None or not self.scan_on() or self._safe_signing_in():
             return False
         aliases = self.scan_aliases()
         self._scan_seq += 1
-        self._scan_requested_at = self._now()
+        if days is None:
+            self._scan_requested_at = self._now()
         steps = {alias: self._live_scan_step(alias) for alias in aliases}
-        job = _ScanJob(self._scan_seq, aliases, threading.Event(), dict(self._signins), steps, reason)
+        job = _ScanJob(self._scan_seq, aliases, threading.Event(), dict(self._signins), steps, reason, days)
         self._scan_job = job
         self._changed()                      # "scanning..."
         self._worker.put(job)
@@ -940,6 +953,9 @@ class ProductivityController(QObject):
         if self.followups_off():          # turned off while it ran: nothing of it is kept
             self._changed()
             return
+        if job.days is not None:
+            self._on_wide_scanned(job, results)
+            return
         readable = set(self.scan_aliases())
         for alias in set(self._items) | set(self._reports):
             if alias not in readable:
@@ -960,18 +976,98 @@ class ProductivityController(QObject):
                 self._scan_requested_at = None   # stopped for a sign-in: due again once it is over
         self._scanned_at = self._now()
         self._changed()
+        self._run_pending_wide()
+
+    def _on_wide_scanned(self, job: _ScanJob, results: Any) -> None:
+        """A typed question's wider scan landed: its rows are kept apart (``_wide_items``), never in today's list."""
+        days = int(job.days or 0)
+        for alias, result in dict(results or {}).items():
+            report = getattr(result, "report", None)
+            if report is None:
+                continue
+            if report.problem in NOT_SCANNED:
+                self._reports[alias] = report         # the fix line shows; nothing of this account is wide-listed
+                self._wide_items.pop(alias, None)
+            else:
+                self._wide_items[alias] = list(result.items)
+        for alias in set(self._wide_items) - set(self.scan_aliases()):
+            self._wide_items.pop(alias, None)
+        self._wide_covers, self._wide_at = days, self._now()
+        logger.info("Follow-ups: a wider scan landed (%d day(s))", days)
+        self._changed()
+        self._run_pending_wide()
+
+    def _run_pending_wide(self) -> None:
+        days, self._pending_wide = self._pending_wide, None
+        if days is not None and self._window_days() == days and not self._wide_covered(days):
+            self.request_scan("typed_window", days)
 
     def _drop_alias(self, alias: str, *, keep_report: bool = False) -> None:
         self._items.pop(alias, None)
         self._hidden_items.pop(alias, None)
         self._participants.pop(alias, None)
+        self._wide_items.pop(alias, None)
         if not keep_report:
             self._reports.pop(alias, None)
 
-    def followups(self) -> FollowupView:
-        """The list as the app shows it (memory only)."""
-        items = [item for alias in sorted(self._items) for item in self._items[alias]]
-        hidden = [item for alias in sorted(self._hidden_items) for item in self._hidden_items[alias]]
+    def _base_days(self) -> int:
+        """Today's default window: the scan_days setting (3..14)."""
+        try:
+            return max(3, min(14, int(getattr(self.settings, "scan_days", 14))))
+        except (TypeError, ValueError):
+            return 14
+
+    def _window_days(self) -> int | None:
+        """The typed question's window while it is still valid (WINDOW_KEEP after the question), else None."""
+        window = self._window
+        if window is None:
+            return None
+        if self._now() >= window[1]:
+            self._window = None
+            return None
+        return window[0]
+
+    def _wide_covered(self, days: int) -> bool:
+        at = self._wide_at
+        return (self._wide_covers >= days and at is not None and self._now() - at < WIDE_FRESH)
+
+    def set_window(self, days: int | None) -> None:
+        """The time window of the typed follow-up question ("last 3 weeks": followup_window), None for today's
+        default. A window longer than scan_days starts a wider scan (its rows come with followups(windowed=True));
+        rows older than the window are never shown. The window ends WINDOW_KEEP after the question."""
+        if days is None:
+            had = self._window is not None
+            self._window = None
+            self._pending_wide = None
+            if had:
+                self._changed()                 # the section goes back to today's list
+            return
+        days = max(1, min(MAX_WINDOW_DAYS, int(days)))
+        self._window = (days, self._now() + WINDOW_KEEP)
+        if days > self._base_days() and self.scan_on() and not self._wide_covered(days):
+            if not self.request_scan("typed_window", days) and self._scan_job is not None:
+                self._pending_wide = days       # a scan is running: this one follows it
+        logger.info("Follow-ups: a typed window of %d day(s)", days)
+        self._changed()                         # the section follows the window
+
+    def followups(self, *, windowed: bool = False) -> FollowupView:
+        """The list as the app shows it (memory only). Rows older than the scan_days setting are never shown (a
+        row kept from an earlier scan ages out). ``windowed``: the typed question's window, when one is valid -
+        shorter than scan_days it narrows today's rows, longer it shows the wider scan's rows."""
+        now = self._now()
+        days = self._window_days() if windowed else None
+        wide = days is not None and days > self._base_days()
+        limit = days if days is not None else self._base_days()
+        if wide:
+            covered = self._wide_covers >= days
+            items = [item for alias in sorted(self._wide_items) for item in self._wide_items[alias]
+                     if covered and not self._is_hidden(item.key)]
+            hidden: list[FollowupItem] = []
+            scanned_at = self._wide_at if covered else None
+        else:
+            items = [item for alias in sorted(self._items) for item in self._items[alias]]
+            hidden = [item for alias in sorted(self._hidden_items) for item in self._hidden_items[alias]]
+            scanned_at = self._scanned_at
         notes: list[tuple[str, str]] = []
         if not self._read_mail_on():
             notes.append(("", READ_OFF_NOTE))
@@ -981,8 +1077,8 @@ class ProductivityController(QObject):
                            PROBLEM_STOPPED):
                 notes.append((alias, problem))
         return make_view(items, hidden, reports=tuple(self._reports[alias] for alias in sorted(self._reports)),
-                         notes=notes, scanned_at=self._scanned_at, scanning=self._scan_job is not None,
-                         off=self.followups_off())
+                         notes=notes, scanned_at=scanned_at, scanning=self._scan_job is not None,
+                         off=self.followups_off(), not_before=now - timedelta(days=limit))
 
     def followup_counts(self) -> tuple[int, int] | None:
         """(waiting, owed) over every account once a scan ran (the plan's <todos> "emails" row), else
@@ -1005,7 +1101,7 @@ class ProductivityController(QObject):
 
     def item(self, row_id: str) -> FollowupItem | None:
         """The row behind an opaque row id (None: rescanned away, 8.5)."""
-        for rows in (*self._items.values(), *self._hidden_items.values()):
+        for rows in (*self._items.values(), *self._hidden_items.values(), *self._wide_items.values()):
             for item in rows:
                 if item.row_id == row_id:
                     return item
@@ -1068,8 +1164,11 @@ class ProductivityController(QObject):
         if off:
             self.cancel_scan()
             # Nothing listed is kept (no refetch, no prep index from it); the reports stay for the notes.
-            for table in (self._items, self._hidden_items, self._participants, self._checking, self._refetches):
+            for table in (self._items, self._hidden_items, self._participants, self._checking, self._refetches,
+                          self._wide_items):
                 table.clear()
+            self._window = self._pending_wide = self._wide_at = None
+            self._wide_covers = 0
             self._scanned_at = self._scan_requested_at = None   # never "nothing waits" from the emptied list
         elif self._safe_activity() == ACT_VISIBLE:
             self.request_scan("turned_on")

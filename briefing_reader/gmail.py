@@ -714,7 +714,8 @@ SCAN_HEADERS = ("From", "To", "Cc", "Reply-To", "Subject", "List-Id", "List-Unsu
                 "Auto-Submitted")
 SCAN_PAGE = 100
 SCAN_MAX_PAGES = 2            # per label
-SCAN_DAYS_MAX = 14
+SCAN_DAYS_MAX = 90           # a typed follow-up question's window (followup_window.MAX_WINDOW_DAYS); the scan_days
+                             # setting itself stays 3..14 (config)
 SCAN_THREADS_MAX = 300
 SCAN_LIST_FIELDS = "threads(id,historyId),nextPageToken"
 SCAN_GET_FIELDS = "id,historyId,messages(id,labelIds,internalDate,payload/headers)"
@@ -826,7 +827,7 @@ class GmailReader:
 
     def scan_ids(self, *, label: str, days: int, max_threads: int) -> list[tuple[str, str]]:
         """(thread id, historyId) of the threads with ``label`` (SCAN_LABELS) in the last ``days``
-        days (1..14), newest first, at most ``max_threads`` (1..300) and SCAN_MAX_PAGES pages; the
+        days (1..90), newest first, at most ``max_threads`` (1..300) and SCAN_MAX_PAGES pages; the
         inbox leaves out promotions, social and forums. Ids and historyIds only (the field mask);
         never spam or trash. No free text reaches this request."""
         if label not in SCAN_LABELS:

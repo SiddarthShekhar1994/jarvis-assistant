@@ -217,12 +217,195 @@ class ClassifyTests(unittest.TestCase):
         self.assertNotEqual(back.key, item.key)
 
     def test_the_view_orders_oldest_first(self) -> None:
-        items = [classify(facts(msg(f"m000000{n}", THEM, ME, ago(days=n + 1)), thread_id=f"thr000000{n}"),
+        items = [classify(facts(msg(f"m000000{n}", THEM, ME, ago(days=n + 1), subject=f"Budget numbers {n}"),
+                                thread_id=f"thr000000{n}"),
                           own=OWN, now=NOW, settings=SETTINGS) for n in range(1, 4)]
         view = make_view(items)
         self.assertEqual([item.thread_id for item in view.waiting], ["thr0000003", "thr0000002", "thr0000001"])
         self.assertEqual(view.item(items[0].row_id), items[0])
         self.assertNotIn("Ana", repr(view))
+
+
+class NoiseFilterTests(unittest.TestCase):
+    """The owner's live test (2026-12-20): platform notifications, a booking confirmation and a restaurant
+    reservation listed twice were in the follow-up list. Headers only; invented names and example domains."""
+
+    def test_a_platform_notification_is_never_a_follow_up(self) -> None:
+        for sender, subject in (("Talent Board <messages-noreply@platform.example.com>", "Talent Board sent you a new message"),
+                                ("Ana Lima <ana@example.org>", "Talent Board sent you a new message"),   # subject alone
+                                ("Talent Board <ana@example.org>", "You have a new message from Ana Lima"),
+                                ("Ana Lima <ana@example.org>", "New message from Ana Lima on Talent Board"),
+                                ("Ana Lima <ana@example.org>", "Notification: your profile was viewed")):
+            with self.subTest(sender=sender, subject=subject):
+                found = facts(msg("m0000001", sender, ME, ago(days=3), subject=subject))
+                self.assertEqual(kind_of(found), followups.AUTOMATED)
+
+    def test_a_booking_confirmation_is_never_a_follow_up(self) -> None:
+        for subject in ("Booking confirmation - flight to Example City", "Your booking is confirmed",
+                        "Your reservation at Example Bistro", "Reservation request for 4 on Friday",
+                        "Receipt for your payment", "Order #1234 has shipped", "Your order confirmation",
+                        "Your itinerary for Example City", "Your ticket for Saturday"):
+            with self.subTest(subject=subject):
+                theirs = facts(msg("m0000001", "Bookings <hello@restaurant.example.com>", ME, ago(days=3),
+                                   subject=subject))
+                self.assertEqual(kind_of(theirs), followups.AUTOMATED)
+                mine = facts(msg("m0000002", ME, "hello@restaurant.example.com", ago(days=5), labels=("SENT",),
+                                 subject=subject))
+                self.assertEqual(kind_of(mine), followups.AUTOMATED)      # the owner wrote last: still no row
+
+    def test_a_confirmation_after_the_owners_own_mail_does_not_make_it_waiting(self) -> None:
+        mine = msg("m0000001", ME, "ana@example.org", ago(days=6), labels=("SENT",), subject="Lab visit Tuesday")
+        confirmation = msg("m0000002", "Ana Lima <ana@example.org>", ME, ago(days=5),
+                           subject="Lab visit Tuesday - booking confirmation")
+        self.assertEqual(kind_of(facts(mine, confirmation)), followups.AUTOMATED)
+
+    def test_a_person_writing_normally_is_kept(self) -> None:
+        for subject in ("Can you confirm Tuesday?", "Re: confirm Tuesday", "Please confirm the room",
+                        "Lab order of events", "Room booking", "Re: notes from the meeting",
+                        "Interview confirmation", "Re: room reservation for Friday's study group",
+                        "Confirmation of your start date", "Receipts from the trip, can you check?"):
+            with self.subTest(subject=subject):
+                found = facts(msg("m0000001", THEM, ME, ago(days=3), subject=subject))
+                self.assertEqual(kind_of(found), WAITING)
+
+    def test_no_reply_senders_and_bulk_headers_are_dropped(self) -> None:
+        for sender in ("Shop <no-reply@shop.example.com>", "Shop <no.reply@shop.example.com>",
+                       "Shop <messages-noreply@shop.example.com>", "Shop <donotreply@shop.example.com>",
+                       "Shop <notifications@shop.example.com>", "Shop <alerts@shop.example.com>",
+                       "Shop <bookings@shop.example.com>", "Shop <orders@shop.example.com>"):
+            with self.subTest(sender=sender):
+                self.assertEqual(kind_of(facts(msg("m0000001", sender, ME, ago(days=3)))), followups.AUTOMATED)
+        for headers in ({"List-Unsubscribe": "<mailto:u@example.org>"}, {"List-Id": "<news.example.org>"},
+                        {"Precedence": "bulk"}, {"Precedence": "list"}, {"Auto-Submitted": "auto-generated"}):
+            with self.subTest(headers=headers):
+                self.assertEqual(kind_of(facts(msg("m0000001", THEM, ME, ago(days=3), headers=headers))),
+                                 followups.AUTOMATED)
+
+
+class FoldTests(unittest.TestCase):
+    def item(self, thread_id: str, subject: str, *, since_days: float, who: str = "ana@example.org", name: str = "Ana"):
+        return FollowupItem(row_id=followups.row_id_of("work", thread_id), key=hide_key("work", thread_id, "m1"),
+                            kind=WAITING, alias="work", thread_id=thread_id, last_gmail_id="m1", subject=subject,
+                            who=name, who_address=who, since=ago(days=since_days))
+
+    def test_one_row_per_person_and_subject_and_the_newest_wins(self) -> None:
+        old = self.item("thr0000001", "Lab visit Tuesday", since_days=9)
+        new = self.item("thr0000002", "RE: lab visit tuesday!", since_days=2)         # the same exchange, another thread
+        other = self.item("thr0000003", "Lab visit Tuesday", since_days=4, who="ben@example.org", name="Ben")
+        different = self.item("thr0000004", "Budget", since_days=5)
+        kept, folded = followups.fold_repeats([old, new, other, different])
+        self.assertEqual([item.thread_id for item in kept], ["thr0000002", "thr0000003", "thr0000004"])
+        self.assertEqual(folded, 1)
+        # The same thread twice (a re-fetch next to the scan's row): one row.
+        again = followups.fold_repeats([old, old])
+        self.assertEqual(len(again[0]), 1)
+        self.assertEqual([item.thread_id for item in make_view([old, new, other, different]).waiting],
+                         ["thr0000004", "thr0000003", "thr0000002"])
+
+    def test_rows_without_a_subject_only_fold_by_thread(self) -> None:
+        a = self.item("thr0000001", "", since_days=3)
+        b = self.item("thr0000002", "", since_days=4)
+        self.assertEqual(len(followups.fold_repeats([a, b])[0]), 2)
+
+    def test_a_scan_folds_the_same_reservation_thread_listed_twice(self) -> None:
+        # Two threads with the same person and subject (the owner's booking thread and the reply thread): one row.
+        threads = {}
+        for n, days in ((1, 4), (2, 3)):
+            thread_id = f"thr000000{n}"
+            threads[thread_id] = gmail_meta_thread(thread_id, [msg(f"m000000{n}", THEM, ME, ago(days=days),
+                                                                   subject=("Re: " if n == 2 else "") + "Lab visit Tuesday")])
+        reader = scan_reader(threads)
+        result = MailScanner(sleep=lambda _s: None).scan("work", reader, now=NOW, settings=SETTINGS,
+                                                         known=lambda _a: False, hidden=lambda _k: False,
+                                                         cancel=threading.Event())
+        self.assertEqual([item.thread_id for item in result.items], ["thr0000002"])
+        self.assertEqual(result.report.skipped.get(followups.DUPLICATE), 1)
+        self.assertEqual((result.report.waiting, result.report.owed), (1, 0))
+
+
+class WindowTests(unittest.TestCase):
+    """"last 3 weeks": a typed question's own window; rows older than the window are never listed."""
+
+    def facts_days(self, days: int, *messages: dict, thread_id: str = "thr0000001") -> ThreadFacts:
+        found = facts_from_metadata(gmail_meta_thread(thread_id, messages), "work", now=NOW, days=days)
+        assert found is not None
+        return found
+
+    def test_a_three_week_window_keeps_18_days_and_drops_60(self) -> None:
+        eighteen = msg("m0000001", THEM, ME, ago(days=18), subject="Lab visit")
+        sixty = msg("m0000002", "Ben Fu <ben@example.org>", ME, ago(days=60), subject="Old thing")
+        for days, expect in ((21, WAITING), (14, followups.TOO_OLD)):
+            with self.subTest(window=days):
+                found = self.facts_days(21, eighteen)
+                result = classify(found, own=OWN, now=NOW, settings=SETTINGS, days=days)
+                self.assertEqual(result.kind if isinstance(result, FollowupItem) else result, expect)
+        gone = self.facts_days(21, sixty, thread_id="thr0000002")
+        self.assertEqual(gone.messages, ())                       # cut at the facts, before anything is kept
+        self.assertEqual(classify(gone, own=OWN, now=NOW, settings=SETTINGS, days=21), followups.TOO_OLD)
+        even_wider = self.facts_days(90, sixty, thread_id="thr0000002")
+        self.assertEqual(classify(even_wider, own=OWN, now=NOW, settings=SETTINGS, days=21), followups.TOO_OLD)
+        self.assertEqual(classify(even_wider, own=OWN, now=NOW, settings=SETTINGS, days=90).kind, WAITING)
+
+    def test_the_window_is_capped_at_90_days(self) -> None:
+        found = self.facts_days(90, msg("m0000001", THEM, ME, ago(days=100)))
+        self.assertEqual(found.messages, ())
+        old = self.facts_days(90, msg("m0000001", THEM, ME, ago(days=89), subject="Far back"))
+        self.assertEqual(classify(old, own=OWN, now=NOW, settings=SETTINGS, days=500).kind, WAITING)   # 500 -> 90
+        self.assertEqual(classify(self.facts_days(90, msg("m0000001", THEM, ME, ago(days=91))), own=OWN, now=NOW,
+                                  settings=SETTINGS, days=500), followups.TOO_OLD)
+
+    def test_a_stored_row_older_than_the_window_is_not_shown(self) -> None:
+        fresh = FollowupItem(row_id="a" * 16, key="a" * 32, kind=WAITING, alias="work", thread_id="thr0000001",
+                             last_gmail_id="m1", subject="Fresh", who="Ana", who_address="ana@example.org",
+                             since=ago(days=5))
+        stored = FollowupItem(row_id="b" * 16, key="b" * 32, kind=WAITING, alias="work", thread_id="thr0000002",
+                              last_gmail_id="m2", subject="Stored long ago", who="Ben", who_address="ben@example.org",
+                              since=ago(days=60))
+        self.assertEqual(len(make_view([fresh, stored]).waiting), 2)                    # no window given: nothing cut
+        view = make_view([fresh, stored], not_before=NOW - timedelta(days=21))
+        self.assertEqual([item.thread_id for item in view.waiting], ["thr0000001"])
+
+    def test_cached_rows_age_out_of_the_default_window(self) -> None:
+        """The scan's cache keeps headers by historyId; a thread unchanged for 15 days must not stay listed."""
+        threads = {"thr0000001": gmail_meta_thread("thr0000001", [msg("m0000001", THEM, ME, ago(days=12),
+                                                                      subject="Lab visit")])}
+        reader = scan_reader(threads)
+        scanner = MailScanner(sleep=lambda _s: None)
+
+        def scan_at(now: datetime):
+            return scanner.scan("work", reader, now=now, settings=SETTINGS, known=lambda _a: False,
+                                hidden=lambda _k: False, cancel=threading.Event())
+
+        self.assertEqual(len(scan_at(NOW).items), 1)
+        later = scan_at(NOW + timedelta(days=3))          # cached (unchanged), now 15 days old
+        self.assertEqual((later.report.cached, len(later.items)), (1, 0))
+        self.assertEqual(later.report.skipped, {followups.TOO_OLD: 1})
+
+    def test_a_wide_scan_lists_longer_keeps_its_own_cache_and_leaves_the_default_one_alone(self) -> None:
+        threads = {"thr0000001": gmail_meta_thread("thr0000001", [msg("m0000001", THEM, ME, ago(days=18),
+                                                                      subject="Lab visit")]),
+                   "thr0000002": gmail_meta_thread("thr0000002", [msg("m0000002", "Ben Fu <ben@example.org>", ME,
+                                                                      ago(days=60), subject="Old thing")])}
+        reader = scan_reader(threads)
+        scanner = MailScanner(sleep=lambda _s: None)
+
+        def scan_days(days: int | None):
+            return scanner.scan("work", reader, now=NOW, settings=SETTINGS, known=lambda _a: False,
+                                hidden=lambda _k: False, cancel=threading.Event(), days=days)
+
+        default = scan_days(None)
+        self.assertEqual(len(default.items), 0)                                  # 18 days: outside today's 14
+        self.assertEqual(scanner.cached("work"), 2)
+        wide = scan_days(21)
+        self.assertEqual([item.thread_id for item in wide.items], ["thr0000001"])       # 60 days: outside 21
+        self.assertEqual(max(days for _label, days, _max in reader.lists), 21)
+        self.assertEqual(wide.report.fetched, 2)                                 # the 14-day cache is not reused
+        again = scan_days(21)
+        self.assertEqual((again.report.fetched, again.report.cached), (0, 2))    # its own cache is
+        self.assertEqual([item.thread_id for item in scan_days(None).items], [])  # today's list is as before
+        widest = scan_days(500)
+        self.assertEqual(max(days for _label, days, _max in reader.lists), 90)
+        self.assertEqual(sorted(item.thread_id for item in widest.items), ["thr0000001", "thr0000002"])   # 60 d fits 90
 
 
 class ParticipantsTests(unittest.TestCase):
@@ -254,7 +437,7 @@ class ScannerTests(unittest.TestCase):
             thread_id = f"thr{n:07d}"
             sender, to = (THEM, ME) if label == "INBOX" else (ME, "ana@example.org")
             found[thread_id] = gmail_meta_thread(thread_id, [msg(f"m{n:07d}", sender, to, ago(days=3, hours=n % 20),
-                                                                 labels=(label,))])
+                                                                 labels=(label,), subject=f"Budget numbers {n}")])
         return found
 
     def test_sent_first_and_the_cache_by_history(self) -> None:
