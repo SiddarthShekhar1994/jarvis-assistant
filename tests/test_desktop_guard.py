@@ -886,7 +886,7 @@ class UnlabelledSecretTests(unittest.TestCase):
             "Case ID 4829131234567890", "promo code: 482913", "Your promo code is 482913",
             "Your discount code is SAVE2026", "Ticket 2026122112345678", "Dec 21 2026 at 1:30 PM",
             "Your verification code expires in 10 minutes", "See code 2026 of the handbook",
-            "Your order code is 482913", "Your zip code is 95112", "Your confirmation code is ABC123",
+            "Your order code is 482913", "Your shipment code is 739204", "Your zip code is 95112", "Your confirmation code is ABC123",
             "Your booking code is QX7P2L", "Your meeting code is 482 913", "Your referral code is ABC123X",
             "482913 is your order number", "482913 is your ticket number", "12345 is the zip code",
             "Use code 482913 to confirm your order", "Use code WELCOME10 to save",

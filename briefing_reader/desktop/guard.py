@@ -1101,7 +1101,7 @@ _OTHER_CODES = frozenset("""promo promotional promotion discount coupon voucher 
 savings booking reservation confirmation flight ticket order tracking invoice case zip postal post area country dial
 dialing course class room error status product item exit color colour source qr bar meeting conference webinar invite
 invitation dress building store branch sort swift routing tax part model sku reference unit department student
-check-in""".split())
+check-in shipment shipping""".split())
 _NOT_A_CODES_WORDS = frozenset("to for of and or on in with from at is".split())
 _SIGN_IN_TALK_RE = re.compile(
     rf"(?i)\b(?:{_STRONG}{_SP}(?:code|passcode|password|pin)\b(?!{_SP}(?:review|of)\b)"
