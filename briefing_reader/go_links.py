@@ -61,6 +61,11 @@ _KIND_WORDS = frozenset("""a an the and or of to for in on at by with from your 
     form forms due deadline reply respond response review check update remind reminder todo task tasks please
     asap today tomorrow tonight monday tuesday wednesday thursday friday saturday sunday""".split())
 _WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9'\u2019-]*")
+# A title is matched to a briefing item (its why, its link) only when it says something of its own: at least MATCH_WORDS words and
+# not only kind words, so "Reply to email" or "Submit assignment" never takes an unrelated item's link.
+MATCH_WORDS = 3
+_GENERIC_WORDS = _KIND_WORDS | frozenset("""email emails mail mails assignment assignments homework meeting meetings class classes
+    event events""".split())
 
 
 def public_https(link: Any) -> bool:
@@ -211,6 +216,16 @@ def _key(title: Any) -> str:
     return " ".join(re.sub(r"[\W_]+", " ", agenda.strip_lead(str(title or "")).casefold()).split())
 
 
+title_key = _key        # the same rule for the "Next up" list's merge (board.frames.from_todos): exact, never fuzzy
+
+
+def matchable(title: Any) -> bool:
+    """A title that may be matched to a briefing item by its exact words: MATCH_WORDS or more words, and at least one that is
+    not a kind or joining word (reply, email, submit, assignment, form, apply, complete, homework, task, meeting ...)."""
+    words = _key(title).split()
+    return len(words) >= MATCH_WORDS and any(word not in _GENERIC_WORDS for word in words)
+
+
 def followup_link(address: str, thread_id: str) -> str:
     """A follow-up's thread in Gmail, opened as ``address`` (gmail.thread_link: the builder "Open in Gmail" uses); ""
     without a usable thread id."""
@@ -240,12 +255,12 @@ class TodoGo:
             if getattr(item, "is_day", False) or getattr(item, "is_group", False):
                 continue                         # a shared card is not one task
             key = _key(getattr(item, "title", ""))
-            if key and key not in self._items:
+            if key and matchable(key) and key not in self._items:
                 self._items[key] = item
 
     def _match(self, title: Any) -> Any:
         key = _key(title)
-        return self._items.get(key) if key else None
+        return self._items.get(key) if key and matchable(key) else None
 
     def _why(self, title: Any) -> str:
         item = self._match(title)
@@ -282,6 +297,11 @@ class TodoGo:
         said = "On your calendar" if getattr(item, "origin", "") == agenda.ORIGIN_CALENDAR else "From the briefing"
         return self._target(link, self._why(title) or said)
 
+    def item(self, item: Any) -> Target:
+        """A briefing item shown in the "Next up" list (board.frames.NextUpItem): its own link, its why as the summary."""
+        return self._target(getattr(item, "link", ""), " ".join(str(getattr(item, "why", "") or "").split())
+                            or "From the briefing")
+
     def notion(self, row: Any) -> Target:
         """A Notion to-do: the link kept when Jarvis made the row from a card with one; else, for a Career row, a Gmail
         search for the title's words (summary "Opens your mail about ..."); else the Notion page. The summary is the
@@ -312,6 +332,8 @@ def todo_go(host: Any, links: GoLinks) -> TodoGo:
     except Exception as exc:  # noqa: BLE001 - no briefing words then: the rows keep their own facts
         logger.debug("Go: the briefing's items were not read (%s)", type(exc).__name__)
     kept = getattr(host, "_tl", None)
+    # (mail_user is left at "0": a Gmail search opens in the first Google account of the owner's browser, the accepted default
+    # for Google web apps since 2026-12-06)
     return TodoGo(links, items, kept if isinstance(kept, NotionLinkStore) else None)
 
 
@@ -325,4 +347,4 @@ def open_with(link: str, opener: Callable[[str], bool]) -> bool:
 
 
 __all__ = ["GoLinks", "LINKS_FILE", "MAX_KEPT", "MAX_LINKS", "NotionLinkStore", "SEARCH_WORDS", "SUMMARY_CAP", "TOKEN_RE", "Target", "TodoGo", "followup_link", "mail_search_link",
-           "notion_page_link", "open_with", "public_https", "search_words", "todo_go"]
+           "notion_page_link", "open_with", "public_https", "matchable", "search_words", "title_key", "todo_go"]

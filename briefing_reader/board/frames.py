@@ -68,10 +68,12 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as clock_time
-from typing import Any
+from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 
-from .. import actions, agenda, live, persona, pictures, todo_notion
+from .. import actions, agenda, career, go_links, live, persona, pictures, todo_notion
 from ..followups import OWED, WAITING, age_words
+from ..rundown import exam_title
 from ..text_prep import clock_parts, format_time
 from . import protocol
 
@@ -84,6 +86,7 @@ WAITS_REPLY = "Reply waits on Approvals"
 WAITS_EMAIL = "Email waits on Approvals"
 RESEARCH_TITLE = "Web research"
 TODOS_TITLE = "To-dos"
+NEXT_UP_TITLE = "NEXT UP"               # the Now group's to-dos frame (the "Next up" plan, part 2)
 TODOS_EMPTY = "No to-dos or deadlines."
 FOLLOWUPS_TITLE = "Follow-ups"
 FREE_TITLE = "Free"
@@ -671,6 +674,30 @@ def todo_key(value: Any) -> str:
     return value if isinstance(value, str) and protocol.is_todo_key(value) else ""
 
 
+@dataclass(frozen=True, repr=False)
+class NextUpItem:
+    """A briefing item that goes into the "Next up" list (from_todos' ``briefing``), given most important first: its exact
+    ``title`` (the merge key), the ``why`` as the summary, ``when`` its due words, ``link`` its own https link (Go; "" none),
+    ``acts`` its buttons (protocol.BRIEFING_ROW_ACTS words) with ``token`` the briefing row's token (rundown_ui.row_token)
+    and ``action_id`` the card it acts on ("" none); ``due`` and the flags below place it in the list. repr: counts."""
+
+    title: str
+    key: str = ""
+    why: str = ""
+    when: str = ""
+    link: str = ""
+    acts: tuple[str, ...] = ()
+    token: str = ""
+    action_id: str = ""
+    due: date | None = None             # the day its due words name (None: no day); with ``overdue``, ``exam`` (an exam due
+    overdue: bool = False               # within a day: rundown.exam_soon) and ``career`` they place it in the list
+    exam: bool = False
+    career: bool = False
+
+    def __repr__(self) -> str:
+        return f"NextUpItem(acts={len(self.acts)})"
+
+
 LOOKS_DONE_ASK = "Mark done?"     # the row's own tick is the one tap (Notion is written only by that tick)
 
 
@@ -700,6 +727,47 @@ def _notion_meta(row: Any, now: datetime) -> str:
     return joined if code and protocol.units(joined) <= protocol.META_CAP else words
 
 
+HOST_CAP = 60                           # the host shown by a Go (cut from its start: its end says whose site it is)
+# Hosts whose Go says nothing: the sites Jarvis itself links to (a card's Open list, Notion and Google's own pages).
+_QUIET_HOSTS = (*actions.BUILTIN_LINK_HOSTS, "notion.so", "*.notion.so", "mail.google.com", "calendar.google.com")
+
+
+def host_note(link: Any, cap: int = HOST_CAP) -> str:
+    """The host a link opens (cut from its start), with the IDN warning for an "xn--" host - the words the briefing rows show
+    next to their Open; "" for no link or no host."""
+    host = actions.link_host(link) if isinstance(link, str) and link else ""
+    if not host:
+        return ""
+    shown = cut_host(host, cap)
+    return f"{shown} - {actions.IDN_WARNING}" if actions.idn_host(link) else shown
+
+
+def go_host(link: Any) -> str:
+    """The host note of a Go's link - "" for a site of Jarvis's own (Gmail, Calendar, Notion, Docs, Drive, Meet, Slack, Canvas),
+    where the row's own words already say where it goes: any other host is shown, so a Go never opens a place unseen."""
+    if not isinstance(link, str) or not link:
+        return ""
+    host = actions.link_host(link).casefold()
+    try:
+        path = urlsplit(link).path
+    except ValueError:
+        path = ""
+    if actions._host_listed(host, _QUIET_HOSTS) or (host == "www.google.com" and path.startswith("/calendar/")):  # noqa: SLF001
+        return ""
+    return host_note(link)
+
+
+def _set_go(built: dict[str, Any], go: Any, token: str) -> None:
+    """The row's Go token and the host it opens (when that host is not one of Jarvis's own)."""
+    built["go"] = token
+    try:
+        host = go_host(go.links.resolve(token))
+    except Exception:  # noqa: BLE001 - a Go with no host words
+        host = ""
+    if host:
+        built["host"] = host
+
+
 def _with_go(built: dict[str, Any], go: Any, method: str, source: Any) -> dict[str, Any]:
     """``built`` (a to-do row) with the one-line ``summary`` and the Go ``token`` that ``go.<method>(source)`` (go_links.TodoGo:
     a Target) gives; a row that is done keeps its summary and has no Go. Nothing when ``go`` is None or it fails."""
@@ -715,14 +783,68 @@ def _with_go(built: dict[str, Any], go: Any, method: str, source: Any) -> dict[s
     if summary and built.get("text"):
         built["summary"] = summary
     if token and built.get("text") and built.get("state") != "done" and protocol.GO_TOKEN_RE.fullmatch(token):
-        built["go"] = token
+        _set_go(built, go, token)
     return built
+
+
+class _Ref(NamedTuple):
+    """What a to-do row is, for the "Next up" merge and order: its title, the card it is ("" none), its due point (None: no
+    due), whether that has a time and whether it is a Career row."""
+
+    title: str
+    card: str
+    point: datetime | None
+    timed: bool
+    career: bool = False
+
+
+def _item_row(item: NextUpItem, go: Any) -> dict[str, Any]:
+    """A briefing item with no row of its own yet, as a to-do row: open, no tick (it is not in Notion or a card: its own
+    buttons settle it), its due words as the meta, its why as the summary and its Go."""
+    title = str(item.title or "")
+    built: dict[str, Any] = {"text": clean(agenda.strip_lead(title) or pictures.NO_TITLE, protocol.TITLE_CAP),
+                             "meta": clean(item.when or "", protocol.META_CAP), "state": "open", "key": ""}
+    why = clean(" ".join(str(item.why or "").split()), protocol.SUMMARY_CAP)
+    if why:
+        built["summary"] = why
+    _with_go(built, go, "item", item)
+    _item_acts(built, item)
+    return built
+
+
+def _merge_item(row: dict[str, Any], item: NextUpItem, go: Any) -> None:
+    """The briefing ``item`` that is this row too: its why is the summary (when it has one), a row with no Go of its own
+    takes the item's, and an open row takes the item's buttons - with Done left to the row's own tick when it has a box,
+    and Open left to Go when it has one."""
+    why = clean(" ".join(str(item.why or "").split()), protocol.SUMMARY_CAP)
+    if why and row.get("text"):
+        row["summary"] = why
+    if "go" not in row and row.get("state") != "done":
+        try:
+            token = getattr(go.item(item), "token", "") if go is not None else ""
+        except Exception:  # noqa: BLE001 - no Go then
+            token = ""
+        if token and protocol.GO_TOKEN_RE.fullmatch(token):
+            _set_go(row, go, token)
+    _item_acts(row, item)
+
+
+def _item_acts(row: dict[str, Any], item: NextUpItem) -> None:
+    """An open row takes the item's buttons and its token (nothing when none is left or the token is not one). One row, one
+    way to mark it done: a row with a tick (a key) never has the briefing's Done button; one with none keeps it."""
+    if row.get("state") not in ("open", "waits") or not row.get("text"):
+        return
+    acts = [act for act in item.acts if act in protocol.BRIEFING_ROW_ACTS
+            and not (act == "done" and row.get("key")) and not (act == "open" and row.get("go"))]
+    acts = list(dict.fromkeys(acts))[:protocol.BRIEFING_ROW_ACTS_CAP]
+    if acts and protocol.BRIEFING_TOKEN_RE.fullmatch(item.token or ""):
+        row["acts"], row["act_token"] = acts, item.token
 
 
 def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str, now: datetime,
                statuses: Mapping[str, str] | None = None, done_keys: Collection[str] = (),
                as_of: datetime | None = None, hour24: bool = False, notion: Iterable[Any] = (),
-               note: str = "", go: Any = None) -> Built:
+               note: str = "", go: Any = None, briefing: Iterable[NextUpItem] = (), next_up: bool = False) -> Built:
     """To-dos (see the module doc): a waiting one an amber diamond and WAITS, a done one a check and DONE, an open one
     its due words; dated ones by their due, undated after them, done ones last. Every open or done row has a ``key`` -
     a card's action id, a deadline's agenda.deadline_key - for its tick, and keeps its due words as its meta in either
@@ -734,30 +856,44 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
     taken yet (``unsaved``) says NOT SAVED. A card of the same day and words (agenda.same_title) is dropped in favour of
     its row. ``note`` is a code of protocol.TODO_NOTES (the line under the list); a note alone makes a frame of no
     rows. ``go`` (go_links.TodoGo, or None) gives each row its one-line ``summary`` and, when Jarvis knows where the task
-    is done, a ``go`` token the page asks for by ("go_item"); the links stay in Python."""
+    is done, a ``go`` token the page asks for by ("go_item"); the links stay in Python.
+
+    ``briefing`` and ``next_up`` (the "Next up" plan: NextUpItem, most important first) make the list the one list, called
+    NEXT UP. A briefing item that is a row - its title exactly a row's (go_links.title_key: lead word, case and punctuation
+    aside; never fuzzy) when that title has words of its own (go_links.matchable), or, for a short or generic title, the same
+    exact words and the same due day on both sides, or the item acts on the row's own card id - is that row: its why the
+    summary, its buttons on the row (a Go of the row's own is kept), the row's tick kept (and then no Done button: one row,
+    one way to mark it done). One with no row is a row of its own. It claims the first row that is it (Notion, then a card,
+    then a deadline); a second row of the same words stays as it was. The order (``next_up``; other frames keep the old one):
+    an exam due within a day; what is overdue or due today - the briefing's items first, in its order, then the rest (the
+    Notion list's today-first order when it is the source, else by due time); career due in the next 2 days; everything else
+    dated, by day, the briefing's items first within a day; the undated; done rows last."""
     frame_id = _check_id(frame_id)
+    title = NEXT_UP_TITLE if next_up else TODOS_TITLE
     decided = statuses if isinstance(statuses, Mapping) else {}
     ticked = done_keys if isinstance(done_keys, (set, frozenset, tuple, list)) else ()
     note = note if note in protocol.TODO_NOTES else ""
-    items: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    items: list[tuple[tuple[Any, ...], dict[str, Any], _Ref]] = []   # (order, row, what it is)
     keys: list[tuple[Any, str]] = []
     ids: set[str] = set()
     for row in notion or ():
         key = todo_key(getattr(row, "key", ""))
-        title = str(getattr(row, "title", "") or "")
+        title_ = str(getattr(row, "title", "") or "")
         due = getattr(row, "due", None)
         point = _due_point(due, now)
         if not key or key in ids:
             continue                            # one box per key
         ids.add(key)
         finished = bool(getattr(row, "done", False))
-        built = {"text": clean(agenda.strip_lead(title) or pictures.NO_TITLE, protocol.TITLE_CAP),
+        built = {"text": clean(agenda.strip_lead(title_) or pictures.NO_TITLE, protocol.TITLE_CAP),
                  "meta": _notion_meta(row, now), "state": "done" if finished else "open", "key": key}
         if finished and getattr(row, "unsaved", False) is True:
             built["unsaved"] = True
         _with_go(built, go, "notion", row)
-        items.append(((finished, point is None, point or datetime.max), built))
-        keys.append((point.date() if point else None, title))
+        items.append(((finished, point is None, point or datetime.max), built,
+                      _Ref(title_, "", point, isinstance(due, datetime),
+                           str(getattr(row, "kind", "") or "").casefold() == career.CAREER_TYPE)))
+        keys.append((point.date() if point else None, title_))
     notion_keys = list(keys)
     for action in todos or ():
         if getattr(action, "kind", "") != actions.TODO:
@@ -778,8 +914,8 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
         except Exception:  # noqa: BLE001 - an odd line: no due
             due = None
         point = _due_point(due, now)
-        title = getattr(action, "title", "")
-        if any(day == (point.date() if point else None) and other and title and agenda.same_title(str(title), other)
+        title_ = getattr(action, "title", "")
+        if any(day == (point.date() if point else None) and other and title_ and agenda.same_title(str(title_), other)
                for day, other in notion_keys):
             continue                            # the Notion row of the same day and words is the one shown
         key = "" if state == "waits" else todo_key(getattr(action, "id", ""))
@@ -788,39 +924,98 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
         if key:
             ids.add(key)
         items.append(((state == "done", point is None, point or datetime.max),
-                      _with_go({"text": clean(agenda.strip_lead(title) or pictures.NO_TITLE, protocol.TITLE_CAP),
+                      _with_go({"text": clean(agenda.strip_lead(title_) or pictures.NO_TITLE, protocol.TITLE_CAP),
                                 "meta": _due_words(due, now) if state != "waits" else "", "state": state, "key": key},
-                               go, "card", action)))
-        keys.append((point.date() if point else None, str(title or "")))
+                               go, "card", action),
+                      _Ref(str(title_ or ""), str(getattr(action, "id", "") or ""), point, isinstance(due, datetime))))
+        keys.append((point.date() if point else None, str(title_ or "")))
     for deadline in deadlines or ():
         due = getattr(deadline, "due", None)
         point = _due_point(due, now)
         if point is None:
             continue
-        title = str(getattr(deadline, "title", "") or "")
-        if any(day == point.date() and other and title and agenda.same_title(title, other) for day, other in keys):
+        title_ = str(getattr(deadline, "title", "") or "")
+        if any(day == point.date() and other and title_ and agenda.same_title(title_, other) for day, other in keys):
             continue                            # the same to-do as a card's (or an earlier row's): shown once
-        keys.append((point.date(), title))
-        key = todo_key(agenda.deadline_key(title, due, now))
+        keys.append((point.date(), title_))
+        key = todo_key(agenda.deadline_key(title_, due, now))
         if key in ids:
             continue                            # the same day and words: shown once
         ids.add(key)
         finished = key in ticked
         items.append(((finished, False, point),
-                      _with_go({"text": clean(agenda.strip_lead(title) or pictures.NO_TITLE, protocol.TITLE_CAP),
+                      _with_go({"text": clean(agenda.strip_lead(title_) or pictures.NO_TITLE, protocol.TITLE_CAP),
                                 "meta": _due_words(due, now), "state": "done" if finished else "open", "key": key},
-                               go, "deadline", deadline)))
-    if notion_keys:
-        # the Notion list is the source: today's first, then the last week's overdue (newest first), then the coming
-        # ones, then the undated (todo_notion.today_first, the owner's order); done rows still last
-        today = _wall(now).date() if isinstance(now, datetime) else None
-        items.sort(key=lambda pair: (pair[0][0], todo_notion.today_first(
-            None if pair[0][1] else pair[0][2].date(), today) if today else (0, 0), pair[0][2]))
-    else:
-        items.sort(key=lambda pair: pair[0])
-    rows = [row for _key, row in items]
+                               go, "deadline", deadline), _Ref(title_, "", point, isinstance(due, datetime))))
+    # The briefing's items: each is a row above or a row of its own (see the doc).
+    brief = [item for item in briefing or () if isinstance(item, NextUpItem) and go_links.title_key(item.title)]
+    rank_of: dict[int, int] = {}                # id(row) -> its place in the briefing's order
+    item_of: dict[int, NextUpItem] = {}         # id(row) -> the briefing item it is
+    claimed: set[int] = set()
+    for index, item in enumerate(brief):
+        name = go_links.title_key(item.title)
+        words_ok = go_links.matchable(item.title)         # (a title with no words of its own needs the same day too)
+
+        def is_it(entry: tuple[tuple[Any, ...], dict[str, Any], _Ref]) -> bool:
+            if id(entry[1]) in rank_of:
+                return False
+            ref = entry[2]
+            if item.action_id and ref.card == item.action_id:
+                return True
+            if go_links.title_key(ref.title) != name:
+                return False
+            return words_ok or (item.due is not None and ref.point is not None and ref.point.date() == item.due)
+
+        found = next((entry for entry in items if is_it(entry)), None)
+        if found is None:
+            continue
+        rank_of[id(found[1])], item_of[id(found[1])] = index, item
+        claimed.add(index)
+        _merge_item(found[1], item, go)
+    for index, item in enumerate(brief):
+        if index not in claimed:
+            row = _item_row(item, go)
+            rank_of[id(row)], item_of[id(row)] = index, item
+            point = datetime.combine(item.due, clock_time.max) if item.due is not None else None
+            items.append(((False, point is None, point or datetime.max), row, _Ref(str(item.title or ""), "", point, False)))
+    today = _wall(now).date() if isinstance(now, datetime) else None
+    wall = _wall(now) if isinstance(now, datetime) else None
+
+    def place(entry: tuple[tuple[Any, ...], dict[str, Any], _Ref]) -> tuple[Any, ...]:
+        (finished, undated, point), row, ref = entry
+        if not next_up:
+            if notion_keys:
+                # the Notion list is the source: today's first, then the last week's overdue (newest first), then the
+                # coming ones, then the undated (todo_notion.today_first, the owner's order); done rows still last
+                return (finished, todo_notion.today_first(None if undated else point.date(), today) if today else (0, 0),
+                        point)
+            return (finished, undated, point)
+        item = item_of.get(id(row))
+        when = ref.point if ref.point is not None else (
+            datetime.combine(item.due, clock_time.max) if item is not None and item.due is not None else None)
+        day = when.date() if when is not None else None
+        brief_first = (0, rank_of[id(row)]) if item is not None else (1, 0)
+        rest = (todo_notion.today_first(day, today) if notion_keys and today else (0, 0), when or datetime.max)
+        high = (item is not None and item.exam) or (ref.title and exam_title(ref.title) and when is not None and wall and (
+            (ref.timed and wall <= when <= wall + timedelta(hours=24))
+            or (not ref.timed and today <= day <= today + timedelta(days=1))))
+        late = (day is not None and today is not None and day <= today) or (item is not None and item.overdue)
+        soon_career = ((ref.career or (item is not None and item.career)) and day is not None and today is not None
+                       and today < day <= today + timedelta(days=2))
+        if high:
+            return (finished, 0, date.min, 0, (0, 0), when or datetime.max)
+        if late:
+            return (finished, 1, date.min, brief_first[0], brief_first[1:] if item is not None else rest, when or datetime.max)
+        if soon_career:
+            return (finished, 2, day, *brief_first, when or datetime.max)
+        if day is not None:
+            return (finished, 3, day, *brief_first, when or datetime.max)
+        return (finished, 4, date.min, *brief_first, datetime.max)
+
+    items.sort(key=place)
+    rows = [row for _order, row, _ref in items]
     if not rows and not note:
-        return Built((_frame(frame_id, "todos", TODOS_TITLE, status="empty", status_text=TODOS_EMPTY),))
+        return Built((_frame(frame_id, "todos", title, status="empty", status_text=TODOS_EMPTY),))
     waits = sum(1 for row in rows if row["state"] == "waits")
     meta = f"{len(rows)}{DOT}{waits} waits" if waits else str(len(rows)) if rows else ""
     if isinstance(as_of, datetime):
@@ -829,7 +1024,7 @@ def from_todos(todos: Iterable[Any], deadlines: Iterable[Any], *, frame_id: str,
     body: dict[str, Any] = {"rows": _capped(rows, _todo_more)}
     if note:
         body["note"] = note
-    return Built((_frame(frame_id, "todos", TODOS_TITLE, meta=meta, body=body),))
+    return Built((_frame(frame_id, "todos", title, meta=meta, body=body),))
 
 
 def _capture_more(count: int) -> dict[str, Any]:
@@ -1149,7 +1344,7 @@ def from_settings(view: Any, *, frame_id: str) -> Built:
 
 
 __all__ = ["BriefingRow", "Built", "DOT", "ELLIPSIS", "FOLLOWUPS_TITLE", "FREE_TITLE", "MORE", "PICTURE_WIDTH",
-           "REDIRECTED", "RESEARCH_TITLE", "TODOS_EMPTY", "TODOS_TITLE", "TOO_BIG", "WAITS_EMAIL", "WAITS_REPLY",
+           "REDIRECTED", "RESEARCH_TITLE", "NEXT_UP_TITLE", "NextUpItem", "go_host", "host_note", "TODOS_EMPTY", "TODOS_TITLE", "TOO_BIG", "WAITS_EMAIL", "WAITS_REPLY",
            "board_jpeg", "clean", "clean_text", "cut", "cut_host", "from_briefing", "from_briefing_list",
            "from_capture", "from_doc", "from_followups", "from_picture", "from_research", "from_settings", "from_sheet",
            "from_todos",

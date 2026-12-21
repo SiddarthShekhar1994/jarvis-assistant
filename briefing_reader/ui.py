@@ -6961,6 +6961,7 @@ class AppController(QObject):
             todo_auto.Ledger(Path(config.data_dir), self._tn_db) if self._tn_db else None)
         # Next up part 1b: the link of the card a row was made from, kept here (never in Notion) so the row's Go opens it.
         self._tl: go_links.NotionLinkStore | None = go_links.NotionLinkStore(config.data_dir) if self._tn_db else None
+        self._next_up_keys: frozenset[str] | None = None   # the titles the canvas's NEXT UP frame lists now (None: it is not up)
         self._ta_busy = False                      # a worker is adding rows
         self._ta_flight: set[str] = set()          # card ids whose row is being added
         self._ta_failed: dict[str, float] = {}     # card id -> time.monotonic() it may be tried again (its card shows)

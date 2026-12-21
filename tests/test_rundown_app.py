@@ -224,6 +224,60 @@ class RundownApp(unittest.TestCase):
         groups = self.boards[0].groups_sent()
         self.assertIn("Briefing", [group["topic"] for group in groups.values()])
 
+    def test_what_the_now_groups_next_up_lists_is_not_drawn_again_in_the_briefing_group(self) -> None:
+        harness = self.make(board=True)
+        harness.reading(autoplay=False)
+        self.ready()
+        settle(4)
+        c = self.c
+        self.assertIn("Top 4 · act on them here", self.board_frames())          # NEXT UP is not up: everything shows
+        self.assertEqual(self.board_frames()["Next 7 days"]["body"]["rows"][0]["text"], "Essay final")
+        c._next_up_keys = frozenset({"set up your northwind account", "pay the tailspin club dues", "essay final"})
+        self.assertTrue(c.rundown.post_board(c._briefing))
+        settle(4)
+        frames = self.board_frames()
+        self.assertNotIn("Top 4 · act on them here", frames)
+        rows = frames["Top 2 · act on them here"]["body"]["rows"]
+        self.assertEqual([row["title"] for row in rows], ["Review Riley's essay draft", "Monday is packed"])
+        self.assertNotIn("Next 7 days", frames)                                 # its one row is in NEXT UP
+        c._next_up_keys = None                                                  # NEXT UP closed or cleared: all back
+        c.rundown.post_board(c._briefing)
+        settle(4)
+        self.assertIn("Top 4 · act on them here", self.board_frames())
+        self.assertIn("Next 7 days", self.board_frames())
+
+    def test_a_row_of_next_up_with_its_own_buttons_acts_like_the_briefing_groups_row(self) -> None:
+        from briefing_reader.board import frames as board_frames
+
+        harness = self.make(board=True)
+        harness.reading(autoplay=False)
+        self.ready()
+        settle(4)
+        c = self.c
+        made = c.rundown.current(c._briefing)
+        items = c.rundown.next_up_items(made)
+        self.assertEqual([item.title for item in items], ["Set up your Northwind account", "Review Riley's essay draft",
+                                                         "Pay the Tailspin club dues"])      # the packed day stays in the briefing
+        self.assertEqual(items[0].link, "https://www.example.com/northwind")
+        self.assertEqual(items[0].acts, ("open", "done", "not_important"))
+        self.assertEqual(items[0].token, rundown_ui.row_token("item", "northwind account setup"))
+        today = c._now().replace(tzinfo=None).date()
+        self.assertEqual((items[0].due.weekday(), items[0].career, items[0].overdue), (1, True, False))   # "Tue", a career item
+        self.assertEqual((items[1].due, items[1].career, items[1].exam), (today, False, False))          # "Today"
+        self.assertEqual(items[2].due.weekday(), 4)                                                    # "Fri"
+        built = board_frames.from_todos([], [], frame_id="now-todos", now=datetime(2026, 10, 5, 9, 0), briefing=items,
+                                        next_up=True)
+        c.rundown.note_next_up("now-todos", items, built)
+        rows = built.frame["body"]["rows"]
+        row = next(index for index, row in enumerate(rows) if row["text"] == "Review Riley's essay draft")
+        before = c.rundown.counts.get("act:done", 0)
+        c.rundown.on_request("now-todos", row, "done", "00000000")                  # a stale token does nothing
+        self.assertEqual(len(c.rundown.prefs.entries()), 0)
+        c.rundown.on_request("now-todos", row, "done", rows[row]["act_token"])
+        self.assertEqual(c.rundown.counts["act:done"], before + 2)
+        self.assertEqual(c.rundown.prefs.entries()[0].verdict, VERDICT_DONE)
+        self.assertNotIn("riley essay draft", [item.key for item in c.rundown.current(c._briefing).items])
+
     def test_done_and_a_question_s_answer_take_it_off_at_once_with_no_new_run(self) -> None:
         harness = self.make(board=True)
         harness.reading(autoplay=False)

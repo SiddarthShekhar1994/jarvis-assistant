@@ -2733,8 +2733,45 @@ class TodoGoTests(BoardProbeCase):
 
     def test_a_body_with_a_bad_summary_or_token_is_refused_by_the_page_and_the_protocol(self) -> None:
         report = self.report("todo_go")
-        self.assertEqual(report["page_refuses"], [False] * 8)
-        self.assertEqual(report["protocol_refuses"], [True] * 8)
+        self.assertEqual(report["page_refuses"], [False] * 13)
+        self.assertEqual(report["protocol_refuses"], [True] * 13)
         self.assertEqual(report["bad_frames"], 0)
         self.assertEqual(report["blocked"], {})
         self.assertEqual(report["messages_refused"], {})
+
+    def test_next_up_the_frame_is_named_and_a_briefing_item_s_buttons_ask_briefing_with_the_row_and_its_token(self) -> None:
+        report = self.report("todo_go")
+        self.assertEqual(report["next_up_title"], "NEXT UP")
+        rows = {row["title"]: row for row in report["before"]}
+        demo = rows["Prepare the Contoso demo"]                                # no row of its own elsewhere: a row of its own
+        self.assertEqual((demo["acts"], demo["box"], demo["go"], demo["sum"]),
+                         (["Review", "Done", "Not important"], "I", "Go \u2197", "Demo on Friday."))       # no tick: a plain box
+        self.assertEqual(demo["box_vis"], "hidden")                            # ... that is not drawn: its Done button is its way
+        for row in report["before"]:                                            # one way to mark a row done, never two
+            self.assertFalse(row["box"] == "BUTTON" and "Done" in row["acts"], row["title"])
+            self.assertFalse(row["box_vis"] == "visible" and row["box"] == "I" and "Done" in row["acts"], row["title"])
+        lab = rows["Lab write-up for the seminar"]                             # the Notion row: its tick, the item's why and button
+        self.assertEqual((lab["acts"], lab["box"], lab["sum"]), (["Review"], "BUTTON", "Professor asked for it early."))
+        self.assertTrue(all(row["acts_inside"] for row in report["before"]))   # the buttons stay inside their row
+        self.assertEqual(report["rows_order"],                                  # exam within a day, today, then by day (the briefing's first)
+                         ["Final exam", "Fill the Harbor Lights survey", "Print the poster <img src=x onerror=window.pwned=41>",
+                          "Send the budget notes", "Prepare the Contoso demo", "Lab write-up for the seminar"])
+        place = report["rows_order"].index("Prepare the Contoso demo")
+        self.assertEqual(report["briefing_asked"], [["tg1", place, "review", "0a1b2c3d"]])   # the frame, the row's place, the word, its token
+        self.assertEqual((report["tick_asked_after_act"], report["go_asked_after_act"]), ([], 0))      # not a tick, not a Go
+
+    def test_every_id_a_boxs_aria_labelledby_names_is_in_the_page_and_the_tick_is_named_by_its_words(self) -> None:
+        report = self.report("todo_go")
+        self.assertGreater(report["aria_checked"], 3)
+        self.assertEqual(report["aria_missing"], [])
+        self.assertEqual(report["tick_name"], "Mark done | Final exam")   # the page's words, then the row's title
+
+    def test_a_go_to_a_site_that_is_not_jarvis_s_own_shows_its_host_beside_it(self) -> None:
+        report = self.report("todo_go")
+        rows = {row["title"]: row for row in report["before"]}
+        demo = rows["Prepare the Contoso demo"]                                 # https://example.org/demo
+        self.assertEqual((demo["host"], demo["host_inside"]), ("example.org", True))
+        self.assertEqual(demo["host_size"], "10px")
+        for quiet in ("Fill the Harbor Lights survey", "Final exam", "Lab write-up for the seminar"):   # Gmail, Calendar, Notion
+            self.assertIsNone(rows[quiet]["host"], quiet)
+        self.assertIsNone(rows["Send the budget notes"]["host"])                # no Go, no host

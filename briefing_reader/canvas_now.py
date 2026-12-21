@@ -6,8 +6,9 @@ topic "Now", built only from what the app already holds (no read, no run, no mod
 * the day (``day``): today as the Day view knows it - the agenda Jarvis last read (``host._agenda_events``; None
   while the calendar is not signed in or not read: then no day frame, never one about an account that is not
   signed in), drawn as a day plan with no proposed blocks (pictures.plan_picture, board.frames.from_picture);
-* the to-dos (``todos``): the to-do cards and deadlines as an answer's to-do frame shows them (board.frames.from_todos),
-  only while there are some; the box of each open or done row ticks (the board's "todo" request: desk_ui, ui's
+* "NEXT UP" (``todos``, the "Next up" plan part 2): the one list of what to do - the to-do cards, deadlines, the Notion
+  to-dos (below) and the briefing's top items, each task once (board.frames.from_todos: a briefing item that is a row
+  is that row), only while there are some; the Briefing group does not draw again what it lists (``_publish_next_up``); the box of each open or done row ticks (the board's "todo" request: desk_ui, ui's
   on_todo_tick), and a deadline the owner ticked (todo_done) stays a done row; its meta ends with "as of <time>",
   when the page and the calendar were last read (todo_rescan). With ``[todo] notion_database`` set and read (or cached),
   the owner's Notion to-do database is the list instead of the page's and the calendar's deadlines (todo_notion; the
@@ -95,6 +96,12 @@ def _day_words(frame: dict[str, Any]) -> str:
     return str(frame.get("meta", "")).split(board_frames.DOT)[0].strip().casefold()
 
 
+def _rows_of(built: Any) -> list[dict[str, Any]]:
+    """A built frame's body rows (dicts only)."""
+    rows = ((getattr(built, "frame", None) or {}).get("body") or {}).get("rows") or []
+    return [row for row in rows if isinstance(row, dict)]
+
+
 def _alive(item: Any) -> bool:
     try:
         return item is not None and shiboken6.isValid(item)
@@ -123,6 +130,7 @@ class NowController(QObject):
         self._has_at: float | None = None               # whether anything could be in the group, and when it was asked
         self._has = False
         self._prep_key = ""                             # the stored brief the prep frame shows (its Close drops it)
+        self._listed: frozenset[str] = frozenset()      # the titles the NEXT UP frame lists, as it was last built
         standing = getattr(self.host, "standing", None)
         if standing is not None and hasattr(standing, "changed"):
             standing.changed.connect(self._agents_changed)
@@ -303,13 +311,25 @@ class NowController(QObject):
         hour24 = self._hour24()
         links = getattr(getattr(self, "desk", None), "go_links", None)
         go = go_links.todo_go(host, links) if links is not None else None     # (Go: the desk's own table of links)
+        rundown = getattr(host, "rundown", None)
+        made = rundown.current(getattr(host, "_briefing", None)) if rundown is not None else None
+        top = rundown.next_up_items(made) if made is not None and hasattr(rundown, "next_up_items") else []
         built = board_frames.from_todos(todos, deadlines, frame_id="now-todos", now=now, statuses=statuses,
-                                        done_keys=ticked, as_of=read_at, hour24=hour24, notion=notion, note=note, go=go)
+                                        done_keys=ticked, as_of=read_at, hour24=hour24, notion=notion, note=note, go=go,
+                                        briefing=top, next_up=True)
         if (built.frame or {}).get("status") != "ok":
             return None                                 # nothing to do: no frame at rest
-        return lambda frame_id: board_frames.from_todos(todos, deadlines, frame_id=frame_id, now=now,
-                                                        statuses=statuses, done_keys=ticked, as_of=read_at,
-                                                        hour24=hour24, notion=notion, note=note, go=go)
+
+        def build(frame_id: str) -> Any:
+            made_now = board_frames.from_todos(todos, deadlines, frame_id=frame_id, now=now, statuses=statuses,
+                                               done_keys=ticked, as_of=read_at, hour24=hour24, notion=notion, note=note,
+                                               go=go, briefing=top, next_up=True)
+            self._listed = frozenset(go_links.title_key(row.get("text", "")) for row in _rows_of(made_now)) - {""}
+            if top and hasattr(rundown, "note_next_up"):
+                rundown.note_next_up(frame_id, top, made_now)      # (a press on a row's own buttons finds its item)
+            return made_now
+
+        return build
 
     def _agents_changed(self) -> None:
         self._agents_at = None
@@ -372,6 +392,7 @@ class NowController(QObject):
         self.counts["shown"] = self.counts.get("shown", 0) + 1
         self._put(entries, first=True)
         logger.info("Now: up with %d frame(s)", len(self._ids))
+        self._publish_next_up()
         return bool(self._ids)
 
     def rest(self, resting: bool) -> None:
@@ -385,6 +406,28 @@ class NowController(QObject):
             self.refresh()
 
     def refresh(self) -> None:
+        """The group kept current (see ``_refresh``), then the Briefing group told what the NEXT UP frame lists."""
+        self._refresh()
+        self._publish_next_up()
+
+    def _publish_next_up(self) -> None:
+        """While the NEXT UP frame is up on the canvas, the app (``host._next_up_keys``) is told the titles it lists, so the
+        Briefing group does not draw them again; when it is not up (cleared, closed, made room for) the app is told none, so
+        the Briefing group shows them all. The Briefing group is drawn again only when that changes."""
+        host = self.host
+        up = self._started and "todos" in self._ids and self.on_canvas()
+        keys = self._listed if up else None
+        if getattr(host, "_next_up_keys", None) == keys or not hasattr(host, "_next_up_keys"):
+            return
+        host._next_up_keys = keys
+        rundown = getattr(host, "rundown", None)
+        try:
+            if rundown is not None:
+                rundown.post_board(getattr(host, "_briefing", None))
+        except Exception as exc:  # noqa: BLE001 - the Briefing group stays as it was
+            logger.debug("Now: the Briefing group was not redrawn (%s)", type(exc).__name__)
+
+    def _refresh(self) -> None:
         """While the group is on the canvas: each source as it is now (see the module doc). Never up yet this session
         (nothing was there when the page came up): it goes up as soon as something is (the resilience review's M2)."""
         if not self._started or self.canvas.fallen() or self._feed().clearing():
