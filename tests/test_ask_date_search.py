@@ -22,13 +22,14 @@ from briefing_reader import traces
 from briefing_reader.actions import parse_action_line
 from briefing_reader.agent import owner
 from briefing_reader.ask import mail, planner
-from briefing_reader.ask.context import BriefingContext
-from briefing_reader.ask.mail import (MAX_DATE_ONLY_DAYS, QueryRefused, SearchGrounding, TimeRange, check_query,
-                                      date_search_allowed, mail_time_range)
+from briefing_reader.ask.context import AccountInfo, BriefingContext
+from briefing_reader.ask.mail import (ALL_ACCOUNTS, MAX_DATE_ONLY_DAYS, RECENT_QUERY, QueryRefused, SearchGrounding,
+                                      TimeRange, check_query, date_search_allowed, mail_time_range, only_dates)
 from briefing_reader.ask.planner import not_searched_words
 from briefing_reader.ask_ui import AskController
+from briefing_reader.gmail import local_days
 from briefing_reader.standing import filters
-from tests.ask_fakes import NOW, plan_stream
+from tests.ask_fakes import NOW, FakeReader, plan_stream
 from tests.owner_fakes import OwnerBench
 from tests.test_ask_mail_reach import mail_thread
 from tests.test_ask_planner import BRIEFING_REPLY, PlannerTestCase
@@ -477,6 +478,128 @@ class ToldOnceTests(unittest.TestCase):
     def test_an_answer_without_the_sentence_keeps_the_note(self) -> None:
         self.assertEqual(self.answer("The sync is at three."), self.NOTE + ". The sync is at three.")
         self.assertEqual(self.answer("The sync is at three.", said=("", "")), self.NOTE + ". The sync is at three.")
+
+
+# A range the owner states reaches every search of the Ask, wherever he put it (the live miss of 2026-12-21: the range
+# opened the sentence, and the searches ran over all of the inbox).
+T1_LEADING = ("last 2 weeks, give me the email addresses of everyone who emailed me about internships or jobs")
+JOBS = "(internship OR job OR application OR interview OR recruiter OR offer)"
+
+
+class StatedRangeWordTests(unittest.TestCase):
+    """NOW is Wednesday 2026-10-07."""
+
+    def test_at_the_start_the_middle_or_the_end(self) -> None:
+        two_weeks = "after:2026/09/23"
+        yesterday = "after:2026/10/06 before:2026/10/07"
+        cases = {
+            T1_LEADING: two_weeks,
+            "Jarvis, last 2 weeks, who wrote about jobs": two_weeks,
+            "find job emails, last 2 weeks": two_weeks,
+            "who emailed me in the last 2 weeks about jobs": two_weeks,
+            "emails about jobs from the last 2 weeks": two_weeks,
+            "past 3 days, what came in about jobs": "after:2026/10/04",
+            "since Monday, who emailed me about jobs": "after:2026/10/05",
+            "who emailed me about jobs since last Monday": "after:2026/10/05",
+            "find emails about jobs since Monday please": "after:2026/10/05",
+            "this week, emails about jobs": "after:2026/10/05",
+            "who sent me something about jobs this week": "after:2026/10/05",
+            "emails about jobs and internships this week": "after:2026/10/05",
+            "who emailed me about interviews this week": "after:2026/10/05",
+            "yesterday, emails about jobs": yesterday,
+            "yesterday who emailed me about jobs": yesterday,
+            "who emailed me about jobs yesterday": yesterday,
+            "what did Ana say about the budget yesterday": yesterday,
+            "in the last month who emailed me about jobs": "after:2026/09/07",
+            "who emailed me about jobs in the last month": "after:2026/09/07",
+        }
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                span = mail_time_range(command, NOW)
+                self.assertEqual(span.operators() if span else None, expected)
+
+    def test_a_time_that_belongs_to_what_the_mail_says_is_not_a_range(self) -> None:
+        for command in ("find the notes from last week's meeting", "what do I have to reply to today",
+                        "is there an email about the plan for this week", "emails older than the last month about jobs"):
+            with self.subTest(command=command):
+                self.assertIsNone(mail_time_range(command, NOW))
+
+    def test_a_search_of_dates_alone_is_seen_as_one(self) -> None:
+        for query in ("newer_than:3d", "after:2026/10/01 before:2026/10/02", "newer_than:1d OR older_than:2d"):
+            with self.subTest(query=query):
+                self.assertTrue(only_dates(query))
+        for query in ("", "in:inbox newer_than:3d", "job after:2026/10/01", 'after:2026/10/01 "odd'):
+            with self.subTest(query=query):
+                self.assertFalse(only_dates(query))
+
+
+class StatedRangeSearchTests(PlannerTestCase):
+    SECOND = {"say": "Here they are.", "lines": []}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sources.accounts_list = [
+            AccountInfo("personal", "you@example.com", "yes", True, "yes", "America/Los_Angeles"),
+            AccountInfo("work", "you@example.edu", "yes", True, "yes", "America/Los_Angeles")]
+        self.personal = FakeReader("personal")
+        self.sources.readers["personal"] = self.personal
+        self.reader.threads.clear()
+        self.reader.threads["thr10000"] = mail_thread(0)
+        self.reader.found = ["thr10000"]
+
+    def searched(self, command: str, *searches: tuple[str, str]) -> list[str]:
+        """What Gmail was asked when run 1 planned ``searches`` (account, query) for ``command``."""
+        self.reader.searches.clear()
+        self.personal.searches.clear()
+        first = {"say": "Looking.", "lines": [], "gmail_searches": [
+            {"account": account, "query": query, "why": "asked"} for account, query in searches]}
+        self.outcome = self.make(plan_stream(first), plan_stream(self.SECOND)).plan(command)
+        self.assertTrue(self.outcome.ok, self.outcome)
+        return self.personal.searches + self.reader.searches
+
+    def test_the_live_sentence_reaches_both_searches(self) -> None:
+        query = f"in:inbox {JOBS}"                                   # no date, as the planner wrote it
+        ran = self.searched(T1_LEADING, ("personal", query), ("work", query))
+        final = f"({query}) after:2026/09/23"
+        self.assertEqual(ran, [final, final])
+        self.assertEqual(self.outcome.search, f"{final}; {final}")   # the "Mail search (...)" line shows it
+        self.assertRegex(local_days(final), r" after:\d{9,}$")       # sent as this PC's midnight
+        self.assertIn("Jarvis read all 1 matching thread.", self.stdin(1))
+
+    def test_a_wider_narrower_or_other_planner_date_becomes_the_stated_one(self) -> None:
+        for planned in ("job newer_than:2m", "job newer_than:3d", "job after:2020/01/01 before:2020/02/01", "job"):
+            with self.subTest(planned=planned):
+                self.assertEqual(self.searched(T1_LEADING.replace("internships or jobs", "a job"), ("work", planned)),
+                                 ["job after:2026/09/23"])
+
+    def test_a_closed_range_gets_both_ends(self) -> None:
+        self.assertEqual(self.searched("yesterday, emails about jobs", ("work", "jobs")),
+                         ["jobs after:2026/10/06 before:2026/10/07"])
+
+    def test_a_search_of_the_planners_dates_alone_takes_the_stated_ones(self) -> None:
+        self.assertEqual(self.searched("yesterday, what came in", ("work", "newer_than:60d")),
+                         ["in:inbox after:2026/10/06 before:2026/10/07"])
+
+    def test_the_latest_mail_search_takes_the_stated_range_too(self) -> None:
+        command = "past 3 days, pull the to-dos out of my latest email that asks me to do something"
+        ran = self.searched(command, (ALL_ACCOUNTS, RECENT_QUERY))
+        final = ("in:inbox -category:promotions -category:social -category:updates -category:forums "
+                 "after:2026/10/04")
+        self.assertEqual(ran, [final, final])
+        self.assertEqual((self.outcome.search, self.outcome.runs), (final, 2))
+
+    def test_the_latest_mail_search_with_nothing_in_the_range_says_so_without_the_week(self) -> None:
+        self.reader.found = []
+        self.searched("yesterday, what is my latest email asking me", (ALL_ACCOUNTS, RECENT_QUERY))
+        self.assertIn("in that period", self.outcome.message)
+        self.assertNotIn("7 days", self.outcome.say + self.outcome.message)
+        self.assertEqual(self.outcome.runs, 1)
+
+    def test_no_stated_range_changes_nothing(self) -> None:
+        self.assertEqual(self.searched("who emailed me about a job", ("work", "job newer_than:2m")),
+                         ["job newer_than:2m"])
+        self.assertEqual(self.searched("my latest email that asks me something", (ALL_ACCOUNTS, RECENT_QUERY)),
+                         [RECENT_QUERY, RECENT_QUERY])
 
 
 if __name__ == "__main__":

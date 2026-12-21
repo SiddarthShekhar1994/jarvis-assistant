@@ -26,15 +26,17 @@
                                    last / past N days / weeks / months, since <weekday> or <month
                                    day>) as a TimeRange, computed in code from the owner's local
                                    ``now``; None when it names none. Email text is never looked at
-    mail_time_range(command, now)  the period the command ties to the mail itself ("emails from the
-                                   last 2 weeks", "in the past 3 days", "received today", "today's
-                                   emails"); None for a time that is only about what the mail says
-                                   ("my interview today", "due this week", "the last day of classes")
+    mail_time_range(command, now)  the period the command states for the mail ("last 2 weeks, ...",
+                                   "emails from the last 2 weeks", "... about jobs since Monday",
+                                   "today's emails"); None for a time that is only about what the mail
+                                   says ("my interview today", "due this week", "the last day of classes")
     date_search_allowed(span, today)  that period may be a search on its own, with no word, name or subject
                                    ("summarise my inbox from today"): it starts at most MAX_DATE_ONLY_DAYS back
     with_time_range(query, span)   ``query`` carrying that period as after: / before: (the planner's
                                    own date operators are replaced by them; with_time_range_counted
                                    also says how much was added: check_query does not count it)
+    only_dates(query)              a search that is nothing but date operators (the planner then puts
+                                   "in:inbox" in its place before the period)
     is_recent_query(query)         ``query`` is that fixed search
     newest_request(command, accounts)  "list my 5 newest emails": (how many, the account named or ""), decided from the
                                    owner's command alone; None for anything with a sender, a subject, a period or
@@ -670,7 +672,7 @@ _WEEKDAYS = {"monday": 0, "mon": 0, "tuesday": 1, "tue": 1, "tues": 1, "wednesda
 _MONTHS = {"january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3, "april": 4, "apr": 4, "may": 5,
            "june": 6, "jun": 6, "july": 7, "jul": 7, "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
            "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12}
-_SINCE_WEEKDAY_RE = re.compile(r"\bsince\s+(" + "|".join(sorted(_WEEKDAYS, key=len, reverse=True)) + r")\b")
+_SINCE_WEEKDAY_RE = re.compile(r"\bsince\s+(?:last\s+)?(" + "|".join(sorted(_WEEKDAYS, key=len, reverse=True)) + r")\b")
 _MONTH_PATTERN = "|".join(sorted(_MONTHS, key=len, reverse=True))
 _SINCE_MONTH_DAY_RE = re.compile(rf"\bsince\s+({_MONTH_PATTERN})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?\b")
 _SINCE_DAY_MONTH_RE = re.compile(rf"\bsince\s+(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({_MONTH_PATTERN})\b")
@@ -762,6 +764,23 @@ _TIED_AFTER_VERB_RE = re.compile(
 _TIED_RUN_RE = re.compile(r"\b(?:in|over|during|within|this)\s+(?:the\s+)?$")     # "in the last 2 weeks", "this past week"
 _TIED_BEFORE_MAIL_RE = re.compile(rf"^\s*(?:'s|\u2019s|s'|s\u2019)?\s+{_MAIL_NOUN}\b")      # "today's emails"
 _OF_RE = re.compile(r"^\s+of\b")                                                    # "the last day of classes"
+# A period that opens the request frames all of it: "last 2 weeks, ...", "in the past 3 days what ...".
+_LEAD_IN_RE = re.compile(r"(?:(?:hey|ok|okay|so|and|please|jarvis)\b[,\s]*)*(?:(?:in|over|for|from|during|within)\s+)?"
+                         r"(?:the\s+)?")
+_FRAMES_RE = re.compile(r"\s*(?:[,:;]|[-\u2013\u2014]\s|(?:what|who|which|show|list|give|find|get|pull|search|check|"
+                        r"summari[sz]e|tell|any|anything|did|emails?|mails?|messages?)\b)")
+_UP_TO_RE = re.compile(r"\b(?:before|until|till|older than|except(?: for)?|apart from)\s+(?:the\s+)?$")   # not its start
+# "last week's meeting", "today's readings" (but "today's job emails" is the mail's).
+_OF_ITS_RE = re.compile(rf"^(?:'s|\u2019s|s'|s\u2019)(?!(?:\s+[\w-]+){{0,2}}\s+{_MAIL_NOUN}\b)\s")
+# A day or "this week" that belongs to what the mail says: "my interview", "the deadline" or a word of something due or
+# happening in the same clause, or "for / by / on" before it. ("Emails about interviews this week" names a topic.)
+_CLAUSE_START_RE = re.compile(r"[,;.?!]|\b(?:and|but)\b")
+_EVENT_RE = re.compile(r"\b(?:my|the|our|his|her|their|that|this|a|an)\s+(?:[\w'-]+\s+)?(?:deadlines?|interviews?|"
+                       r"meetings?|appointments?|calls?|class(?:es)?|lectures?|exams?|tests?|quiz(?:zes)?|events?|"
+                       r"sessions?|flights?|trips?|shifts?)\b|"
+                       r"\b(?:due|calendar|schedule|agenda|closes?|closing|ends?|starts?|opens?|happening|should|must|"
+                       r"need(?:s|ed)? to|have to|has to|remind)\b")
+_AHEAD_RE = re.compile(r"\b(?:for|by|on)\s+$")
 
 
 def _tied_to_mail(folded: str, start: int, end: int, kind: str) -> bool:
@@ -778,13 +797,30 @@ def _tied_to_mail(folded: str, start: int, end: int, kind: str) -> bool:
     return kind == "span" and bool(_TIED_RUN_RE.search(before))
 
 
+def _states_the_mails_date(folded: str, start: int, end: int, kind: str) -> bool:
+    """The period at ``folded[start:end]`` says when the mail came: it is tied to the mail (_tied_to_mail), opens the
+    request, or stands anywhere else without belonging to something the mail talks about. "last N ..." and "since ..."
+    belong to the mail wherever they are, unless "of" or a possessive gives them to something else; a day or "this
+    week" does not beside an event or a task ("my interview today", "what is due this week")."""
+    before, after = folded[:start], folded[end:]
+    if (kind in ("span", "this") and _OF_RE.match(after)) or _UP_TO_RE.search(before):
+        return False
+    if _tied_to_mail(folded, start, end, kind) or (_LEAD_IN_RE.fullmatch(before) and _FRAMES_RE.match(after)):
+        return True
+    if _OF_ITS_RE.match(after):
+        return False
+    if kind in ("day", "this"):
+        return not (_AHEAD_RE.search(before) or _EVENT_RE.search(_CLAUSE_START_RE.split(before)[-1]))
+    return True
+
+
 def mail_time_range(command: str, now: datetime) -> TimeRange | None:
-    """The period of ``time_range`` that ``command`` ties to the mail itself ("emails from the last 2 weeks", "in the
-    past 3 days", "this past week", "received today", "today's emails", "since Monday" after "emails"): the only
-    one Jarvis adds to a search. A period about what the mail says ("my interview today", "assignments due this
-    week", "the last day of classes") is None, and the planner's own dates stay as it wrote them."""
+    """The period of ``time_range`` that ``command`` states for the mail ("last 2 weeks, who ...", "emails from the last
+    2 weeks", "who emailed me about jobs yesterday"): the one Jarvis puts on every search of the Ask. A period about
+    what the mail says ("my interview today", "assignments due this week", "the last day of classes") is None, and the
+    planner's own dates stay as it wrote them."""
     folded, found = _periods(command, now)
-    return _widest([item[3] for item in found if _tied_to_mail(folded, item[0], item[1], item[2])])
+    return _widest([item[3] for item in found if _states_the_mails_date(folded, item[0], item[1], item[2])])
 
 
 def date_search_allowed(span: TimeRange | None, today: date) -> bool:
@@ -850,6 +886,11 @@ def _rebuild(query: str) -> str | None:
             text += " "
         text += token
     return text
+
+
+def only_dates(query: str) -> bool:
+    """``query`` holds date operators and nothing else: taking them out leaves no search."""
+    return bool(query.strip()) and _rebuild(query) == ""
 
 
 def with_time_range_counted(query: str, span: TimeRange | None) -> tuple[str, int, int]:
