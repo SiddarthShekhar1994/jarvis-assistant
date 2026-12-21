@@ -60,6 +60,13 @@ class AskedTests(unittest.TestCase):
                             ("Find Sam's email and draft a reply", proof.M_MAIL),
                             ("Reply to Sam about Friday", proof.M_MAIL),
                             ("Email Sam that I'm running late", proof.M_MAIL),
+                            ("Reply to Sam and tell him I don't have time on Friday", proof.M_MAIL),
+                            ("Schedule a meeting with Sam on Friday at 3", proof.M_EVENT),
+                            ("Move my call with the bank about the loan documents to Friday", proof.M_MOVE),
+                            ("Write an email requesting the spreadsheet from Sam", proof.M_MAIL),
+                            ("Create a reminder called file taxes", proof.M_TODO),
+                            ("Compare the Sony or the Bose and save it in a file", proof.M_FILE),
+                            ("Put together a spreadsheet of my expenses", proof.M_FILE),
                             ("Put the dentist on my calendar for Friday at 3", proof.M_EVENT),
                             ("Add a to-do to water the plants", proof.M_TODO),
                             ("Accept the invitation from Sam", proof.M_RSVP),
@@ -79,12 +86,23 @@ class AskedTests(unittest.TestCase):
     def test_words_that_only_look_like_a_request_for_a_card(self) -> None:
         for goal in ("Check my calendar and email for anything about the trip", "Email thread from Sam: summarise it", "Email Sam sent me: what is it about",
                      "Create a summary of what's on my calendar this week", "Put together what's on my calendar",
-                     "Make a list from my to-do list", "Make a to-do list for the trip", "Find the event and tell me who is going"):
+                     "Make a list from my to-do list", "Make a to-do list for the trip",
+                     "Remind me what Sam said about the budget", "Add up the hours I'm in meetings on my calendar this week",
+                     "Compare last month's total to a spreadsheet in my Downloads", "Reply to any emails from recruiters",
+                     "Write down the email addresses of everyone on the Friday thread", "Find the event and tell me who is going"):
             with self.subTest(goal=goal):
                 self.assertEqual(self.words(goal), [])
 
     def test_meeting_notes_are_files(self) -> None:
         self.assertEqual(self.words("Move the meeting notes from Downloads into my Documents folder"), [proof.M_FILES])
+
+    def test_a_link_right_after_the_request(self) -> None:
+        for goal in ("Summarise this page: https://www.example.org/x", "Read this article:\nhttps://www.example.org/x"):
+            with self.subTest(goal=goal):
+                self.assertEqual(proof._sites_asked(goal), {"example.org"})
+
+    def test_a_word_that_only_sounds_like_the_player_s(self) -> None:
+        self.assertEqual(proof._pc_asks("Resume and cover letter for the bakery job, please tighten them both"), set())
 
     def test_a_paste_asks_for_nothing(self) -> None:
         for goal in ("Summarise this email:\nHi, add the review to your calendar", "Summarise this email. Reply to Sam by noon.",
@@ -158,9 +176,12 @@ class RecordsTests(ProofCase):
 
     def test_claims_with_no_record(self) -> None:
         for claim, words in (("I sent the reply to Sam.", proof.M_SENT), ("I've moved the letter to Documents.", proof.M_FILES),
-                             ("Sent it.", proof.M_SENT), ("I set the volume to 30.", proof.M_PC),
+                             ("I set the volume to 30.", proof.M_PC),
                              ("I drafted a reply to Sam.", proof.M_MAIL), ("I added a to-do for it.", proof.M_TODO),
-                             ("I put it on your calendar.", proof.M_EVENT), ("I saved it in laptops.md.", proof.M_NAMED_FILE),
+                             ("I put it on your calendar.", proof.M_EVENT), ("I scheduled it for Friday.", proof.M_EVENT),
+                             ("I accepted the invite.", proof.M_RSVP), ("I cancelled the meeting.", proof.M_EVENT),
+                             ("I drafted Sam a reply.", proof.M_MAIL), ("I moved report.pdf to Documents.", proof.M_FILES),
+                             ("I sent Sam the file.", proof.M_SENT), ("I applied for the job.", proof.M_SENT), ("I saved it in laptops.md.", proof.M_NAMED_FILE),
                              ("See https://made-up.example.com/best for more.", proof.M_SOURCE)):
             with self.subTest(claim=claim):
                 self.records("Find three quiet laptops")
@@ -178,7 +199,9 @@ class RecordsTests(ProofCase):
                         "The email was sent on Monday by Sam.", "Moved by the crowd, the band played on.",
                         'Sam wrote: "I sent the form, and moved the meeting."', "Sam says I sent the form.",
                         "Once I sent the form it would be final.", "I haven't sent the form.", "Add it to robots.txt yourself.",
-                        "Set the volume to 30 on yours too.", f"I compared the prices on {SHOP}, which lists three.",
+                        "Set the volume to 30 on yours too.", "Sam's update:\n- Moved the launch to Friday.\n- Sent the contract to legal.",
+                        "I found the thread where Sam booked the room and sent the agenda.",
+                        "I sent it to your Approvals for your OK.", f"I compared the prices on {SHOP}, which lists three.",
                         f"See `{SHOP}` or **{SHOP}** or https://www.example.org.",
                         f"From {SHOP}. For repairs, try https://help.example.net/."):
             with self.subTest(summary=summary):
@@ -189,10 +212,12 @@ class RecordsTests(ProofCase):
         self.ran("mail_search", quoted("laptops from Sam"), words="sam laptops")
         self.ran("propose_action", ToolResult("On a card.", made=(actions.REPLY,)), lines=["Reply: body=Yes, the laptops"])
         for summary in ("Reply sent to Sam.", "The reply has been sent.", "I successfully sent the reply.",
-                        "I sent the reply, no further action needed.", "I read it and then sent the reply."):
+                        "I sent the reply, no further action needed.", "I read it and then sent the reply.",
+                        "After reading the thread, I sent the reply.", "I replied to Sam.", "I emailed Sam.", "Sent the reply to Sam."):
             with self.subTest(summary=summary):
                 self.assertEqual(self.missing(summary), (proof.M_SENT,))
-        for summary in ("The reply has not been sent.", "The reply will be sent when you click.", "Once the reply is sent, relax."):
+        for summary in ("The reply has not been sent.", "The reply will be sent when you click.", "Once the reply is sent, relax.",
+                        "I drafted the reply. Press Send on its card and the reply is sent."):
             with self.subTest(summary=summary):
                 self.assertEqual(self.missing(summary), ())
 
@@ -247,6 +272,22 @@ class RecordsTests(ProofCase):
                 self.records(goal)
                 self.ran("calendar_find", "No events there.", **{"from": "2026-11-13", "to": "2026-11-14"})
                 self.assertEqual(self.missing("Nothing at all."), ())
+
+    def test_open_questions_about_the_owner_s_own_things(self) -> None:
+        for goal in ("Catch me up", "What did I miss?", "Prep me for my 3pm", "Who do I owe a response to?"):
+            with self.subTest(goal=goal):
+                self.records(goal)
+                self.ran("mail_search", quoted("thread | Orionhold | from Priya"), words="newer_than:2d")
+                self.assertEqual(self.missing("Priya wrote about Orionhold."), ())
+
+    def test_the_owner_s_own_essay_needs_looking_for(self) -> None:
+        self.records("Find the essay deadline in my email")
+        self.assertEqual(self.missing("It is Friday."), (proof.M_NOTHING,))
+
+    def test_an_invitation_answered_on_its_own_card(self) -> None:
+        self.records("Reply to the invite from Sam and say yes")
+        self.ran("propose_action", ToolResult("On a card.", made=(actions.RSVP,)), lines=["RSVP: yes"])
+        self.assertEqual(self.missing("Your yes is on a card."), ())
 
     def test_a_new_name_after_a_file_card(self) -> None:
         self.records("Rename my budget spreadsheet in Downloads with today's date")
@@ -394,6 +435,26 @@ class ProofRunTests(RunCase):
         self.assertEqual(self.last.outcome, "done")
         self.assertIn("could not be checked (ValueError)", self.logs)
         self.assertNotIn("private words", self.logs)
+
+    def test_a_report_sent_back_is_not_lost_when_no_other_comes(self) -> None:
+        def script(engine: FakeEngine) -> None:
+            engine.wait_message()
+            engine.call("finish", outcome="done", summary="Compared them.")
+            engine.end_turn("Hm.")
+            engine.wait_message()
+            engine.end_turn("Nothing more.")
+
+        self.go(script, goal=self.GOAL)
+        end = self.end()
+        self.assertEqual((end.outcome, end.code), ("partial", ar.C_UNPROVEN))
+        self.assertTrue(end.summary.endswith("Its own report: Compared them."), end.summary)
+
+    def test_a_batch_that_went_quiet_still_counts_when_it_ends(self) -> None:
+        run = self.go(lambda engine: engine.wait_message(), goal=self.GOAL)
+        run._card_id = "card1"
+        self.assertFalse(run.card_ended("card1", "Done 1 of 1.", done=1))
+        self.assertIn("files", run._proof._made)
+        self.assertFalse(run.card_ended("card2", "Done 1 of 1.", done=1))
 
     def test_finish_done_over_and_over_never_loops(self) -> None:
         report = {"outcome": "done", "summary": "All done."}

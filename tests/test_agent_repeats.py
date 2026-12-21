@@ -9,6 +9,7 @@ import unittest
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 from briefing_reader.agent import drive, repeats, tools
 from briefing_reader.agent import runner as ar
@@ -41,7 +42,7 @@ class GuardCase(unittest.TestCase):
         if verdict:
             return verdict
         result = text if isinstance(text, ToolResult) else ToolResult(text)
-        return self.guard.after(key, BY_NAME[tool], result)
+        return self.guard.after(key, BY_NAME[tool], result, self.context)
 
     def many(self, count: int, tool: str, text: str | ToolResult = "", /, **args: Any) -> list[str]:
         return [self.do(tool, text, **args) for _ in range(count)]
@@ -210,11 +211,11 @@ class ChangingTests(GuardCase):
         self.assertEqual(self.do("click", "Clicked.", ref="e7"), STOP)
 
     def test_twice_between_looks_and_five_in_all(self) -> None:
-        self.do("list_controls", page_text("Add"))
+        self.do("list_controls", page_text("Add Delete"))
         said = []
         for number in range(3):
             said += [self.do("click", "Clicked.", ref="e7") for _ in range(2)]
-            self.do("list_controls", page_text("Add" + " Delete" * (number + 1) * 2))
+            self.do("list_controls", page_text("Add Delete" + " Delete" * (number + 1) * 2))
         self.assertEqual(said, [GO, GO, GO, GO, GO, HOLD])
 
     def test_a_look_elsewhere_is_no_look_at_this_page(self) -> None:
@@ -227,16 +228,20 @@ class ChangingTests(GuardCase):
                 said.append(self.do(name, "Done.", **args))
                 self.do("read_more", page_text(f"Address: {PAGE}\nabc{'xyz'[number % 3]}q defgh{'ijk'[number % 3]} lmnop{number}"))
             self.assertEqual(said, [GO, GO, HOLD, STOP])
-        self.guard = RepeatGuard()
-        for number in range(2):
-            self.do("list_controls", page_text(f"Address: {PAGE}/{number}\nContinue"))
+
+    def test_the_next_months_of_a_date_picker(self) -> None:
+        self.do("list_controls", page_text("Next month"))
         said = []
-        for number in range(8):
+        for month in ("January", "February", "March", "April", "May", "June", "July", "August", "September"):
             said.append(self.do("click", "Clicked.", ref="e7"))
-            self.do("list_controls", page_text(f"Address: {PAGE}/{number % 2}\nContinue"))
-            if said[-1] == STOP:
-                break
-        self.assertEqual(said, [GO, GO, HOLD, STOP])
+            self.do("list_controls", page_text(f"Next month {month} 2027"))
+        self.assertEqual(set(said), {GO})
+
+    def test_the_owner_s_word_gives_the_warning_back(self) -> None:
+        for ref in ("e1", "e2"):
+            self.assertEqual(self.many(3, "click", "Clicked.", ref=ref), [GO, GO, HOLD])
+        self.guard.owner_spoke("carry on")
+        self.assertEqual(self.many(3, "click", "Clicked.", ref="e3"), [GO, GO, HOLD])
 
     def test_a_plain_number_of_the_owner_s(self) -> None:
         self.guard = RepeatGuard("skip three songs")
@@ -312,6 +317,43 @@ class ControlTests(DriveCase):
         self.listed()
         self.assertEqual(self.key("e8"), before)
         self.assertNotEqual(self.key("e7"), before)
+
+    def test_a_button_with_a_countdown_in_its_name(self) -> None:
+        self.browser.pages[FORM_URL] = form_page(controls=[FakeControl("button", "Resend (29s)"), FakeControl("button", "Page 2")])
+        self.ready()
+        resend, page = self.key("e1"), self.key("e2")
+        self.page().controls = [FakeControl("button", "Resend (12s)"), FakeControl("button", "Page 3")]
+        self.listed()
+        self.assertEqual(self.key("e1"), resend)
+        self.assertNotEqual(self.key("e2"), page)
+
+    def test_an_app_that_changes_its_address_in_place(self) -> None:
+        """Next through the steps of a form that moves on with no load: the session still has the page's first address, the
+        list the new one."""
+        steps = ("your name street town", "school degree major", "work employer dates", "visa sponsor status", "upload letter sign")
+        self.browser.pages[FORM_URL] = form_page(controls=[FakeControl("button", "Next")])
+        self.ready()
+        guard = RepeatGuard()
+        said = []
+        for number, words in enumerate(steps):
+            key, verdict = guard.before(BY_NAME["click"], {"ref": "e1"}, self.context)
+            said.append(verdict)
+            guard.after(key, BY_NAME["click"], ToolResult("Clicked."), self.context)
+            look = BY_NAME["list_controls"]
+            key, _verdict = guard.before(look, {}, self.context)
+            guard.after(key, look, ToolResult(page_text(f"Address: {FORM_URL}/step{number}\n{words}")), self.context)
+        self.assertEqual(set(said), {GO})
+
+    def test_a_look_at_another_tab_is_none_at_this_one(self) -> None:
+        self.ready()
+        guard, look = RepeatGuard(), BY_NAME["list_controls"]
+        said = []
+        for number in range(4):
+            key, verdict = guard.before(BY_NAME["click"], {"ref": "e7"}, self.context)
+            said.append(verdict)
+            with mock.patch.object(self.session, "tab_shown", return_value=2):
+                guard.after(key, look, ToolResult(page_text(f"amber{number}x brook cedar delta")), self.context)
+        self.assertEqual(said, [GO, GO, HOLD, STOP])
 
     def test_two_of_one_name_are_told_apart(self) -> None:
         self.browser.pages[FORM_URL] = form_page(controls=[FakeControl("button", "Add"), FakeControl("button", "Add")])

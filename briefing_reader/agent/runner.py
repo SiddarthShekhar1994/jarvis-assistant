@@ -536,7 +536,7 @@ class AgentRun:
         self._stdin_closed = False
         self._repeats = repeats.RepeatGuard(goal)
         self._proof = Proof(goal)
-        self._sent_back = False             # a "done" went back once with what the records don't show
+        self._sent_back: tuple[str, tuple[str, ...]] | None = None    # a "done" that went back once: its report, as marked
         self._finish_code = C_FINISHED
         self._wrap_up_code = ""             # told to report and finish (C_OWNER_NO, C_NO_ANSWER, C_REPEATED)
         self._wrap_up_deadline = 0.0
@@ -1021,6 +1021,10 @@ class AgentRun:
         self._deliver(message)
 
     def _end_unreported(self, code: str) -> None:
+        if self._sent_back is not None and code != C_REPEATED:       # it did report: that, marked, is better than none
+            summary, outputs = self._sent_back
+            self._finish_run(OUTCOME_PARTIAL, C_UNPROVEN, summary, outputs=outputs, own_words=False)
+            return
         words = {C_OWNER_NO: OWNER_NO_WORDS, C_NO_ANSWER: NO_ANSWER_WORDS, C_NO_CLICK: NO_CLICK_WORDS,
                  C_REPEATED: REPEATED_WORDS}.get(code, NO_FINISH_WORDS)
         self._finish_run(OUTCOME_PARTIAL, code, words)
@@ -1202,7 +1206,7 @@ class AgentRun:
             self._send(CONTINUE_TEXT)
             return
         logger.info("Agent %s: its turn ended again with no finish", self.run_id)
-        self._finish_run(OUTCOME_PARTIAL, C_NO_FINISH, NO_FINISH_WORDS)
+        self._end_unreported(C_NO_FINISH)
 
     def _take_outbox(self) -> list[str]:
         messages, self._outbox = self._outbox, []
@@ -1363,7 +1367,7 @@ class AgentRun:
         if (result.code == WAITING and (gated or tool.name not in WAITING_IS_MADE)) or result.code == CARD_BUSY:
             self._repeats.dropped(key)
             return result
-        verdict = self._repeats.after(key, tool, result)
+        verdict = self._repeats.after(key, tool, result, self._context)
         if verdict == repeats.TELL:
             logger.info("Agent %s: told that it repeats itself", self.run_id)
             return replace(result, text=f"{result.text}\n{repeats.TELL_TEXT}")
@@ -1610,16 +1614,18 @@ class AgentRun:
         """The file card this run waits on ended (the owner's click and what came of it, Not now, its time): ``message``
         goes in as the model's next message; ``how``: Live's words for it; ``clicked``: the owner clicked it (its batch
         ran, or Not now), which is their word while the plan's limit holds (_let_go); ``done``: the rows its batch
-        carried out (agent.proof). False when nothing waits on that card: nothing happens."""
+        carried out (agent.proof), which count though the run stopped waiting on a quiet batch. False when nothing waits
+        on that card: nothing else happens."""
         with self._lock:
             wait = self._wait
+            if card_id and card_id == self._card_id:
+                self._proof.files_changed(done)
             if wait is None or wait.question.kind != Q_CARD or self._card_id != card_id or self._end is not None:
                 return False
             self._wait = None
             self._owner_word = self._owner_word or (self._paused and (clicked or wait.at_work))
             self._emit(AgentEvent(E_QUESTION_GONE, question=wait.question, text=how))
             logger.info("Agent %s: a file card ended", self.run_id)
-            self._proof.files_changed(done)
             if clicked:
                 self._repeats.owner_spoke()
             self._deliver(message)
@@ -1636,15 +1642,16 @@ class AgentRun:
             if self._wrap_up_code == C_REPEATED:
                 self._finish_code, summary = C_REPEATED, REPEATED_REPORT + summary
             if outcome == OUTCOME_DONE:
-                if missing and not self._sent_back:
-                    self._sent_back = True
+                marked = MARKED_PARTIAL.format(what=what_is_missing(missing)) + summary
+                if missing and self._sent_back is None:
+                    self._sent_back = (marked, outputs)
                     logger.info("Agent %s: done was sent back: %d thing(s) not in its records", self.run_id, len(missing))
                     return SENT_BACK.format(what=what_is_missing(missing))
                 if missing:
                     logger.info("Agent %s: done taken as partial: %d thing(s) not in its records", self.run_id,
                                 len(missing))
                     outcome, self._finish_code = OUTCOME_PARTIAL, C_UNPROVEN
-                    summary = MARKED_PARTIAL.format(what=what_is_missing(missing)) + summary
+                    summary = marked
             self._finished = (outcome, summary, outputs)
             self._finished_at = self._clock()
             wait, self._wait = self._wait, None
