@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import unittest
+import unittest.mock
 from datetime import timedelta
 from typing import Any
 
@@ -430,3 +431,19 @@ class NoEmptyPromiseTests(PlannerTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NewestLineScrubTests(unittest.TestCase):
+    def test_a_secret_in_a_subject_is_taken_out(self):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+
+        from briefing_reader.ask import planner
+
+        sent = datetime(2026, 10, 7, 9, 0, tzinfo=timezone.utc)
+        message = SimpleNamespace(sender=SimpleNamespace(name="Ana", email="ana@example.com"),
+                                  subject="Your OTP is 483920", sent_at=sent)
+        mail = SimpleNamespace(messages=[message], subject="Your OTP is 483920", labels=(), thread_id="t1")
+        with unittest.mock.patch.object(planner, "sensitive_thread", return_value=False):
+            line = planner.newest_line(1, mail, sent, False)
+        self.assertNotIn("483920", line)

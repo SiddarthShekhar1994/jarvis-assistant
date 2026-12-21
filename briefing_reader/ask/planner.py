@@ -3859,8 +3859,10 @@ def newest_line(number: int, mail: MailThread, now: datetime, hour24: bool, acco
     message = mail.messages[-1]
     sender = message.sender
     who = clean_line((sender.name or sender.email) if sender else "", 60) or "Unknown sender"
+    from ..desktop.guard import scrub_secrets      # a code or key in a subject never reaches the conversation
+
     subject = ("(subject hidden)" if sensitive_thread(mail)
-               else clean_line(message.subject or mail.subject, 90) or "(no subject)")
+               else clean_line(scrub_secrets(message.subject or mail.subject)[0], 90) or "(no subject)")
     when = ""
     if message.sent_at is not None:
         local = message.sent_at.astimezone(now.tzinfo)
