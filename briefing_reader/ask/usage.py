@@ -89,6 +89,7 @@ NO_LIMIT = 0                   # [ask] max_per_hour / max_per_day: no cap on the
 UNLIMITED_LEFT = 1_000_000     # CapCheck.left_hour / left_day while there is no cap (never shown: no_hour_limit)
 LIMIT_READ_PREFIX = "no (Ask limit used up"   # what limit_read_text says in <accounts> (planner.unreadable_note maps it)
 OUTCOME_LIMITED = "limited"    # a run's outcome (usage file, traces): it ran, but the Ask cap kept its mail search off
+OUTCOME_REFUSED = "refused"    # a run's outcome: it asked for a mail search and Jarvis ran none (every one refused, or no mail to read)
 MAX_RUNDOWN_PER_DAY = 12       # a rundown per page (AM, PM), made again when follow-ups land, catch-up: a few a day
 _KEPT_KINDS = BUNDLE_KINDS | {KIND_RESEARCH, KIND_MEETING_LIVE, KIND_RUNDOWN}
 

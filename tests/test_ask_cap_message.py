@@ -173,7 +173,8 @@ class CapMessageTests(PlannerTestCase):
         outcome = self.make(run).plan("find the budget email")
         self.assertIn("only the latest-email search may look in every account", outcome.message)
         self.assertEqual(outcome.limited, "")
-        self.assertEqual(self.entries()[-1]["outcome"], "ok")
+        self.assertTrue(outcome.say.startswith("I didn't search your mail: "), outcome.say)   # never "Let me look."
+        self.assertEqual(self.entries()[-1]["outcome"], "refused")
 
 
 class ReviewFixTests(PlannerTestCase):

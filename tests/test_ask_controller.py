@@ -396,7 +396,7 @@ class AskControllerTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: not c.ask.busy))
         settle()
         status = bar.status()
-        self.assertEqual(status, 'Jarvis couldn\'t read your work mail: click "Allow work mail" to let it. '
+        self.assertEqual(status, 'I couldn\'t read your work mail: click "Allow work mail" to let it. '   # told once
                                  'I looked for Ana\'s budget email.')   # what to do first
         self.assertNotIn("((", status)
         self.assertTrue(wait_for(lambda: bar.link() == "Allow work mail"))

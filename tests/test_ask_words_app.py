@@ -492,7 +492,9 @@ class SecondRunTests(WordsTestCase):
                   readers={"work": FakeReader("work", found=[])})             # nothing found: no second run
         submit(self.c, "what did Sam say in the budget email")
         self.done()
-        self.assertEqual(self.replies(), [("Let me look for that email, sir.", ui.ASK_SAY_KEY)])
+        # What was written was only a promise: the final answer says how it ended, once.
+        self.assertEqual(self.replies(), [("Let me look for that email, sir.", ui.ASK_SAY_KEY),
+                                          ("I found no email matching that search.", "")])
 
 
 class AckTests(WordsTestCase):

@@ -55,6 +55,12 @@ threads", which the prompt tells it to say in its answer when N is less than M. 
 runs count against the caps). The one search that names nothing (ask.mail.RECENT_QUERY,
 "my latest email that asks me to do something") may run on every readable account ("all"): each one's 5
 newest inbox threads of the week, mailing-list, automatic and security mail left out, the newest 5 kept (also for "list my newest emails").
+A search of only a folder (in:inbox / in:sent) and dates ("summarise my inbox from today", "my sent emails from the
+last 3 weeks") runs when Jarvis added the dates of a period the command ties to the mail, at most 31 days back
+(ask.mail.date_search_allowed; check_query's ``date_only``); a search the planner dated itself is "too broad". When
+run 1 asked for a search and none ran (all refused, or no mail can be read) its promise ("Certainly, I'll go through
+your mail ...") is not the answer: AskPlanner._unsearched_say says plainly that the mail was not searched and why, keeps
+run 1's cards, question and frames (and any real answer beside the promise), and records the run as refused.
 Every line becomes a card through
 validate.to_cards. Thread text lives only in this call's memory: it is never logged, saved or
 returned; with [live] text on, the LIVE view shows it on screen (memory only, this session).
@@ -245,6 +251,7 @@ from .mail import (
     SearchGrounding,
     briefing_threads,
     check_query,
+    date_search_allowed,
     is_recent_query,
     mail_time_range,
     report,
@@ -292,8 +299,8 @@ from .stream import (
     run_cli,
     run_planner,
 )
-from .usage import (KIND_RESEARCH, LIMIT_DAY, LIMIT_HOUR, LIMIT_READ_PREFIX, OUTCOME_LIMITED, USAGE_FILE, CapCheck,
-                    UsageLog, limit_read_text, limit_words)
+from .usage import (KIND_RESEARCH, LIMIT_DAY, LIMIT_HOUR, LIMIT_READ_PREFIX, OUTCOME_LIMITED, OUTCOME_REFUSED, USAGE_FILE,
+                    CapCheck, UsageLog, limit_read_text, limit_words)
 from .validate import (LINE_CARD, LINE_OVER_CAP, LINE_REFUSED, LINE_REPEAT, PLAIN_ASK_KINDS, Cards, keep_valid,
                        to_cards)
 from . import capture_read, dayplan, desktop_mode, docs_mode, meeting_summary, modes, prep, revise
@@ -890,32 +897,97 @@ READ_NEEDS_SIGN_IN = "no (needs a Google sign-in)"
 READ_OFF = "no (turned off: [ask] read_mail)"
 READ_NOT_SET_UP = "no (not set up)"
 READ_LIMIT = "no (the Ask limit leaves one run)"
-# An answer that promises mail work the Ask cap took away ("Certainly, I'll look through your emails ..."): replaced
-# by the plain limit words (AskPlanner._capped_say). A promise is a sentence with a word-bounded "I'll / let me ..."
-# and a work verb, about mail ("let me know" promises nothing).
-_PROMISE_RE = re.compile(r"\b(?:i'?ll|i\s+will|let\s+me(?!\s+know\b)|i'?m\s+going\s+to|allow\s+me|one\s+moment|"
-                         r"just\s+a\s+moment)\b"
-                         r".{0,60}\b(?:look|search|check|go\s+through|read|scan|dig|find|pull|see|review|comb)\b",
-                         re.IGNORECASE | re.DOTALL)
-_MAIL_WORDS = frozenset({"email", "emails", "mail", "mails", "inbox", "gmail", "message", "messages", "thread",
-                         "threads", "replied", "reply", "replies", "sent", "unread"})
-_SENTENCE_RE = re.compile(r"[^.!?\n]+[.!?]*")
-_FILLER_WORDS = 3          # a sentence this short ("Certainly." "Sure thing.") says nothing of its own
+# An answer that promises mail work nothing will follow ("Certainly, I'll look through your emails ..."): replaced by plain
+# words (AskPlanner._capped_say, _unsearched_say). A promise is one clause: "I'll / let me ...", a work verb, then a mail
+# word ("let me know" promises nothing; "I'll check the calendar" is not about mail), or a bare "Checking your inbox now."
+_MAIL_WORD = (r"(?:e-?mails?|mails?|inbox(?:es)?|gmail|messages?|threads?|replies|replied|reply|sent|unread)")
+_PROMISE_START = (
+    r"\b(?:i'?ll|i\s+will|let\s+me(?!\s+know\b)|i'?m\s+going\s+to|allow\s+me|one\s+moment|just\s+a\s+moment)\b"
+    r"[^.!?;:\n]{0,60}?\b(?:look|search|check|go|read|scan|dig|find|pull|review|comb|summari[sz]e|gather|fetch|get|compile|"
+    r"list|sort|sift|run|start)\b")
+_PROMISE_RE = re.compile(_PROMISE_START + r"[^.!?;:\n]{0,80}?\b" + _MAIL_WORD + r"\b", re.IGNORECASE)
+_ANY_PROMISE_RE = re.compile(_PROMISE_START, re.IGNORECASE)     # "Let me look.": only where a search was asked for
+_BARE_PROMISE_RE = re.compile(
+    r"^\W*(?:(?:certainly|sure|right|okay|ok|sir|of\s+course|right\s+away|on\s+it)\W+)*"
+    r"(?:going|looking|checking|searching|reading|scanning|gathering|fetching|pulling|reviewing|summari[sz]ing)\b"
+    r"(?:(?!\b(?:is|are|was|were|shows?|says?|said)\b)[^,.!?;:\n]){0,60}\b" + _MAIL_WORD + r"(?:\s+now)?\W*$", re.IGNORECASE)
+_BESIDE_RE = re.compile(r"[;:]|\bbut\b", re.IGNORECASE)   # the sentence also says something else: it is kept
+# A sentence ends at . ! ? before a space or the end, never inside "2.30" or after "Dr." / "e.g.".
+_SENTENCE_RE = re.compile(r"(?:\b(?:dr|mr|mrs|ms|prof|st|jr|sr|vs|no|e\.g|i\.e|u\.s)\.(?=\s+\S)|[^.!?\n]|[.!?](?=[^\s.!?]))+[.!?]*",
+                          re.IGNORECASE)
+_FILLER = frozenset("certainly sir sure thing right away of course okay ok absolutely yes on it very well good one just a "
+                    "moment please understood at once gladly happily with pleasure my".split())
+
+PROMISE_ONLY, PROMISE_MIXED = "only", "mixed"
+
+
+def _said(text: str) -> list[str]:
+    """The words of ``text`` that say something (none for "Certainly, sir.")."""
+    return [word for word in re.findall(r"[a-z0-9']+", text.replace("\u2019", "'").casefold()) if word not in _FILLER]
+
+
+def _is_promise(sentence: str, any_work: bool = False) -> bool:
+    """``sentence`` only promises to go through mail; one that also states something ("You have two unread messages, and
+    I'll check your inbox", "I'll look at your mail, but the sync is at three") is not. With ``any_work`` (the run asked for
+    a search that gave nothing, so nothing it says it will do follows) it need not name the mail ("Let me look.")."""
+    plain = sentence.replace("\u2019", "'")
+    if _BARE_PROMISE_RE.search(plain):
+        return True
+    found = (_ANY_PROMISE_RE if any_work else _PROMISE_RE).search(plain)
+    return found is not None and not _said(plain[:found.start()]) and not _BESIDE_RE.search(plain)
+
+
+def _mail_promise(say: str) -> str:
+    """How far the answer's words promise to go through mail ("I'll look through your emails ..."): PROMISE_ONLY when
+    some sentence is a promise about mail and every other sentence is filler, PROMISE_MIXED when it also says something
+    of its own, "" when it promises nothing."""
+    sentences = _SENTENCE_RE.findall(say or "")
+    if not any(_is_promise(sentence) for sentence in sentences):
+        return ""
+    return PROMISE_MIXED if _said(_without_promise(say)) else PROMISE_ONLY
 
 
 def _promises_mail_work(say: str) -> bool:
-    """The answer's words promise to go through mail ("I'll look through your emails ...") and say nothing else: some
-    sentence has a promise about mail, and every other sentence is a few words of filler."""
-    promised = False
-    for sentence in _SENTENCE_RE.findall(say or ""):
-        words = re.findall(r"[a-z']+", sentence.casefold())
-        if not words:
-            continue
-        if _PROMISE_RE.search(sentence) and set(words) & _MAIL_WORDS:
-            promised = True
-        elif len(words) > _FILLER_WORDS:
-            return False
-    return promised
+    """The answer's words promise to go through mail ("I'll look through your emails ...") and say nothing else."""
+    return _mail_promise(say) == PROMISE_ONLY
+
+
+def _without_promise(say: str, any_work: bool = False) -> str:
+    """``say`` without its sentences that promise mail work (the rest is kept exactly as written)."""
+    kept, end = [], 0
+    for match in _SENTENCE_RE.finditer(say or ""):
+        if _is_promise(match.group(), any_work):
+            kept.append(say[end:match.start()])
+            end = match.end()
+    return ("".join(kept) + (say or "")[end:]).strip()
+
+
+_NOT_SEARCHED_PREFIX = "Jarvis didn't search your mail: "
+
+
+def not_searched_words(note: str) -> str:
+    """One plain sentence for the owner saying the mail was not searched and why, from a search note ("Jarvis didn't
+    search your mail: the search is too broad (...)", "Jarvis couldn't read your work mail: sign in ..."): never the
+    request's or the mail's words, only Jarvis's own refusal reason."""
+    reason = " ".join(str(note or "").split()).rstrip(".")
+    if reason.startswith(_NOT_SEARCHED_PREFIX):
+        return f"I didn't search your mail: {reason[len(_NOT_SEARCHED_PREFIX):]}."
+    said = re.sub(r"^Jarvis (?=(?:didn't|couldn't|can't) )", "I ", reason)
+    if said != reason:
+        return said + "."
+    return f"I didn't search your mail. {reason}." if reason else "I didn't search your mail."
+
+
+def nothing_found_words(note: str) -> str:
+    """One plain sentence for the owner when a search ran and gave nothing to read, from its note ("Jarvis found no
+    email matching that search; nothing was read"), or, when another search was refused, from that refusal."""
+    if str(note or "").startswith(_NOT_SEARCHED_PREFIX):
+        return "I found nothing in the mail I could search, and one search did not run: " \
+               + str(note)[len(_NOT_SEARCHED_PREFIX):].strip().rstrip(".") + "."
+    reason = " ".join(str(note or "").split()).removesuffix("; nothing was read").rstrip(".")
+    return re.sub(r"^Jarvis\b", "I", reason) + "." if reason else "I searched your mail and found nothing."
+
+
 _READ_WORDS = {PROBLEM_SCOPE: READ_NOT_ALLOWED, PROBLEM_SIGNED_OUT: READ_NEEDS_SIGN_IN,
                PROBLEM_EXPIRED: READ_NEEDS_SIGN_IN, PROBLEM_SETUP: READ_NOT_SET_UP}
 
@@ -1107,6 +1179,9 @@ class AskOutcome:
     cards: tuple[ProposedAction, ...] = ()
     dropped: int = 0                             # lines beyond [ask] max_cards
     refused: int = 0                             # cards that are information only
+    # The search note in ``message`` that ``say`` also tells the owner, and say's sentence for it (_unsearched_say):
+    # where both are shown together it is said once. ("", "") when say does not.
+    note_said: tuple[str, str] = field(default=("", ""), repr=False)
     runs: int = 0                                # planner runs this Ask used (they count against the caps)
     duration_ms: int = 0
     mail: MailReport = field(default_factory=MailReport)
@@ -1857,9 +1932,20 @@ class AskPlanner:
                               runs=1 if first.started else 0, init=first.init,
                               stats=(first.stats,) if first.started else (), mail=report(ctx.mail))
         plan, final_index, runs, stats = first.plan, index, 1, [first.stats]
-        limited = ""
+        limited, note_said = "", ("", "")
         if limit_text:   # mail search is off because of the Ask count: never leave a promise of work that can't be done
             plan, limited = self._capped_say(plan, command, ctx, limit_text, search_caps)
+        elif not allow_search and (plan.search is not None or (not ctx.mail and ctx.followups is None)):
+            # Run 1 asked for (or only promised) a mail search that cannot run (no account's mail can be read, or another
+            # hold): never leave its promise standing.
+            plan = self._unsearched_say(plan, "Jarvis didn't search your mail: " + (
+                search_caps.message if search_caps is not None and search_caps.message
+                else "no account's mail can be read right now"), asked=plan.search is not None)
+        elif plan.search is None and not (ctx.mail or ctx.followups is not None or plan.lines or plan.question or plan.web
+                                          or plan.agent or plan.standing or plan.doc):
+            # Run 1 promised to go through the mail but asked for no search and handed nothing on: nothing would follow.
+            plan = self._unsearched_say(plan, "Jarvis didn't search your mail: ask again with a name, a word or a period "
+                                              '("from the last week") to look for', asked=False)
         suggested = self._suggestion(first.plan.remember, index) if allow_remember else ("", "")
         mail_threads = list(ctx.mail)
         search_text = search_account = mail_needed = ""
@@ -1901,12 +1987,17 @@ class AskPlanner:
             searches = plan.searches or (search,)
             # What Jarvis computes in code from the owner's own words (never from email text): the dates of the
             # command's time words, and the fixed related words of a group the command typed a word of.
-            grounding = replace(index.search_grounding(), synonyms=True, time=mail_time_range(command, now))
+            span = mail_time_range(command, now)
+            grounding = replace(index.search_grounding(), synonyms=True, time=span,
+                                date_only=date_search_allowed(span, now.date()))
             mail_note, found, ran, counted = self._search(searches, ctx, searchable, on_stage, cancel, grounding, live,
                                                           shown)
             if cancel is not None and cancel.is_set():
                 return AskOutcome(False, CANCELLED, "Cancelled; nothing was proposed", runs=1, init=first.init,
                                   stats=tuple(stats), mail=report(ctx.mail))
+            if not found and mail_note:   # nothing ran (refused, unreadable) or nothing matched: run 1's promise is empty
+                plan = self._unsearched_say(plan, mail_note, ran=bool(ran))
+                note_said = (mail_note, nothing_found_words(mail_note) if ran else not_searched_words(mail_note))
             if ran:
                 search_text, search_account = ran, search.account
             if mail_note:
@@ -1974,7 +2065,7 @@ class AskPlanner:
         outcome = self._finish(plan, final_index, now=now, page_ids=page_ids, notes=notes, runs=runs,
                                stats=tuple(stats), init=first.init, mail=report(mail_threads), search=search_text,
                                search_account=search_account, live=live, suggested=suggested)
-        return replace(outcome, mail_needed=mail_needed, limited=limited)
+        return replace(outcome, mail_needed=mail_needed, limited=limited, note_said=note_said)
 
     def _capped_say(self, plan: Plan, command: str, ctx: AskContext, limit_text: str,
                     caps: CapCheck | None) -> tuple[Plan, str]:
@@ -1994,20 +2085,44 @@ class AskPlanner:
         self._limited(kind)
         return replace(plan, say=limit_text), kind
 
+    def _unsearched_say(self, plan: Plan, note: str, asked: bool = True, ran: bool = False) -> Plan:
+        """``plan`` for a run 1 whose mail search gave nothing: none ran (every search was refused, or no account's mail
+        can be read) or, with ``ran``, one ran and there was nothing to read. ``note`` is why, in Jarvis's words. The
+        answer always says so in one plain sentence (not_searched_words, nothing_found_words): alone when run 1 only
+        promised the mail work ("Certainly, I'll go through your sent mail ..."), else after what it said of its own, the
+        promise left out. Run 1's cards, question and frames stay. A run where no search ran is recorded as ``refused``,
+        not ok (usage file, traces: kinds only). With ``asked`` False (run 1 asked for no search) only an answer that is
+        nothing but the promise is replaced."""
+        kind = _mail_promise(plan.say)
+        if not note or (not asked and kind != PROMISE_ONLY):
+            return plan
+        sentence = nothing_found_words(note) if ran else not_searched_words(note)
+        rest = _without_promise(plan.say, any_work=asked)
+        if not ran:
+            self._relabelled(OUTCOME_REFUSED, "search")
+        logger.info("Ask: run 1's mail search gave nothing (promise %s, searched %s): the answer says so", kind or "none",
+                    "yes" if ran else "no")
+        return replace(plan, say=f"{rest} {sentence}" if _said(rest) else sentence, search=None, searches=())
+
     def _limited(self, kind: str) -> None:
         """The run just made kept its mail search off because of the Ask count: its usage entry and its trace row say
         ``limited`` (kinds and statuses only: never a word of the request or the answer)."""
+        self._relabelled(OUTCOME_LIMITED, "cap:" + str(kind))
+        logger.info("Ask: limited by the Ask count (%s): mail search was off", kind)
+
+    def _relabelled(self, outcome: str, what: str) -> None:
+        """The run just made ended as ``outcome`` (limited, refused): its usage entry and its trace row (``what``: a kind
+        word) say so, never a word of the request or the answer."""
         run = getattr(self._reads, "run", "")
         relabel = getattr(self.usage, "relabel", None)
         if run and callable(relabel):
             try:
-                relabel(run, OUTCOME_LIMITED)
+                relabel(run, outcome)
             except Exception as exc:  # noqa: BLE001 - a log line never changes an answer
                 logger.warning("Ask: the usage count could not be relabelled (%s)", type(exc).__name__)
         from .. import traces
 
-        traces.record("ask", "cap:" + str(kind), result=OUTCOME_LIMITED)
-        logger.info("Ask: limited by the Ask count (%s): mail search was off", kind)
+        traces.record("ask", what, result=outcome)
 
     def _suggestions_on(self) -> bool:
         """The app keeps notes and lets the planner suggest one ([productivity] memory_suggestions;
@@ -3261,7 +3376,8 @@ class AskPlanner:
         """(a note when a search was refused or failed or nothing could be read, the new threads, the searches as they
         ran ("; " between them; "" when none ran), (how many threads matched, whether Gmail had more) or None for the
         latest-mail search). At most MAX_SEARCHES searches, each checked on its own (``grounding``: only what the owner
-        typed or Jarvis computed from it, with the command's dates added); their threads are merged, one of each
+        typed or Jarvis computed from it, with the command's dates added; a search of only in:inbox / in:sent and those
+        dates runs when ``grounding.date_only`` and Jarvis really added them); their threads are merged, one of each
         (account, thread id), and at most MAX_READ_THREADS read in all, taking turns between the searches."""
         listings: list[_Listing] = []
         problems: list[str] = []      # a search refused or failed
@@ -3288,7 +3404,7 @@ class AskPlanner:
             try:
                 added = (query, 0, 0) if recent else with_time_range_counted(query, grounding.time)
                 query = check_query(added[0], grounding, recent=len(searches) == 1, extra_chars=added[1],
-                                    extra_tokens=added[2])
+                                    extra_tokens=added[2], date_only=grounding.date_only and added[1] > 0)
             except QueryRefused as exc:
                 logger.info("Ask: refused a mail search the planner asked for")
                 reason = str(exc)
