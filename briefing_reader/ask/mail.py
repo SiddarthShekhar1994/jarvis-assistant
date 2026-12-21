@@ -345,10 +345,10 @@ _PERIOD_LEAD_RE = re.compile(r"(?: (?:that (?:came|arrived)(?: in)?|i (?:got|rec
 
 
 def _without_period(text: str) -> str:
-    """``text`` without the one period it states for the mail (mail_time_range reads it; "... from last week"); as it is
-    when it states none, several, a day that does not exist or one that is not the mail's date."""
+    """``text`` without its one period ("... from last week", "... today"); as it is when it has none, several or a
+    day that does not exist. No shape test (mail_time_range): newest_request matches every other word of the command."""
     periods = _periods(text, datetime.now())[1]
-    if len(periods) != 1 or mail_time_range(text, datetime.now()) is None:
+    if len(periods) != 1 or periods[0][3].after is None:
         return text
     start, end = periods[0][0], periods[0][1]
     return (_PERIOD_LEAD_RE.sub("", text[:start].rstrip()) + text[end:]).strip(" ,:")
@@ -366,7 +366,7 @@ def newest_request(command: str, accounts: Collection[str] = ()) -> tuple[int, s
     """(how many, the account named or "") when the whole of ``command`` asks for the owner's newest emails by number
     ("list my 10 newest emails", "show my latest five emails", "what are my 3 most recent work emails from last week"),
     else None: a sender, a subject, "unread", "read me ..." or any other word makes it the planner's to read. It may
-    state one period (mail_time_range(command) is that period). ``accounts``: the aliases
+    state one period (time_range(command) is that period). ``accounts``: the aliases
     a request may name. The number is as asked (above NEWEST_MAX too); the words are the owner's own, never mail's."""
     text = " ".join(str(command or "").casefold().replace("\u2019", "'").split()).rstrip(".?! ")
     names = {str(alias).casefold(): str(alias) for alias in accounts if str(alias)}
@@ -756,7 +756,7 @@ def time_range(command: str, now: datetime) -> TimeRange | None:
     weeks / months or "past week" / "last month" (rolling: after the date that long ago), since <weekday> (the
     latest one before today) or since <month day> (this year, else last year). Several: the widest. None when it
     names none. The words are the owner's own; email text is never looked at. Wherever they appear: what Jarvis
-    adds to a search is mail_time_range."""
+    adds to a search is mail_time_range (the newest-mail list, whose other words newest_request matched, takes this)."""
     return _widest([item[3] for item in _periods(command, now)[1]])
 
 
@@ -770,20 +770,25 @@ _PUNCTUATION_RE = re.compile(r"[.,;:?!]")
 _CLAUSES_RE = re.compile(r"[.,;:?!\u2014]|\s[-\u2013]\s|\b(?:and|then|but|so)\b")
 _WRITE_RE = re.compile(
     r"\s*(?:(?:hey|ok|okay|also|now|please|jarvis|go ahead|can you|could you|would you|will you|i want you to|"
-    r"i need you to|i want to|i'd like to|let's)\s+)*"
+    r"i need you to|i want to|i'd like to|let's|just|quickly|quick|real quick|kindly|actually|maybe|simply|then|"
+    r"first)\s+)*"
     r"(?:reply|respond|answer|draft|compose|write|forward|(?:tell|ask|remind) (?!me\b|us\b)\w+|"
-    # "send me my emails from last week" asks to be shown them
-    r"send (?!(?:me|us) (?:(?!to\b)[\w'-]+ ){0,3}?(?:e-?mails?|mails?|messages?|inbox|threads?)\b)|"
+    # "send me my emails from last week", "send me a list of everyone who emailed me" ask to be shown them
+    r"send (?!(?:me|us) (?:(?!(?:to|draft|reply)\b)[\w'-]+ ){0,6}?"
+    r"(?:e-?mails?|mails?|messages?|inbox|threads?|emailed|mailed|messaged|wrote)\b)|"
     r"let (?!me\b|us\b)[\w' ]+? know|(?:e-?mail|message|text) (?!(?:me|us|from|about|of|that|which|i|address(?:es)?|"
     r"messages?|threads?|alerts?|updates?|summary|summaries|list|search)\b)\w+)\b")
 # Never (2): the period's own clause is about what he did or what happened to him ("I sent my application yesterday",
 # "I've been sick since Monday"). "emails I got / sent / received" is about the mail itself, not about him.
 _MAIL_I_RE = re.compile(
     rf"\b(?:{_MAIL_NOUN}|ones?)\s+(?:that\s+)?(?:(?:did|have) i|i(?:'ve| have)?)\s+(?:got(?:ten)?|get|received?|sent|had)\b|"
-    rf"\bi(?:'ve| have)? (?:got|received) (?:(?:an?|any|some|the|\w+) )?(?:e-?mails?|mails?|messages?)\b")
+    rf"\bi(?:'ve| have)? (?:got|received) (?:(?:an?|any|some|the|\w+) )?(?:e-?mails?|mails?|messages?)\b|"
+    rf"\b(?:did|do|have) i (?:get|got|gotten|have|had|receive|received) (?:(?:an?|any|some|the|new) ){{0,2}}"
+    rf"(?:[\w-]+ )?{_MAIL_NOUN}\b")
 _I_RE = re.compile(r"\bi\b")
 # Never (3): after a word that leaves the period out.
-_LEFT_OUT_RE = re.compile(r"\b(?:except|excluding|other than|apart from|besides|not|before|until|till|older than)\b")
+_LEFT_OUT_RE = re.compile(r"\b(?:except|excluding|other than|apart from|besides|not|before|until|till|older than|"
+                          r"without|skip(?:ping)?|ignor(?:e|ing))\b")
 
 # A request to find mail: it starts by asking or with the mail, speaks of mail, and does not ask what is due.
 _ASKS_RE = re.compile(
@@ -793,13 +798,17 @@ _ASKS_RE = re.compile(
 _MENTIONS_MAIL_RE = re.compile(rf"\b(?:{_MAIL_NOUN}|gmail|emailed|mailed|messaged|wrote|sent me|came in)\b")
 _WHATS_DUE_RE = re.compile(r"\bwhat(?:'s| is| are)? due\b|\b(?:is|are) due\b")
 # Shape 1: the period opens the command, then a comma, colon or dash, then that request.
-_OPENING_RE = re.compile(r"(?:(?:hey|ok|okay|so|and|please|jarvis)\b[,\s]*)*(?:(?:in|over|for|from|during|within)\s+)?"
-                         r"(?:the\s+)?")
-_SEPARATOR_RE = re.compile(r"\s*(?:[,:]|[-\u2013\u2014](?=\s))")
-# ... or, as dictated, runs straight into it: "yesterday who emailed me ...".
-_ASKS_NEXT_RE = re.compile(r"\s+(?=(?:who|what|which|any|anyone|anything|show|list|find|give|did)\b)")
+_OPENING_RE = re.compile(r"(?:(?:hey|ok|okay|so|and|please|jarvis)\b[,\s]*)*"
+                         r"(?:(?:in|over|for|from|during|within|since)\s+)?(?:the\s+)?")
+_SEPARATOR_RE = re.compile(r"\s*(?:[,:]|\.(?=\s)|[-\u2013\u2014](?=\s))")   # a dictated full stop too
+# ... or, as dictated, runs straight into it: "yesterday who emailed me ...", "last week can you give me ...".
+_ASKS_NEXT_RE = re.compile(
+    r"\s+(?=(?:hey|ok|okay|so|and|please|jarvis|can you|could you|who|what|which|any|anyone|anybody|anything|did|show|"
+    r"list|give|find|get|pull|search|check|summari[sz]e|tell me|go through|look|read|send me|(?:is|are) there|"
+    r"(?:has|have) (?:anyone|anybody|i)|(?:do|does) (?:i|anyone))\b)")
 # Shape 3: "who emailed me ... <period>", the period ending the clause.
-_WHO_ME_RE = re.compile(r"\bwho\s+(?:(?:emailed|mailed|messaged|sent)\s+me|wrote(?:\s+to)?\s+me)\b")
+_WHO = r"who(?:'s| has| have)?"
+_WHO_ME_RE = re.compile(rf"\b{_WHO}\s+(?:(?:emailed|mailed|messaged|sent)\s+me|wrote(?:\s+to)?\s+me)\b")
 _WHO_LINK_RE = re.compile(r"\b(?:(?:in|over|during|within)\s+(?:the\s+)?|(?:for|from)\s+the\s+)$")
 _BARE_PERIODS = frozenset({"today", "yesterday", "this week", "last week"})
 _CLAUSE_END_RE = re.compile(r"\s*(?:(?:please|sir|jarvis)\b\s*)*(?:[,;.?!]|$)")
@@ -807,10 +816,10 @@ _CLAUSE_END_RE = re.compile(r"\s*(?:(?:please|sir|jarvis)\b\s*)*(?:[,;.?!]|$)")
 _LINK = (r"(?:(?:from|in|over|during|within|received|that came in|came in|i got|i received|i sent|i've got|i've had|"
          r"i've received|i have had|did i get|have i had)\s+)")
 _DETERMINER = r"(?:(?:the|this)\s+)?"
-_ATTACHED_RE = re.compile(rf"\b(?:(?:{_MAIL_NOUN}|what|anything)\s+{_LINK}+|who (?:emailed|messaged|wrote(?: to)?) me\s+"
-                          rf"{_LINK}*){_DETERMINER}$")
-_ATTACHED_SINCE_RE = re.compile(rf"\b(?:(?:{_MAIL_NOUN}|anything)\s+{_LINK}*|who (?:emailed|messaged|wrote(?: to)?) me\s+"
-                                rf"(?:about (?:[\w'-]+\s+){{1,4}})?)$")
+_ATTACHED_RE = re.compile(rf"\b(?:(?:{_MAIL_NOUN}|what|anything)\s+{_LINK}+|{_WHO} (?:emailed|messaged|wrote(?: to)?) me"
+                          rf"\s+{_LINK}*){_DETERMINER}$")
+_ATTACHED_SINCE_RE = re.compile(rf"\b(?:(?:{_MAIL_NOUN}|anything)\s+{_LINK}*|{_WHO} (?:emailed|messaged|wrote(?: to)?) me"
+                                rf"\s+(?:about (?:[\w'-]+\s+){{1,4}})?)$")
 _OF_MAIL_RE = re.compile(rf"\s+of\s+(?:(?:my|the)\s+)?{_MAIL_NOUN}\b")          # "the last 2 weeks of emails"
 _OF_RE = re.compile(r"\s+of\b")                                                   # "the last week of term"
 _OWNS_MAIL_RE = re.compile(r"(?:'s|s'|')\s+(?:[\w-]+\s+)?(?:e-?mails?|mails?|messages?)\b")   # "today's job emails"
@@ -823,21 +832,28 @@ _CLOSING_RE = re.compile(r",\s*(?:(?:in|over|from|during|within)\s+)?(?:the\s+)?
 _STARTS_WITH_MAIL_RE = re.compile(
     r"\s*(?:(?:hey|ok|okay|so|and|please|jarvis|can you|could you)\s+)*"
     r"(?:(?:show|find|list|give|get|send(?=\s+me\b)|pull up|search|check|go through|read|summari[sz]e)\s+(?:me\s+)?)?"
-    r"(?:(?:any|all|my|the|some|new|recent|are there|is there|do i have)\s+(?:an?\s+)?)*(?:(?!about\b)[\w-]+\s+)?"
+    r"(?:(?:any|all|my|the|some|new|recent|are there|is there|(?:do|did|have) i (?:get|got|gotten|have|had|receive|"
+    r"received))\s+(?:an?\s+)?)*(?:(?!about\b)[\w-]+\s+)?"
     r"(?:e-?mails?|mails?|messages?|inbox|threads?)\b")
 # ... and goes on about a topic, not with a statement ("emails saying the office was closed yesterday").
 _STATEMENT_RE = re.compile(r"\b(?:is|are|was|were|be|been|will|that|what|when|said|says|saying|mentions?|mentioning|"
                            r"happen(?:s|ed|ing)?|ends?|ended|starts?|started|closes?|closed|opens?|opened|moved|"
                            r"cancell?ed)\b")
-# ... unless the period belongs to what the mail says: a thing that happens or is due right before it, "about / for / by /
-# on <period>", "asking me to confirm <period>".
+# ... unless the period belongs to what the mail says: a thing that happens or is due right before it or anywhere in
+# what the mail is about ("about / with / for / regarding ..."), "about / for / by / on <period>", "asking me to confirm
+# <period>".
 _LINK_TAIL_RE = re.compile(r"(?:\s+(?:from|in|over|during|within|the|this))*\s*$")
+_HAPPENING = (
+    r"(?:class(?:es)?|meetings?|events?|interviews?|exams?|midterms?|finals?|tests?|quiz(?:zes)?|deadlines?|"
+    r"assignments?|homework|office hours|practices?|ceremon(?:y|ies)|sales?|zoom links?|boarding pass(?:es)?|flights?|"
+    r"trips?|invoices?|rent|bills?|payments?|fees?|tuition|orders?|appointments?|calls?|lectures?|sessions?|shifts?|"
+    r"fairs?|part(?:y|ies)|dinners?|lunch(?:es)?|games?|concerts?|conferences?|workshops?|webinars?|seminars?|"
+    r"orientations?|presentations?|demos?|hackathons?|reservations?|bookings?|deliver(?:y|ies)|due|closing|ending|"
+    r"starting|opening|expiring|coming up|later)")
+_HAPPENING_RE = re.compile(rf"\b{_HAPPENING}\b")
+_OBJECT_RE = re.compile(rf"\b(?:about|with|for|regarding)\b.*\b{_HAPPENING}\b")
 _CONTENT_END_RE = re.compile(
-    r"\b(?:(?:class(?:es)?|meetings?|events?|interviews?|exams?|tests?|quiz(?:zes)?|deadlines?|assignments?|homework|"
-    r"flights?|trips?|invoices?|rent|bills?|payments?|fees?|tuition|orders?|appointments?|calls?|lectures?|sessions?|"
-    r"shifts?|fairs?|part(?:y|ies)|dinners?|lunch(?:es)?|games?|concerts?|conferences?|workshops?|webinars?|seminars?|"
-    r"orientations?|presentations?|demos?|hackathons?|reservations?|bookings?|deliver(?:y|ies)|due|about|for|by|on)|"
-    r"to\s+[\w'-]+(?:\s+(?:something|anything|it|that|this|them))?)$")
+    rf"\b(?:{_HAPPENING}|about|for|by|on|to\s+[\w'-]+(?:\s+(?:something|anything|it|that|this|them))?)$")
 
 
 def _finds_mail(text: str) -> bool:
@@ -845,8 +861,8 @@ def _finds_mail(text: str) -> bool:
 
 
 def _about_something_else(words: str) -> bool:
-    """``words`` (what stands before a closing period) end in something the period belongs to."""
-    return bool(_CONTENT_END_RE.search(_LINK_TAIL_RE.sub("", words)))
+    """``words`` (what stands before a closing period) name or end in something the period belongs to."""
+    return bool(_CONTENT_END_RE.search(_LINK_TAIL_RE.sub("", words)) or _OBJECT_RE.search(words))
 
 
 def _states_the_mails_date(folded: str, start: int, end: int, kind: str) -> bool:
@@ -862,8 +878,9 @@ def _states_the_mails_date(folded: str, start: int, end: int, kind: str) -> bool
             return True
         if _OF_RE.match(after):
             return False
-    if _OWNS_MAIL_RE.match(after):
-        return True
+    owned = _OWNS_MAIL_RE.match(after)
+    if owned:                             # "today's job emails", not "today's interview email"
+        return not _HAPPENING_RE.search(owned.group(0))
     if after.startswith(("'", "s'")):     # "last week's meeting"
         return False
     opened = _SEPARATOR_RE.match(after) or _ASKS_NEXT_RE.match(after)
@@ -894,14 +911,16 @@ def _states_the_mails_date(folded: str, start: int, end: int, kind: str) -> bool
 
 def mail_time_range(command: str, now: datetime) -> TimeRange | None:
     """The period of ``time_range`` that ``command`` states for the mail in a shape that leaves no doubt: the one Jarvis
-    puts on a search of the Ask and on the newest-mail list. The shapes: "last 2 weeks, who emailed me ..." (dictated, the
+    puts on a search of the Ask. The shapes: "last 2 weeks, who emailed me ..." (dictated, the
     comma may be missing), "who emailed me ... yesterday / in the last month / since <day>", "emails from / I got / that
     came in <period>", "the last 2 weeks of emails", "today's emails",
     "find job emails, last 2 weeks", "job emails ... this week". Never when the command asks to write or answer, in a
     clause about what he did, or after "except / not / before". None otherwise ("my interview today", "the invoice for
     last month"): the planner's search then stays as it wrote it."""
     folded, found = _periods(str(command or "").replace("\u2019", "'"), now)
-    if any(_WRITE_RE.match(clause) for clause in _CLAUSES_RE.split(folded)):
+    # what runs straight on after a period, as dictated, opens a clause too: "today can you email Ana ..."
+    clauses = _CLAUSES_RE.split(folded) + [folded[item[1]:].lstrip(" ,.:-") for item in found]
+    if any(_WRITE_RE.match(clause) for clause in clauses):
         return None
     return _widest([item[3] for item in found if _states_the_mails_date(folded, item[0], item[1], item[2])])
 

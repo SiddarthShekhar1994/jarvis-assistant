@@ -273,6 +273,7 @@ from .mail import (
     select_threads,
     sensitive_thread,
     thread_from_api,
+    time_range,
     trim_threads,
     with_time_range,
     with_time_range_counted,
@@ -3691,7 +3692,7 @@ class AskPlanner:
         without its subject."""
         asked, account = wanted
         count = min(asked, NEWEST_MAX)
-        span = mail_time_range(ctx.command, ctx.now)
+        span = time_range(ctx.command, ctx.now)   # newest_request matched every other word of the command
         query = f"{NEWEST_QUERY} {span.operators()}" if span else NEWEST_QUERY
         when = ""
         if span and span.after:
