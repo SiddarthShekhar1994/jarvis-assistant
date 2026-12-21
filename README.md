@@ -2577,7 +2577,12 @@ Typed: "follow-ups", "any follow-ups?", "what's waiting on me?", "what am I
 waiting on?", "who owes me a reply?" answer from the list (no run): "3 threads
 wait on your answer and 1 on someone else's (checked 10:41 AM)." with **Show
 follow-ups**, "Nothing waits on you or on anyone else, sir (checked 10:41
-AM).", or why there is no list yet.
+AM).", or why there is no list yet. "Do I owe anyone an email?", "who do I need
+to reply to?" and their like name who waits on you: "2 threads wait on your
+answer: Ana Lima and Ben Fu (checked 10:41 AM)." When some mail could not be
+read, neither answer says that nothing waits; with nothing found, or a window of
+a day, they add that mail from the last 20 hours (`waiting_after_hours`) isn't
+counted yet.
 
 A [meeting brief](#meeting-prep) uses the list too: a guest's newest thread on
 the meeting's account comes from it without a search (still only after the

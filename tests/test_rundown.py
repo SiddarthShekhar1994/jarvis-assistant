@@ -162,11 +162,19 @@ class RequestTests(unittest.TestCase):
         self.assertNotIn("jordan@example.com", self.block("ACTIONS"))
         self.assertIn("2026-11-15 | Acme Hackathon Round 2 submission (old date)", self.block("DEADLINES"))
         self.assertIn("Tomorrow 9 AM-9:45 AM | Example meeting 9", self.block("CALENDAR"))
-        self.assertIn("Jordan | Saturday hike | they wait for his reply | 20 h", self.block("FOLLOWUPS"))
+        self.assertIn("Jordan | Saturday hike | he waits for their reply | 20 h", self.block("FOLLOWUPS"))
         self.assertIn("Prefers short replies", self.block("NOTES"))
         self.assertEqual(self.block("SAVED_ANSWERS").strip(), "(none)")
         self.assertIn("Limits: at most 5 items and at most 3 questions.", self.prompt)
         self.assertIn("This is the AM briefing", self.prompt)
+
+    def test_each_follow_up_kind_says_who_waits_on_whom(self) -> None:
+        """followups' kinds: WAITING = they wrote last and wait on him; OWED = he wrote last and they owe him."""
+        rows = (SimpleNamespace(kind="waiting", who="Riley", subject="Lab notes", hours=30),
+                SimpleNamespace(kind="owed", who="Dana", subject="Offer", hours=90))
+        prompt = request(followups=rows).prompt
+        self.assertIn("Riley | Lab notes | they wait for his reply | 30 h", prompt)
+        self.assertIn("Dana | Offer | he waits for their reply | 90 h", prompt)
 
     def test_saved_answers_given(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

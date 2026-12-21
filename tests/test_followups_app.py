@@ -565,6 +565,79 @@ class TypedAndMenuTests(FollowupsAppCase):
         entry = self.typed("my follow-ups since Monday")
         self.assertIn("(last ", entry.entry[2])
 
+    def test_do_i_owe_anyone_an_email_names_who_waits_on_me(self) -> None:   # 2026-12-21
+        self.make()
+        entry = self.typed("do I owe anyone an email?")
+        self.assertEqual(entry.entry[2], persona.followups_scanning_text("sir"))   # no scan yet: one starts
+        entry = self.typed("do I owe anyone an email?")
+        self.assertTrue(entry.entry[2].startswith("1 thread waits on your answer: Ana Fu (checked "), entry.entry[2])
+        self.assertNotIn("Ben Fu", entry.entry[2])                     # Ben owes the owner, not the other way
+        self.assertEqual(entry.link()[0], "Show follow-ups")
+        self.assertEqual(self.app.factory.runner.started, [])          # never a planner run
+        entry = self.typed("who do I need to reply to, last 2 days?")   # Ana wrote 3 days ago
+        self.assertTrue(entry.entry[2].startswith("Nothing waits on your answer, sir (checked "), entry.entry[2])
+        self.assertIn("(last 2 days)", entry.entry[2])
+        self.assertEqual(entry.link()[0], "")
+        self.c.productivity.set_off(True)
+        settle()
+        self.assertEqual(self.typed("who haven't I replied to?").entry[2], "Follow-ups are off on this PC.")
+
+    def test_do_i_owe_never_says_nobody_when_mail_was_not_read(self) -> None:
+        reader = FakeScanReader("work", {}, meta={}, own=(OWN,), confirmed=OWN)
+        reader.errors = {"list:SENT": MailReadError("no", status=500, problem="failed"),
+                         "list:INBOX": MailReadError("no", status=500, problem="failed")}
+        self.make(reader=reader)
+        self.scan()
+        entry = self.typed("do I owe anyone a reply?")
+        self.assertTrue(entry.entry[2].startswith("I saw nothing waiting on your answer, sir, but I couldn't read all "
+                                                  "your mail (checked "), entry.entry[2])
+        for question in ("any follow-ups?", "what's waiting on me?"):   # the whole list: the same honesty
+            answer = self.typed(question).entry[2]
+            self.assertTrue(answer.startswith("I saw nothing waiting on you or on anyone else, sir, but I couldn't "
+                                              "read all your mail (checked "), answer)
+            self.assertNotIn("Nothing waits", answer)
+
+    def test_a_wider_scan_that_was_partial_never_says_nobody(self) -> None:
+        """The wider scan's own reports go with its rows: today's scan was whole, the wider one was not."""
+        for status, note in ((429, "(partial - Gmail asked me to slow down)."), (500, "")):
+            with self.subTest(status=status):
+                self.make()
+                self.scan()
+                self.reader.errors = {"list:SENT": MailReadError("no", status=status, problem="failed")}
+                answer = self.typed("do I owe anyone an email from the last 3 weeks?").entry[2]
+                self.assertEqual(max(days for _label, days, _max in self.reader.lists), 21)
+                self.assertTrue(answer.startswith("I saw nothing waiting on your answer, sir, but I couldn't read all "
+                                                  "your mail (checked "), answer)
+                self.assertIn("(last 21 days)", answer)
+                self.assertIn(note, answer)
+                self.assertEqual(self.panel.followups_meta.text(), "partial - Gmail asked Jarvis to slow down")
+                answer = self.typed("who am I waiting on, last 3 weeks?").entry[2]     # the same scan, the counts
+                self.assertTrue(answer.startswith("I saw nothing waiting on you or on anyone else, sir, but"), answer)
+                answer = self.typed("any follow-ups?").entry[2]                        # today's scan was whole
+                self.assertTrue(answer.startswith("1 thread waits on your answer and 1 on someone else's "), answer)
+                self.assertNotIn("partial", answer)
+
+    def test_wider_rows_before_any_scan_of_today_are_a_whole_read(self) -> None:
+        self.make()
+        answer = self.typed("do I owe anyone an email from the last 3 weeks?").entry[2]
+        self.assertTrue(answer.startswith("1 thread waits on your answer: Ana Fu (checked "), answer)
+        self.assertIn("(last 21 days)", answer)
+        self.assertNotIn("partial", answer)
+        self.make(reader=FakeScanReader("work", {}, meta={}, own=(OWN,), confirmed=OWN))
+        answer = self.typed("do I owe anyone an email from the last 3 weeks?").entry[2]
+        self.assertTrue(answer.startswith("Nothing waits on your answer, sir (checked "), answer)
+
+    def test_a_short_window_says_the_newest_mail_is_not_counted(self) -> None:
+        self.make()
+        self.scan()
+        for question in ("do I owe anyone an email today?", "what follow-ups do I have today?"):
+            with self.subTest(question=question):
+                answer = self.typed(question).entry[2]
+                self.assertTrue(answer.endswith("(last 1 day). Mail from the last 20 hours isn't counted yet."), answer)
+        answer = self.typed("do I owe anyone an email right now?").entry[2]     # rows, no window: no clause
+        self.assertTrue(answer.startswith("1 thread waits on your answer: Ana Fu "), answer)
+        self.assertNotIn("isn't counted", answer)
+
     def test_typed_followups_for_every_state(self) -> None:
         self.make()
         entry = self.typed()

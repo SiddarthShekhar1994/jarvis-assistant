@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import unittest
 
+from briefing_reader.ask.routes import asks_what_i_owe
 from briefing_reader.ask.routes import (
     ROUTE_FOLLOWUPS,
     MEMORY_ROUTES,
@@ -270,6 +271,55 @@ class FollowupsRouteTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertNotEqual(route(text, self.FLAGS).kind, ROUTE_FOLLOWUPS)
 
+
+
+class WhatIOweRouteTests(unittest.TestCase):
+    """2026-12-21: "do I owe anyone an email?" went to the planner and answered from the briefing."""
+
+    FLAGS = RouteFlags(memory=True, plan=True, prep=True, followups=True, desktop=True, rules=True)
+    OWE = ("do I owe anyone an email?", "Do I owe anyone a reply?", "do I still owe anybody a response",
+           "do I owe someone an e-mail?", "do I owe anyone any emails?", "do I owe any replies?",
+           "do I owe any messages to anyone", "who do I need to reply to?", "who do I still need to respond to",
+           "who do I have to get back to?", "who should I reply to?", "who do I need to write back?",
+           "who do I need to email back", "who do I owe an email?", "who do I owe a reply to?",
+           "who do I still owe an answer", "what replies do I owe?", "who haven't I replied to?",
+           "who haven\u2019t I replied to yet?", "who have I not got back to", "do I need to reply to anyone?",
+           "do I have to get back to anybody", "anyone I still need to get back to?",
+           "is there anyone I need to reply to", "anyone I owe a reply to?", "anyone I haven't replied to?",
+           "jarvis, do I owe anyone an email?", "do I owe anyone an email from the last 2 weeks?",
+           "who do I need to reply to, last 3 weeks", "who haven't I replied to since Monday?",
+           "do I owe anyone a reply? check my sent emails from the last 2 weeks", "who do I need to reply to please",
+           "any emails I need to reply to?", "what emails do I need to reply to?", "are there any messages I have to "
+           "respond to?", "do I have to reply to anyone right now?", "whom do I need to reply to?",
+           "whom do I owe a reply?", "do I owe anyone an email right now?")
+
+    def test_questions_about_what_i_owe_take_the_list(self) -> None:
+        for text in self.OWE:
+            with self.subTest(text=text):
+                self.assertEqual(route(text, self.FLAGS).kind, ROUTE_FOLLOWUPS)
+                self.assertTrue(asks_what_i_owe(text))
+        self.assertEqual(route("do I owe anyone an email?", RouteFlags(memory=True)).kind, ROUTE_NONE)  # flag off
+
+    def test_drafting_money_and_named_people_are_not_taken(self) -> None:
+        for text in ("do I owe Sam money", "do I owe anyone money?", "do I owe Sam an email?", "do I owe Sam a reply",
+                     "reply to Sam's email", "draft a reply to Ana", "draft replies to anyone I owe",
+                     "write back to Sam", "email Ana back", "who do I need to email about the event?",
+                     "who do I need to email?", "who do I answer to?", "who should I reply to first and draft it",
+                     "who do I need to reply to about the lab?", "do I owe anyone an email from Sam last week",
+                     "do I owe anyone an email, then draft it", "do I need to reply to Sam?",
+                     "what do I owe on my card?", "anyone I need to get back to about rent", "web: who do I owe an email",
+                     "any emails I need to reply to from Sam?", "what emails do I need to reply to about rent?",
+                     "do I owe Sam an email right now?", "what emails do I need to send?",
+                     "whom do I need to email right now?"):
+            with self.subTest(text=text):
+                self.assertNotEqual(route(text, self.FLAGS).kind, ROUTE_FOLLOWUPS)
+
+    def test_the_rest_of_the_list_questions_are_not_about_what_i_owe(self) -> None:
+        for text in ("any follow-ups?", "what's waiting on me?", "who owes me a reply?", "who am I waiting on?",
+                     "who hasn't replied to me?", "anyone waiting on me?", "what replies am I waiting for?",
+                     "draft a reply to anyone I owe", "do I owe Sam money"):
+            with self.subTest(text=text):
+                self.assertFalse(asks_what_i_owe(text))
 
 
 class CaptureRouteTests(unittest.TestCase):

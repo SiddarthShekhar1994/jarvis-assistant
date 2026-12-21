@@ -34,13 +34,18 @@ _ABOUT_RE = re.compile(
     r"who(?:'s|\s+is|\s+are)?\s+waiting|"
     r"waiting\s+(?:on|for)\s+(?:me|my|anyone|anybody|someone|somebody|replies|responses|an?\s+(?:repl(?:y|ies)|response|answer))|"
     r"(?:haven'?t|hasn'?t|have\s+not|has\s+not|never|not\s+yet)\s+(?:[\w']+\s+){0,2}(?:repl(?:y|ied)|respon(?:d|ded))|"
-    r"owe[sd]?\b[^.?!]{0,40}\b(?:repl(?:y|ies)|answers?|responses?)|"
+    r"owe[sd]?\b[^.?!]{0,40}\b(?:repl(?:y|ies)|answers?|responses?|e-?mails?|messages?)|"
+    r"(?:who|whom|anyone|anybody)\b[^.?!]{0,30}\b(?:need|have|ought|should)\b[^.?!]{0,20}\b"
+    r"(?:reply|respond|write\s+back|email\s+back)|"
+    r"(?:need|have)\s+to\s+(?:reply|respond|write\s+back)\s+to\s+(?:anyone|anybody|someone|somebody)|"
+    r"(?:e-?mails?|messages?)\s+(?:do\s+)?i\s+(?:still\s+)?(?:need|have)\s+to\s+(?:reply|respond|answer|get\s+back)|"
     r"(?:need|needs|still\s+need)\s+(?:a\s+|my\s+)?repl(?:y|ies))", re.IGNORECASE)
 
 NOT_AVAILABLE = "The follow-up list is not available now (turned off, mail not readable, or not scanned yet)."
 FOLLOWUPS_NOTE = ("Jarvis's follow-up list: the same rows the board shows, header data only (no email text). "
-                  "kind=waiting: they wrote last and the owner is waiting on them; kind=owed: the owner owes them a "
-                  "reply. days is the days since the deciding message. Use it for questions about replies, "
+                  "kind=waiting: they wrote last and are waiting on the owner, so the owner owes them a reply; "
+                  "kind=owed: the owner wrote last and they owe the owner a reply. "
+                  "days is the days since the deciding message. Use it for questions about replies, "
                   "follow-ups, who is waiting and who owes a reply, and do not contradict it.")
 
 

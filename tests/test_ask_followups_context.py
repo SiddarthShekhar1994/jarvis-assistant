@@ -44,6 +44,30 @@ class WordTestTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(about_followups(text))
 
+    def test_owed_email_and_need_to_reply_get_the_list(self) -> None:   # 2026-12-21
+        for text in ("do I owe anyone an email?", "do I owe Sam an email about the lab?", "who do I need to reply to?",
+                     "who should I write back to first", "do I need to reply to anyone about rent?",
+                     "anyone I have to email back about the lab?", "any emails I need to reply to?",
+                     "what emails do I need to reply to?", "whom do I need to reply to?",
+                     "do I owe anyone an email right now?"):
+            with self.subTest(text=text):
+                self.assertTrue(about_followups(text))
+        for text in ("do I owe Sam money", "email Ana about Friday", "reply to Sam's email", "draft a reply to Ana"):
+            with self.subTest(text=text):
+                self.assertFalse(about_followups(text))
+
+    def test_the_block_says_which_rows_the_owner_owes(self) -> None:
+        """waiting = WAITING ON YOU (the owner owes); owed = OWED TO YOU (they owe). Said the right way round."""
+        from briefing_reader.ask import cli
+
+        text = followups_text(followups_context(make_view([], scanned_at=datetime.now(timezone.utc)), 14))
+        self.assertIn("kind=waiting: they wrote last and are waiting on the owner, so the owner owes them a reply", text)
+        self.assertIn("kind=owed: the owner wrote last and they owe the owner a reply", text)
+        for name in ("planner_prompt.md", "planner_prompt_agent.md"):
+            prompt = " ".join((cli.ASSETS / name).read_text(encoding="utf-8").split())
+            self.assertIn("kind=waiting (they wrote last and wait on the owner: the owner owes them a reply)", prompt)
+            self.assertIn("kind=owed (the owner wrote last: they owe the owner a reply)", prompt)
+
     def test_a_lone_answer_response_or_waiting_is_not_a_follow_up_question(self) -> None:   # review item 3
         for text in ("what's the answer to question 3", "what was the response time of the app",
                      "I'm waiting for the bus, when is the next one", "answer the phone", "the answer is no",

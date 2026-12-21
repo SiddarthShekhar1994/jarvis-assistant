@@ -519,6 +519,7 @@ class ProductivityController(QObject):
         self._wide_items: dict[str, list[FollowupItem]] = {}
         self._wide_covers = 0
         self._wide_at: datetime | None = None
+        self._wide_reports: dict[str, ScanReport] = {}   # how that wider scan went: partial, a problem
         logger.info("Productivity: on (plan offer %s, prep offers %s, follow-ups %s)",
                     "on" if self._plan_on else "off", "on" if self._prep_on else "off",
                     "on" if getattr(settings, "followups", False) else "off")
@@ -987,10 +988,12 @@ class ProductivityController(QObject):
     def _on_wide_scanned(self, job: _ScanJob, results: Any) -> None:
         """A typed question's wider scan landed: its rows are kept apart (``_wide_items``), never in today's list."""
         days = int(job.days or 0)
+        self._wide_reports = {}
         for alias, result in dict(results or {}).items():
             report = getattr(result, "report", None)
             if report is None:
                 continue
+            self._wide_reports[alias] = report
             if report.problem in NOT_SCANNED:
                 self._reports[alias] = report         # the fix line shows; nothing of this account is wide-listed
                 self._wide_items.pop(alias, None)
@@ -1016,6 +1019,7 @@ class ProductivityController(QObject):
         self._wide_items.pop(alias, None)
         if not keep_report:
             self._reports.pop(alias, None)
+            self._wide_reports.pop(alias, None)
 
     def _base_days(self) -> int:
         """Today's default window: the scan_days setting (3..14)."""
@@ -1096,6 +1100,7 @@ class ProductivityController(QObject):
         now = self._now()
         if days is None:
             days = self._window_days() if windowed else None
+        reports = self._reports
         wide = days is not None and days > self._base_days()
         limit = days if days is not None else self._base_days()
         scanning = self._scan_job is not None
@@ -1106,6 +1111,9 @@ class ProductivityController(QObject):
                      if covered and not self._is_hidden(item.key)]
             hidden: list[FollowupItem] = []
             scanned_at = self._wide_at if covered else None
+            if covered:   # the wider rows go with the wider scan's own reports (an account dropped since: not read)
+                reports = {**self._wide_reports, **{alias: report for alias, report in self._reports.items()
+                                                    if report.problem in NOT_SCANNED}}
         else:
             items = [item for alias in sorted(self._items) for item in self._items[alias]]
             hidden = [item for alias in sorted(self._hidden_items) for item in self._hidden_items[alias]]
@@ -1118,7 +1126,7 @@ class ProductivityController(QObject):
             if problem in (PROBLEM_UNCONFIRMED, PROBLEM_IDENTITY, PROBLEM_UNREADABLE, PROBLEM_REFUSED,
                            PROBLEM_STOPPED):
                 notes.append((alias, problem))
-        return make_view(items, hidden, reports=tuple(self._reports[alias] for alias in sorted(self._reports)),
+        return make_view(items, hidden, reports=tuple(reports[alias] for alias in sorted(reports)),
                          notes=notes, scanned_at=scanned_at, scanning=scanning,
                          off=self.followups_off(), not_before=now - timedelta(days=limit))
 
@@ -1211,7 +1219,7 @@ class ProductivityController(QObject):
             self.cancel_scan()
             # Nothing listed is kept (no refetch, no prep index from it); the reports stay for the notes.
             for table in (self._items, self._hidden_items, self._participants, self._checking, self._refetches,
-                          self._wide_items):
+                          self._wide_items, self._wide_reports):
                 table.clear()
             self._window = self._pending_wide = self._wide_at = None
             self._wide_covers = 0
