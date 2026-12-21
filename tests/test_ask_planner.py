@@ -1667,6 +1667,33 @@ class RefusalTests(PlannerTestCase):
         self.assertIn("(20 planner runs an hour: [ask] max_per_hour)", outcome.message)
         self.assertEqual((self.runner.quick, self.runner.started), ([], []))
 
+    def test_no_ask_limit_by_default_200_typed_asks_in_an_hour(self) -> None:
+        self.write_config(CONFIG.replace("max_per_hour = 20\n", "").replace("max_per_day = 60\n", ""))
+        self.assertEqual((self.config.ask.max_per_hour, self.config.ask.max_per_day), (0, 0))   # the default: no limit
+        ask = self.make(plan_stream({"say": SAY, "question": "", "lines": []}))
+        for _ in range(200):
+            self.usage.start(NOW - timedelta(minutes=10))
+        outcome = ask.plan(COMMAND)
+        self.assertTrue(outcome.ok, outcome)
+        self.assertEqual(outcome.kind, "ok")
+        self.assertTrue(outcome.caps.allowed and outcome.caps.no_hour_limit and outcome.caps.no_day_limit)
+        for _ in range(200):
+            self.assertTrue(self.usage.check(runs=2).allowed)    # a mail search (two runs) is never refused
+        text = " ".join([outcome.message, outcome.caps.message, self.stdin()])
+        self.assertNotIn("Ask runs", text)
+        self.assertNotIn("Ask limit", text)
+        self.assertNotIn("no (Ask limit", text)
+
+    def test_a_configured_limit_still_says_the_limit_words_and_never_loads_the_local_model(self) -> None:
+        ask = self.make()
+        ask.local = mock.Mock()                                    # must never be asked
+        for _ in range(20):
+            self.usage.start(NOW - timedelta(minutes=10))
+        outcome = ask.plan(COMMAND)
+        self.assertEqual(outcome.kind, planner.CAPS)
+        self.assertIn("Ask limit reached", outcome.message)
+        self.assertEqual(ask.local.mock_calls, [])
+
     def test_not_a_subscription(self) -> None:
         for auth, kind in (('{"loggedIn": true, "authMethod": "api_key", "apiProvider": "firstParty"}', "not_subscription"),
                            ('{"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty"}', "not_signed_in"),

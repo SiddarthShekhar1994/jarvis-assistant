@@ -52,6 +52,40 @@ class UsageTests(unittest.TestCase):
         self.clock.now = start + timedelta(hours=1, seconds=1)
         self.assertTrue(usage.check().allowed)
 
+    def test_no_limit_is_the_default_and_zero(self) -> None:
+        for usage in (self.log(), self.log(max_per_hour=0, max_per_day=0)):
+            self.assertEqual((usage.max_per_hour, usage.max_per_day), (0, 0))
+        usage = self.log()
+        self.spend(usage, 200, step=timedelta(seconds=10))
+        check = usage.check()
+        self.assertTrue(check.allowed)
+        self.assertEqual((check.no_hour_limit, check.no_day_limit, check.limit, check.message), (True, True, "", ""))
+        self.assertTrue(usage.check(runs=2).allowed)
+        self.assertEqual(usage.counts(), (200, 200))                    # the history is still kept
+        self.assertEqual(len(json.loads(self.path.read_text(encoding="utf-8"))["runs"]), 200)
+
+    def test_only_one_cap_set_only_that_one_refuses(self) -> None:
+        usage = self.log(max_per_hour=3)
+        self.spend(usage, 3, step=timedelta(minutes=1))
+        check = usage.check()
+        self.assertFalse(check.allowed)
+        self.assertEqual((check.no_hour_limit, check.no_day_limit, check.limit), (False, True, "hour"))
+        usage = self.log(max_per_day=2)
+        self.spend(usage, 2, step=timedelta(minutes=1))
+        check = usage.check()
+        self.assertEqual((check.allowed, check.no_hour_limit, check.no_day_limit, check.limit),
+                         (False, True, False, "day"))
+
+    def test_with_no_hourly_cap_bundle_runs_are_not_refused_for_a_reserve(self) -> None:
+        usage = self.log(max_bundle_per_day=20)
+        self.spend(usage, 150, step=timedelta(seconds=5))
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(usage.reserve_kept(3), 0)            # nothing to reserve
+            check = usage.check(runs=1, bundle=1, reserve=usage.reserve_kept(3))
+        self.assertTrue(check.allowed, check.message)
+        capped = self.log(max_per_hour=20, max_per_day=60, max_bundle_per_day=20)
+        self.assertEqual(capped.reserve_kept(3), 3)               # a configured cap keeps the reserve as before
+
     def test_the_61st_run_in_a_day_is_refused(self) -> None:
         usage = self.log(max_per_hour=20, max_per_day=60)
         self.spend(usage, 60, step=timedelta(minutes=10))
@@ -315,7 +349,7 @@ class BundleUsageTests(UsageTests):
         self.path.parent.mkdir(parents=True)
         self.path.write_text(json.dumps({"runs": [{"id": "a1", "at": NOW.isoformat(), "outcome": "ok"}]}),
                              encoding="utf-8")
-        usage = self.log(max_bundle_per_day=20)
+        usage = self.log(max_per_hour=20, max_bundle_per_day=20)
         self.assertEqual(usage.counts(kind=KIND_BUNDLE), (0, 0))
         check = usage.check()
         self.assertEqual((check.left_hour, check.left_bundle_day), (19, 20))

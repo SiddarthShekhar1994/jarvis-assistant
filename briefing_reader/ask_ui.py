@@ -170,6 +170,7 @@ from .ask.research_validate import NO_ANSWER, cards_words, source_card_ids
 from .ask.routes import (MEMORY_ROUTES, NO_ROUTE, ROUTE_BRIEFING, ROUTE_CAPTURE, ROUTE_CODE, ROUTE_DESKTOP,
                          ROUTE_FOLLOWUPS, ROUTE_PLAN, ROUTE_PREP, ROUTE_SETTING, ROUTE_STANDING, RouteFlags, route)
 from .ask.stream import CANCELLED, LIMIT, RESEARCH_CAP
+from .ask.usage import cap_words
 from .config import Config
 from .desktop import executor as desktop_executor
 from .google_auth import PROBLEM_EXPIRED, PROBLEM_SCOPE, PROBLEM_SIGNED_OUT, logged_alias
@@ -679,8 +680,9 @@ class AskController(QObject):
         if self._worker is None and not self._stop.is_set():
             self._worker = _AskWorker(self.planner, self._bridge, self._stop, self._read_mail_needs,
                                       background=self._background_task)
-            logger.info("Ask Jarvis is on (model %s; at most %d planner runs an hour, %d a day)",
-                        self.config.ask.model, self.config.ask.max_per_hour, self.config.ask.max_per_day)
+            logger.info("Ask Jarvis is on (model %s; planner runs an hour: %s, a day: %s)",
+                        self.config.ask.model, cap_words(self.config.ask.max_per_hour),
+                        cap_words(self.config.ask.max_per_day))
             if self._prepares_ahead():
                 self._sweep.start()
         self.refresh()
@@ -1365,7 +1367,8 @@ class AskController(QObject):
             if research_on and web:
                 parts.append(f"{research_left} web research run{'' if research_left == 1 else 's'} left this hour")
             else:
-                parts.append(f"{caps.left_hour} run{'' if caps.left_hour == 1 else 's'} left this hour")
+                parts.append("no run limit" if caps.no_hour_limit
+                             else f"{caps.left_hour} run{'' if caps.left_hour == 1 else 's'} left this hour")
                 if research_on and min(caps.left_research_hour, caps.left_research_day) <= 0:
                     parts.append(RESEARCH_LIMIT_META)
         if not parts:
@@ -1624,7 +1627,9 @@ def _claude_checked(step: LiveStep, ready: Any, caps: Any) -> None:
         step.field("Sign-in", "claude.ai plan (claude auth status)" if auth.ok else
                    f"{auth.method or 'not signed in'} - not a claude.ai plan sign-in")
     if caps is not None:
-        step.field("Runs left", f"{caps.left_hour} this hour, {caps.left_day} today")
+        left_hour = "no limit" if getattr(caps, "no_hour_limit", False) else f"{caps.left_hour}"
+        left_day = "no limit" if getattr(caps, "no_day_limit", False) else f"{caps.left_day}"
+        step.field("Runs left", f"{left_hour} this hour, {left_day} today")
     if ready.ok:
         step.done(STATUS_OK, summary="ready")
     else:

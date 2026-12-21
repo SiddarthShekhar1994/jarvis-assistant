@@ -188,7 +188,8 @@ class FinalPassBase(unittest.TestCase):
         self.folder.mkdir()
         self.t = 1000.0
         self.wall = NOW - timedelta(minutes=10)
-        self.usage = UsageLog(self.root / "ask_usage.json", clock=lambda: datetime.now().astimezone())
+        self.usage = UsageLog(self.root / "ask_usage.json", max_per_hour=20, max_per_day=60,
+                              clock=lambda: datetime.now().astimezone())
 
     def final_pass(self, *runs, **kwargs) -> mp.FinalPass:
         self.runner = FakeRunner(*runs)

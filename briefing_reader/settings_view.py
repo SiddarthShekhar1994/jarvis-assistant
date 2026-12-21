@@ -185,6 +185,15 @@ def _on(value: Any) -> str:
     return "On" if value else "Off"
 
 
+def _request_limits(per_hour: Any, per_day: Any) -> str:
+    """[ask] max_per_hour / max_per_day in words: 0 is no limit."""
+    hour, day = int(per_hour or 0), int(per_day or 0)
+    if hour <= 0 and day <= 0:
+        return "No limit"
+    parts = [f"{hour} an hour" if hour > 0 else "no hourly limit", f"{day} a day" if day > 0 else "no daily limit"]
+    return "Up to " + " and ".join(parts) if hour > 0 and day > 0 else ", ".join(parts)
+
+
 def _percent(value: Any, more: str, less: str) -> str:
     """"+0%" -> "Normal", "+10%" -> "10% faster", "-5%" -> "5% slower"."""
     text = str(value or "").strip()
@@ -289,8 +298,7 @@ def settings_rows(config: Any, group: str, connected: Mapping[str, bool] | None 
                 ("Model", str(getattr(ask, "model", "") or "")),
                 ("Reads the mail a request is about", _yes(getattr(ask, "read_mail", True))),
                 ("Web research", research_words),
-                ("Requests", f"Up to {getattr(ask, 'max_per_hour', 20)} an hour and "
-                 f"{getattr(ask, 'max_per_day', 60)} a day"),
+                ("Requests", _request_limits(getattr(ask, "max_per_hour", 0), getattr(ask, "max_per_day", 0))),
                 ("Keyboard shortcut", _combo(getattr(hotkey, "combo", "")) if getattr(hotkey, "enabled", False)
                  else "Off"),
                 ("Undo after Send or Cancel event", f"{getattr(actions, 'undo_seconds', 5)} seconds"),
