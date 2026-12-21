@@ -1454,9 +1454,13 @@ def from_followups(items: Iterable[Any], *, frame_id: str, now: datetime | None 
             except (TypeError, ValueError, OverflowError):
                 age = ""
         who = getattr(item, "who", "") or getattr(item, "who_address", "") or SENDER_UNKNOWN
-        rows.append({"sender": clean(who, protocol.TITLE_CAP), "time": cut(age, protocol.META_CAP),
-                     "subject": clean(getattr(item, "subject", "") or pictures.NO_SUBJECT, protocol.TITLE_CAP),
-                     "meta": kind.upper(), "unread": False})
+        row = {"sender": clean(who, protocol.TITLE_CAP), "time": cut(age, protocol.META_CAP),
+               "subject": clean(getattr(item, "subject", "") or pictures.NO_SUBJECT, protocol.TITLE_CAP),
+               "meta": kind.upper(), "unread": False}
+        ref = getattr(item, "row_id", "")
+        if protocol.is_followup_ref(ref):        # the name a press on the row asks by
+            row["ref"] = ref
+        rows.append(row)
     if not rows:
         return Built((_frame(frame_id, "mail_list", FOLLOWUPS_TITLE, status="empty",
                              status_text=persona.FOLLOWUPS_EMPTY),))

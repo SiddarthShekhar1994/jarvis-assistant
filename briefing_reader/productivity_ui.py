@@ -512,6 +512,9 @@ class ProductivityController(QObject):
         # A typed question's window ("last 3 weeks"): (days, valid until); its wider scan's rows are kept apart so
         # today's list (scan_days, 14 at most) is never changed by it.
         self._window: tuple[int, datetime] | None = None
+        self._window_timer = QTimer(self)        # the window ends on its own: the list goes back to today's
+        self._window_timer.setSingleShot(True)
+        self._window_timer.timeout.connect(self._end_window)
         self._pending_wide: int | None = None
         self._wide_items: dict[str, list[FollowupItem]] = {}
         self._wide_covers = 0
@@ -564,6 +567,7 @@ class ProductivityController(QObject):
         self._stop.set()
         self._timer.stop()
         self._first_scan_timer.stop()
+        self._window_timer.stop()
         if self._scan_job is not None:
             self._scan_job.cancel.set()
         self._worker.stop()
@@ -587,6 +591,8 @@ class ProductivityController(QObject):
             return
         self.ticks += 1
         now = self._now()
+        if self._window is not None and now >= self._window[1]:
+            self._end_window()           # (a timer that slept with the PC is late)
         locked = self._safe_facts().locked
         if self._locked_last and not locked:
             self._locked_last = False
@@ -1027,6 +1033,26 @@ class ProductivityController(QObject):
             return None
         return window[0]
 
+    def typed_window(self) -> tuple[int, datetime] | None:
+        """The typed question's window while it holds, as (days, valid until): one question's own; None without one."""
+        self._window_days()
+        return self._window
+
+    def _end_window(self) -> None:
+        """WINDOW_KEEP after the question: the window goes and whoever shows the list hears of it."""
+        if self._closed:
+            return
+        window = self._window
+        if window is not None and self._now() < window[1]:
+            self._start_window_timer(window[1])          # early: the rest of the time
+            return
+        self._window = self._pending_wide = None
+        self._window_timer.stop()
+        self._changed()
+
+    def _start_window_timer(self, until: datetime) -> None:
+        self._window_timer.start(max(0, (until - self._now()) // timedelta(milliseconds=1)) + 1)
+
     def _wide_covered(self, days: int) -> bool:
         at = self._wide_at
         return (self._wide_covers >= days and at is not None and self._now() - at < WIDE_FRESH)
@@ -1039,11 +1065,13 @@ class ProductivityController(QObject):
             had = self._window is not None
             self._window = None
             self._pending_wide = None
+            self._window_timer.stop()
             if had:
                 self._changed()                 # the section goes back to today's list
             return
         days = max(1, min(MAX_WINDOW_DAYS, int(days)))
         self._window = (days, self._now() + WINDOW_KEEP)
+        self._start_window_timer(self._window[1])
         if days > self._base_days() and self.scan_on() and not self._wide_covered(days):
             if not self.request_scan("typed_window", days) and self._scan_job is not None:
                 self._pending_wide = days       # a scan is running: this one follows it

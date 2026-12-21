@@ -189,7 +189,8 @@ def substance(frame: dict[str, Any]) -> str:
         elif kind == "mail_thread":
             stable = [body.get("sender", ""), _MAIL_DAY.sub("", str(body.get("time", "") or "")), body.get("text", "")]
         elif kind == "mail_list":
-            stable = [[row.get("sender", ""), row.get("subject", ""), row.get("meta", "")] for row in rows]
+            stable = [[row.get("sender", ""), row.get("subject", ""), row.get("meta", ""), row.get("ref", "")]
+                      for row in rows]                     # (a row that stands for another thread is sent again)
         elif kind == "todos":
             stable = [[row.get("text", ""), row.get("state", ""),
                        row.get("meta", "") if _MORE.fullmatch(str(row.get("meta", "") or "")) else "",

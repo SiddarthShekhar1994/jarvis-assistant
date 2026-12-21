@@ -299,6 +299,7 @@ class DeskController(QObject):
         self._current = 0
         self._synthetic = 0
         self._formed = False                # the desk formed in this session (the hint counts once)
+        self._followups_wanted: tuple[Any] | None = None   # a typed follow-ups question whose list is still being read
         self._readies = 0
         self._started_at = 0.0
         self._watch = ReadingWatch(self.QUIET_S)     # is the owner reading the board? (a new answer parks)
@@ -388,6 +389,9 @@ class DeskController(QObject):
         go_item = getattr(view, "goItemRequested", None)
         if go_item is not None:
             go_item.connect(self._on_go_item)
+        followup = getattr(view, "followupRequested", None)
+        if followup is not None:
+            followup.connect(self._on_followup_row)
         for name, handler in (("laterRequested", self._on_later), ("scheduleRequested", self._on_schedule),
                               ("keepBlockRequested", self._on_keep_block), ("nextUndoRequested", self._on_next_undo),
                               ("weekRequested", self._on_week), ("hackathonRequested", self._on_hackathon),
@@ -877,6 +881,20 @@ class DeskController(QObject):
             return
         opened = go_links.open_with(link, opener)
         self.counts["go_item:opened" if opened else "go_item:refused"] += 1
+
+    def _on_followup_row(self, frame_id: str, ref: str) -> None:
+        """A press on a row of the FOLLOW-UPS frame (board.protocol's "followup" request, checked): only a row this frame
+        has - the frame is a mail list and one of its rows carries the ref - goes to the app (host.on_board_followup),
+        which looks it up in its own follow-ups and shows that row's menu. Counted by word only."""
+        message = self.feed.frame_message(frame_id) or {}
+        rows = (message.get("body") or {}).get("rows") if message.get("kind") == "mail_list" else None
+        handler = getattr(self.host, "on_board_followup", None)
+        if not ref or not callable(handler) or not any(isinstance(item, dict) and item.get("ref") == ref
+                                                        for item in rows or ()):
+            self.counts["followup:refused"] += 1
+            return
+        self.counts["followup:asked"] += 1
+        handler(ref)
 
     def _next_up_row(self, frame_id: str, ref: str) -> dict[str, Any] | None:
         """The open row of a NEXT UP frame the app sent that has ``ref`` (what a Later or Schedule press may be about); None for any
@@ -1530,7 +1548,7 @@ class DeskController(QObject):
         logger.info("Board: a capture's frame went up (%d row(s))", len(getattr(summary, "rows", ()) or ()))
         return made[0] if made else ""
 
-    def on_doc(self, key: str, build: Any, refresh: bool = False) -> str:
+    def on_doc(self, key: str, build: Any, refresh: bool = False, topic: str = "Documents") -> str:
         """Build plan item 5: a document's or sheet's frame (board.frames.from_doc / from_sheet), keyed ``key``
         ("doc:<id>" / "sheet:<id>") so a later one redraws it in its place (its changed light when what it says
         differs). ``refresh``: only when it is on the board already (after a Keep or an agent's rows). Returns the
@@ -1539,7 +1557,7 @@ class DeskController(QObject):
             return ""
         self._synthetic -= 1
         answer = _Answer(self._synthetic, "", format_time(self._now(), hour24=self._hour24()), done=True, say="",
-                         topic="Documents")
+                         topic=topic)
         self._answers[answer.key] = answer
         while len(self._answers) > ANSWERS_KEPT:
             self._answers.pop(next(iter(self._answers)))
@@ -1715,25 +1733,64 @@ class DeskController(QObject):
         return [("todos", build, "", "", "todos")]
 
     def _followup_entries(self, words: str) -> list[tuple[Any, ...]]:
-        """The follow-ups, when the answer speaks of them (the productivity bundle's list, waiting first). With none
-        left, a follow-ups list still on the board is built again empty (a scan dropped its rows, a row was hidden) -
-        only when the list is known to be empty by the app's own rule (a scan ran and none runs now, no account's note,
-        not turned off on this PC: never "Nothing waits on you" from a list nobody read), and never as a new empty
-        frame, also when an earlier frame of the same answer made room by taking the list's group (checked again as it
-        is built)."""
-        controller = getattr(self.host, "productivity", None)
-        if controller is None or not about_followups(words):
+        """The follow-ups, when the answer speaks of them (the productivity bundle's list, waiting first; a typed
+        question's time window while it holds). With none left, a follow-ups list still on the board is built again
+        empty (a scan dropped its rows, a row was hidden) - only when the list is known to be empty by the app's own
+        rule (a scan ran and none runs now, no account's note, not turned off on this PC: never "Nothing waits on you"
+        from a list nobody read), and never as a new empty frame, also when an earlier frame of the same answer made
+        room by taking the list's group (checked again as it is built)."""
+        if not about_followups(words):
             return []
+        listed = self._followups_list()
+        if listed is None:
+            return []
+        _view, rows, known_empty = listed
+        if not rows and (not known_empty or not self.feed.holds("followups")):
+            return []
+        return [("followups", self._followups_build(rows), "", "", "followups")]
+
+    def on_followups(self, put: bool = False) -> None:
+        """The follow-up list changed, or (``put``) a typed request asked for it: the FOLLOW-UPS frame with the typed
+        window's list. ``put`` puts the frame up or draws it again in its place; a list still being read goes up once
+        it lands, while that question's window holds. Otherwise only a frame already on the board is drawn again."""
+        controller = getattr(self.host, "productivity", None)
+        if controller is None:
+            return
+        question = (controller.typed_window(),)
+        if put:
+            self._followups_wanted = question
+        elif self._followups_wanted != question:
+            self._followups_wanted = None            # that question's window is over, or another one was asked
+        wanted = self._followups_wanted is not None
+        if not wanted and not self.feed.holds("followups"):
+            return
+        listed = self._followups_list()
+        if listed is None:
+            return
+        view, rows, known_empty = listed
+        if rows or (known_empty and self.feed.holds("followups")):
+            self._followups_wanted = None
+            self.on_doc("followups", self._followups_build(rows), refresh=not wanted,
+                        topic=board_frames.FOLLOWUPS_TITLE)
+        elif known_empty or view.off or (not view.scanning and (put or view.scanned_at is not None)):
+            self._followups_wanted = None            # nothing to wait for
+
+    def _followups_list(self) -> tuple[Any, list[Any], bool] | None:
+        """(the follow-ups view, its rows, whether it is known to be empty); None when there is none to read."""
+        controller = getattr(self.host, "productivity", None)
+        if controller is None:
+            return None
         try:
-            view = controller.followups()
+            view = controller.followups(windowed=True)
             rows = list(view.rows)
             known_empty = (getattr(view, "scanned_at", None) is not None and not getattr(view, "scanning", False)
                            and not getattr(view, "notes", ()) and not getattr(view, "off", False))
         except Exception as exc:  # noqa: BLE001
             logger.debug("Board: the follow-ups were not read (%s)", type(exc).__name__)
-            return []
-        if not rows and (not known_empty or not self.feed.holds("followups")):
-            return []
+            return None
+        return view, rows, known_empty
+
+    def _followups_build(self, rows: list[Any]) -> Any:
         now = self._now()
 
         def build(frame_id: str) -> Any:
@@ -1741,7 +1798,7 @@ class DeskController(QObject):
                 return board_frames.Built()      # its frame left for this answer's room: no new empty one
             return board_frames.from_followups(rows, frame_id=frame_id, now=now)
 
-        return [("followups", build, "", "", "followups")]
+        return build
 
     # ---- teardown --------------------------------------------------------------------------------------------------
 

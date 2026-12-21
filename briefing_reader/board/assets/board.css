@@ -298,6 +298,8 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   align-items: baseline; padding: 6px 0; border-top: 1px solid var(--line-faint);
 }
 .f-body > .ml-row:first-child { border-top: 0; padding-top: 0; }
+.ml-row.opens { cursor: pointer; }
+.ml-row.opens:focus-visible, :root.keys .ml-row.opens:focus { outline: 2px solid var(--focus); outline-offset: -1px; }
 .ml-dot { width: 6px; height: 6px; border-radius: 50%; align-self: center; }
 .ml-row.unread .ml-dot { background: var(--holo-hi); }
 .ml-sender { min-width: 0; color: var(--ink-1); font: 600 13px/18px var(--font-body); overflow-wrap: anywhere; unicode-bidi: plaintext; }

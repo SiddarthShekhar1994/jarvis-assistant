@@ -1392,6 +1392,33 @@ class FollowupControllerTests(ControllerCase):
         self.assertTrue(steps and steps[-1].status == live.STATUS_OK)   # R6: its own-reads step
         self.assertTrue(any(item.text.startswith("WAITING ON YOU") for item in steps[-1].items))
 
+    def test_a_typed_window_ends_on_its_own(self) -> None:
+        """WINDOW_KEEP after the question the list is today's again, and followupsChanged says so."""
+        c = self.scan_setup()
+        self.assertTrue(c.request_scan("test"))
+        c.set_window(5)
+        self.assertTrue(c._window_timer.isActive())
+        self.assertEqual(c._window_timer.interval(), 30 * 60 * 1000 + 1)
+        self.assertEqual(len(c.followups(windowed=True).rows), 2)         # 3 and 5 days old
+        c.set_window(4)
+        self.assertEqual(len(c.followups(windowed=True).rows), 1)
+        heard = len(self.views)
+        self.clock.advance(29)
+        c._window_timer.timeout.emit()                                    # early: the rest of the time, nothing said
+        self.assertEqual((len(self.views), c._window_timer.interval()), (heard, 60 * 1000 + 1))
+        self.clock.advance(1)
+        self.assertEqual(len(c.followups(windowed=True).rows), 2)         # read before the timer fired ...
+        c._window_timer.timeout.emit()                                    # ... which still says so
+        self.assertEqual(len(self.views), heard + 1)
+        self.assertEqual((c.typed_window(), c._window_timer.isActive()), (None, False))
+        c.set_window(4)
+        self.clock.advance(31)
+        c.tick()                                                          # a timer that slept: the tick ends it
+        self.assertEqual((c.typed_window(), c._window_timer.isActive()), (None, False))
+        c.set_window(4)
+        c.set_window(None)
+        self.assertFalse(c._window_timer.isActive())
+
     def test_a_failing_scan_job_logs_its_kind_and_type_only(self) -> None:
         c = self.scan_setup()
         self.reader.errors = {"thr0000000": ValueError("zq7subj Budget")}

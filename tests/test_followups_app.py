@@ -22,7 +22,9 @@ from PySide6.QtWidgets import QApplication
 
 from briefing_reader import hud, live, persona, ui
 from briefing_reader.ask.modes import MODE_NUDGE, ThreadTarget
+from briefing_reader.followups import row_id_of
 from briefing_reader.gmail import MailReadError
+from tests import board_fakes
 from tests.ask_fakes import FakeScanReader, gmail_message, gmail_thread, plan_stream
 from tests.ui_fakes import NOW, AppHarness, fonts, settle, wait_for
 
@@ -59,15 +61,23 @@ def owed_thread() -> dict:
         msgid="<CAO1@mail.example.edu>", at_ms=at_ms(5), labels=("SENT",))])
 
 
+def window_threads() -> dict:
+    """The two threads of today's list and one 18 days old (only a wider window lists it)."""
+    older = gmail_thread("throld0001", [gmail_message(
+        "msgold0001", sender="Cleo Fu <cleo.fu@example.org>", to=OWN, subject="Zq7subj Poster draft",
+        body="Any news?", msgid="<CAC1@mail.example.org>", at_ms=at_ms(18))])
+    return {"thrwait001": waiting_thread(), "throwed001": owed_thread(), "throld0001": older}
+
+
 def draft(question: str = "", line: str = REPLY) -> list[str]:
     return plan_stream({"say": SAY, "question": question, "lines": [line]})
 
 
 class FollowupsAppCase(unittest.TestCase):
-    def make(self, *runs, reader: FakeScanReader | None = None, extra: str = "", lines=None) -> AppHarness:
+    def make(self, *runs, reader: FakeScanReader | None = None, extra: str = "", lines=None, **more) -> AppHarness:
         threads = {"thrwait001": waiting_thread(), "throwed001": owed_thread()}
         self.reader = reader or FakeScanReader("work", threads, meta=dict(threads), own=(OWN,), confirmed=OWN)
-        kwargs = {"lines": lines} if lines is not None else {}
+        kwargs = dict(more, lines=lines) if lines is not None else dict(more)
         app = AppHarness(self, runs=runs, readers={"work": self.reader}, productivity=True, prod_extra=extra,
                          **kwargs)
         app.reading(autoplay=False)
@@ -112,6 +122,116 @@ class FollowupsAppCase(unittest.TestCase):
         self.assertIsNotNone(self.c._send_hold)
         self.c._send_hold.deadline = time.monotonic() - 0.001
         self.c._on_send_hold_tick()
+
+
+class BoardFollowupTests(FollowupsAppCase):
+    """2026-12-21: the board's FOLLOW-UPS frame follows a typed question's window, and its rows open the row menu."""
+
+    QUESTION = "who am I still waiting on a reply from? check my sent emails from the last 3 weeks"
+
+    def board_app(self) -> None:
+        self.boards: list = []
+        threads = window_threads()
+        self.make(reader=FakeScanReader("work", threads, meta=dict(threads), own=(OWN,), confirmed=OWN),
+                  board_factory=board_fakes.stand_in_factory(self.boards))
+        self.reading.set_tab(ui.SCREEN_HOME)
+        self.scan()
+
+    def typed(self, text: str) -> None:
+        bar = self.reading.command_bar
+        bar.set_text(text)
+        bar.input.returnPressed.emit()
+        settle()
+
+    def lists(self) -> list:
+        frames = self.boards[0].frames_sent().values() if self.boards else ()
+        return [frame for frame in frames if frame["kind"] == "mail_list"]
+
+    def who(self) -> list:
+        (frame,) = self.lists()
+        return [row["sender"] for row in frame["body"]["rows"]]
+
+    def end_window(self) -> None:
+        self.app.clock.advance(31)
+        self.c.productivity._window_timer.timeout.emit()
+        settle()
+
+    def test_the_typed_question_puts_the_window_s_list_up_and_its_end_takes_it_back(self) -> None:
+        self.board_app()
+        self.assertEqual(self.lists(), [])                          # a scan alone never puts a frame up
+        self.typed(self.QUESTION)
+        self.assertEqual(self.who(), ["Cleo Fu", "Ana Fu", "Ben Fu"])
+        (frame,) = self.lists()
+        self.assertEqual((frame["title"], frame["meta"]), ("Follow-ups", persona.followups_meta(2, 1)))
+        self.end_window()
+        self.assertEqual(self.who(), ["Ana Fu", "Ben Fu"])          # the same frame, today's list
+        self.assertEqual(self.lists()[0]["id"], frame["id"])
+        self.assertEqual([info.who for info in self.rows()], ["Ana Fu", "Ben Fu"])
+
+    def test_a_wider_scan_that_lands_later_fills_the_frame(self) -> None:
+        self.board_app()
+        worker, held = self.c.productivity._worker, []
+        with mock.patch.object(worker, "put", side_effect=held.append):
+            self.typed(self.QUESTION)
+        self.assertEqual(self.lists(), [])                          # nothing read for 21 days yet
+        for job in held:
+            worker.put(job)
+        settle()
+        self.assertEqual(self.who(), ["Cleo Fu", "Ana Fu", "Ben Fu"])
+
+    def test_a_frame_already_up_is_drawn_again_when_the_wider_scan_lands(self) -> None:
+        self.board_app()
+        self.typed("any follow-ups?")
+        (frame,) = self.lists()
+        self.assertEqual(self.who(), ["Ana Fu", "Ben Fu"])
+        worker, held = self.c.productivity._worker, []
+        with mock.patch.object(worker, "put", side_effect=held.append):
+            self.typed(self.QUESTION)
+        self.assertEqual(self.who(), ["Ana Fu", "Ben Fu"])
+        for job in held:
+            worker.put(job)
+        settle()
+        self.assertEqual(self.who(), ["Cleo Fu", "Ana Fu", "Ben Fu"])
+        self.assertEqual(self.lists()[0]["id"], frame["id"])
+
+    def test_a_question_whose_window_ended_before_the_scan_landed_puts_nothing_up(self) -> None:
+        self.board_app()
+        worker, held = self.c.productivity._worker, []
+        with mock.patch.object(worker, "put", side_effect=held.append):
+            self.typed(self.QUESTION)
+        self.end_window()
+        for job in held:
+            worker.put(job)
+        settle()
+        self.assertEqual(self.lists(), [])
+
+    def test_a_row_of_the_frame_opens_the_row_s_menu_at_the_cursor(self) -> None:
+        self.board_app()
+        self.typed(self.QUESTION)
+        (frame,) = self.lists()
+        row = frame["body"]["rows"][0]                              # the older one: only the wider list has it
+        board = self.boards[0]
+        with mock.patch.object(self.c, "_popup", wraps=self.c._popup) as popup:
+            self.assertTrue(board.request("followup", id=frame["id"], ref=row["ref"]))
+        menu, anchor = popup.call_args.args
+        self.assertIsNone(anchor)                                   # the FOLLOW-UPS section is not on screen
+        found = {action.text(): action for action in menu.actions() if action.text()}
+        menu.close()
+        self.assertEqual(list(found), ["Draft a reply", "Tell Jarvis what to say...", "Open in Gmail",
+                                       "Hide for 3 days", "Hide until something new arrives"])
+        found["Hide until something new arrives"].trigger()      # (the harness time is past: 3 days expire at once)
+        settle()
+        self.assertEqual(self.who(), ["Ana Fu", "Ben Fu"])          # hidden: the frame follows
+
+    def test_a_ref_the_frame_was_not_sent_opens_nothing(self) -> None:
+        self.board_app()
+        self.typed("any follow-ups?")
+        (frame,) = self.lists()
+        older = row_id_of("work", "throld0001")
+        with mock.patch.object(self.c, "_popup") as popup:
+            self.assertTrue(self.boards[0].request("followup", id=frame["id"], ref=older))     # the protocol's own check passes
+        popup.assert_not_called()
+        self.assertEqual(self.c.look.desk.counts["followup:refused"], 1)
 
 
 class ScanAndDraftTests(FollowupsAppCase):

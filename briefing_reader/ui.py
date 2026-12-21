@@ -15995,12 +15995,24 @@ class AppController(QObject):
                                               empty_text=empty, waiting_label=FOLLOWUPS_WAITING_LABEL,
                                               owed_label=FOLLOWUPS_OWED_LABEL))
 
+    def _board_followups(self, put: bool = False) -> None:
+        """The board's FOLLOW-UPS frame (desk_ui.on_followups), while the new look's board is there."""
+        desk = getattr(getattr(self, "look", None), "desk", None)
+        if desk is not None:
+            desk.on_followups(put)
+
+    def on_board_followup(self, row_id: str) -> None:
+        """A row of the board's FOLLOW-UPS frame was pressed (desk_ui, after the page's "followup" request and its
+        check): the same menu as the FOLLOW-UPS section's row."""
+        self._on_followup_activated(row_id)
+
     def _on_followups_changed(self, view: Any) -> None:
         """A scan or a re-fetch landed, a row was hidden: the section follows; after a scan ACTIVITY gets
         one row of counts when they changed (never a subject or a name)."""
         if self.state == STATE_QUITTING:
             return
         self._render_followups()
+        self._board_followups()
         if view is None or view.scanning or view.scanned_at is None or view.off:
             return
         self.rundown.inputs_landed()     # a rundown made before the first scan landed is made again with it (once)
@@ -16036,7 +16048,7 @@ class AppController(QObject):
             lambda _checked=False: self._prod_call("hide", row_id, days=3))
         menu.addAction(FOLLOWUP_MENU_HIDE_NEW).triggered.connect(
             lambda _checked=False: self._prod_call("hide", row_id, days=None))
-        self._popup(menu, widget)
+        self._popup(menu, widget if widget is not None and widget.isVisible() else None)    # None: at the cursor
 
     def _popup(self, menu: QMenu, anchor: QWidget | None) -> None:
         old, self._followup_menu = self._followup_menu, menu
@@ -16576,6 +16588,7 @@ class AppController(QObject):
         self._jarvis(answer, tone=hud.TONE_DONE, link=link)
         if self.ask is not None:
             self.ask.show_note(answer)
+        self._board_followups(put=True)
         logger.info("Follow-ups: answered a typed request (no run)")
 
     # ---- Memory (the productivity bundle) -------------------------------------------------------
