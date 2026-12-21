@@ -64,6 +64,13 @@ class AddressTests(unittest.TestCase):
         down.note(st.RunResult(failure=st.failure(st.TIMEOUT, "timeout")))
         self.assertIsNotNone(down.active())
 
+    def test_an_error_after_claude_wrote_something_is_not_down(self) -> None:
+        down = backup.DownMemory(lambda: NOW)
+        down.note(st.RunResult(failure=st.failure(st.ERROR), stats=st.RunStats(output_tokens=12)))
+        self.assertIsNone(down.active())
+        down.note(st.RunResult(failure=st.failure(st.ERROR), stats=st.RunStats()))
+        self.assertEqual(down.active()[0], st.ERROR)
+
 
 class ReachTests(unittest.TestCase):
     def reach(self, connect: Any, env: dict | None = None, clock: Any = time.monotonic) -> backup.Reach:
@@ -226,6 +233,46 @@ class CappedReadTests(unittest.TestCase):
         steps = stream_.snapshot()[0].steps
         self.assertEqual([(found.title, [field.label for field in found.fields], found.status) for found in steps],
                          [("Calendar", ["Window"], live.STATUS_RUNNING)])
+
+
+class WhileReachableTests(unittest.TestCase):
+    """A Google read before Claude's run: given up on only when Claude can't be reached and this PC can answer."""
+
+    def setUp(self) -> None:
+        self.release = threading.Event()
+        self.addCleanup(self.release.set)
+        patch = mock.patch.object(backup, "READ_FROM_S", 0.1)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def reach(self, *, up: bool = False, ready: bool = True) -> backup.Reach:
+        def connect(address: Any, timeout: float) -> Socket:
+            if up:
+                return Socket()
+            raise OSError("no route")
+
+        return backup.Reach(lambda: {}, ready=lambda: ready, connect=connect)
+
+    def test_a_result_and_an_exception_pass_through(self) -> None:
+        self.assertEqual(backup.while_reachable(lambda: 7, self.reach()), 7)
+        with self.assertRaises(ZeroDivisionError):
+            backup.while_reachable(lambda: 1 / 0, self.reach())
+
+    def test_a_hung_read_is_given_up_on_when_claude_cant_be_reached(self) -> None:
+        began = time.monotonic()
+        with self.assertRaises(backup.GaveUp):
+            backup.while_reachable(lambda: self.release.wait(10), self.reach())
+        self.assertLess(time.monotonic() - began, 3.0)
+
+    def test_a_slow_read_is_waited_for_while_claude_answers_or_nothing_else_can(self) -> None:
+        for reach in (self.reach(up=True), self.reach(ready=False)):
+            self.assertEqual(backup.while_reachable(lambda: self.release.wait(0.6) or "read", reach), "read")
+
+    def test_cancel_ends_the_wait(self) -> None:
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(backup.GaveUp):
+            backup.while_reachable(lambda: self.release.wait(10), self.reach(up=True), cancel)
 
 
 if __name__ == "__main__":

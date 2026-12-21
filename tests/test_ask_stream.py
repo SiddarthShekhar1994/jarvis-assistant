@@ -714,9 +714,24 @@ class UnreachableTests(Engine):
 
     def test_never_once_claude_answered(self) -> None:
         answered = self.lines(stream("success")[1], api_retry(3), api_retry(4))
-        self.assertEqual(self.run_until(answered, down=True).failure.kind, TIMEOUT)
+        late = self.run_until(answered, down=True).failure
+        self.assertEqual((late.kind, late.detail), (TIMEOUT, st.TIMEOUT_WORKING))
         self.assertEqual(self.asked, [])
         self.assertIsNone(self.run_until(stream("success"), down=True).failure)
+
+    def test_never_stopped_when_this_pc_cant_answer(self) -> None:
+        class NoBackup:
+            def __call__(self) -> bool:
+                return True
+
+            def may_stop(self) -> bool:
+                return False
+
+        silent = self.run_until(self.lines(), NoBackup()).failure
+        self.assertEqual((silent.kind, silent.detail), (TIMEOUT, "timeout"))
+        good = stream("success")                       # Claude Code gets through at last: its answer counts
+        self.assertIsNone(self.run_until([good[0], api_retry(1), api_retry(2), api_retry(3), *good[1:]],
+                                         NoBackup()).failure)
 
     def test_without_it_a_run_is_as_before(self) -> None:
         self.stuck = FakeProcess(self.lines(api_retry(1), api_retry(2), api_retry(3)), clock=self.clock, hang=True)

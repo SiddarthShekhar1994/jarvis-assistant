@@ -5,6 +5,7 @@ a run has said nothing; stream.run_cli stops the run early on a no.
 ``DownMemory``: Claude just couldn't be used, so the next Ask goes straight to this PC for a little while.
 ``caps_words``: why Ask's own count refused, for the label.
 ``capped`` and ``Gate``: the calendar read for the model on this PC, given up on when it is slow.
+``while_reachable``: a Google read before Claude's run, given up on once Claude can't be reached either.
 
 Nothing here logs anything but error types.
 """
@@ -24,7 +25,7 @@ from urllib.parse import urlsplit
 from ..live import NO_STEP, LiveStep, LiveTask
 from ..local_llm import TEST_GUARD_ENV
 from .stream import (ERROR, GARBLED, GUARD, LIMIT, MAX_TURNS, NO_INIT, NOT_SIGNED_IN, OFFLINE, SCHEMA_RETRIES,
-                     SERVER_BUSY, TIMEOUT, TIMEOUT_WORKING, RunResult, clock_words)
+                     SERVER_BUSY, TIMEOUT, TIMEOUT_WORKING, RunResult, clock_words, failure)
 from .usage import LIMIT_DAY, LIMIT_HOUR, CapCheck
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,7 @@ REACH_GIVE_UP_S = 4.0            # nothing connected in this long (a name lookup
 REMEMBER_S = 30.0
 REMEMBER_LIMIT_S = 300.0         # a plan limit: until it resets, at most this long
 CALENDAR_CAP_S = 2.5
+READ_FROM_S = 1.0                # a Google read still going after this: can Claude be reached at all?
 # A run that ended like this did reach Claude.
 _ANSWERED = (GARBLED, SCHEMA_RETRIES, MAX_TURNS)
 
@@ -150,8 +152,8 @@ class DownMemory:
             return
         if not mark or not result.started:
             return
-        if failure.detail == TIMEOUT_WORKING:       # Claude was answering: slow, not down
-            return
+        if failure.detail == TIMEOUT_WORKING or (failure.kind == ERROR and result.stats.output_tokens > 0):
+            return                                  # Claude was answering: slow, or stuck on this one request
         now = self._clock()
         if failure.kind == LIMIT:
             resets = result.limit.resets_at if result.limit is not None else None
@@ -235,3 +237,41 @@ def capped(work: Callable[[], Any], cap_s: float, cancel: threading.Event | None
     while not done.wait(0.05) and time.monotonic() < until and not (cancel is not None and cancel.is_set()):
         pass
     return found[0] if done.is_set() and found else None
+
+
+def unreachable_result() -> RunResult:
+    """What a run stopped early for that reason ends as, for an Ask that never got to its run."""
+    return RunResult(failure=failure(OFFLINE, "unreachable"), started=True)
+
+
+class GaveUp(Exception):
+    """A read before Claude's run was given up on: Claude can't be reached (or Cancel was clicked)."""
+
+
+def while_reachable(work: Callable[[], Any], unreachable: Reach, cancel: threading.Event | None = None) -> Any:
+    """``work()``, a Google read, on a thread of its own: its result, or its exception. On a network that hangs one such
+    read takes a minute or more, before Claude is even asked: one still going after READ_FROM_S has ``unreachable``
+    asked too, and is given up on (GaveUp; the thread is left to finish and its result dropped) when Claude can't be
+    reached and the model on this PC can answer. While Claude can be reached it is waited for, however slow."""
+    done = threading.Event()
+    found: list[Any] = []
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            found.append(work())
+        except Exception as exc:  # noqa: BLE001 - raised again where it was asked for
+            raised.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=run, name="ask-read", daemon=True).start()
+    began = time.monotonic()
+    while not done.wait(0.05):
+        if cancel is not None and cancel.is_set():
+            raise GaveUp
+        if time.monotonic() - began >= READ_FROM_S and unreachable() and unreachable.may_stop():
+            raise GaveUp
+    if raised:
+        raise raised[0]
+    return found[0]

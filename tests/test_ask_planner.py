@@ -10,6 +10,7 @@ import json
 import logging
 import tempfile
 import threading
+import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -3465,6 +3466,60 @@ class ClaudeDownTests(PlannerTestCase):
         self.assertEqual(outcome.message, "Answered on this PC by a simpler model (Claude can't be reached)")
         self.assertTrue(self.runner.processes[0].killed)
         self.assertLess(self.clock() - began, 5)
+
+    def hang_the_calendar(self, ask: AskPlanner, *, up: bool) -> list[str]:
+        """Every calendar read hangs until the test ends (or, with Claude reachable, for a moment)."""
+        release, reads = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def event_briefs(alias: str, *_args: Any) -> tuple[list[Any], str]:
+            reads.append(alias)
+            release.wait(0.5 if up else 20)
+            return [], "yes"
+
+        def connect(address: Any, timeout: float) -> Any:
+            if not up:
+                raise OSError("no route")
+            return mock.Mock()
+
+        self.sources.event_briefs = event_briefs
+        ask._reach = planner.backup.Reach(lambda: {}, ready=lambda: not ask._backup_reason(), connect=connect)
+        patch = mock.patch.object(planner.backup, "READ_FROM_S", 0.1)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return reads
+
+    def test_a_hung_calendar_with_claude_unreachable_is_answered_on_this_pc(self) -> None:
+        ask = self.make(self.good())
+        ask.local = Backup()
+        reads = self.hang_the_calendar(ask, up=False)
+        began = time.monotonic()
+        outcome = self.ask_at(ask, 0)
+        self.assertLess(time.monotonic() - began, 5.0)
+        self.assertEqual((outcome.ok, outcome.local.reason, outcome.local.agenda, outcome.runs), (True, "offline", -1, 0))
+        self.assertEqual((len(self.runner.started), reads), (0, ["personal"]))     # no run, no second read
+        self.assertEqual(ask._down.active()[0], "offline")
+
+    def test_a_slow_calendar_is_waited_for_when_claude_can_be_reached_or_this_pc_cant_answer(self) -> None:
+        ask = self.make(self.good())
+        ask.local = Backup()
+        self.hang_the_calendar(ask, up=True)
+        self.assertEqual((self.ask_at(ask, 0).say, ask.local.asked), ("Done.", 0))
+        self.setUp()
+        ask = self.make(self.good())
+        ask.local = Backup(why=local_llm.ERR_NOT_RUNNING)
+        self.hang_the_calendar(ask, up=True)
+        ask._reach._connect = mock.Mock(side_effect=OSError("no route"))
+        self.assertEqual((self.ask_at(ask, 0).say, ask.local.asked), ("Done.", 0))
+
+    def test_cancel_during_a_hung_calendar_read(self) -> None:
+        ask = self.make(self.good())
+        ask.local = Backup()
+        self.hang_the_calendar(ask, up=False)
+        cancel = threading.Event()
+        threading.Timer(0.05, cancel.set).start()
+        outcome = ask.plan(COMMAND, cancel=cancel)
+        self.assertEqual((outcome.kind, ask.local.asked, ask._down.active()), (planner.CANCELLED, 0, None))
 
     def test_a_planner_modes_failure_never_marks_claude_down_and_a_good_run_clears_it(self) -> None:
         ask = self.make(self.failing(), self.failing(), self.good())

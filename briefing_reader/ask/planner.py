@@ -170,6 +170,7 @@ import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -1469,7 +1470,7 @@ class AskPlanner:
         ask = self.config.ask
         timing = getattr(self._reads, "timing", None)
         began = self._monotonic()
-        accounts = self.sources.accounts()
+        accounts = self._google(self.sources.accounts, cancel)
         if timing is not None:
             timing.accounts_s = self._monotonic() - began
         start, end = day_window(now, ask.days_back, ask.days_ahead)
@@ -1485,10 +1486,11 @@ class AskPlanner:
                 updated.append(account)
                 continue
             if callable(recent):   # sources that keep no recent read (tests) read every time
-                briefs, status, age = recent(account.alias, start, end, ask.calendars)
+                briefs, status, age = self._google(partial(recent, account.alias, start, end, ask.calendars), cancel)
                 oldest = max(oldest, age)
             else:
-                briefs, status = self.sources.event_briefs(account.alias, start, end, ask.calendars)
+                briefs, status = self._google(
+                    partial(self.sources.event_briefs, account.alias, start, end, ask.calendars), cancel)
             if status == "yes":
                 events[account.alias] = tuple(briefs)
             _calendar_account(calendar, account.alias, status, briefs if status == "yes" else None)
@@ -1507,14 +1509,21 @@ class AskPlanner:
             for ref in briefing_threads(command, briefing.pending, readable):
                 if cancel is not None and cancel.is_set():
                     break
-                thread = self._read_thread(ref.account, ref.thread_id, notes, live, WHY_BRIEFING, threads_shown)
+                thread = self._read_thread(ref.account, ref.thread_id, notes, live, WHY_BRIEFING, threads_shown, cancel)
                 if thread is not None:
                     threads.append(thread)
-        ctx = AskContext(now=now, time_zone=self.sources.time_zone(), command=command, accounts=tuple(updated),
+        ctx = AskContext(now=now, time_zone=self._google(self.sources.time_zone, cancel), command=command,
+                         accounts=tuple(updated),
                          events=events, briefing=briefing, mail=tuple(trim_threads(threads)), owner=self._owner(),
                          memory=self._memory_notes(), conversation=tuple(conversation),
                          files=self._named_files(command))
         return ctx, notes
+
+    def _google(self, read: Callable[[], Any], cancel: threading.Event | None) -> Any:
+        """One Google read for an Ask's context. While the model on this PC may answer instead (_plan sets
+        ``_reads.reach``), it is given up on once Claude can't be reached either: raises backup.GaveUp."""
+        reach = getattr(self._reads, "reach", None)
+        return read() if reach is None else backup.while_reachable(read, reach, cancel)
 
     def _named_files(self, command: str) -> tuple[Any, ...]:
         """The files ``command`` names by their full path, read or refused (() without a reader; never raises)."""
@@ -1554,14 +1563,17 @@ class AskPlanner:
         return bool(getattr(display, "hour24", False))
 
     def _read_thread(self, alias: str, thread_id: str, notes: list[str], live: LiveTask = NO_TASK, why: str = "",
-                     threads_shown: dict[tuple[str, str], LiveStep] | None = None) -> MailThread | None:
+                     threads_shown: dict[tuple[str, str], LiveStep] | None = None,
+                     cancel: threading.Event | None = None) -> MailThread | None:
         step = _thread_step(live, alias, thread_id, why)
         reader = self.sources.reader(alias)
         if reader is None:
             step.done(STATUS_BLOCKED, summary=f"Not read: Jarvis can't read the {alias} account's mail")
             return None
         try:
-            thread = thread_from_api(reader.thread(thread_id), alias)
+            thread = thread_from_api(self._google(partial(reader.thread, thread_id), cancel), alias)
+        except backup.GaveUp:
+            raise
         except GmailError as exc:
             note = f"Jarvis couldn't read a {alias} thread ({exc})"
             if note not in notes:
@@ -1625,7 +1637,7 @@ class AskPlanner:
             if slot and getattr(self.engine, "prestart", None) is not None:   # the same
                 extra["slot"] = slot
             unreachable = None
-            if not mode and self.local is not None and getattr(self.local, "fallback", True):
+            if not mode and self._backup_on():
                 unreachable = extra["unreachable"] = self._reach.begin()   # stop early when Claude can't be reached
             if timing is not None and number == 1:
                 timing.sent_s = self._monotonic() - timing.started
@@ -1684,6 +1696,7 @@ class AskPlanner:
         started = self._monotonic()
         self._reads.calendar = None
         self._reads.ctx = None
+        self._reads.hung = False              # its calendar read was given up on: not tried a second time
         self._reads.run = ""                  # this Ask's last run (an earlier Ask's is never relabelled)
         self._reads.timing = _AskTiming(started)
         words = " ".join((command or "").split())[:COMMAND_CAP]
@@ -1905,7 +1918,13 @@ class AskPlanner:
         if callable(ahead):
             ahead()                                   # alongside the context: the run asks again only if it is old
         timing = getattr(self._reads, "timing", None)
-        ctx, notes = self._context(command, briefing, now, on_stage, cancel, live, shown, conversation)
+        self._reads.reach = self._reach.begin() if self._backup_on() else None
+        try:
+            ctx, notes = self._context(command, briefing, now, on_stage, cancel, live, shown, conversation)
+        except backup.GaveUp:
+            return self._gave_up(cancel, live)
+        finally:
+            self._reads.reach = None
         if followups is not None:                     # a question about replies / follow-ups: the list's rows
             followups = readable_followups(followups, ctx.accounts) if self.config.ask.read_mail else None
         if followups is not None:
@@ -2194,10 +2213,26 @@ class AskPlanner:
 
     # ---- answers on this PC (local_llm) -----------------------------------------------------
 
+    def _backup_on(self) -> bool:
+        return self.local is not None and bool(getattr(self.local, "fallback", True))
+
+    def _gave_up(self, cancel: threading.Event | None, live: LiveTask) -> AskOutcome:
+        """The context's Google read hung and Claude can't be reached (or Cancel was clicked): no run, and the model on
+        this PC answers without reading the calendar a second time."""
+        if cancel is not None and cancel.is_set():
+            live.current().done(STATUS_CANCELLED, summary="Cancel clicked")
+            return AskOutcome(False, CANCELLED, "Cancelled; nothing was proposed")
+        live.current().done(STATUS_WARN, summary="Not read: no answer from the network")
+        logger.info("Ask: Google did not answer and Claude can't be reached; not asked")
+        self._reads.hung = True
+        result = backup.unreachable_result()
+        self._down.note(result)
+        return AskOutcome(False, result.failure.kind, result.failure.message)
+
     def _backup_reason(self) -> str:
         """"" when the model on this PC may answer an Ask and can, else why not (local_llm.ERR_*); never raises."""
         local = self.local
-        if local is None or not getattr(local, "fallback", True):
+        if not self._backup_on():
             return local_llm.ERR_OFF
         try:
             return local.reason()
@@ -2281,7 +2316,8 @@ class AskPlanner:
             logger.info("Local model: not loaded ahead (%s)", type(exc).__name__)
         now = self.clock()
         ctx = getattr(self._reads, "ctx", None)
-        if ctx is None:              # Claude refused before any read (or "local:"): read now, the briefing never
+        if ctx is None and not getattr(self._reads, "hung", False):
+            # Claude refused before any read (or "local:"): read now, the briefing never
             ctx = self._calendar_now(now, cancel, live)
         if cancel is not None and cancel.is_set():
             return AskOutcome(False, CANCELLED, "Cancelled; nothing was answered")
