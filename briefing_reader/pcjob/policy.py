@@ -54,6 +54,7 @@ INPUT_KEYS = frozenset({
     "command", "description", "run_in_background", "timeout",
 })
 MAX_DESCRIPTION_CHARS = 2000
+MAX_TIMEOUT_MS = 3_600_000                # a timeout above an hour is not a request Jarvis understands
 ENV_NAMES = frozenset({
     "appdata", "localappdata", "programdata", "programfiles", "public", "systemroot", "temp", "userprofile",
 })
@@ -1515,7 +1516,7 @@ def _check_input(tool: Any, given: Any) -> str:
         return K_INPUT
     if "timeout" in given:
         timeout = given["timeout"]
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout != timeout or timeout <= 0:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout != timeout or not 0 < timeout <= MAX_TIMEOUT_MS:
             return K_INPUT
     if "run_in_background" in given and given["run_in_background"] is not False:
         return K_INPUT

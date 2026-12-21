@@ -1,0 +1,12 @@
+{
+  "disableAllHooks": true,
+  "disableClaudeAiConnectors": true,
+  "autoMemoryEnabled": false,
+  "permissions": {
+    "ask": ["PowerShell(*)"],
+    "deny": [
+      "Bash", "Edit", "Write", "Read", "Glob", "Grep", "NotebookEdit", "WebFetch", "WebSearch",
+      "Agent(claude)", "Agent(Explore)", "Agent(general-purpose)", "Agent(Plan)", "Agent(statusline-setup)"
+    ]
+  }
+}

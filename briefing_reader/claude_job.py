@@ -230,6 +230,8 @@ class ClaudeJob:
 
     def answer(self, ask_id: str, choice: str) -> bool:
         """The owner's click on the card that is shown. False when it is not the one shown, or the job has ended."""
+        if not isinstance(choice, str) or not isinstance(ask_id, str):
+            return False                               # a click is two words; anything else is no click (never a TypeError)
         outcome = self.ANSWERS.get(choice)
         if outcome is None:
             return False
@@ -452,11 +454,16 @@ class ClaudeJob:
                     pending.event.set()
             self._cond.notify_all()
         if process is not None:
-            try:
-                process.kill()
-            except OSError:
-                pass
+            self._alone("kill", process.kill)
         return True
+
+    def _alone(self, step: str, run: Callable[[], Any]) -> None:
+        """One clean-up step: whatever it raises is logged by its type name and nothing else is skipped."""
+        try:
+            run()
+        except Exception as exc:  # noqa: BLE001 - the next steps must still run (a missing config file is no news)
+            if not isinstance(exc, FileNotFoundError):
+                logger.warning("%s %s: the end's %s step failed (%s)", self.NAME, self.job_id, step, type(exc).__name__)
 
     def _wrap_up(self) -> None:
         with self._lock:
@@ -464,22 +471,16 @@ class ClaudeJob:
             self._sealing()
             status, reason, restore = self._end or (cstate.FAILED, "internal", "")
         process, self._process = self._process, None
-        if process is not None:
-            try:
-                process.kill()
-                process.wait(5.0)
-                process.close()
-            except OSError:
-                pass
+        if process is not None:                        # each clean-up step stands alone: one that raises never skips the next
+            self._alone("kill", process.kill)
+            self._alone("wait", lambda: process.wait(5.0))
+            self._alone("close", process.close)
         endpoint = self._endpoint
         if endpoint is not None:
-            endpoint.close()
+            self._alone("endpoint", endpoint.close)
         self._carry_out(status, restore)
-        try:
-            (self._job_dir / MCP_FILE).unlink()
-        except OSError:
-            pass
-        self._tidy(restore)
+        self._alone("config file", (self._job_dir / MCP_FILE).unlink)
+        self._alone("tidy", lambda: self._tidy(restore))
         with self._lock:
             self.state.finish(status, reason, self._clock())
             took = self.state.ended_at - self._started
