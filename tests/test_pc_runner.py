@@ -6,6 +6,7 @@ folder is a temp folder and every name is invented."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -34,8 +35,10 @@ from briefing_reader.pcjob import argv as pc_argv  # noqa: E402
 from briefing_reader.pcjob import decision as dec  # noqa: E402
 from briefing_reader.pcjob import policy  # noqa: E402
 from briefing_reader.pcjob import runner as pcrun  # noqa: E402
+from briefing_reader.pcjob import security as sec  # noqa: E402
 from briefing_reader.pcjob import state as pstate  # noqa: E402
 from tests.test_claude_job import RecordingRunner  # noqa: E402
+from tests.test_pc_security import Table as WindowsTable  # noqa: E402
 from tests.test_coder_runner import process_gone  # noqa: E402
 
 FAKE_CLI = Path(__file__).resolve().parent / "pc_fake_cli.py"
@@ -67,8 +70,75 @@ class FakeRunner:
         return self.real.start([sys.executable, "-B", str(FAKE_CLI), *argv[1:]], stdin_text=stdin_text, env=env, cwd=cwd)
 
 
+STEADY = sec.SecurityState(sec.ON, sec.ON, sec.ON, sec.ON, sec.ON, sec.ON, sec.SECURE)       # the known start state of the PC
+SENTINEL_SECURITY = "SENTINEL-SECURITY-READER"
+
+
+class FakeSecurity:
+    """The security reader of a test: ``state`` is what read() answers. ``flip(field=word)`` changes it, ``raises`` makes read()
+    raise, ``hang()`` makes it wait until ``release()``. ``reads`` counts the calls, ``most`` the most that were inside at once."""
+
+    def __init__(self, state: sec.SecurityState = STEADY) -> None:
+        self.state = state
+        self.raises = False
+        self.script: list[Any] = []                      # what the next reads answer instead (a state, or an Exception), in order
+        self.times: list[float] = []                     # when each read began
+        self.scripted_at: list[int] = []                 # the index (in times) of each read that took an answer from the script
+        self.events: list[str] | None = None             # a list shared with a test: each read adds "read"
+        self.reads = 0
+        self.most = 0
+        self._inside = 0
+        self._hanging = threading.Event()
+        self._gate = threading.Event()
+        self._lock = threading.Lock()
+
+    def flip(self, **fields: str) -> None:
+        self.state = dataclasses.replace(self.state, **fields)
+
+    def flip_part(self, name: str, value: str) -> None:
+        self.state = dataclasses.replace(self.state, parts=tuple((each, value if each == name else was)
+                                                                 for each, was in self.state.parts))
+
+    def once(self, *answers: Any) -> None:
+        """The next reads answer these (a state, or an Exception to raise), then it is back to ``state``."""
+        self.script.extend(answers)
+
+    def hang(self) -> None:
+        self._hanging.set()
+
+    def release(self) -> None:
+        self._gate.set()
+
+    def read(self) -> sec.SecurityState:
+        with self._lock:
+            self.reads += 1
+            self.times.append(time.monotonic())
+            if self.events is not None:
+                self.events.append("read")
+            self._inside += 1
+            self.most = max(self.most, self._inside)
+            answer = None
+            if self.script:
+                answer = self.script.pop(0)
+                self.scripted_at.append(len(self.times) - 1)
+        try:
+            if self._hanging.is_set():
+                self._gate.wait(60)
+            if isinstance(answer, Exception):
+                raise answer
+            if answer is not None:
+                return answer
+            if self.raises:
+                raise RuntimeError(SENTINEL_SECURITY)
+            return self.state
+        finally:
+            with self._lock:
+                self._inside -= 1
+
+
 class JobCase(unittest.TestCase):
     def setUp(self) -> None:
+        self.security = FakeSecurity()
         self.root = Path(tempfile.mkdtemp(prefix="pc-run-"))
         self.fake_log = self.root / "fake.log"
         self.pids = self.root / "pids.txt"
@@ -80,6 +150,7 @@ class JobCase(unittest.TestCase):
         self.owners: list[threading.Thread] = []
 
     def tearDown(self) -> None:
+        self.security.release()
         for job in self.jobs:
             job.stop("teardown")
             job.join(20)
@@ -94,7 +165,8 @@ class JobCase(unittest.TestCase):
         self.runner = runner if runner is not None else FakeRunner(scenario)
         settings: dict[str, Any] = dict(poll_s=0.05, connect_s=5.0, init_s=20.0, exit_grace_s=4.0, settle_s=0.3, card_wait_s=30.0,
                                         wall_s=120.0, job_dir=self.job_dir, job_id="j1", jarvis_dirs=corpus.JARVIS_DIRS,
-                                        disk=self.disk, on_change=lambda: self.changes.append(1), elevated=lambda: False,
+                                        disk=self.disk, security=self.security, on_change=lambda: self.changes.append(1),
+                                        elevated=lambda: False,
                                         environ={**os.environ, **corpus.ENVIRON})
         settings.update(options)
         job = pcrun.PcJob(words, self.runner, "claude-fake.exe", corpus.RecordedParser(DATA["entries"]), **settings)
@@ -149,7 +221,13 @@ class JobCase(unittest.TestCase):
     def gone(self) -> bool:
         """The fake and its sleeper child are both dead (the whole tree was killed)."""
         self.until(self.pids.is_file, "the pids")
-        return all(process_gone(int(pid)) for pid in self.pids.read_text(encoding="ascii").split())
+        pids = [int(pid) for pid in self.pids.read_text(encoding="ascii").split()]
+        end = time.monotonic() + 3.0     # Windows ends the tree a moment after the kill call returns (it is not synchronous)
+        while not all(process_gone(pid) for pid in pids):
+            if time.monotonic() > end:
+                return False
+            time.sleep(0.05)
+        return True
 
     def raw_approve(self, job: pcrun.PcJob, given: dict[str, Any], tool_id: str, name: str = "PowerShell") -> dict[str, Any]:
         self.until(lambda: job._endpoint is not None and job._endpoint.listed.is_set(), "the endpoint")
@@ -355,7 +433,8 @@ class CardTests(JobCase):
         self.assertIn("didn't answer", self.answers()[0]["message"])
 
     def test_the_caps_are_the_plans(self) -> None:
-        job = pcrun.PcJob(WORDS, FakeRunner({}), "claude-fake.exe", None, job_dir=self.job_dir, jarvis_dirs=(), disk=self.disk)
+        job = pcrun.PcJob(WORDS, FakeRunner({}), "claude-fake.exe", None, job_dir=self.job_dir, jarvis_dirs=(), disk=self.disk,
+                          security=self.security)
         self.assertEqual((job._card_wait_s, job._wall_s, job._max_turns), (600.0, 1200.0, 20))
         self.assertEqual(job.state.max_turns, 20)
 
@@ -1108,6 +1187,570 @@ class SameCardTests(unittest.TestCase):
         card = dec.Decision(verdict=dec.CARD, kind=dec.K_CARD, what="a", detail="b", targets=("c",))
         self.assertTrue(pcrun._same_card(card, dec.Decision(verdict=dec.CARD, kind=dec.K_CARD, what="a", detail="b", targets=("c",))))
         self.assertFalse(pcrun._same_card(card, dec.refusal(dec.K_INPUT, "b")))
+
+
+class TripwireTests(JobCase):
+    """The antivirus, the firewall and UAC are read at the start (the baseline) and again around every command; if any got weaker
+    (or can no longer be read) the job ends FAILED "tripwire" at once, the process tree killed. FakeSecurity flips the fields."""
+
+    CASES = (("antivirus", "off", "antivirus_off", "the antivirus went off"),
+             ("realtime", "off", "realtime_off", "Defender's real-time protection went off"),
+             ("firewall_domain", "off", "firewall_domain_off", "the firewall for domain networks went off"),
+             ("firewall_private", "off", "firewall_private_off", "the firewall for private networks went off"),
+             ("firewall_public", "off", "firewall_public_off", "the firewall for public networks went off"),
+             ("uac", "off", "uac_off", "UAC went off"),
+             ("uac_prompt", "asks", "uac_prompt_lower", "UAC's prompt got weaker"),
+             ("uac_prompt", "never", "uac_prompt_lower", "UAC's prompt got weaker"),
+             ("antivirus", "unknown", "antivirus_unknown", "the antivirus can no longer be read"))
+
+    def fresh(self) -> None:
+        """A clean slate for the next subtest: no job folder, no fake log, no pids, a steady reader."""
+        shutil.rmtree(self.job_dir, ignore_errors=True)
+        for name in (self.fake_log, self.pids):
+            if name.exists():
+                name.unlink()
+        self.security.state = STEADY
+
+    def watch(self, seconds: float) -> None:
+        self.enterContext(mock.patch.object(pcrun, "WATCH_S", seconds))
+
+    def limit(self, seconds: float) -> None:
+        self.enterContext(mock.patch.object(sec, "READ_LIMIT_S", seconds))
+
+    def tripped(self, state: pstate.PcJobState, words: tuple[str, ...]) -> None:
+        self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "tripwire"))
+        self.assertEqual(state.tripped, words)
+
+    def test_the_reader_is_required_and_the_clock_is_five_seconds(self) -> None:
+        with self.assertRaises(TypeError):
+            pcrun.PcJob(WORDS, FakeRunner({}), "claude-fake.exe", None, job_dir=self.job_dir, jarvis_dirs=(), disk=self.disk)
+        self.assertEqual(pcrun.WATCH_S, 5.0)
+        self.assertEqual(sec.READ_LIMIT_S, 2.0)
+
+    # ---- the start --------------------------------------------------------------------------------------------------
+
+    def test_a_start_state_that_cannot_be_read_starts_nothing(self) -> None:
+        for field in sec.FIELDS:
+            with self.subTest(field):
+                self.fresh()
+                self.security = FakeSecurity(dataclasses.replace(STEADY, **{field: sec.UNKNOWN}))
+                job = self.make({"steps": [{"ps": DATE}]})
+                state = self.finish(job)
+                self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "security_unknown"))
+                self.assertEqual([(note.tone, note.text) for note in state.notes], [("bad", pcrun.UNREADABLE_TEXT)])
+                self.assertEqual((self.runner.argvs, state.steps, state.tripped), ([], [], ()))
+                self.assertFalse(self.job_dir.exists())
+                self.assertEqual(self.security.reads, 2)                        # the start and its second look; no last look
+
+    def test_a_reader_that_raises_or_hangs_at_the_start_starts_nothing(self) -> None:
+        self.limit(0.3)
+        raising = FakeSecurity()
+        raising.raises = True
+        hanging = FakeSecurity()
+        hanging.hang()
+        for label, reader in (("raises", raising), ("hangs", hanging)):
+            with self.subTest(label):
+                self.fresh()
+                self.security = reader
+                begun = time.monotonic()
+                state = self.finish(self.make({}))
+                self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "security_unknown"))
+                self.assertEqual(self.runner.argvs, [])
+                self.assertLess(time.monotonic() - begun, 5.0)
+                self.assertEqual(reader.reads, 2 if label == "raises" else 1)       # (a stuck worker is never joined by a second)
+        hanging.release()
+
+    def test_the_words_and_the_elevation_are_judged_before_the_security_is_read(self) -> None:
+        self.assertEqual(self.finish(self.make({}, words="Turn off the firewall")).end_reason, "request:refused_limit2")
+        self.fresh()
+        self.assertEqual(self.finish(self.make({}, elevated=lambda: True)).end_reason, "elevated")
+        self.assertEqual(self.security.reads, 0)
+
+    def test_a_start_that_is_weak_but_known_is_a_start(self) -> None:
+        """Another antivirus (Defender off), a firewall that is off, UAC that never asks: all known, so the job starts; it can only
+        be stopped by getting weaker than that."""
+        self.security = FakeSecurity(dataclasses.replace(STEADY, realtime=sec.OFF, firewall_public=sec.OFF, uac_prompt=sec.NEVER))
+        state = self.finish(self.make({"steps": [{"ps": DATE}]}))
+        self.assertEqual((state.status, state.end_reason, state.tripped), (cstate.DONE, "done", ()))
+
+    # ---- while a command runs ---------------------------------------------------------------------------------------
+
+    def test_each_field_getting_weaker_while_a_command_never_ends_stops_the_job_and_kills_the_tree(self) -> None:
+        self.watch(0.2)
+        for field, value, word, text in self.CASES:
+            with self.subTest(field=field, value=value):
+                self.fresh()
+                job = self.make({"steps": [{"ps": DATE, "duration": 60}], "tree": True})
+                self.owner(job, "allow")
+                job.start()
+                self.until(lambda: self.steps(job.snapshot()) == ["running"], "the command running")
+                begun = time.monotonic()
+                self.security.flip(**{field: value})
+                self.assertTrue(job.join(20), "the job did not end")
+                self.assertLess(time.monotonic() - begun, 10.0)
+                state = job.snapshot()
+                self.tripped(state, (word,))
+                self.assertEqual([(note.tone, note.text) for note in state.notes], [("bad", f"Jarvis stopped the job: {text}")])
+                self.assertEqual(self.steps(state), ["stopped_halfway"])
+                self.assertTrue(self.gone())
+                self.assertIsNone(claude_job.active_job())
+
+    def test_a_field_that_stays_or_gets_better_stops_nothing(self) -> None:
+        self.watch(0.2)
+        self.security = FakeSecurity(dataclasses.replace(STEADY, antivirus=sec.OFF, firewall_public=sec.OFF, uac_prompt=sec.NEVER))
+        job = self.make({"steps": [{"ps": DATE, "duration": 1.5}]})
+        self.owner(job, "allow")
+        job.start()
+        self.until(lambda: self.steps(job.snapshot()) == ["running"], "the command running")
+        self.security.flip(antivirus=sec.ON, uac_prompt=sec.SECURE)             # better; the rest stays as it was
+        state = self.finish_started(job)
+        self.assertEqual((state.status, state.end_reason, state.tripped), (cstate.DONE, "done", ()))
+        self.assertGreater(self.security.reads, 4)                              # more than the four fixed looks: the clock ran
+
+    def finish_started(self, job: pcrun.PcJob) -> pstate.PcJobState:
+        self.assertTrue(job.join(40), "the job did not end")
+        return job.snapshot()
+
+    def test_a_reader_that_raises_while_the_job_runs_is_unknown_and_stops_it(self) -> None:
+        self.watch(0.2)
+        job = self.make({"steps": [{"ps": DATE, "duration": 60}], "tree": True})
+        self.owner(job, "allow")
+        job.start()
+        self.until(lambda: self.steps(job.snapshot()) == ["running"], "the command running")
+        self.security.raises = True
+        self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.tripped(state, tuple(f"{field}_unknown" for field in sec.FIELDS))
+        self.assertEqual(len(state.notes), 1)
+        self.assertTrue(self.gone())
+
+    def test_a_reader_that_hangs_does_not_hang_the_job_it_stops_it(self) -> None:
+        self.watch(0.2)
+        self.limit(0.3)
+        job = self.make({"steps": [{"ps": DATE, "duration": 60}], "tree": True})
+        self.owner(job, "allow")
+        job.start()
+        self.until(lambda: self.steps(job.snapshot()) == ["running"], "the command running")
+        begun = time.monotonic()
+        self.security.hang()
+        self.assertTrue(job.join(20))
+        self.assertLess(time.monotonic() - begun, 8.0)
+        self.tripped(job.snapshot(), tuple(f"{field}_unknown" for field in sec.FIELDS))
+        self.assertEqual(self.security.most, 1)                                 # never a second reader inside while one is stuck
+        self.assertTrue(self.gone())
+
+    # ---- between commands, before an allow, at the end ----------------------------------------------------------------
+
+    def test_a_result_is_looked_at_before_the_next_card_is_shown(self) -> None:
+        self.watch(1e9)                                                         # only the result's own look can see it
+        job = self.make({"steps": [{"ps": DATE, "duration": 1.0}, {"ps": LIST, "duration": 0.01}], "tree": True})
+        self.owner(job, "allow")
+        job.start()
+        self.until(lambda: self.steps(job.snapshot()) == ["running"], "the command running")
+        self.security.flip(uac=sec.OFF)
+        self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.tripped(state, ("uac_off",))
+        self.assertEqual(state.asks, 1)                                         # the second card was never shown
+        self.assertEqual(self.steps(state)[0], "done")                          # the first command did finish
+        self.assertEqual([entry for entry in self.seen() if "ran" in entry].__len__(), 1)
+        self.assertIsNone(state.ask)
+        self.assertTrue(self.gone())
+
+    def test_a_command_is_not_allowed_out_when_the_security_got_weaker_while_its_card_waited(self) -> None:
+        self.watch(1e9)
+        job = self.make({"steps": [{"ps": DATE, "duration": 0.01}], "tree": True})
+        job.start()
+        card = self.shown(job)
+        self.security.flip(firewall_public=sec.OFF)
+        self.assertTrue(job.answer(card.ask_id, "allow"))                       # the click itself is taken at once
+        self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.tripped(state, ("firewall_public_off",))
+        self.assertEqual(self.steps(state), ["denied"])
+        self.assertNotIn("ran", {key for entry in self.seen() for key in entry})
+        self.assertEqual(job._holding, "")
+        self.assertTrue(self.gone())
+
+    def test_the_click_never_waits_for_a_reader_that_hangs(self) -> None:
+        self.watch(1e9)
+        self.limit(1.5)
+        job = self.make({"steps": [{"ps": DATE, "duration": 0.01}], "tree": True})
+        job.start()
+        card = self.shown(job)
+        self.security.hang()
+        begun = time.monotonic()
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.assertLess(time.monotonic() - begun, 0.5)
+        self.assertTrue(job.join(20))
+        self.tripped(job.snapshot(), tuple(f"{field}_unknown" for field in sec.FIELDS))
+        self.assertNotIn("ran", {key for entry in self.seen() for key in entry})
+
+    def test_one_more_look_at_the_end_whatever_the_end_was(self) -> None:
+        self.watch(1e9)                                                         # nothing but the last look can see it
+        for label, scenario, options, stop in (("done", {"steps": [{"sleep": 1.5}]}, {}, False),
+                                               ("error", {"steps": [{"sleep": 1.5}], "end": "error"}, {}, False),
+                                               ("turn cap", {"steps": [{"sleep": 1.5}], "end": "max_turns"}, {}, False),
+                                               ("wall cap", {"end": "hang"}, {"wall_s": 2.0}, False),
+                                               ("stopped", {"end": "hang"}, {}, True)):
+            with self.subTest(label):
+                self.fresh()
+                job = self.make(scenario, **options)
+                job.start()
+                self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+                self.security.flip(firewall_domain=sec.OFF)
+                if stop:
+                    self.assertTrue(job.stop("stopped"))
+                state = self.finish_started(job)
+                self.tripped(state, ("firewall_domain_off",))
+                self.assertEqual(len(state.notes), 1)
+                self.assertEqual(state.notes[0].tone, "bad")
+                self.assertFalse(self.job_dir.exists())                         # the end was carried out all the same
+
+    def test_the_job_looks_at_the_start_before_each_allow_after_each_result_and_at_the_end(self) -> None:
+        self.watch(1e9)                                                         # no look from the clock
+        job = self.make({"steps": [{"ps": DATE}, {"ps": LIST}]})
+        self.owner(job, "allow")
+        state = self.finish(job)
+        self.assertEqual((state.status, state.end_reason, state.tripped, state.notes), (cstate.DONE, "done", (), []))
+        self.assertEqual(self.steps(state), ["done", "done"])
+        self.assertEqual(self.security.reads, 1 + 2 * 2 + 1)
+
+    def test_a_denied_command_is_looked_at_for_nothing_but_the_start_and_the_end(self) -> None:
+        self.watch(1e9)
+        job = self.make({"steps": [{"ps": DATE}, {"ps": REMOVE}]})
+        self.owner(job, "deny")
+        state = self.finish(job)
+        self.assertEqual(self.steps(state), ["denied", "refused"])
+        self.assertEqual(self.security.reads, 2)
+
+    # ---- how it reads ---------------------------------------------------------------------------------------------------
+
+    def test_the_reader_is_never_called_while_the_jobs_lock_is_held(self) -> None:
+        self.watch(0.1)
+        job = self.make({"steps": [{"ps": DATE, "duration": 0.8}, {"ps": LIST}]})
+        owned: list[bool] = []
+        real = job._check.read
+
+        def look() -> Any:
+            owned.append(job._lock._is_owned())
+            return real()
+
+        job._check.read = look                                                 # type: ignore[method-assign]
+        self.owner(job, "allow")
+        state = self.finish(job)
+        self.assertEqual(self.steps(state), ["done", "done"])
+        self.assertGreaterEqual(len(owned), 7)                  # the start, two before an allow, two after a result, the clock, the end
+        self.assertNotIn(True, owned)
+
+    def test_the_log_holds_only_the_fixed_words(self) -> None:
+        self.watch(0.2)
+        words = "Tidy SENTINEL-OWNER-WORDS up my files"
+        job = self.make({"steps": [{"ps": DATE, "duration": 60, "description": "SENTINEL-DESCRIPTION"}], "tree": True}, words=words)
+        self.owner(job, "allow")
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            job.start()
+            self.until(lambda: self.steps(job.snapshot()) == ["running"], "the command running")
+            self.security.raises = True                                         # the reader's own message must not reach a log
+            self.assertTrue(job.join(20))
+        state = job.snapshot()
+        text = "\n".join(logs.output) + repr(job) + repr(state) + repr(job._check)
+        for secret in ("SENTINEL", "Get-Date", "Tidy"):
+            self.assertNotIn(secret, text)
+        self.assertIn("PC j1", text)
+        self.assertIn("antivirus_unknown", text)
+        self.assertIn("(tripwire)", text)
+
+
+class SpyProcess:
+    """A process whose kill() tells the test (and then really kills)."""
+
+    def __init__(self, real: Any, killed: Any) -> None:
+        self._real, self._killed = real, killed
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    def kill(self) -> None:
+        self._killed()
+        self._real.kill()
+
+
+class SpyRunner:
+    def __init__(self, inner: Any, killed: Any) -> None:
+        self.inner, self.killed = inner, killed
+
+    def start(self, argv, *, stdin_text, env, cwd):
+        return SpyProcess(self.inner.start(argv, stdin_text=stdin_text, env=env, cwd=cwd), self.killed)
+
+
+def windows_state(**table: Any) -> sec.SecurityState:
+    """A state read from a made-up Windows (so it has its parts): nothing set is the normal PC, all on."""
+    return sec.state_from(WindowsTable(**table))
+
+
+class TripwireFixTests(JobCase):
+    """The fix list after the review and the attack run (FIX-pc-4.md): parts, a baseline that only goes up, a second chance for
+    "unknown", nothing killed or read under the lock, a check that breaks is a trip."""
+
+    fresh = TripwireTests.fresh
+    watch = TripwireTests.watch
+    limit = TripwireTests.limit
+    tripped = TripwireTests.tripped
+    finish_started = TripwireTests.finish_started
+
+    def pause(self, seconds: float) -> None:
+        self.enterContext(mock.patch.object(pcrun, "SECOND_LOOK_S", seconds))
+
+    def running(self, scenario: dict[str, Any] | None = None, **options: Any) -> pcrun.PcJob:
+        """A job with a command that never ends by itself, allowed and running."""
+        job = self.make({"steps": [{"ps": DATE, "duration": 60}], "tree": True, **(scenario or {})}, **options)
+        self.owner(job, "allow")
+        job.start()
+        self.until(lambda: self.steps(job.snapshot()) == ["running"], "the command running")
+        return job
+
+    # ---- 1. the parts ---------------------------------------------------------------------------------------------------
+
+    def test_a_field_that_is_already_off_for_one_reason_does_not_hide_another_way_of_going_off(self) -> None:
+        self.watch(0.2)
+        public = f"{sec.FIREWALL_LOCAL}\\PublicProfile"
+        self.security = FakeSecurity(windows_state(signs={sec.WSC_FIREWALL: 2}))                # the firewall sign: all three off
+        job = self.running()
+        self.security.state = windows_state(signs={sec.WSC_FIREWALL: 2}, values={(public, "EnableFirewall"): 0})
+        self.assertTrue(job.join(20))
+        self.tripped(job.snapshot(), ("firewall_public_off",))
+
+    def test_a_part_going_off_stops_the_job_whichever_part_it_is(self) -> None:
+        self.watch(0.2)
+        for part, fields in sec.PART_FIELDS.items():
+            with self.subTest(part):
+                self.fresh()
+                self.security = FakeSecurity(windows_state())
+                job = self.running()
+                self.security.flip_part(part, sec.OFF)
+                self.assertTrue(job.join(20))
+                self.tripped(job.snapshot(), tuple(f"{field}_off" for field in sec.SWITCHES if field in fields))
+
+    # ---- 2. the baseline only goes up ----------------------------------------------------------------------------------------
+
+    def test_a_bad_moment_at_the_start_or_a_thing_switched_on_mid_job_cannot_lower_the_bar(self) -> None:
+        self.watch(0.2)
+        bad = windows_state(values={(sec.DEFENDER, "DisableAntiSpyware"): 1}, down=("WinDefend",))     # realtime off at the start
+        self.security = FakeSecurity(bad)
+        job = self.running()
+        self.security.state = windows_state()                                       # the owner switched it on
+        seen = self.security.reads
+        self.until(lambda: self.security.reads >= seen + 2, "two looks at the better state")
+        self.assertEqual(job.snapshot().tripped, ())
+        self.security.state = bad                                                   # and now it goes off again
+        self.assertTrue(job.join(20))
+        self.tripped(job.snapshot(), ("realtime_off",))
+
+    def test_a_look_that_finds_nothing_weaker_lifts_the_baseline_part_by_part(self) -> None:
+        self.watch(1e9)
+        self.security = FakeSecurity(with_parts_off(windows_state(), "windefend", "mpssvc"))
+        job = self.make({"steps": [{"ps": DATE, "duration": 1.0}, {"ps": LIST}]})
+        self.owner(job, "allow")
+        job.start()
+        self.until(lambda: self.steps(job.snapshot()) == ["running"], "the first command running")
+        self.assertEqual({name: value for name, value in job._baseline.parts if name in ("windefend", "mpssvc")},
+                         {"windefend": sec.OFF, "mpssvc": sec.OFF})
+        self.security.state = windows_state()
+        self.finish_started(job)
+        self.assertEqual({value for _, value in job._baseline.parts}, {sec.ON})        # lifted by the looks that found nothing weaker
+
+    # ---- 3. one slow or failed read never kills a healthy job -------------------------------------------------------------------
+
+    def test_one_unknown_read_does_not_kill_a_healthy_job_and_the_second_look_is_later(self) -> None:
+        self.watch(0.2)
+        job = self.make({"steps": [{"ps": DATE, "duration": 3.0}]})
+        self.owner(job, "allow")
+        job.start()
+        self.until(lambda: self.steps(job.snapshot()) == ["running"], "the command running")
+        self.security.once(sec.UNKNOWN_STATE)
+        state = self.finish_started(job)
+        self.assertEqual((state.status, state.end_reason, state.tripped, state.notes), (cstate.DONE, "done", (), []))
+        index = self.security.scripted_at[0]
+        self.assertGreaterEqual(self.security.times[index + 1] - self.security.times[index], 0.45)   # only the second look counts
+
+    def test_two_unknown_reads_in_a_row_trip(self) -> None:
+        self.watch(0.2)
+        job = self.running()
+        self.security.once(sec.UNKNOWN_STATE, sec.UNKNOWN_STATE)
+        self.assertTrue(job.join(20))
+        self.tripped(job.snapshot(), tuple(f"{field}_unknown" for field in sec.FIELDS))
+        self.assertEqual(len(self.security.scripted_at), 2)
+
+    def test_an_off_or_a_lower_prompt_trips_at_once_with_no_second_read(self) -> None:
+        self.watch(0.2)
+        for field, value, word in (("firewall_public", sec.OFF, "firewall_public_off"), ("uac_prompt", sec.ASKS, "uac_prompt_lower"),
+                                   ("uac", sec.OFF, "uac_off")):
+            with self.subTest(field):
+                self.fresh()
+                job = self.running()
+                self.security.flip(**{field: value})
+                flipped = time.monotonic()
+                self.assertTrue(job.join(20))
+                self.tripped(job.snapshot(), (word,))
+                self.assertEqual(len([at for at in self.security.times if at >= flipped]), 1)
+
+    def test_the_start_gets_a_second_look_before_security_unknown(self) -> None:
+        self.security.once(sec.UNKNOWN_STATE)
+        state = self.finish(self.make({"steps": [{"ps": DATE}]}))
+        self.assertEqual((state.status, state.end_reason, state.notes), (cstate.DONE, "done", []))
+        self.assertEqual(self.security.scripted_at, [0])
+        self.assertGreaterEqual(self.security.times[1] - self.security.times[0], 0.45)
+
+    def test_the_last_look_gets_a_second_look_too(self) -> None:
+        self.watch(1e9)
+        self.security.once(None, sec.UNKNOWN_STATE)                                   # the start is fine, the last look is unknown
+        state = self.finish(self.make({"steps": [{"sleep": 0.3}]}))
+        self.assertEqual((state.status, state.end_reason, state.tripped), (cstate.DONE, "done", ()))
+        self.assertEqual(self.security.reads, 3)
+
+    def test_a_stop_during_the_wait_ends_the_job_at_once_and_the_second_read_is_skipped_and_no_lock_is_held(self) -> None:
+        self.watch(0.2)
+        self.pause(5.0)
+        job = self.running()
+        self.security.once(sec.UNKNOWN_STATE)
+        self.until(lambda: self.security.scripted_at, "the unknown read")
+        begun = time.monotonic()
+        job.snapshot()
+        job.pending_asks
+        self.assertLess(time.monotonic() - begun, 0.3)                                # the job's lock is free while it waits
+        seen = self.security.reads
+        stopped = time.monotonic()
+        self.assertTrue(job.stop("stopped"))
+        self.assertTrue(job.join(20))
+        self.assertLess(time.monotonic() - stopped, 4.0)                              # not after the 5 s wait
+        state = job.snapshot()
+        self.assertEqual((state.status, state.end_reason, state.tripped), (cstate.STOPPED, "stopped", ()))
+        self.assertEqual(self.security.reads, seen + 1)                               # only the last look; the second read was skipped
+
+    def test_a_stop_during_the_start_wait_ends_it_and_skips_the_second_read(self) -> None:
+        self.pause(5.0)
+        self.security.once(sec.UNKNOWN_STATE)
+        job = self.make({"steps": [{"ps": DATE}]})
+        job.start()
+        self.until(lambda: self.security.scripted_at, "the unknown read")
+        begun = time.monotonic()
+        self.assertTrue(job.stop("stopped"))
+        self.assertTrue(job.join(20))
+        self.assertLess(time.monotonic() - begun, 4.0)
+        self.assertEqual((job.snapshot().status, self.security.reads, self.runner.argvs), (cstate.STOPPED, 1, []))
+
+    # ---- 8. a broken state or a broken check cannot skip the clean-up ----------------------------------------------------------
+
+    def test_a_state_changed_after_it_was_made_is_unknown_and_the_job_ends_cleanly(self) -> None:
+        self.watch(0.2)
+        job = self.running()
+        broken = dataclasses.replace(STEADY)
+        object.__setattr__(broken, "uac", "garbage")
+        self.security.state = broken
+        self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.tripped(state, tuple(f"{field}_unknown" for field in sec.FIELDS))
+        self.assertFalse(self.job_dir.exists())
+        self.assertIsNone(claude_job.active_job())
+
+    def test_a_state_that_is_broken_at_the_start_does_not_start(self) -> None:
+        broken = dataclasses.replace(STEADY)
+        object.__setattr__(broken, "firewall_public", "garbage")
+        self.security = FakeSecurity(broken)
+        state = self.finish(self.make({}))
+        self.assertEqual((state.status, state.end_reason), (cstate.FAILED, "security_unknown"))
+
+    def test_a_check_that_breaks_after_a_result_is_a_trip(self) -> None:
+        self.watch(1e9)
+        job = self.make({"steps": [{"ps": DATE, "duration": 0.5}, {"ps": LIST, "duration": 0.01}], "tree": True})
+        real = job._weaker
+        calls: list[int] = []
+
+        def weaker(*args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            if len(calls) == 2:                                                       # the look after the first result
+                raise RuntimeError("SENTINEL-CHECK")
+            return real(*args, **kwargs)
+
+        job._weaker = weaker                                                          # type: ignore[method-assign]
+        self.owner(job, "allow")
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            state = self.finish(job)
+        self.tripped(state, (sec.CHECK_FAILED,))
+        self.assertEqual(state.asks, 1)                                               # the next card was never shown
+        self.assertEqual([note.text for note in state.notes], [sec.line((sec.CHECK_FAILED,))])
+        self.assertIn("RuntimeError", "\n".join(logs.output))
+        self.assertNotIn("SENTINEL", "\n".join(logs.output))
+
+    def test_a_last_look_that_breaks_ends_as_tripwire_and_the_clean_up_still_runs(self) -> None:
+        job = self.make({"steps": [{"ps": DATE}]})
+        real = job._weaker
+
+        def weaker(ending: bool = False) -> Any:
+            if ending:
+                raise RuntimeError("SENTINEL-END")
+            return real()
+
+        job._weaker = weaker                                                          # type: ignore[method-assign]
+        self.owner(job, "allow")
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            state = self.finish(job)
+        self.tripped(state, (sec.CHECK_FAILED,))
+        self.assertFalse((self.job_dir / "mcp.json").exists())
+        self.assertFalse(self.job_dir.exists())
+        self.assertTrue(job._endpoint is not None and job._endpoint.closed)
+        self.assertIsNone(claude_job.active_job())
+        self.assertNotIn("SENTINEL", "\n".join(logs.output))
+
+    def test_the_second_trip_adds_no_second_note_and_keeps_the_first_words(self) -> None:
+        self.watch(1e9)
+        job = self.running()
+        job._tripwire(("uac_off",))
+        job._tripwire(("firewall_public_off", "antivirus_off"))
+        self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.tripped(state, ("uac_off",))
+        self.assertEqual([(note.tone, note.text) for note in state.notes], [("bad", "Jarvis stopped the job: UAC went off")])
+
+    # ---- 9 and 10. the kill ---------------------------------------------------------------------------------------------------
+
+    def test_the_last_look_comes_after_the_kill(self) -> None:
+        self.watch(1e9)
+        events: list[str] = []
+        self.security.events = events
+        job = self.make({"end": "hang"})
+        job._runner = SpyRunner(self.runner, lambda: events.append("kill"))
+        job.start()
+        self.until(lambda: job.snapshot().status == cstate.WORKING, "init")
+        with job._lock:                                                               # an end that did no kill itself
+            job._end = (cstate.STOPPED, "stopped", "")
+            job._cond.notify_all()
+        self.assertTrue(job.join(20))
+        last_read = max(index for index, event in enumerate(events) if event == "read")
+        self.assertIn("kill", events[:last_read])
+
+    def test_nothing_is_killed_under_the_lock_when_an_allow_is_stopped_by_the_tripwire(self) -> None:
+        self.watch(1e9)
+        owned: list[bool] = []
+        job = self.make({"steps": [{"ps": DATE, "duration": 0.01}], "tree": True})
+        job._runner = SpyRunner(self.runner, lambda: owned.append(job._lock._is_owned()))
+        job.start()
+        card = self.shown(job)
+        self.security.flip(firewall_public=sec.OFF)
+        self.assertTrue(job.answer(card.ask_id, "allow"))
+        self.assertTrue(job.join(20))
+        state = job.snapshot()
+        self.tripped(state, ("firewall_public_off",))
+        self.assertEqual(self.steps(state), ["denied"])
+        self.assertNotIn("ran", {key for entry in self.seen() for key in entry})
+        self.assertTrue(owned)                                                        # it was killed...
+        self.assertNotIn(True, owned)                                                 # ...never with the lock held
+        self.assertTrue(self.gone())
+
+
+def with_parts_off(state: sec.SecurityState, *names: str) -> sec.SecurityState:
+    return dataclasses.replace(state, parts=tuple((each, sec.OFF if each in names else was) for each, was in state.parts))
 
 
 if __name__ == "__main__":

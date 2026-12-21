@@ -6,7 +6,8 @@ Status words that mean the same as the coder's are the coder's (coder.state): ST
 CAPPED. A step has its own: waiting (a card is on its way or shown), running (the owner allowed it, no result yet), done, failed
 (it ran and reported an error), denied (the owner said no, or "one command at a time"), timed_out (no answer in time), refused
 (a hard limit or a rule; no card), changed (the files changed while the card waited, so nothing ran), stopped_halfway (the job was
-stopped while it ran: the command was killed with the job and may have done only part of its work).
+stopped while it ran: the command was killed with the job and may have done only part of its work). ``tripped`` holds the
+security tripwire's fixed words (pcjob/security.py) when the antivirus, the firewall or UAC got weaker.
 """
 
 from __future__ import annotations
@@ -83,6 +84,7 @@ class PcJobState:
     denied: int = 0
     refused: int = 0
     end_reason: str = ""
+    tripped: tuple[str, ...] = ()             # the fixed words (security.WORDS) for what got weaker when the tripwire stopped it
     started_at: float = 0.0
     ended_at: float = 0.0
     _numbers: int = field(default=0, repr=False)

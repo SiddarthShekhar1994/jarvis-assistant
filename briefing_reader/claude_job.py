@@ -178,6 +178,10 @@ class ClaudeJob:
     def _take(self, event: Mapping[str, Any]) -> None:
         """One stream event into the state (the lock is held)."""
 
+    def _after_feed(self) -> None:
+        """Once an event is in the state, with no lock held: what a kind does that must not run under the lock (a read of the
+        PC, say). Never raises."""
+
     def _open_tasks(self) -> int:
         """Helpers' tasks still open: a result that came while one was open waits for its notification."""
         return 0
@@ -366,6 +370,7 @@ class ClaudeJob:
                 self._request_end(cstate.FAILED, f"init:{trip.reason}")
                 return
             if not skip:
+                self._alone("after event", self._after_feed)
                 self._notify()
 
     def _guard_init(self, event: Mapping[str, Any]) -> bool:
