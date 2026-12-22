@@ -29,7 +29,7 @@ PLAIN = {"say": "It's at two.", "question": "", "lines": []}
 # "frames" (tests/test_ask_frames.py holds their words and fields), and part 6's fixes (2026-11-16), which tell the
 # model a table's cells are text, a figure too ("3,400"): in the FRAMES section and in the rows' description, so a
 # numeric cell no longer costs a schema retry. Off, not a word of the agent reaches them.
-OFF_FILES = {cli.PROMPT_FILE: "cde4b55cc335aac75bd63f464a8e6e022844857baff8e479895d55723f8e358e",   # + found-in-email addresses, <followups>, the cap words, the mail-reach review fixes, date-only searches (2026-12-20)
+OFF_FILES = {cli.PROMPT_FILE: "2a2c0731f12fb86894e6f62c184a5e56dd75b07e9ec1880122c19616ca0ac138",   # + found-in-email addresses, <followups>, the cap words, the mail-reach review fixes, date-only searches (2026-12-20); + stated periods reach every search (2026-12-21)
              cli.DESKTOP_PROMPT_FILE: "3cc727e597d2b098cb5307b67397183309bc933189e83eeb36fba819c5f111ca",
              cli.SCHEMA_FILE: "b0dec17cef7df0a8becb9a331557d536c9bc9360aa4a576dbcc13f73804b2e96",
              cli.DESKTOP_SCHEMA_FILE: "a7f840a4251b93d04fb0b5f2c6e9131c52e43c6528421b3e098c71caa8890b84"}
@@ -46,7 +46,7 @@ ON_SCHEMAS = {(False, False): (3695, "719fee874b5e4b3c43d0298f0925c924679b8adcad
               (True, False): (4973, "40cedae403009ef178d809f1d120afb0163250a18bf527504da115086ca8b41b"),
               (True, True): (5660, "8d006692652896b79826c7b26c68f16f6dc53653df1acbfe940ffd07a08802d4")}
 ON_DESKTOP_SCHEMA = (2743, "f9e3f8f1e7462fc1e8cd2efbed0944bbc138c22f340690c2fc6cab51c289c682")
-ON_PROMPTS = {cli.PROMPT_FILE_AGENT: "4a975bb26fa0c0061de8952f49e4a101805309899ddb88478acc07c03898f486",   # + the same (2026-12-20)
+ON_PROMPTS = {cli.PROMPT_FILE_AGENT: "a6ab1d6c84d0a3b79045d51cb246afaa94cc71df661386c3d1458414b3661c0f",   # + the same (2026-12-20); + stated periods reach every search (2026-12-21)
               cli.DESKTOP_PROMPT_FILE_AGENT: "750f1739982c3542471bd0e6109c687b9c2c14b115c313799183d8943dae8bcc"}
 
 

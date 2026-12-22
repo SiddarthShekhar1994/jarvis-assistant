@@ -22,13 +22,15 @@ from briefing_reader import traces
 from briefing_reader.actions import parse_action_line
 from briefing_reader.agent import owner
 from briefing_reader.ask import mail, planner
-from briefing_reader.ask.context import BriefingContext
-from briefing_reader.ask.mail import (MAX_DATE_ONLY_DAYS, QueryRefused, SearchGrounding, TimeRange, check_query,
-                                      date_search_allowed, mail_time_range)
+from briefing_reader.ask.context import AccountInfo, BriefingContext
+from briefing_reader.ask.mail import (ALL_ACCOUNTS, MAX_DATE_ONLY_DAYS, RECENT_MAX_IDS, RECENT_QUERY, QueryRefused,
+                                      SearchGrounding, TimeRange, check_query, date_search_allowed, mail_time_range,
+                                      newest_request, only_dates, time_range)
 from briefing_reader.ask.planner import not_searched_words
 from briefing_reader.ask_ui import AskController
+from briefing_reader.gmail import local_days
 from briefing_reader.standing import filters
-from tests.ask_fakes import NOW, plan_stream
+from tests.ask_fakes import NOW, FakeReader, plan_stream
 from tests.owner_fakes import OwnerBench
 from tests.test_ask_mail_reach import mail_thread
 from tests.test_ask_planner import BRIEFING_REPLY, PlannerTestCase
@@ -477,6 +479,376 @@ class ToldOnceTests(unittest.TestCase):
     def test_an_answer_without_the_sentence_keeps_the_note(self) -> None:
         self.assertEqual(self.answer("The sync is at three."), self.NOTE + ". The sync is at three.")
         self.assertEqual(self.answer("The sync is at three.", said=("", "")), self.NOTE + ". The sync is at three.")
+
+
+# A range the owner states reaches every search of the Ask, wherever he put it (the live miss of 2026-12-21: the range
+# opened the sentence, and the searches ran over all of the inbox).
+T1_LEADING = ("last 2 weeks, give me the email addresses of everyone who emailed me about internships or jobs")
+JOBS = "(internship OR job OR application OR interview OR recruiter OR offer)"
+
+
+# The reviews' sentences (NOW is Wednesday 2026-10-07): a range is forced only in a few clear shapes ...
+FORCED = {
+    T1_LEADING: "after:2026/09/23",
+    "last 2 weeks, who emailed me about internship deadlines": "after:2026/09/23",
+    "Jarvis, last 2 weeks, who wrote about jobs": "after:2026/09/23",
+    "past 3 days, what came in about jobs": "after:2026/10/04",
+    "past 3 days: who wrote about jobs": "after:2026/10/04",
+    "since Monday, who emailed me about jobs": "after:2026/10/05",
+    "since yesterday, who wrote about jobs": "after:2026/10/06",
+    "this week, who emailed me about jobs": "after:2026/10/05",
+    "this week, emails about jobs": "after:2026/10/05",
+    "yesterday, emails about jobs": "after:2026/10/06 before:2026/10/07",
+    "yesterday - any emails about jobs": "after:2026/10/06 before:2026/10/07",
+    "emails from the last 2 weeks about jobs": "after:2026/09/23",
+    "emails from the last 2 weeks about the event": "after:2026/09/23",
+    "job emails I got this week": "after:2026/10/05",
+    "show me the last 2 weeks of emails": "after:2026/09/23",
+    "who emailed me in the last 2 weeks about jobs": "after:2026/09/23",
+    "go through my emails from the last 2 weeks": "after:2026/09/23",
+    "my sent emails from the last 3 weeks": "after:2026/09/16",
+    "emails I sent to the team today": "after:2026/10/07",
+    "the emails I received since Monday": "after:2026/10/05",
+    "what mail did I get yesterday": "after:2026/10/06 before:2026/10/07",
+    "what came in yesterday": "after:2026/10/06 before:2026/10/07",
+    "anything in the last 3 days about budgets": "after:2026/10/04",
+    "today's job emails": "after:2026/10/07",
+    "yesterday's emails about the budget": "after:2026/10/06 before:2026/10/07",
+    "during the last month": "after:2026/09/07",
+    "summarise my inbox from today": "after:2026/10/07",
+    "who emailed me about jobs since yesterday": "after:2026/10/06",
+    "who emailed me about jobs since last Monday": "after:2026/10/05",
+    "find job emails, last 2 weeks": "after:2026/09/23",
+    "show me job emails, in the last 2 weeks please": "after:2026/09/23",
+    "emails about jobs and internships this week": "after:2026/10/05",
+    "emails about jobs from the last 2 weeks": "after:2026/09/23",
+    "find emails about jobs since Monday please": "after:2026/10/05",
+    "any messages about the hoodie this week?": "after:2026/10/05",
+    "show me my emails this week": "after:2026/10/05",
+    "yesterday who emailed me about jobs": "after:2026/10/06 before:2026/10/07",
+    "last 2 weeks who emailed me about internships": "after:2026/09/23",
+    "in the last month who emailed me about jobs": "after:2026/09/07",
+    "who emailed me about jobs yesterday": "after:2026/10/06 before:2026/10/07",
+    "who emailed me about jobs in the last month": "after:2026/09/07",
+    "who sent me something about jobs this week": "after:2026/10/05",
+    "yesterday did anyone email me about class": "after:2026/10/06 before:2026/10/07",
+    "who wrote to me yesterday": "after:2026/10/06 before:2026/10/07",
+    "who messaged me about the trip in the last 3 days": "after:2026/10/04",
+    "who mailed me today": "after:2026/10/07",
+    "send me my emails from last week": "after:2026/09/30",
+    "show me my emails from last week": "after:2026/09/30",
+    "get me my emails from last week": "after:2026/09/30",
+    "since Monday, send me the job emails": "after:2026/10/05",
+    # dictated: the opening period runs into any starter, or ends in a full stop
+    "last 2 weeks can you give me the email addresses of everyone who emailed me about internships or jobs":
+        "after:2026/09/23",
+    "Last 2 weeks. Who emailed me about jobs": "after:2026/09/23",
+    "last week could you show me job emails": "after:2026/09/30",
+    "last week please find my job emails": "after:2026/09/30",
+    "last week give me the job emails": "after:2026/09/30",
+    "last week get me the job emails": "after:2026/09/30",
+    "last week tell me who emailed about jobs": "after:2026/09/30",
+    "last week pull up the job emails": "after:2026/09/30",
+    "last week are there any emails about jobs": "after:2026/09/30",
+    "last week is there an email from the school": "after:2026/09/30",
+    "last week has anyone emailed me about jobs": "after:2026/09/30",
+    "last week do I have any job emails": "after:2026/09/30",
+    "last week search my inbox for jobs": "after:2026/09/30",
+    "last week check my email": "after:2026/09/30",
+    "last week summarize my emails": "after:2026/09/30",
+    "last week send me the job emails": "after:2026/09/30",
+    "since last week, who emailed me about jobs": "after:2026/09/30",
+    "since last month, who emailed me about jobs": "after:2026/09/07",
+    "since last week who emailed me about jobs": "after:2026/09/30",
+    # asking what he received
+    "do I have any new emails from today": "after:2026/10/07",
+    "did I get any emails about jobs in the last week": "after:2026/09/30",
+    "have I gotten any emails from Ana this week": "after:2026/10/05",
+    "send me all of the job emails from last week": "after:2026/09/30",
+    "send me a list of everyone who emailed me about internships, last 2 weeks": "after:2026/09/23",
+    "who has emailed me about jobs this week": "after:2026/10/05",
+    "who's emailed me about jobs in the last month": "after:2026/09/07",
+    "who\u2019s emailed me today": "after:2026/10/07",
+}
+# ... and every other one is left to the planner: it asks to write, is about what he did or what the mail says, or is no
+# listed shape.
+NOT_FORCED = (
+    "reply to Ana and tell her I can't make it today",
+    "tell him I was sick last week",
+    "today, email Ana that I'm running late",
+    "Reply to Ana. I've been sick since Monday.",
+    "email Ana about lunch today",
+    "email Ana that I am sick today",
+    "can you message Ben about the shift today",
+    "send Ana an email about lunch today",
+    "write Ana a note about the trip this week",
+    "make a draft of an email to Ana today",
+    "draft a note to Ana saying I was away in the last week",
+    "forward Ana's email and tell him I got it yesterday",
+    "show me emails from today and reply to the newest",
+    "I sent my application yesterday, did they reply?",
+    "I got sick yesterday",
+    "I've been sick since Monday",
+    "I was away in the last week",
+    "show job emails except the ones I got today",
+    "emails excluding today",
+    "excluding today, who emailed me about jobs",
+    "emails other than this week's",
+    "emails older than the last month about jobs",
+    "who do I need to reply to from the last 3 days",
+    "what do I have to reply to today",
+    "find the rent invoice for last month",
+    "did anyone email about class today?",
+    "the email about yesterday",
+    "any emails about today",
+    "find the email asking me to confirm today",
+    "an email asking me to do something today",
+    "is there an email about the plan for this week",
+    "the event last week",
+    "find the email about the event last week",
+    "emails about the event this week",
+    "the last day to drop a class",
+    "emails about the last day to apply",
+    "who emailed me about the last day to register",
+    "the email about the last day to RSVP",
+    "my flight last month",
+    "did I get anything about my flight last month",
+    "my final round interview today",
+    "any emails about my final round interview today",
+    "the career fair today",
+    "did anyone email me about the career fair today",
+    "find the email about my interview today",
+    "which assignments are due this week",
+    "this week, what's due?",
+    "this week what's due",
+    "what's due, this week",
+    "the email about the last day of classes",
+    "the email that says the office closes in the last week of term",
+    "find the notes from last week's meeting",
+    "when is the meeting I was told about yesterday",
+    "find the email about the deadline, today",
+    "did anyone email me about the payment last month",
+    "what did Ana say about the budget yesterday",
+    "what did I miss for the last 3 days",
+    "who emailed me about interviews this week",
+    "today any news about jobs",
+    "any job news since today",
+    "this week, which assignment deadlines were sent",
+    "since Monday, what changed",
+    # a statement, not a topic
+    "emails saying the office was closed yesterday",
+    "find the email about what happened yesterday",
+    "emails I got about the sale that ended yesterday",
+    "emails mentioning tomorrow or today",
+    "find the email with the zoom link for today",
+    "what emails do I need to answer today",
+    "find the email and then forward it today",
+    "who emailed me about the meeting today",
+    "who emailed me about the invoice for last month",
+    "who emailed me saying the office closed yesterday",
+    "yesterday who did I email",
+    "send Ana the emails from last week",
+    "send me to the shop today",
+    "yesterday what did Ana say about the budget",
+    # a possessive period before a thing that happens or is due
+    "pull up today's interview email",
+    "find today's meeting email",
+    "yesterday's meeting email",
+    "this week's deadline emails",
+    # what the mail is about happens or is due
+    "emails about internships closing this week",
+    "any emails about the meeting with Ana today",
+    "find the email with the zoom link today",
+    "who emailed me about the midterm this week",
+    "any messages about the sale this week?",
+    "who emailed me about the sale yesterday",
+    "emails about jobs ending this week",
+    "emails about jobs starting this week",
+    "emails about jobs opening this week",
+    "emails about offers expiring this week",
+    "emails about internships coming up this week",
+    "emails about jobs later this week",
+    "emails about the final today",
+    "emails about finals this week",
+    "emails about office hours today",
+    "emails about practice today",
+    "emails about the ceremony today",
+    "find the email with my boarding pass today",
+    "emails regarding the midterm from Ana today",
+    # write requests behind an adverb, "can you" or the period
+    "can you just email Ana the resume today",
+    "quickly email Ana the address today",
+    "today can you email Ana the resume",
+    "last week please just reply to Ana",
+    "send me a draft of an email to Ana today",
+    # left out
+    "skip today's emails",
+    "ignore today's emails",
+    "show me my emails without today's emails",
+)
+
+
+class StatedRangeWordTests(unittest.TestCase):
+    """NOW is Wednesday 2026-10-07."""
+
+    def test_the_clear_shapes_force_their_range(self) -> None:
+        for command, expected in FORCED.items():
+            with self.subTest(command=command):
+                span = mail_time_range(command, NOW)
+                self.assertEqual(span.operators() if span else None, expected)
+
+    def test_everything_else_forces_nothing(self) -> None:
+        for command in NOT_FORCED:
+            with self.subTest(command=command):
+                self.assertIsNone(mail_time_range(command, NOW))
+
+    def test_the_newest_list_takes_a_period_by_the_same_rule(self) -> None:
+        for command in ("list my 5 newest emails from last week", "list my 5 newest emails since yesterday",
+                        "list my 5 newest emails since last week", "list my 4 newest emails I got today",
+                        "list my 5 newest emails, last 2 weeks", "yesterday show me my 3 newest emails"):
+            with self.subTest(command=command):
+                self.assertIsNotNone(newest_request(command))
+                self.assertIsNotNone(mail_time_range(command, NOW))
+        for command in ("list my 5 newest emails excluding today", "list my 5 newest emails about the event last week",
+                        "list my 5 newest emails other than this week's"):
+            with self.subTest(command=command):
+                self.assertIsNone(newest_request(command))
+                self.assertIsNone(mail_time_range(command, NOW))
+
+    def test_a_newest_request_needs_no_shape_for_its_one_period(self) -> None:
+        for command, expected in (("list my 5 newest emails today", "after:2026/10/07"),
+                                  ("list my 5 newest emails yesterday", "after:2026/10/06 before:2026/10/07"),
+                                  ("list my 5 newest emails this week", "after:2026/10/05"),
+                                  ("list my 5 newest emails last week", "after:2026/09/30"),
+                                  ("show my latest five emails today", "after:2026/10/07")):
+            with self.subTest(command=command):
+                self.assertIsNotNone(newest_request(command))
+                self.assertEqual(time_range(command, NOW).operators(), expected)
+
+    def test_a_search_of_dates_alone_is_seen_as_one(self) -> None:
+        for query in ("newer_than:3d", "after:2026/10/01 before:2026/10/02", "newer_than:1d OR older_than:2d"):
+            with self.subTest(query=query):
+                self.assertTrue(only_dates(query))
+        for query in ("", "in:inbox newer_than:3d", "job after:2026/10/01", 'after:2026/10/01 "odd'):
+            with self.subTest(query=query):
+                self.assertFalse(only_dates(query))
+
+
+class StatedRangeSearchTests(PlannerTestCase):
+    SECOND = {"say": "Here they are.", "lines": []}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sources.accounts_list = [
+            AccountInfo("personal", "you@example.com", "yes", True, "yes", "America/Los_Angeles"),
+            AccountInfo("work", "you@example.edu", "yes", True, "yes", "America/Los_Angeles")]
+        self.personal = FakeReader("personal")
+        self.sources.readers["personal"] = self.personal
+        self.reader.threads.clear()
+        self.reader.threads["thr10000"] = mail_thread(0)
+        self.reader.found = ["thr10000"]
+
+    def searched(self, command: str, *searches: tuple[str, str]) -> list[str]:
+        """What Gmail was asked when run 1 planned ``searches`` (account, query) for ``command``."""
+        self.reader.searches.clear()
+        self.personal.searches.clear()
+        first = {"say": "Looking.", "lines": [], "gmail_searches": [
+            {"account": account, "query": query, "why": "asked"} for account, query in searches]}
+        self.outcome = self.make(plan_stream(first), plan_stream(self.SECOND)).plan(command)
+        self.assertTrue(self.outcome.ok, self.outcome)
+        return self.personal.searches + self.reader.searches
+
+    def test_the_newest_list_is_searched_with_its_period(self) -> None:
+        for command in ("list my 5 newest emails today", "list my 5 newest work emails today"):
+            with self.subTest(command=command):
+                self.reader.searches.clear()
+                self.personal.searches.clear()
+                outcome = self.make().plan(command)
+                self.assertTrue(outcome.ok, outcome)
+                self.assertEqual(self.reader.searches, ["in:inbox after:2026/10/07"])
+
+    def test_the_live_sentence_reaches_both_searches(self) -> None:
+        query = f"in:inbox {JOBS}"                                   # no date, as the planner wrote it
+        ran = self.searched(T1_LEADING, ("personal", query), ("work", query))
+        final = f"({query}) after:2026/09/23"
+        self.assertEqual(ran, [final, final])
+        self.assertEqual(self.outcome.search, f"{final}; {final}")   # the "Mail search (...)" line shows it
+        self.assertRegex(local_days(final), r" after:\d{9,}$")       # sent as this PC's midnight
+        self.assertIn("Jarvis read all 1 matching thread.", self.stdin(1))
+
+    def test_a_wider_narrower_or_other_planner_date_becomes_the_stated_one(self) -> None:
+        for planned in ("job newer_than:2m", "job newer_than:3d", "job after:2020/01/01 before:2020/02/01", "job"):
+            with self.subTest(planned=planned):
+                self.assertEqual(self.searched(T1_LEADING.replace("internships or jobs", "a job"), ("work", planned)),
+                                 ["job after:2026/09/23"])
+
+    def test_a_closed_range_gets_both_ends(self) -> None:
+        self.assertEqual(self.searched("yesterday, emails about jobs", ("work", "jobs")),
+                         ["jobs after:2026/10/06 before:2026/10/07"])
+
+    def test_a_search_of_the_planners_dates_alone_takes_the_stated_ones(self) -> None:
+        self.assertEqual(self.searched("yesterday, what came in", ("work", "newer_than:60d")),
+                         ["in:inbox after:2026/10/06 before:2026/10/07"])
+
+    def test_the_latest_mail_search_takes_the_stated_range_too(self) -> None:
+        command = "past 3 days, pull the to-dos out of my latest email that asks me to do something"
+        ran = self.searched(command, (ALL_ACCOUNTS, RECENT_QUERY))
+        final = ("in:inbox -category:promotions -category:social -category:updates -category:forums "
+                 "after:2026/10/04")
+        self.assertEqual(ran, [final, final])
+        self.assertEqual((self.outcome.search, self.outcome.runs), (final, 2))
+
+    def test_the_latest_mail_search_with_nothing_in_the_range_says_so_without_the_week(self) -> None:
+        self.reader.found = []
+        self.searched("yesterday, what is my latest email asking me", (ALL_ACCOUNTS, RECENT_QUERY))
+        self.assertIn("in that period", self.outcome.message)
+        self.assertNotIn("7 days", self.outcome.say + self.outcome.message)
+        self.assertEqual(self.outcome.runs, 1)
+
+    def test_words_for_someone_else_leave_the_planners_search_alone(self) -> None:
+        self.assertEqual(self.searched("reply to Ana and tell her I can't make it today", ("work", "from:ana")),
+                         ["from:ana"])
+        self.assertEqual(self.searched("who emailed me about the last day to apply", ("work", "apply newer_than:2m")),
+                         ["apply newer_than:2m"])
+
+    def test_since_yesterday_keeps_today(self) -> None:
+        self.assertEqual(self.searched("who emailed me about jobs since yesterday", ("work", "jobs")),
+                         ["jobs after:2026/10/06"])
+
+    def test_no_new_search_of_the_whole_inbox_without_mail_words(self) -> None:
+        self.assertEqual(self.searched("since Monday, what changed", ("work", "newer_than:3d")), [])
+        self.assertIn("too broad", self.outcome.message)
+
+    def test_a_long_period_of_latest_mail_says_how_many_it_read(self) -> None:
+        for number in range(8):
+            self.reader.threads[f"thr{10000 + number}"] = mail_thread(number)
+        self.reader.found = list(self.reader.threads)
+        self.bulk("thr10001", "thr10003")
+        command = "since Sept 1, pull the to-dos out of my latest email that asks me to do something"
+        self.searched(command, ("work", RECENT_QUERY))
+        self.assertEqual(self.outcome.runs, 2)
+        self.assertIn(f"Jarvis read {RECENT_MAX_IDS - 2} of 6 matching threads; 2 more were automatic.", self.stdin(1))
+        self.searched("my latest email that asks me to do something", ("work", RECENT_QUERY))   # no period: no note
+        self.assertNotIn("matching thread", self.stdin(1))
+
+    def bulk(self, *thread_ids: str) -> None:
+        for thread_id in thread_ids:
+            self.reader.threads[thread_id]["messages"][0]["payload"]["headers"].append(
+                {"name": "List-Unsubscribe", "value": "<mailto:leave@list.example>"})
+
+    def test_all_but_the_automatic_ones_read_is_said_so(self) -> None:
+        for number in range(3):
+            self.reader.threads[f"thr{10000 + number}"] = mail_thread(number)
+        self.reader.found = list(self.reader.threads)
+        self.bulk("thr10001")
+        self.searched("since Sept 1, what is my latest email asking me to do", ("work", RECENT_QUERY))
+        self.assertIn("Jarvis read all 2 matching threads; 1 more was automatic.", self.stdin(1))
+
+    def test_no_stated_range_changes_nothing(self) -> None:
+        self.assertEqual(self.searched("who emailed me about a job", ("work", "job newer_than:2m")),
+                         ["job newer_than:2m"])
+        self.assertEqual(self.searched("my latest email that asks me something", (ALL_ACCOUNTS, RECENT_QUERY)),
+                         [RECENT_QUERY, RECENT_QUERY])
 
 
 if __name__ == "__main__":

@@ -167,7 +167,7 @@ READING MAIL (gmail_search, gmail_searches)
   this query:
   in:inbox newer_than:7d -category:promotions -category:social -category:updates -category:forums
   with "account": "all" (or the account he names). Jarvis gives you up to 5 of his newest inbox
-  threads of the last week, leaving out mailing lists and automatic mail.
+  threads of the last week (or of the period he states), leaving out mailing lists and automatic mail.
 - With those threads in <mail>: for a request, use the newest email in which a person asks the
   owner to do something. Skip sales, marketing, offers, plans, receipts, notices and anything
   automated, even when it says "act now" or "reply". If none of them asks him anything, say so
