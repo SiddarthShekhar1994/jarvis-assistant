@@ -16,6 +16,7 @@ from pathlib import Path
 
 from briefing_reader import followups
 from briefing_reader.config import ProductivityConfig
+from briefing_reader.desktop import guard
 from briefing_reader.followups import (
     OWED,
     WAITING,
@@ -24,11 +25,13 @@ from briefing_reader.followups import (
     MailScanner,
     ThreadFacts,
     classify,
+    clean_line,
     deciding_message,
     facts_from_metadata,
     hide_key,
     make_view,
     participants_index,
+    subject_line,
 )
 from briefing_reader.gmail import SCAN_BATCH_MAX, MailNoAnswer, MailReadError
 from briefing_reader.google_auth import PROBLEM_EXPIRED, PROBLEM_FAILED
@@ -97,6 +100,33 @@ class FactsTests(unittest.TestCase):
         self.assertEqual(kind_of(only_old), followups.TOO_OLD)
         index = participants_index([only_old], OWN)
         self.assertEqual(index, {})
+
+
+class SubjectLineTests(unittest.TestCase):
+    CARD = "4111 1111 1111 1111"
+
+    def test_a_cut_never_leaves_half_a_card_number(self) -> None:
+        for cap in (120, 200):
+            for start in range(cap - 30, cap + 1):
+                subject = "Budget " + "x" * (start - 8) + " " + self.CARD + " for the hall"
+                with self.subTest(cap=cap, start=start):
+                    line = subject_line(subject, cap)
+                    self.assertLessEqual(len(line), cap)
+                    self.assertNotIn("41", guard.scrub_secrets(line)[0])
+
+    def test_the_row_of_a_long_subject(self) -> None:
+        subject = "Budget " + "x" * 100 + " " + self.CARD + " for the hall"
+        found = facts(msg("m0000001", THEM, ME, ago(hours=30), subject=subject))
+        row = classify(found, own=OWN, now=NOW, settings=SETTINGS)
+        self.assertNotIn("41", guard.scrub_secrets(row.subject)[0])
+
+    def test_a_long_subject_with_a_card_is_still_listed(self) -> None:
+        subject = "Budget " + "x" * 180 + " " + self.CARD + " for the hall"
+        self.assertEqual(kind_of(facts(msg("m0000001", THEM, ME, ago(hours=30), subject=subject))), WAITING)
+
+    def test_other_subjects_are_cut_as_before(self) -> None:
+        for subject in ("Budget numbers", "Order 4111 " * 30, "Re: " + "word " * 60, "", None):
+            self.assertEqual(subject_line(subject, 120), clean_line(subject, 120))
 
 
 class ClassifyTests(unittest.TestCase):

@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
-from briefing_reader import executor, ms_auth, outlook, outlook_actions, outlook_ui, ui
+from briefing_reader import actions, executor, ms_auth, outlook, outlook_actions, outlook_ui, ui
 from briefing_reader.actions import (
     STATUS_CREATED,
     STATUS_FAILED,
@@ -480,6 +480,21 @@ class ExecutorTests(WriteTestCase):
         self.assertEqual(self.store.get(ticked.id)["status"], STATUS_SENT)
         self.assertEqual([call[0] for call in session.calls], ["GET", "POST"])
         self.assertTrue(self.history.knows("ana@example.edu"))   # remembered: no tick next time
+
+    def test_a_left_out_subject_or_note_is_not_sent_through_outlook(self) -> None:
+        run, session = self.build()
+        mark = "[left out: looks like a key or a password]"
+        card = executor.apply_edit(reply_card(subject=f"Re: Door code {mark}"),
+                                   executor.ActionEdit(confirmed_new=frozenset({"ana@example.edu"})))
+        outcome = executor.run_action(run, card, store=self.store, writes_running=True)
+        self.assertEqual((outcome.status, str(outcome.error)),
+                         (STATUS_FAILED, outlook_actions.OUTLOOK_MARKED_SUBJECT_MESSAGE))
+        note = actions.card_view(card, date(2026, 10, 4)).note
+        self.assertIn("If this is sent, it uses the thread's own subject", note)   # Outlook sends nothing here
+        declined = parse_action_line(f"RSVP: acct=school | event={EVENT_ID} | answer=no | title=Project sync | body=Use {mark}")
+        outcome = executor.run_action(run, declined, store=self.store, writes_running=True)
+        self.assertEqual((outcome.status, str(outcome.error)), (STATUS_FAILED, actions.LEFT_OUT_PROBLEM))
+        self.assertEqual(session.changes(), [])
 
     def test_a_reply_to_yourself_is_refused(self) -> None:
         run, session = self.build()

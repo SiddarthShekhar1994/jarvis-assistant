@@ -40,6 +40,7 @@ from .actions import (
     CALENDAR,
     CANCEL,
     EVENT_KINDS,
+    LEFT_OUT_PROBLEM,
     MAIL_KINDS,
     MOVE,
     REPLY,
@@ -50,7 +51,9 @@ from .actions import (
     STATUS_EXISTS,
     STATUS_SENT,
     ProposedAction,
+    holds_left_out,
     mail_problem,
+    reply_subject_marked,
     sent_text,
 )
 from .config import BACKEND_MICROSOFT
@@ -106,6 +109,8 @@ _CALLS = {
 _DONE_WORDS = {CALENDAR: "ADDED", RSVP: "ANSWERED", MOVE: "MOVED", CANCEL: "CANCELLED EVENT"}
 _ALREADY_WORDS = {CALENDAR: "ALREADY THERE", RSVP: "ALREADY ANSWERED", MOVE: "ALREADY AT THAT TIME",
                   CANCEL: "ALREADY GONE"}
+OUTLOOK_MARKED_SUBJECT_MESSAGE = ("This reply's subject looks as if Jarvis left a part out of it, which it can't check "
+                                  "in Outlook; nothing was sent. Reply from Outlook instead")
 
 
 def _notify(action: ProposedAction) -> str:
@@ -194,6 +199,8 @@ class OutlookCalendarBackend:
                 live: LiveTask | None = None) -> _x.ExecResult:
         """The one change (a missing sign-in or permission is a failure: nothing was changed)."""
         self.prepare(action)
+        if action.kind in (RSVP, CANCEL) and holds_left_out(action.body):   # the notes Outlook sends
+            raise _x.ExecError(LEFT_OUT_PROBLEM)
         calendar = self._calendars[_alias(action)]
         on_stage(_x.STAGE_WORKING)
         task = live or NO_TASK
@@ -478,6 +485,9 @@ class OutlookMailBackend:
         if not mail.from_addr:
             raise _x.ExecError(outlook_mail_note(action.account, PROBLEM_SCOPE, "Jarvis doesn't know this account's "
                                                  "address"), problem=PROBLEM_IDENTITY)
+        if reply_subject_marked(action):
+            # Outlook writes the subject itself, from a message Jarvis does not check here.
+            raise _x.ExecError(OUTLOOK_MARKED_SUBJECT_MESSAGE)
         if (own_recipients(mail.to + mail.cc, mail.from_addr)
                 or own_recipients(mail.to + mail.cc, _x._call_text(sender, "from_address"))):
             logger.info("Action %s (%s, %s) not sent: a recipient is the sending account itself", action.id,
