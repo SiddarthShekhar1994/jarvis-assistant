@@ -43,6 +43,7 @@ from typing import Any
 
 from .. import actions
 from ..actions import link_host
+from ..desktop.guard import SECRET_MARK
 from .repeats import untrusted_text
 from .sites import site_of
 from .tools import TIER_END, TIER_SHOW, TIER_WAIT, Tool, ToolResult
@@ -119,7 +120,8 @@ _LEAD_RE = re.compile(r"^(?:(?:please|then|and|also|next|finally|now|jarvis|ok|o
 _UNSURE_RE = re.compile(r"\b(?:if|unless|otherwise|in case|maybe|perhaps|instead|except|avoid|rather than|any)\b"
                         r"|^(?:please\s+)?(?:don'?t|don\u2019t|do\s+not|never)\b|,\s*or\b", re.IGNORECASE)
 _TELLS_RE = re.compile(r"\b(?:that|saying|say|telling|tell\s+(?:him|her|them))\b", re.IGNORECASE)       # ... what follows is the message's own
-_CHOICE_RE = re.compile(r"\b(?:or|don'?t|don\u2019t|do\s+not|never|without(?!\s+(?:asking|waiting|checking|delay)))\b", re.IGNORECASE)
+_CHOICE_RE = re.compile(r"\b(?:or|don'?t|don\u2019t|do\s+not|never|no\s+need\s+to\s+(?:put|turn|save|write|make|store|export|create)|without(?!\s+(?:asking|waiting|checking|delay)))\b"
+                        r"|(?:^|\bbut\s+)not\s+(?:in|into|to|as)\b", re.IGNORECASE)
 
 _FILE_NOUN = r"(?:file|csv|html|markdown|spreadsheet|document|web\s?page|webpage)"
 _NAMED = rf"[\w-]{{1,100}}\.{_KINDS}\b"
@@ -133,23 +135,55 @@ _FILE_ASK_RE = re.compile(
     rf"^{_WRITES}\s+(?:me\s+|us\s+|up\s+)*an?\s+{_GAP}{_FILE_NOUN}\b(?!\s+(?:summary|list|review)\b)"
     rf"|^(?:{_WRITES}|{_PUTS})\b.*\b(?:in|as|into|to)\s+an?\s+{_GAP}{_FILE_NOUN}(?=$|\s+(?:called|named|with|for)\b)"
     rf"|^{_PUTS}\b{_BETWEEN}\b(?:in|as|into|to)\s+an?\s+{_GAP}{_FILE_NOUN}\b"
-    rf"|^(?:{_WRITES}|compare|summari[sz]e|list|turn)\b{_BETWEEN}\b(?:(?:as|into)\s+an?\s+{_GAP}{_FILE_NOUN}\b"
-    rf"|(?:called|named)\s+{_NAMED})", re.IGNORECASE)
+    rf"|^(?:{_WRITES}|compare|summari[sz]e|list|turn)\b{_BETWEEN}\b(?:as|into)\s+an?\s+{_GAP}{_FILE_NOUN}\b"
+    rf"|^(?:write|create|make|draft|generate|produce|build)\s+(?:me\s+|us\s+|up\s+)*(?:an?|the|my|our|this)\s+"
+    rf"(?:(?!(?:of|for|from|about|to|with|in|on|using|the|my|that|which|and|or|called|named)\b)[\w'\u2019-]+\s+){{0,4}}(?:called|named)\s+{_NAMED}",
+    re.IGNORECASE)
 # The same with the file's own name, where the words before it may hold an "of" or an "about": "a list of dogs to dogs.txt".
 _SAVES_RE = re.compile(rf"^(?:{_WRITES}|{_PUTS}|copy|add|append|list|summari[sz]e|compare|turn)\b", re.IGNORECASE)
 _PUTS_TO_RE = re.compile(r"^(?:save|write|put|store|export|copy|add|append)\b(?!\s+together\b)", re.IGNORECASE)      # "to" is where it goes
 _PUTS_IN_RE = re.compile(r"^(?:save|put|store)\b(?!.*\b(?:together|of|about|from|what|what's|is|are)\b)", re.IGNORECASE)     # "in" is where it goes
 _VERB_RE = re.compile(r"^(?:read|open|find|look|check|search|show|tell|give|send|e-?mail|reply|respond|remind|schedule|book|move|"
                       r"rename|delete|set|play|go|visit|get|let|ask|explain)\b", re.IGNORECASE)          # ... another request opens here
+_LISTS_RE = re.compile(rf"^(?:list|summari[sz]e|{_WRITES}\s+(?:me\s+|us\s+|up\s+)*an?\s+(?:[\w-]+\s+){{0,3}}?(?:list|table|summary|report|note|log|index|"
+                       r"comparison|overview))\b", re.IGNORECASE)
 _PLACE_RE = re.compile(rf"\b(to|into|as|in|inside)\s+(?:(?:an?|the|my|new|text|file|called|named)\s+){{0,5}}[\"'`\u2018\u201c(]?"
                        rf"(?:[\w~.:-]{{1,60}}[\\/]){{0,6}}({_ANY_NAMED})(?!['\u2019]s\b|\.\w)", re.IGNORECASE)
-# Whatever the verb, a file named so must stand somewhere in the records: "jot it down into bio.md", "a guide called calc.md".
-_CALLED_RE = re.compile(rf"\b(?:into|called|named|save(?:\s+(?:it|them|that|this))?\s+as)\s+(?:(?:an?|the|my|new|text|file)\s+){{0,4}}"
+# A file named so must stand somewhere in the records, but only where the request opens with a verb that makes something:
+# "jot it down into bio.md", "give me a guide called calc.md". Any other opening ("I have a file called ...", "Did Sam send me
+# ...", "Find ...") talks of a file or looks for one, in more ways than a list of them could hold, and asks for nothing.
+_CALLED_RE = re.compile(rf"\b(into|called|named|save(?:\s+(?:it|them|that|this))?\s+as)\s+(?:(?:an?|the|my|new|text|file)\s+){{0,4}}"
                         rf"[\"'`\u2018\u201c(]?(?:[\w~.:-]{{1,60}}[\\/]){{0,6}}({_NAMED})(?!['\u2019]s\b|\.\w)", re.IGNORECASE)
-# ... but where it is only looked for, or told about: "I keep them in a sheet called x.csv", "look up how to merge into x.csv".
-_NOT_MADE_RE = re.compile(r"^(?:read|open|find|look(?!\s+into)|check|search|see|locate|there|my|"
-                          r"i(?:['\u2019]ve|\s+(?:have|keep|use|got|saved|made|put)))\b", re.IGNORECASE)
-_HOW_TO_RE = re.compile(r"\bhow\s+(?:to|do|can|i)\b", re.IGNORECASE)
+_NOTES_DOWN = r"(?:(?:jot|type|dump|log)|(?:note|record)(?!\s+that\b))"
+_MAKES_RE = re.compile(
+    rf"^(?:(?:{_WRITES}|{_PUTS}|{_NOTES_DOWN}|copy|add|append|list|summari[sz]e|compare|turn|convert|transform|merge|combine|consolidate|gather|"
+    r"organi[sz]e|sort|tidy|clean|distil+|condense|boil|extract|pull(?!\s+up\b)|split|translate|rewrite|reformat|format|prepare|assemble|transcribe|"
+    r"outline|sketch|plan|design|develop|collate|arrange|group|expand|shorten|shrink|trim|scrape|render|brainstorm|draw|break|bundle|paste|"
+    r"capture|document|digest|reduce|(?:open|start|begin|set\s+up)\s+(?:me\s+|us\s+)?an?\s+(?:new|blank|empty))\b"
+    rf"|(?:get|bring)\s+(?!up\b|(?:me\s+|us\s+)?an?\s+{_FILE_NOUN}\b)|(?:give|hand|i\s+(?:want|need)|i(?:['\u2019]d|\s+would)\s+like)\s+"
+    r"(?!to\b|(?:some\s+)?help\b))", re.IGNORECASE)
+_NOTES_IN_RE = re.compile(rf"^{_NOTES_DOWN}\b.*\b(in|to|as)\s+(?:(?:an?|the|my|new|text|file)\s+){{0,4}}[\"'`\u2018\u201c(]?({_NAMED})(?!['\u2019]s\b|\.\w)",
+                          re.IGNORECASE)
+_MAKES_IT_RE = re.compile(rf"^{_WRITES}\s+(?:me\s+|us\s+|up\s+)?(?:an?\s+)?(?:new\s+)?(?=[\w-])()({_NAMED})(?!['\u2019]s\b|\.\w)", re.IGNORECASE)      # "create x.csv with ..."
+# ... nor one that is there already ("from the file called x.csv", "ideas for a file called x.md"), or that someone filled.
+_SHEET = r"(?:files?|sheets?|spreadsheets?|docs?|documents?|pages?|notes?|csvs?|folders?)"
+_THERE_RE = re.compile(r"\b(?:the|my|our|your|his|her|their|its|this|that|\w+['\u2019]s)\s+(?:(?!(?:an?|one|in|into|as|to)\b)[\w-]+\s+){0,3}$"
+                       rf"|\b(?:for|about|of|from|with|by|on)\s+an?\s+(?:[\w-]+\s+){{0,2}}?{_SHEET}\s+$", re.IGNORECASE)
+_A_SHEET_RE = re.compile(rf"\b{_SHEET}\s+$", re.IGNORECASE)
+_FILLED_RE = re.compile(r"\b(?:put|puts|went|go|goes|feeds?|fed)\s*$", re.IGNORECASE)
+_HOW_TO_RE = re.compile(r"\bhow\s+(?:to|do|can|i)\b|\bways?\s+(?:to|of|for)\b|\b(?:help|tips?|advice|pointers|guidance|instructions|steps)\s+"
+                        r"(?:on|for|to|with|about|\w+ing)\b", re.IGNORECASE)
+_IN_ONE_RE = re.compile(r"\bin(?:to)?\s+an?\s+(?:[\w-]+\s+){0,2}$", re.IGNORECASE)      # "... in a file called x.md": where it goes, whatever it is
+# What a message to someone is to say, or what they are to be reminded of: no file named in the rest of that sentence is the
+# task's own, up to a ", then".
+_THEN_RE = re.compile(r"(?:,\s*|\s+)(?:and\s+)?then\s+", re.IGNORECASE)
+_REMINDS_RE = re.compile(r"^remind\s+(?:me|us)\b", re.IGNORECASE)
+_A_NEW_RE = re.compile(rf"^(?:{_WRITES}|{_PUTS})\s+(?:me\s+)?an?\s", re.IGNORECASE)      # "remind me to call Sam and save a list to x.md"
+_SAYING = r"(?:say|saying|says|tell|telling|ask|asking|letting|reminding|explaining\s+that)"
+_SAYS_RE = re.compile(rf"^(?:(?:e-?mail|reply|respond|message|text)\s+(?!me\b|us\b|(?:to\s+)?(?:the|that|this|my)\s+(?:[\w-]+\s+)?(?:e-?mail|mail|"
+                      rf"message|note|letter|text)\s+(?:that|which)\b).*\b(?:that|{_SAYING})\b"
+                      rf"|(?:write|draft|prepare|compose|send)\s+(?!me\b|us\b)(?:to\b|{_GAP}(?:message|note|letter|text|e-?mail|mail|reply|response)\b).*\b{_SAYING}\b"
+                      r"|say\b|(?:tell|ask|remind)\s+(?!me\b|us\b)|let\s+(?!me\b|us\b)[\w'\u2019-]+\s+know\b|remind\s+(?:me|us)\s+(?:to|that)\b)", re.IGNORECASE)
 # ... "changes to notes.md", "compared to notes.md", "what I put into notes.md": that one is read, or it can't be told.
 _TIED_RE = re.compile(r"\b(?:\w+ed|chang\w+|edits?|updates?|fix\w*|improve\w+|corrections?|suggestions?|objections?|feedback|"
                       r"contribut\w+|amend\w+|additions?|answers?|solutions?|comments?|reactions?|exceptions?|access|links?|guide|introduction|intro|"
@@ -158,7 +192,9 @@ _TIED_RE = re.compile(r"\b(?:\w+ed|chang\w+|edits?|updates?|fix\w*|improve\w+|co
 # ... the words of a message, or what a program will do: no place of the task's own work.
 _ITS_WORDS_RE = re.compile(r"\b(?:saying|telling|tell\s+(?:him|her|them))\b|^(?!save|put|store|export|copy|add|append).*(?:"
                            r"\b(?:message|note|text|letter|post|e-?mail)\s+(?:[\w'\u2019-]+\s+){0,4}?that\b"
-                           r"|\b(?:script|code|program|function|macro|formula|regex|prompt)\s+(?:that|which|to|for)\b)", re.IGNORECASE)
+                           r"|\b(?:script|code|program|function|macro|formula|regex|prompt)\s+(?:that|which|to|for)\b"
+                           r"|\b(?:tool|app|site|website|service|software|program|extension|converter|method)s?\s+(?:that|which|to)\s+(?:can\s+)?"
+                           r"(?:turn|convert|export|merge|transform|change|combine)s?\b)", re.IGNORECASE)
 # Names that are talked about as often as made: no record of one is held against a task.
 _COMMON_FILES = frozenset("""robots.txt llms.txt ads.txt humans.txt security.txt requirements.txt package.json tsconfig.json settings.json
 config.json manifest.json index.html sitemap.xml readme.md changelog.md claude.md agents.md style.css styles.css config.yml
@@ -263,11 +299,12 @@ _ASKS_HOW_RE = re.compile(r"^(?:(?:tell|show|remind)\s+(?:me|us)\s+|(?:find|look
 _ADVICE_RE = re.compile(r"\b(?:should|must|make\s+sure|check\s+that|ensure|can|could|may|might|"
                         r"(?:best|good|better)\s+(?:place|way|name|to))\b", re.IGNORECASE)
 _QUOTED_NAME_RE = re.compile(rf"[\"\u201c]({_NAMED})[\"\u201d]", re.IGNORECASE)
+_QUOTED_PLACE_RE = re.compile(rf"[\"\u201c]((?:(?!\b(?:to|as|in|into)\b)[^\"\u201c\u201d\n]){{1,120}}?\.(?:{_KINDS}|{_DOC_KINDS}))[\"\u201d]", re.IGNORECASE)      # "my notes.md"
 # In the clause of the deed, before it: it is no deed yet, or someone else's words.
 _NOT_YET_RE = re.compile(r"\b(?:if|once|until|when|whether|unless|not|nothing|never|no|say|says|said|as though|would)\b",
                          re.IGNORECASE)
 # Anywhere in its sentence: what it says went is on a card, for the owner's click.
-_ON_A_CARD_RE = re.compile(r"\b(?:cards?|approvals?|approve|your\s+ok|your\s+click|waiting|waits)\b", re.IGNORECASE)
+_ON_A_CARD_RE = re.compile(r"\b(?:cards?(?!\s+(?:numbers?|details)\b)|approvals?|approve|your\s+ok|your\s+click|waiting|waits)\b", re.IGNORECASE)
 # The report gives the owner a plain reason why there was nothing to change or put on a card.
 _NOTHING_TO_DO_RE = re.compile(r"\bthere(?:['\u2019]s|\s+(?:were|was|are|is)(?:n'?t|n\u2019t)?)\s+(?:no|none|nothing|any)\b(?!\s+(?:need|else|you)\b)|\bthere\s+(?:were|was|are|is)n[\u2019']t\b"
                                r"|\bnothing\s+(?:to|needed|needs)\b|\bnone\s+(?:of|were|was|are|is)\b|\balready\s+(?:on|in|there|done|set)\b|\byou(?:['\u2019]ve|\s+have)?\s+already\s+(?:applied|submitted|sent)\b",
@@ -360,21 +397,45 @@ def _named_in(piece: str) -> tuple[bool, set[str]]:
     return False, unclear - _COMMON_FILES
 
 
+def _made_in(clause: str) -> set[str]:
+    """The files a clause names for what it asks to have made, folded; () where it opens with any other word."""
+    if not _MAKES_RE.search(clause):
+        return set()
+    named = set()
+    for found in (*_CALLED_RE.finditer(clause), *_NOTES_IN_RE.finditer(clause), *_MAKES_IT_RE.finditer(clause)):
+        before, way = clause[:found.start(1)], found[1].casefold()
+        if (_ITS_WORDS_RE.search(before) or (_HOW_TO_RE.search(before) and not _IN_ONE_RE.search(before)
+                                                 and (way not in ("called", "named") or _A_SHEET_RE.search(before))) or (way in ("called", "named") and _THERE_RE.search(before))
+                or (way == "into" and _FILLED_RE.search(before))):
+            continue
+        named.add(found[2].casefold())
+    return named - _COMMON_FILES
+
+
 def _reads(goal: str) -> tuple[list[tuple[frozenset[str], str]], set[str]]:
     """(what asks_of gives, the files the owner named that the records must hold somewhere)."""
     found: list[tuple[frozenset[str], str]] = []
     named: set[str] = set()
-    for sentence in _SENTENCE_RE.split(_spoken(goal)):
+    lists = False
+    spoken = _QUOTED_RE.sub(" ", _QUOTED_PLACE_RE.sub(r"\1", _spoken(goal)))      # (what they quote asks for nothing)
+    for sentence in _SENTENCE_RE.split(" ".join(spoken.split())):                 # (a long run of spaces would be slow to split)
         if _UNSURE_RE.search(_LEAD_RE.sub("", sentence.strip())):
             continue
-        clauses = [_LEAD_RE.sub("", clause.strip()).strip(" .!?;:") for clause in _CLAUSE_RE.split(sentence)]
+        says = reminds = False                      # a clause before this one opened a message's own words
+        pieces = [piece.strip() for piece in _CLAUSE_RE.split(_THEN_RE.sub(", then ", sentence))]
+        clauses = [_LEAD_RE.sub("", piece).strip(" .!?;:") for piece in pieces]
         for place, clause in enumerate(clauses):
             if _CHOICE_RE.search(clause) and not _TELLS_RE.search(clause):
                 continue
             if place == 0 and _EMAIL_THEM_RE.search(clause):
+                says = bool(_SAYS_RE.search(clause))
                 found.append((_MAIL | {_SENT, "file"}, M_MAIL))
                 continue
             asked = [(kinds, words) for pattern, kinds, words in _ASKS if pattern.search(clause)][:1]
+            if says and pieces[place][:5].casefold() != "then " and not (reminds and _A_NEW_RE.search(clause)):
+                found += [ask for ask in asked if ask[1] not in (M_FILE, M_SENT)]
+                continue
+            says, reminds = bool(_SAYS_RE.search(clause)), bool(_REMINDS_RE.search(clause))
             if not asked and _SAVES_RE.search(clause):
                 piece = clause            # "a list of pros and cons to x.md": to where the next request opens
                 for later in range(place + 1, len(clauses)):
@@ -385,11 +446,12 @@ def _reads(goal: str) -> tuple[list[tuple[frozenset[str], str]], set[str]]:
                 plain, unclear = _named_in(piece[:2 * SENTENCE_CAP])
                 named |= unclear
                 asked = [(frozenset({"file", _FILES}), M_FILE)] if plain else []
-            if not asked and not _ASKS_HOW_RE.search(clause) and not _NOT_MADE_RE.search(clause):
-                named |= {called[1].casefold() for called in _CALLED_RE.finditer(clause[:SENTENCE_CAP])
-                          if not _ITS_WORDS_RE.search(clause[:called.start()])
-                          and not _HOW_TO_RE.search(clause[:called.start()])} - _COMMON_FILES
+                lists |= plain and bool(_LISTS_RE.search(clause))
+            if not asked:
+                named |= _made_in(clause[:SENTENCE_CAP])
             found += [ask for ask in asked if ask[1] != M_SENT or not _NOT_SENT_RE.search(goal)]
+    if lists and any(words == M_FILES for _kinds, words in found):       # "Move them and save a list to moved.md": two things
+        found = [(kinds - {_FILES}, words) if words == M_FILE else (kinds, words) for kinds, words in found]
     return found, named
 
 
@@ -452,6 +514,7 @@ class Proof:
         self._seen: set[str] = set()      # every site named in what was read
         self._names: set[str] = set()     # every file name in what was read
         self._opened_files: set[str] = set()       # ... of the files that were read themselves
+        self._card_names: set[str] = set()         # the new names a file card would give
         self._places: set[str] = set()    # the tools that found it something
         self._worked = 0
         self._asks: list[tuple[frozenset[str], str]] = []      # _reads(goal), for the question at hand
@@ -485,11 +548,15 @@ class Proof:
         if name == "write_file":
             self._wrote(args, result)
             return
+        if name == "propose_files" and result.code == "waiting" and isinstance(args.get("steps"), (list, tuple)):
+            with self._lock:
+                self._card_names |= {step["name"] for step in args["steps"]
+                                     if isinstance(step, Mapping) and isinstance(step.get("name"), str)}
         if result.code and not (name in ("propose_action", "open_thing") and result.code == "waiting"):
             return                        # held, or it waits for a click: files_changed and sent tell of those
         if WALL_NOTE in result.text:
             return                        # a captcha or a consent wall is no page that was reached
-        body = untrusted_text(result.text)
+        body = untrusted_text(result.text).replace(SECRET_MARK, " ")      # (Jarvis's own words, not the page's)
         said = " ".join(_said({key: value for key, value in args.items() if key != "line"}))
         read, seen = _stems(body) | _stems(said), _hosts(body[:TEXT_READ_CAP])
         names = {found.casefold() for found in _ANY_NAME_RE.findall(body[:TEXT_READ_CAP])}
@@ -549,7 +616,8 @@ class Proof:
                 known = files | self._names
                 theirs = {name.casefold() for name in _ANY_NAME_RE.findall(self._goal)}
                 like = [_name_words(name) for name in self._opened_files - theirs]      # ("budget.md": Budget 2026.txt was read)
-                if not told and _FILES not in made and any(not _known(name, known) and not any(_name_words(name) <= words for words in like)
+                like += [_name_words(name if "." in name else name + ".") for name in self._card_names if _FILES in made]
+                if not told and any(not _known(name, known) and not any(_name_words(name) <= words for words in like)
                                     for name in self._asked_files):
                     found.append(M_ASKED_FILE)
                 if _pc_asks(self._goal) - self._pc:
@@ -563,7 +631,7 @@ class Proof:
     def _needs_none(self) -> bool:
         """A poem, an explanation, a text they gave to sum up: the answer is the whole work, and nothing else was asked
         for."""
-        return ((_from_itself(self._goal) or _brings_its_text(self._goal)) and not self._asks
+        return ((_from_itself(self._goal) or _brings_its_text(self._goal)) and not self._asks and not self._asked_files
                 and not _sites_asked(self._goal))
 
     def _claimed(self, summary: str, made: set[str], files: set[str]) -> list[str]:

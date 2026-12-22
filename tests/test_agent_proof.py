@@ -15,6 +15,7 @@ from briefing_reader.agent import owner, proof, repeats, tools, web
 from briefing_reader.agent import runner as ar
 from briefing_reader.agent.proof import Proof, asks_of, what_is_missing
 from briefing_reader.agent.tools import ToolResult
+from briefing_reader.desktop import guard
 from tests.agent_fakes import FakeEngine
 from tests.test_agent_run import RunCase
 
@@ -139,9 +140,9 @@ class AskedTests(unittest.TestCase):
 
     def test_applying_for_something(self) -> None:
         for goal in ("Apply to the job before Friday and send me the confirmation", "Apply to the job without asking me, just submit it",
-                     "Apply to the Panera job for me", "Find the Panera job and apply to it"):
+                     "Apply to the Bramble Bakery job for me", "Find the Bramble Bakery job and apply to it"):
             self.assertEqual(self.words(goal), [proof.M_SENT])
-        for goal in ("Apply to the job, but don't submit it", "Apply to the job and stop before you submit", "Apply the discount code", "Help me apply to the Panera job", "Find jobs I should apply to"):
+        for goal in ("Apply to the job, but don't submit it", "Apply to the job and stop before you submit", "Apply the discount code", "Help me apply to the Bramble Bakery job", "Find jobs I should apply to"):
             self.assertEqual(self.words(goal), [])
 
     def test_meeting_notes_are_files(self) -> None:
@@ -242,6 +243,7 @@ class RecordsTests(ProofCase):
         self.assertEqual(self.missing("I looked, and it isn't among your files."), ())
         self.records("Turn my drafts into one named drafts.md")
         self.ran("files_find", quoted("f1 | poem.txt"), words="poems")
+        self.ran("propose_files", ToolResult("A card waits.", code="waiting"), steps=[{"skill": "make_folder", "name": "Drafts"}])
         self.proof.files_changed(1)
         self.assertEqual(self.missing("Your poems are in one place."), ())
         self.records("Summarise meeting.txt to meeting-summary.md")
@@ -253,6 +255,73 @@ class RecordsTests(ProofCase):
         self.records("Make a list of the typos in notes.md")
         self.ran("files_find", quoted("f1 | notes.md"), words="notes")
         self.assertEqual(self.missing("There are two typos."), ())
+
+    def test_a_file_that_is_only_talked_of_or_looked_for(self) -> None:
+        for goal in ("Email Sam that the deck is done, it's in a file called deck.md", "Reply to Sam and say I moved the numbers into budget.csv",
+                     "Draft an email to Sam saying I'll add it up, and I'll save it as budget.csv",
+                     "Email Sam asking him to check the data and save it to report.csv", "I'm looking for a file called taxes.md",
+                     "Did Sam send me a file called q3.csv?", "Tell me whether there's a file called taxes.md",
+                     "Find my tax notes, they're called taxes.md", "We keep our leads in a sheet called leads.csv. Find me a free CRM.",
+                     "Research the best way to turn a spreadsheet into data.json", "Compare tools that turn a page into page.html",
+                     "Get me three apps that turn a sheet into data.json", "Give me ideas for a file called ideas.md",
+                     "Make a chart from the file called leads.csv", "Make a chart from a sheet named leads.csv", "Make a chart using the sheet called leads.csv",
+                     "Remind me to check the list and save it to list.md", "Reply to Sam that he should check it and save it to report.csv", "Summarise my last email from Sam, no need to turn it into summary.md",
+                     "Summarise my last email from Sam but no need to put it into summary.md", "Summarise the file called notes.md",
+                     "List the files named notes.txt", "Pull up a file called q3.csv", "I need help opening a file called data.json",
+                     "Give me tips on importing a sheet called leads.csv", 'Translate "save it as notes.txt" into French',
+                     "Write an email to Sam telling him to check it and save it as final.md"):
+            with self.subTest(goal=goal):
+                wanted, named = proof._reads(goal)
+                self.assertNotIn(proof.M_FILE, [words for _kinds, words in wanted])
+                self.assertEqual(named, set())
+
+    def test_a_file_to_be_made_whatever_the_verb(self) -> None:
+        for goal in ("Jot down three gift ideas in x.md", "Convert my to-dos into a table called x.md", "Merge the two lists into x.md",
+                     "Give me a short guide named x.md", "I want five dog breeds in a file called x.md", "Open a new file called x.md with my plan",
+                     "Brainstorm five cafe names and jot them into x.md", "Tell me a joke and jot it into x.md",
+                     "Give me a file called x.md with five dinner ideas", "I need a spreadsheet called x.md", "Create x.md with ten facts",
+                     "Give me five ways to save money in a file called x.md",
+                     "Make a study plan for a week called x.md", "Write a list of tips for studying called x.md", "Write instructions on how to brew tea called x.md"):
+            with self.subTest(goal=goal):
+                self.assertEqual(proof._reads(goal)[1], {"x.md"})
+                self.records(goal)
+                self.assertNotEqual(self.missing("Here are five: a, b, c, d and e."), ())      # (no call at all, or no file)
+                self.ran("web_search", quoted(goal.replace("x.md", "")), query="ideas")
+                self.assertEqual(self.missing("Here are five: a, b, c, d and e."), (proof.M_ASKED_FILE,))
+
+    def test_a_file_asked_for_after_words_that_look_like_a_message(self) -> None:
+        for goal in ("Let me know which laptops are quiet, then save them to x.md", "Remind me to call Sam on Friday, then write a packing list to x.md",
+                     "Send me a list of quiet laptops that cost under 900 and save it to x.md", "Draft a reply to Sam saying thanks, then save a copy to x.md",
+                     "Write a cover letter that highlights my retail experience and save it to x.md", "Compose a poem that rhymes and save it to x.md",
+                     "Save a list of foods not to feed a dog to x.md", "Save a list of companies not in my tracker to x.md",
+                     "Write a list of sites that download videos to x.md", "Draft a reply to Sam saying thanks, and then save a copy to x.md",
+                     "Remind me to call Sam at 5 and save a packing list to x.md", "Reply to the email that Sam sent and save a summary to x.md",
+                     "Create the file called x.md with my ideas", "Make my packing list called x.md", "Create a guide called x.md",
+                     'Save the list to "notes/x.md"', 'Save it to "my x.md"'):
+            with self.subTest(goal=goal):
+                self.assertIn(proof.M_FILE, [words for _kinds, words in asks_of(goal)])
+
+    def test_a_file_card_that_gave_the_name(self) -> None:
+        self.records("Move last month's files into Archive and save the newest invoice as invoice.pdf")
+        self.ran("propose_files", ToolResult("A card waits.", code="waiting"), steps=[{"skill": "rename_file", "name": "invoice.pdf"}])
+        self.proof.files_changed(4)
+        self.assertEqual(self.missing("Done."), ())
+
+    def test_a_file_card_is_no_list_of_what_it_moved(self) -> None:
+        for goal, words in (("Move last year's files into an Archive folder and jot a list of what moved into moved.md", proof.M_ASKED_FILE),
+                            ("Move last year's files into an Archive folder and save a list of them to moved.md", proof.M_FILE)):
+            self.records(goal)
+            self.ran("propose_files", ToolResult("A card waits.", code="waiting"), steps=[{"skill": "make_folder", "name": "Archive"}])
+            self.proof.files_changed(4)
+            self.assertEqual(self.missing("Your old files are archived."), (words,))
+
+    def test_the_words_of_a_value_left_out_are_not_the_pages(self) -> None:
+        self.records("Find the key takeaways on sourdough starters")
+        self.ran("web_search", quoted("Rain today " + guard.SECRET_MARK), query="weather")
+        self.assertEqual(self.missing("Here they are."), (proof.M_ABOUT,))
+        self.records("Look up sourdough")
+        self.ran("web_search", quoted("sourdough"), query="sourdough")
+        self.assertEqual(self.missing("I sent Sam the reply without the card number."), (proof.M_SENT,))
 
     def test_a_report_that_says_where_its_work_is(self) -> None:
         for goal in ("Find five dog breeds", "Get me five dog breeds in breeds.txt"):
@@ -279,12 +348,12 @@ class RecordsTests(ProofCase):
             self.assertEqual(self.missing("The report is saved in report.xml."), ())
 
     def test_an_application_nobody_sent(self) -> None:
-        self.records("Apply to the Panera job for me")
-        self.ran("web_search", quoted("Panera is hiring"), query="Panera job")
+        self.records("Apply to the Bramble Bakery job for me")
+        self.ran("web_search", quoted("Bramble Bakery is hiring"), query="Bramble Bakery job")
         self.assertEqual(self.missing("Your application was submitted."), (proof.M_SENT,))
         for summary in ("Your application was already submitted.", "Your application is in. There's nothing else you need to do."):
             self.assertEqual(self.missing(summary), (proof.M_SENT,))
-        for summary in ("There are no openings at Panera.", "You already applied on Nov 3."):
+        for summary in ("There are no openings at Bramble Bakery.", "You already applied on Nov 3."):
             self.assertEqual(self.missing(summary), ())
         self.proof.sent()
         self.assertEqual(self.missing("Your application was submitted."), ())
