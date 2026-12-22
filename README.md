@@ -5512,9 +5512,19 @@ the newest 5 threads of each account, leaves out mailing lists (a
 List-Unsubscribe header), automatic mail and anything from a sign-in, security
 or payment sender or about codes, passwords or banking, and gives the planner
 the newest 5 of the rest. The planner then picks the newest one in which a
-person asks you to do something and skips sales and marketing. The same search
-answers "list my 5 newest emails" (sender and subject, newest first). Any other
+person asks you to do something and skips sales and marketing. Any other
 search without your words is still refused as too broad.
+
+**Your newest emails.** "List my 5 newest emails", "show my latest ten emails" or
+"what are my 3 most recent emails from work" is Jarvis's own list, with no planner
+run: the newest emails in the inbox of every account it may read (or the one you
+name), newsletters and automatic mail included, with sender, subject and time,
+newest first. Each email is a row (two replies in one conversation are two), and
+your own sent replies move nothing. You may name one period ("from last week",
+"since Monday", "yesterday"). It lists at most 10 and says so when you ask for
+more; it uses up none of the Ask limit. The subject of sign-in, security and
+payment mail is hidden. Name a sender or a subject, or say "read me my last two
+emails", and it is an ordinary Ask instead.
 
 **What can be proposed.** Calendar, Todo, RSVP, Move, Cancel, Email, Reply and
 Open cards, labelled ASK. Every event id must be one Jarvis supplied (Move and

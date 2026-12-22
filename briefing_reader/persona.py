@@ -776,7 +776,7 @@ def ask_reply_speech(outcome: Any, address: str = "sir") -> ReplySpeech:
         guarded, question = True, ""
     if say and read_mail:
         say = _without_quotes(say)
-    if say and claims_done(say):
+    if say and not getattr(outcome, "own_say", False) and claims_done(say):   # a listed subject is no claim
         guarded = True
         if count:
             noun = "proposal" if count == 1 else "proposals"

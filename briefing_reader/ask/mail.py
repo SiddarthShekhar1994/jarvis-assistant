@@ -36,6 +36,9 @@
                                    own date operators are replaced by them; with_time_range_counted
                                    also says how much was added: check_query does not count it)
     is_recent_query(query)         ``query`` is that fixed search
+    newest_request(command, accounts)  "list my 5 newest emails": (how many, the account named or ""), decided from the
+                                   owner's command alone; None for anything with a sender, a subject, a period or
+                                   another qualifier. Jarvis answers it himself, with no planner run (NEWEST_QUERY)
     sensitive_thread(thread)       a thread that search never hands over (a security or payment
                                    sender, a subject about codes, sign-ins, banking ...)
     is_security_sender(address, own_domains=)   an account-security or payment sender (the check
@@ -107,11 +110,15 @@ CUT_MARK = " [...]"
 # inbox's last week without promotions, social, updates or forums. Only an Ask may run it (check_query's
 # ``recent``), only in exactly this form, and only when the command is about mail; Jarvis reads at most
 # RECENT_MAX_IDS of each account's newest matches, leaves out mailing lists and automatic mail and gives
-# the planner the newest RECENT_KEEP (for that ask, or for "list my newest 5 emails").
+# the planner the newest RECENT_KEEP. ("List my 5 newest emails" is not this search: newest_request.)
 RECENT_QUERY = "in:inbox newer_than:7d -category:promotions -category:social -category:updates -category:forums"
 RECENT_MAX_IDS = 5
 RECENT_KEEP = 5                # threads of that search the planner gets (a "newest 5 emails" list)
 ALL_ACCOUNTS = "all"           # a recent-mail search's account: every account Jarvis may read
+# "List my N newest emails" (newest_request): the inbox's messages, newsletters and automatic mail included. Jarvis
+# runs it himself and writes the list from the headers (planner.AskPlanner._list_newest): no planner run.
+NEWEST_QUERY = "in:inbox"
+NEWEST_MAX = 10                # the most such a list holds
 _RECENT_TOKENS = frozenset(RECENT_QUERY.casefold().split())
 _MAIL_COMMAND_WORDS = frozenset({"email", "emails", "mail", "mails", "inbox", "message", "messages", "gmail"})
 
@@ -328,6 +335,62 @@ def is_recent_query(query: Any) -> bool:
         return False
     tokens = query.casefold().split()
     return len(tokens) == len(_RECENT_TOKENS) and set(tokens) == _RECENT_TOKENS
+
+
+# The words that lead up to a newest-mail request's one stated period ("from", "I got", "in the"): they go with it.
+_PERIOD_LEAD_RE = re.compile(r"(?: (?:that (?:came|arrived)(?: in)?|i (?:got|received)|from|in|over|during|within|received))?"
+                             r"(?: (?:in|over|during|within|from))?(?: (?:the|this))?$")
+
+
+def _without_period(text: str) -> str:
+    """``text`` without the one period it states (mail.time_range reads it; "... from last week"); as it is when it
+    states none, several, or a day that does not exist."""
+    periods = _periods(text, datetime.now())[1]
+    if len(periods) != 1 or periods[0][3].after is None:
+        return text
+    start, end = periods[0][0], periods[0][1]
+    return _PERIOD_LEAD_RE.sub("", text[:start].rstrip()) + text[end:]
+
+
+# Every first line of Jarvis's own newest-mail list says "inbox email" and its rows are numbered from "1) ".
+def holds_newest_list(text: str) -> bool:
+    """``text`` (a JARVIS turn of the conversation) is a newest-mail list: senders' names and subjects, so a run
+    that is given it is treated like one given mail (no memory note)."""
+    said = str(text or "")
+    return "inbox email" in said and re.search(r"(?<!\S)1\) ", said) is not None
+
+
+def newest_request(command: str, accounts: Collection[str] = ()) -> tuple[int, str] | None:
+    """(how many, the account named or "") when the whole of ``command`` asks for the owner's newest emails by number
+    ("list my 10 newest emails", "show my latest five emails", "what are my 3 most recent work emails from last week"),
+    else None: a sender, a subject, "unread", "read me ..." or any other word makes it the planner's to read. It may
+    state one period (time_range(command) is that period). ``accounts``: the aliases
+    a request may name. The number is as asked (above NEWEST_MAX too); the words are the owner's own, never mail's."""
+    text = " ".join(str(command or "").casefold().replace("\u2019", "'").split()).rstrip(".?! ")
+    names = {str(alias).casefold(): str(alias) for alias in accounts if str(alias)}
+    name = "|".join(re.escape(alias) for alias in sorted(names, key=len, reverse=True)) or r"(?!)"
+    number = r"\d{1,4}|" + "|".join(sorted(_COUNT_WORDS, key=len, reverse=True))
+    fresh = r"(?:newest|latest|most recent|last)"
+    text = _without_period(text)
+    found = re.fullmatch(
+        r"(?:(?:hey |ok |okay )?jarvis,? )?(?:(?:can|could|would|will) you )?(?:please )?"
+        r"(?:(?:list|show|give|what are|what're|what is|what's|whats)(?: out)?(?: me)?(?: out)? )?(?:(?:my|the) )?"
+        rf"(?:(?P<before>{number}) {fresh}|{fresh} (?P<after>{number})) "
+        rf"(?:(?P<box>{name}) )?(?:inbox )?(?:e-?mails?|mails?|messages?)"
+        r"(?: i(?: have|'ve)? (?:got|received))?"
+        rf"(?: (?:in|from|on) (?:my |the )?(?:(?P<inbox>{name}) )?(?:inbox|e-?mail|mail|gmail)(?: account)?"
+        rf"| (?:in|from|on) (?:my |the )?(?P<account>{name}) account"
+        rf"| (?:in|from|on) (?:my |the )?(?P<bare>{name})"
+        r"| (?:across|on|in|from) (?:both|all)(?: of)?(?: my| the)? (?:accounts|inboxes))?"
+        r"(?:,? (?:please|sir|jarvis))*", text)
+    if found is None:
+        return None
+    said = found.group("before") or found.group("after")
+    count = int(said) if said.isdigit() else _COUNT_WORDS[said]
+    if count < 1:
+        return None
+    alias = found.group("box") or found.group("inbox") or found.group("account") or found.group("bare") or ""
+    return count, names.get(alias, "")
 
 
 def check_query(query: Any, grounding: SearchGrounding | None = None, *, recent: bool = False,
@@ -593,6 +656,10 @@ class TimeRange:
 
 _NUMBER_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
                  "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "couple": 2, "few": 3}
+# The numbers a newest-mail request may spell out (newest_request).
+_COUNT_WORDS = {**{word: count for word, count in _NUMBER_WORDS.items() if word not in ("a", "an", "couple", "few")},
+                "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+                "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "hundred": 100}
 _SPAN_RE = re.compile(r"\b(?:last|past|previous)\s+(?:(\d{1,3}|an?|one|two|three|four|five|six|seven|eight|nine|ten|"
                       r"eleven|twelve|(?:a\s+)?couple(?:\s+of)?|(?:a\s+)?few)\s+)?(hour|day|week|month)s?\b")
 _THIS_RE = re.compile(r"\bthis\s+(week|month)\b")

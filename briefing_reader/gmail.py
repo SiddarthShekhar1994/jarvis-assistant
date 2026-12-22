@@ -1011,7 +1011,8 @@ class GmailReader:
 
     def list_messages(self, query: str, *, max_results: int) -> tuple[list[tuple[str, str]], int]:
         """(message id, thread id) of at most ``max_results`` (1..WATCH_PAGE_MAX) newest messages matching
-        ``query`` (built by standing.filters from a checked filter), and Gmail's estimate of how many match
+        ``query`` (built by standing.filters from a checked filter, or the newest-mail list's in:inbox and
+        Jarvis's own dates), and Gmail's estimate of how many match
         in all. Ids only (the field mask); never spam or trash."""
         with self._lock:
             service = self._get_service()
