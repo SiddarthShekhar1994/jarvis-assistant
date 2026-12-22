@@ -88,6 +88,7 @@ BUSY_ATTEMPTS = 5
 # ... or, with no try reported either, from REACH_FROM_S ``unreachable()`` is asked and at REACH_STOP_S a yes stops it.
 REACH_FROM_S = 2.0
 REACH_STOP_S = 6.0
+RETRY_HOLD_S = 6.0       # a try's early stop waits this long for a busy PC's model to say it can answer
 TIMEOUT_WORKING = "timeout_working"   # AskFailure.detail: out of time while Claude was answering
 BUSY_STOPPED_MESSAGE = "Claude's server is busy; nothing was proposed"
 
@@ -1203,6 +1204,8 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
     turns = 0
     output = False       # an event other than Claude Code's own start came
     retried = False      # Claude Code said it is trying the server again (system/api_retry)
+    due: AskFailure | None = None        # ... and the early stop that calls for, until due_until
+    due_until = 0.0
     try:
         while True:
             if cancel is not None and cancel.is_set():
@@ -1219,6 +1222,11 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
                     and elapsed >= REACH_FROM_S and _cannot_reach(unreachable) and elapsed >= REACH_STOP_S \
                     and _may_stop(unreachable):
                 stop = failure(OFFLINE, "unreachable")
+                break
+            if due is not None and (output or elapsed >= due_until):
+                due = None
+            if due is not None and _may_stop(unreachable):
+                stop = due
                 break
             wait = min(poll_s, max(0.0, timeout_s - elapsed))
             if init is None:
@@ -1265,10 +1273,7 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
                 output = True
             elif unreachable is not None and not output and event.get("subtype") == "api_retry":
                 retried = True
-                stop = _retry_stop(event)
-                if stop is not None and _may_stop(unreachable):
-                    break
-                stop = None
+                due, due_until = _retry_stop(event), clock() - started + RETRY_HOLD_S
             if event.get("type") == "stream_event":
                 if watch is not None:
                     try:

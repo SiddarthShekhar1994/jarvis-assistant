@@ -733,6 +733,27 @@ class UnreachableTests(Engine):
         self.assertIsNone(self.run_until([good[0], api_retry(1), api_retry(2), api_retry(3), *good[1:]],
                                          NoBackup()).failure)
 
+    def test_a_slow_yes_from_this_pc_still_stops_the_run(self) -> None:
+        test = self
+
+        class Slow:                                     # Ollama says yes 3 s after it is first asked
+            first: float | None = None
+
+            def __call__(self) -> bool:
+                return False
+
+            def may_stop(self) -> bool:
+                self.first = test.clock() if self.first is None else self.first
+                return test.clock() - self.first >= wait
+
+        wait = 3.0
+        result = self.run_until(self.lines(api_retry(1), api_retry(2), api_retry(3)), Slow())
+        self.assertEqual((result.failure.kind, result.failure.detail), (st.OFFLINE, "api_retry"))
+        self.assertTrue(3.0 <= self.took < 3.5, self.took)
+        wait = 10.0                                     # far too late to go by that try: Claude Code may be through
+        late = self.run_until(self.lines(api_retry(1), api_retry(2), api_retry(3)), Slow())
+        self.assertEqual(late.failure.kind, TIMEOUT)
+
     def test_without_it_a_run_is_as_before(self) -> None:
         self.stuck = FakeProcess(self.lines(api_retry(1), api_retry(2), api_retry(3)), clock=self.clock, hang=True)
         result = self.run_with(self.stuck, timeout_s=20.0)

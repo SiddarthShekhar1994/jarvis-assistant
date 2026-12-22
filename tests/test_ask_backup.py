@@ -304,6 +304,11 @@ class WhileReachableTests(unittest.TestCase):
             backup.while_reachable(lambda: self.release.wait(10), reach, cancel)
         self.assertLess(time.monotonic() - began, 2.5)
 
+    def test_a_read_that_ends_as_the_backup_says_yes_is_kept(self) -> None:
+        reach, read = self.reach(), threading.Event()
+        reach._ready = lambda: read.set() or not self.release.wait(0.3)
+        self.assertEqual(backup.while_reachable(lambda: read.wait(10) and "read", reach), "read")
+
     def test_after_a_no_the_network_is_tried_again_too(self) -> None:
         up, answers = [False], [False, True]
 
