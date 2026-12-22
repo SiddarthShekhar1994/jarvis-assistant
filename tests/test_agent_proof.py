@@ -100,7 +100,7 @@ class AskedTests(unittest.TestCase):
                      "Write notes about photosynthesis to bio.md", "Export a list of my to-dos to todos.csv",
                      "Save a list of pros and cons to x.md", "Write a list of apples, pears and plums to fruit.txt",
                      "Write a comparison of the two to \"laptops.md\"", "Save what you find to notes/laptops.md",
-                     "Save a summary of the thread from Sam to report.docx", "Save it in x.md", "Save that to x.md",
+                     "Save a summary of the thread from Sam to report.docx", "Save it in x.md", "Look up five owls, then save as x.md", "Save that to x.md",
                      "Save a list of companies that are hiring to hiring.csv", "Save a list of promo codes to codes.txt",
                      "Write a list of summer programs for students to programs.csv", "Save the email that Sam sent me to sam.md",
                      "Save the list to breeds.txt and don't include poodles", "Write the names to names.txt, no duplicates or blanks",
@@ -115,6 +115,19 @@ class AskedTests(unittest.TestCase):
                      "Write answers to the questions in notes.md", "Collect the addresses in my notes.md", "Write a summary of how the new plan compares to notes.md"):
             with self.subTest(goal=goal):
                 self.assertEqual((self.words(goal), proof._reads(goal)[1]), ([], {"notes.md"}))
+
+    def test_a_file_named_after_any_verb(self) -> None:
+        for goal in ("Jot down some notes about mitosis into bio.md", "Turn my notes about calculus into a study guide called bio.md",
+                     "Research cells and give me a short guide named bio.md", "I want a list of five cells in a file called bio.md"):
+            with self.subTest(goal=goal):
+                self.assertEqual((self.words(goal), proof._reads(goal)[1]), ([], {"bio.md"}))
+        for goal in ("What is the file called bio.md for?", "Is there a file called bio.md?", "What did I put into bio.md?",
+                     "Tell me how to turn a page into bio.html", "Look up what goes into robots.txt",
+                     "Add a to-do to print the file called bio.md", "Research how to turn a page into bio.html",
+                     "I keep my cells in a sheet called bio.csv - what apps could replace it?", "I have a file called bio.csv. Find me an app.",
+                     "Check whether I have a file called bio.md", "Find the file called bio.md"):
+            with self.subTest(goal=goal):
+                self.assertEqual(proof._reads(goal)[1], set())
 
     def test_a_file_named_in_the_words_of_what_is_written(self) -> None:
         for goal in ("Write a message to Sam saying the list is in list.md", "Write a Python script that saves its results to out.csv",
@@ -220,6 +233,17 @@ class RecordsTests(ProofCase):
             self.records(f"Make a list of the typos in {asked}")
             self.ran("file_read", ToolResult(quoted("the budgit"), fields=(("File", real),)), file="f1")
             self.assertEqual(self.missing("One: budgit."), ())
+        self.records("Turn my notes about calculus into a study guide called calculus.md")
+        self.ran("files_find", quoted("f1 | limits.txt"), words="calculus")
+        self.ran("file_read", quoted("calculus limits"), file="f1")
+        self.assertEqual(self.missing("The study guide is ready."), (proof.M_ASKED_FILE,))
+        self.records("Check whether I have a file called taxes.md")
+        self.ran("files_find", "Nothing matched.", words="taxes")
+        self.assertEqual(self.missing("I looked, and it isn't among your files."), ())
+        self.records("Turn my drafts into one named drafts.md")
+        self.ran("files_find", quoted("f1 | poem.txt"), words="poems")
+        self.proof.files_changed(1)
+        self.assertEqual(self.missing("Your poems are in one place."), ())
         self.records("Summarise meeting.txt to meeting-summary.md")
         self.ran("file_read", ToolResult(quoted("the meeting"), fields=(("File", "meeting.txt"),)), file="f1")
         self.assertEqual(self.missing("Here is the summary."), (proof.M_ASKED_FILE,))

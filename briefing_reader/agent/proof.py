@@ -143,6 +143,13 @@ _VERB_RE = re.compile(r"^(?:read|open|find|look|check|search|show|tell|give|send
                       r"rename|delete|set|play|go|visit|get|let|ask|explain)\b", re.IGNORECASE)          # ... another request opens here
 _PLACE_RE = re.compile(rf"\b(to|into|as|in|inside)\s+(?:(?:an?|the|my|new|text|file|called|named)\s+){{0,5}}[\"'`\u2018\u201c(]?"
                        rf"(?:[\w~.:-]{{1,60}}[\\/]){{0,6}}({_ANY_NAMED})(?!['\u2019]s\b|\.\w)", re.IGNORECASE)
+# Whatever the verb, a file named so must stand somewhere in the records: "jot it down into bio.md", "a guide called calc.md".
+_CALLED_RE = re.compile(rf"\b(?:into|called|named|save(?:\s+(?:it|them|that|this))?\s+as)\s+(?:(?:an?|the|my|new|text|file)\s+){{0,4}}"
+                        rf"[\"'`\u2018\u201c(]?(?:[\w~.:-]{{1,60}}[\\/]){{0,6}}({_NAMED})(?!['\u2019]s\b|\.\w)", re.IGNORECASE)
+# ... but where it is only looked for, or told about: "I keep them in a sheet called x.csv", "look up how to merge into x.csv".
+_NOT_MADE_RE = re.compile(r"^(?:read|open|find|look(?!\s+into)|check|search|see|locate|there|my|"
+                          r"i(?:['\u2019]ve|\s+(?:have|keep|use|got|saved|made|put)))\b", re.IGNORECASE)
+_HOW_TO_RE = re.compile(r"\bhow\s+(?:to|do|can|i)\b", re.IGNORECASE)
 # ... "changes to notes.md", "compared to notes.md", "what I put into notes.md": that one is read, or it can't be told.
 _TIED_RE = re.compile(r"\b(?:\w+ed|chang\w+|edits?|updates?|fix\w*|improve\w+|corrections?|suggestions?|objections?|feedback|"
                       r"contribut\w+|amend\w+|additions?|answers?|solutions?|comments?|reactions?|exceptions?|access|links?|guide|introduction|intro|"
@@ -378,6 +385,10 @@ def _reads(goal: str) -> tuple[list[tuple[frozenset[str], str]], set[str]]:
                 plain, unclear = _named_in(piece[:2 * SENTENCE_CAP])
                 named |= unclear
                 asked = [(frozenset({"file", _FILES}), M_FILE)] if plain else []
+            if not asked and not _ASKS_HOW_RE.search(clause) and not _NOT_MADE_RE.search(clause):
+                named |= {called[1].casefold() for called in _CALLED_RE.finditer(clause[:SENTENCE_CAP])
+                          if not _ITS_WORDS_RE.search(clause[:called.start()])
+                          and not _HOW_TO_RE.search(clause[:called.start()])} - _COMMON_FILES
             found += [ask for ask in asked if ask[1] != M_SENT or not _NOT_SENT_RE.search(goal)]
     return found, named
 
@@ -538,7 +549,7 @@ class Proof:
                 known = files | self._names
                 theirs = {name.casefold() for name in _ANY_NAME_RE.findall(self._goal)}
                 like = [_name_words(name) for name in self._opened_files - theirs]      # ("budget.md": Budget 2026.txt was read)
-                if not told and any(not _known(name, known) and not any(_name_words(name) <= words for words in like)
+                if not told and _FILES not in made and any(not _known(name, known) and not any(_name_words(name) <= words for words in like)
                                     for name in self._asked_files):
                     found.append(M_ASKED_FILE)
                 if _pc_asks(self._goal) - self._pc:
