@@ -146,6 +146,10 @@ class ClassifyTests(unittest.TestCase):
                  "bulk": dict(headers={"Precedence": "bulk"}),
                  "auto": dict(headers={"Auto-Submitted": "auto-generated"}),
                  "invitation": dict(subject="Updated invitation with note: Sync"),
+                 # Bug hunt L-B6: an organizer the owner never wrote to (a person is the sender).
+                 "unknown sender": dict(subject="Invitation from an unknown sender: Stay at Contoso Suites @ "
+                                                "Wed Nov 25 - Fri Nov 27, 2026 (Owner)"),
+                 "updated unknown": dict(subject="Updated invitation from an unknown sender: Sync @ Thu Nov 19"),
                  "cancelled": dict(subject="Cancelled event: Sync"),
                  "promotions": dict(labels=("INBOX", "CATEGORY_PROMOTIONS")),
                  "social": dict(labels=("INBOX", "CATEGORY_SOCIAL")),
@@ -158,6 +162,12 @@ class ClassifyTests(unittest.TestCase):
                        "calendar-notification@google.com", "mailer-daemon@example.org"):
             with self.subTest(sender=sender):
                 self.assertEqual(kind_of(facts(msg("m0000001", sender, ME, ago(days=3)))), followups.AUTOMATED)
+
+    def test_a_subject_that_only_mentions_an_invitation_is_a_person_s_mail(self) -> None:
+        for subject in ("Invitation to interview at Fabrikam", "Re: Invitation from an unknown sender: Sync",
+                        "Your invitation: lunch on Friday?"):
+            with self.subTest(subject=subject):
+                self.assertEqual(kind_of(facts(msg("m0000001", THEM, ME, ago(days=3), subject=subject))), WAITING)
 
     def test_updates_dropped_unless_a_known_correspondent(self) -> None:
         updates = facts(msg("m0000001", THEM, ME, ago(days=3), labels=("INBOX", "CATEGORY_UPDATES")))

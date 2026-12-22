@@ -75,7 +75,11 @@ KIND_NUDGE = "nudge"
 BUNDLE_KINDS = frozenset({KIND_PLAN_DAY, KIND_PREP, KIND_NUDGE})
 KIND_BUNDLE = "bundle"         # counts(kind=...): any bundle run
 KIND_MEETING_LIVE = "meeting_live"   # a live meeting check (meeting_watch): counted, never against Ask's caps
-_KEPT_KINDS = BUNDLE_KINDS | {KIND_RESEARCH, KIND_MEETING_LIVE}
+# The scheduled briefing's rundown (rundown_ui.run_rundown): it counts for Ask's caps like any run, but Ask's caps never
+# refuse it (heavy Ask use turned the next briefing into Jarvis's own ranking: bug hunt E-B7); it has its own daily cap.
+KIND_RUNDOWN = "rundown"
+MAX_RUNDOWN_PER_DAY = 12       # a rundown per page (AM, PM), made again when follow-ups land, catch-up: a few a day
+_KEPT_KINDS = BUNDLE_KINDS | {KIND_RESEARCH, KIND_MEETING_LIVE, KIND_RUNDOWN}
 
 
 @dataclass(frozen=True)
@@ -181,7 +185,8 @@ FileLock = _FileLock
 class UsageLog:
     def __init__(self, path: Path, *, max_per_hour: int = 20, max_per_day: int = 60,
                  clock: Callable[[], datetime] | None = None, max_research_per_hour: int = 6,
-                 max_research_per_day: int = 20, max_bundle_per_day: int = 20) -> None:
+                 max_research_per_day: int = 20, max_bundle_per_day: int = 20,
+                 max_rundown_per_day: int = MAX_RUNDOWN_PER_DAY) -> None:
         self.path = Path(path)
         self.lock_path = self.path.with_name(self.path.name + ".lock")
         self.max_per_hour = max(1, int(max_per_hour))
@@ -189,6 +194,7 @@ class UsageLog:
         self.max_research_per_hour = max(1, int(max_research_per_hour))
         self.max_research_per_day = max(1, int(max_research_per_day))
         self.max_bundle_per_day = max(1, int(max_bundle_per_day))
+        self.max_rundown_per_day = max(1, int(max_rundown_per_day))
         self._clock = clock or (lambda: datetime.now().astimezone())
         self._lock = threading.Lock()
         # This process's runs by id: they count even when the file could not be written.
@@ -319,12 +325,14 @@ class UsageLog:
         return kept
 
     def check(self, runs: int = 1, now: datetime | None = None, research: int = 0, bundle: int = 0,
-              reserve: int = 0) -> CapCheck:
+              reserve: int = 0, rundown: bool = False) -> CapCheck:
         """May ``runs`` more runs start now, ``research`` of them web research runs, ``bundle`` of
         them bundle runs that leave ``reserve`` Ask runs this hour for the owner's own requests?
         Every run counts against the Ask caps; the research runs also against the research caps,
         the bundle runs against the bundle's daily cap and the reserve (reserve_kept). Whatever the arguments,
-        the answer says how many runs of each kind are left (``left_bundle_day`` included)."""
+        the answer says how many runs of each kind are left (``left_bundle_day`` included). ``rundown=True``: the
+        scheduled briefing's run, refused only by the pause or its own daily cap (max_rundown_per_day), never by
+        Ask's caps."""
         now = now or self._clock()
         with self._lock, _FileLock(self.lock_path):
             entries, hold = self._state(now)
@@ -344,6 +352,15 @@ class UsageLog:
         if hold is not None:
             return CapCheck(False, max(0, left_hour), max(0, left_day), hold_message(hold, now), hold, held=True,
                             **lefts)
+        if rundown:                       # the scheduled briefing: only its own daily cap (and the pause above)
+            rundown_day = [entry["at"] for entry in entries
+                           if entry.get("kind") == KIND_RUNDOWN and now - entry["at"] < DAY]
+            if len(rundown_day) + runs > self.max_rundown_per_day:
+                retry = rundown_day[max(0, len(rundown_day) - self.max_rundown_per_day + runs - 1)] + DAY
+                return CapCheck(False, max(0, left_hour), max(0, left_day),
+                                f"Today's briefing runs are used up ({self.max_rundown_per_day} a day); "
+                                f"try again after {_clock_words(retry, now)}", retry, **lefts)
+            return CapCheck(True, max(0, left_hour), max(0, left_day), **lefts)
         if left_day < runs:
             index = max(0, len(day) - self.max_per_day + runs - 1)
             retry = day[index] + DAY if day else now

@@ -171,6 +171,49 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(reader.read(f"read {path}")[0].problem, files.UNREADABLE)
 
 
+class TitledFileTests(unittest.TestCase):
+    """Bug hunt L-B10: "what topics does my Review for final-list of topics file in Downloads cover?" found nothing."""
+
+    setUp = ReaderTests.setUp
+    read = ReaderTests.read
+
+    def test_a_file_named_by_its_title_and_known_folder_is_read(self) -> None:
+        down = KNOWN["downloads"]
+        self.fake.make_file(down + "\\Review for final-list of topics.pdf", b"%PDF-1.7")
+        self.fake.make_file(down + "\\topics.txt", b"other")
+        item = self.read("what topics does my Review for final-list of topics file in Downloads cover?")
+        self.assertTrue(item.ok)
+        self.assertEqual(item.name, "Review for final-list of topics.pdf")         # the longest title said wins
+        self.fake.make_file(KNOWN["desktop"] + "\\Contoso notes.md", b"# Notes\nship Friday")
+        self.assertEqual(self.read("read the contoso notes on my desktop").text, "# Notes\nship Friday")
+
+    def test_nothing_is_read_without_a_known_folder_or_a_title_said(self) -> None:
+        down = KNOWN["downloads"]
+        self.fake.make_file(down + "\\Fabrikam offer.md", b"offer")
+        self.assertEqual(self.reader.read("what does my Fabrikam offer file say?"), ())      # no folder named
+        self.assertEqual(self.reader.read("what does the Tailspin memo in Downloads say?"), ())   # no such title
+        self.assertEqual(self.reader.read("what's in my Fabrikam offers in Downloads?"), ())   # whole words only
+
+    def test_two_files_of_one_title_need_one_readable(self) -> None:
+        down = KNOWN["downloads"]
+        self.fake.make_file(down + "\\Budget plan.md", b"md")
+        self.fake.make_file(down + "\\Budget plan.txt", b"txt")
+        self.assertEqual(self.reader.read("sum up the Budget plan in Downloads"), ())
+        self.assertEqual(files.titled_match("the Budget plan in Downloads", ["Budget plan.pdf", "Budget plan.xlsx"]),
+                         "Budget plan.pdf")
+
+    def test_a_titled_file_still_goes_through_every_check(self) -> None:
+        self.fake.make_file(DOCS + "\\my passwords.txt", b"secret value")
+        item = self.read("read my passwords file in Documents")
+        self.assertEqual((item.problem, item.text), (files.SECRET, ""))
+        self.assertEqual(self.opened, [])
+
+    def test_the_named_folders(self) -> None:
+        self.assertEqual(files.named_folders("the memo in my Downloads folder, and the one on the Desktop"),
+                         ["downloads", "desktop"])
+        self.assertEqual(files.named_folders("download the documents"), [])
+
+
 class BlockTests(unittest.TestCase):
     def ctx(self, *named: NamedFile) -> AskContext:
         return AskContext(now=datetime(2026, 12, 6, 16, 0, tzinfo=timezone.utc), time_zone="UTC",

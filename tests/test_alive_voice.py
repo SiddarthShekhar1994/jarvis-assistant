@@ -393,6 +393,22 @@ class ContextDataTests(unittest.TestCase):
         self.assertEqual(spoken, "Your next meeting is at 11 AM, and two proposals are waiting for your OK.")
         self.assertFalse([name for name in NAMES if name in spoken])
 
+    def test_a_due_block_free_or_declined_event_is_never_the_next_meeting(self) -> None:
+        # Bug hunt L-B2: an optional "DUE:" block (show as free, 11:30 PM) and a busy "DUE: ... exam" were the
+        # "next meeting"; the real meeting after them is the one named.
+        events = [CalendarEvent("DUE: Fabrikam essay (optional)", start=NOW + timedelta(minutes=20), free=True),
+                  CalendarEvent("DUE: CHEM 1 final exam (online)", start=NOW + timedelta(minutes=30)),
+                  CalendarEvent("Deadline - Contoso form", start=NOW + timedelta(minutes=35)),
+                  CalendarEvent("Study block", start=NOW + timedelta(minutes=40), free=True),
+                  CalendarEvent("Declined sync", start=NOW + timedelta(minutes=45), declined=True),
+                  CalendarEvent("Due diligence call", start=NOW + timedelta(minutes=50)),
+                  CalendarEvent("Project sync", start=NOW + timedelta(minutes=69))]
+        facts = ui.AppController._context_facts(fake_controller(bundle=False, events=events))
+        self.assertEqual(facts.meeting, (NOW + timedelta(minutes=50), "Due diligence call"))   # a title, not a DUE block
+        only_due = ui.AppController._context_facts(fake_controller(bundle=False, events=events[:5]))
+        self.assertIsNone(only_due.meeting)
+        self.assertNotIn(context_view.KIND_MEETING, [tile.kind for tile in context_view.context_tiles(only_due)])
+
     def test_the_log_names_kinds_and_counts_only(self) -> None:
         fake = fake_controller(bundle=True, pending=2)
         with self.assertLogs("briefing_reader.ui", level=logging.INFO) as logs:

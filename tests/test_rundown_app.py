@@ -10,7 +10,7 @@ import tempfile
 import threading
 import unittest
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -505,11 +505,32 @@ class RunRundownTests(unittest.TestCase):
         engine = Engine()
         made = rundown_ui.run_rundown(self.request, engine=engine, ask_enabled=False)
         self.assertEqual((made.origin, engine.checked, engine.runs), (ORIGIN_FALLBACK, 0, 0))
-        usage = self.usage(max_per_hour=1)
-        usage.start()                                                    # the hour's one run is used
+        usage = self.usage()
+        usage.hold(datetime.now().astimezone() + timedelta(hours=2))      # Ask is paused (extra usage)
         made = rundown_ui.run_rundown(self.request, engine=engine, usage=usage)
         self.assertEqual((made.reason, engine.runs), ("limit", 0))
-        self.assertEqual(usage.counts(), (1, 1))                          # nothing more counted
+        self.assertEqual(usage.counts(), (0, 0))                          # nothing counted
+
+    def test_heavy_ask_use_never_turns_the_briefing_into_jarvis_s_ranking(self) -> None:
+        # Bug hunt E-B7: 20 typed Asks in the hour (or 60 in the day) gave the next briefing the fallback.
+        engine = Engine()
+        usage = self.usage(max_per_hour=20, max_per_day=60)
+        for _ in range(20):
+            usage.start()                                                  # the owner's typed Asks
+        self.assertFalse(usage.check().allowed)                            # Ask itself is at its cap
+        made = rundown_ui.run_rundown(self.request, engine=engine, usage=usage)
+        self.assertEqual(engine.runs, 1)                                   # the briefing still ran
+        self.assertNotEqual(made.reason, "limit")
+        self.assertEqual(usage.counts(), (21, 21))                         # and it counts like any run
+
+    def test_the_briefing_has_its_own_daily_cap(self) -> None:
+        engine = Engine()
+        usage = self.usage(max_rundown_per_day=2)
+        for _ in range(2):
+            rundown_ui.run_rundown(self.request, engine=engine, usage=usage)
+        made = rundown_ui.run_rundown(self.request, engine=engine, usage=usage)
+        self.assertEqual((made.reason, engine.runs), ("limit", 2))
+        self.assertTrue(usage.check().allowed)                             # Ask's own caps are untouched
 
     def test_cancelled_already_checks_and_counts_nothing(self) -> None:
         engine = Engine()

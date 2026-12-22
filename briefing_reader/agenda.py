@@ -439,6 +439,19 @@ def _strip_due_words(text: str) -> str:
 # Deadlines from the calendar, merging, labels
 # --------------------------------------------------------------------------
 
+# A deadline block's title, as the cloud routine and Jarvis write them: "DUE: ...", "Deadline - ...".
+_DEADLINE_TITLE = re.compile(r"^\s*(?:due|deadline)\s*[:\-\u2013\u2014]", re.IGNORECASE)
+
+
+def is_meeting(event: CalendarEvent) -> bool:
+    """A timed event the owner has to be at: not all-day, not declined, not "show as free" and not a deadline block
+    (a title that starts "DUE:" / "Deadline -"). Home's "next meeting" line and MEETING tile count only these: an
+    optional DUE block (free, 11:30 PM) was called the next meeting (bug hunt L-B2), and so was a busy "DUE: ... exam"."""
+    if event.start is None or event.all_day or getattr(event, "declined", False) or getattr(event, "free", False):
+        return False
+    return not _DEADLINE_TITLE.match(event.title or "")
+
+
 def deadlines_from_events(events: Iterable[CalendarEvent], now: datetime,
                           days: int = DEFAULT_DEADLINE_DAYS,
                           keywords: Sequence[str] | str = DEFAULT_KEYWORDS) -> list[Deadline]:
