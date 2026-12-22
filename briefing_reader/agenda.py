@@ -27,7 +27,7 @@ import logging
 import math
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -273,6 +273,7 @@ class Deadline:
     source: str = ""
     origin: str = ORIGIN_PAGE
     moved_from: str = ""     # calendar_wins: the page's own time ("4:30 PM"; "" none) when the calendar moved it
+    link: str = field(default="", compare=False)    # a calendar event's own page (htmlLink; "" none): where Go opens it
 
     @property
     def has_time(self) -> bool:
@@ -472,7 +473,7 @@ def deadlines_from_events(events: Iterable[CalendarEvent], now: datetime,
         due = _event_due(event, now)
         if due is not None and _in_window(due, now, days):
             found.append(Deadline(title=event.title, due=due, source=CALENDAR_SOURCE,
-                                  origin=ORIGIN_CALENDAR))
+                                  origin=ORIGIN_CALENDAR, link=str(getattr(event, "link", "") or "")))
     return found
 
 

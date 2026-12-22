@@ -133,6 +133,9 @@ def _checked_frame(frame: Any) -> dict[str, Any] | None:
     except protocol.Refused:
         return None
     clean = json.loads(checked.text)
+    body = clean.get("body")
+    if isinstance(body, dict) and "rest" in body:           # (the rest of a long list is open big's: a pin keeps the board's own rows)
+        clean["body"] = {key: value for key, value in body.items() if key != "rest"}
     return {field: clean[field] for field in _KEPT_FIELDS if field in clean}
 
 

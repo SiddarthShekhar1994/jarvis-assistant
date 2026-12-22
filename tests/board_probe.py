@@ -135,6 +135,28 @@ Cases:
                frames keep their places); the corner's "Now" shown only while the app says so, a press posting "now";
                a day with nothing booked ("empty") only as tall as its words;
                hostile bodies put into board.apply directly refused by the page
+    todo_go    the Go and the one-line summary of a to-do row (the "Next up" plan, part 1) in the real canvas page: a row
+               with a target shows its summary and a real Go button that a real click turns into one "go_item" request
+               (the frame and the token, nothing else); a row without one has no Go button; no attribute holds a link
+               or a token; the tick still asks "todo" alone; a ticked row's Go goes; hostile words stay text; bodies with a
+               bad summary or token are refused by the page and the protocol
+    next_later Later and Schedule on the NEXT UP rows (the "Next up" plan, part 3a) in the real canvas page: the two buttons are
+               in every open row, shown on a real hover and while the keyboard is inside the row (and not otherwise), left
+               of the Go; a real click opens the popover (Later: the app's choices; Schedule: the row's own free times, a
+               Free tag on each) and a real click on a choice posts "later" / "schedule" with the frame, the ref and the
+               choice or the slot's index; Pick a time: the days and half hours the app offered, Set posting the picked
+               time; the keyboard opens a popover (Enter), walks it (arrows) and Esc closes it and gives the button the
+               focus back; a row put off is gone from the frame (its count in the meta), a row back from later is marked, a
+               row with its block shows the check and its time and no Schedule; the toast with its Undo posting
+               "next_undo" and its token; hostile bodies refused by the page and the protocol; stills
+    day_strip  the Today strip of the Now group's day frame (the "Next up" plan, part 4) in the real canvas page: the hours from
+               now to 11 PM with the owner's events solid (overlapping ones in lanes, one clipped name per block, none over
+               another) and up to two suggested blocks dashed with a Keep each and Keep both; a real click on Keep posts
+               "keep_block" with the frame and the ref (both refs for Keep both) and nothing else, once while the app has not
+               answered; the keyboard reaches and presses them; a click on an event block posts "go_item" with its token and an
+               event with no page asks nothing; the strip a minute later moves its clock and keeps the buttons; the blocks turn
+               solid after Keep both, dashed while one waits on the owner's OK; tomorrow after 10 PM; motion off; hostile bodies
+               refused by the page and the protocol; stills
     todo_tick  the to-do tick (PLAN-todo part 1) in the real canvas page: the boxes of open and done rows are real
                buttons (role checkbox, a 32 px hit area, none on a WAITS row); a real click ticks (the classes, the
                strike across the words, DONE, the app told once with the frame, the key and the state), the row slides
@@ -1092,6 +1114,12 @@ def main(case: str) -> dict[str, Any]:
         report.update(capture_case(make, wait_until, pump, main_world, settle_end))
     elif case == "todo_tick":
         report.update(todo_tick_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "todo_go":
+        report.update(todo_go_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "next_later":
+        report.update(next_later_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "day_strip":
+        report.update(day_strip_case(make, wait_until, pump, main_world, settle_end))
     elif case == "settings":
         report.update(settings_case(make, wait_until, pump, main_world, settle_end))
     elif case == "code":
@@ -1102,6 +1130,26 @@ def main(case: str) -> dict[str, Any]:
         from tests.board_meeting_probe import meeting_case
 
         report.update(meeting_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "week":
+        from tests.board_week_probe import week_case
+
+        report.update(week_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "hackathons":
+        from tests.board_hackathons_probe import hackathons_case
+
+        report.update(hackathons_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "review":
+        from tests.board_review_probe import review_case
+
+        report.update(review_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "next_fixes":
+        from tests.board_nextfix_probe import next_fixes_case
+
+        report.update(next_fixes_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "answer":
+        from tests.board_answer_probe import answer_case
+
+        report.update(answer_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_layout":
         report.update(canvas_layout_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_ways":
@@ -2250,6 +2298,27 @@ _HELD_HOOK = r"""(function () {
   return 1;
 })()"""
 
+# "It grows" is sampled by the page itself, by the grow's own clock: the first frame at least 60 ms into its 260 ms. A
+# Python wait of 60 ms after the card shows ran past the whole grow on a loaded PC (the "Next up" suite, 2026-12-11).
+_GROW_HOOK = r"""(function () {
+  window.__grow = null;
+  var began = performance.now();
+  function look() {
+    var card = document.querySelector('#big .big-card');
+    var grow = card ? card.getAnimations().filter(function (a) {
+      return !(a instanceof CSSTransition) && !(a instanceof CSSAnimation) && a.playState === 'running'; })[0] : null;
+    if (grow && grow.currentTime >= 60) {
+      var r = card.getBoundingClientRect();
+      window.__grow = {transform: getComputedStyle(card).transform, at: Math.round(grow.currentTime),
+                       card: {left: r.left, top: r.top, width: r.width, height: r.height}};
+    } else if (performance.now() - began < 10000) {
+      requestAnimationFrame(look);
+    }
+  }
+  requestAnimationFrame(look);
+  return 1;
+})()"""
+
 # Part 5c fixes, round 2: a test-only layout mark in the view's bottom-right corner, magenta while the page is laid out
 # wide (open big) and cyan at its own size; a MutationObserver repaints it before the next frame, so every frame Qt can
 # show carries the layout it was made for. (CSSOM: the page's policy allows it; no style sheet, no markup.)
@@ -2461,14 +2530,19 @@ def big_case(wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> di
     report["frame_start"] = start
     proxy = board.web_view().focusProxy()
     point = QPoint(int(start["left"] + start["width"] / 2), int(start["top"] + 30))
+    main_world(board, _GROW_HOOK)
     opening.clear()
     _double_click(proxy, point)
     opened_at = time.monotonic()
     wait_until(lambda: desk.big.state() == "open", 5)
     report["veil_shown"] = reading.desk_page().veil.shown()
     wait_until(lambda: page()["card"] is not None, 5)
-    pump(0.06)
-    report["mid_open"] = page()
+
+    def grown() -> Any:
+        return json.loads(main_world(board, "JSON.stringify(window.__grow)") or "null")
+
+    wait_until(lambda: grown() is not None, 5)
+    report["mid_open"] = {**page(), **(grown() or {})}        # the page's own mid-grow sample (none: the page's now)
     pump(0.7)
     report["open"] = page()
     report["open_view"] = list(board.geometry().getRect())
@@ -6288,6 +6362,511 @@ def todo_tick_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settl
     return report
 
 
+TODO_GO_ROWS = """JSON.stringify(Array.from(document.querySelectorAll('#board .td-row')).map(function (r) {
+  var go = r.querySelector('button.td-go');
+  var sum = r.querySelector('.td-sum');
+  var gb = go ? go.getBoundingClientRect() : null;
+  var mb = r.querySelector('.td-meta').getBoundingClientRect();
+  return {title: r.querySelector('.td-text > span').textContent,
+          acts: Array.from(r.querySelectorAll('.td-acts button')).map(function (b) { return b.textContent; }),
+          acts_inside: Array.from(r.querySelectorAll('.td-acts button')).every(function (b) {
+            var rb = r.getBoundingClientRect(), bb = b.getBoundingClientRect();
+            return bb.left >= rb.left && bb.right <= rb.right && bb.bottom <= rb.bottom + 1; }),
+          box: r.querySelector('.td-box').tagName, box_vis: getComputedStyle(r.querySelector('.td-box')).visibility,
+          host: r.querySelector('.td-host') ? r.querySelector('.td-host').textContent : null,
+          host_inside: r.querySelector('.td-host') ? (function (h) {
+            var hb = h.getBoundingClientRect(), fb = r.closest('.frame').getBoundingClientRect();
+            return hb.left >= fb.left && hb.right <= fb.right && hb.bottom <= fb.bottom && hb.width > 0; })(r.querySelector('.td-host')) : null,
+          host_size: r.querySelector('.td-host') ? getComputedStyle(r.querySelector('.td-host')).fontSize : null, sum: sum ? sum.textContent : null, cls: r.className,
+          go: go ? go.textContent : null, gap: !!r.querySelector('.td-go-gap'),
+          go_hidden: go ? getComputedStyle(go).visibility : null, meta_right: Math.round(mb.right),
+          sum_clip: sum ? [getComputedStyle(sum).whiteSpace, getComputedStyle(sum).textOverflow,
+                           getComputedStyle(sum).overflow, sum.scrollWidth > sum.clientWidth] : null,
+          sum_font: sum ? getComputedStyle(sum).fontSize + '/' + getComputedStyle(sum).lineHeight : null,
+          go_box: gb ? [Math.round(gb.width), Math.round(gb.height)] : null,
+          top: Math.round(r.getBoundingClientRect().top), height: Math.round(r.getBoundingClientRect().height)};
+}))"""
+
+
+def todo_go_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """The Next-up plan, part 1: a to-do row's summary and Go in the real canvas page (see the module doc's "todo_go")."""
+    from datetime import date, datetime
+
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from briefing_reader import agenda
+    from briefing_reader.actions import STATUS_CREATED, parse_action_line
+    from briefing_reader.agenda import Deadline
+    from briefing_reader.board import frames, protocol
+    from briefing_reader.board.frames import NextUpItem
+    from briefing_reader.go_links import GoLinks, TodoGo
+    from briefing_reader.rundown import RundownItem
+    from briefing_reader.todo_notion import NotionTodo
+
+    report: dict[str, Any] = {}
+    now = datetime(2026, 11, 17, 10, 0)
+    hostile = "Print the poster <img src=x onerror=window.pwned=41>"
+    mail = "https://mail.google.com/mail/u/0/#all/abc123"
+    event = "https://www.google.com/calendar/event?eid=abc123"
+    links = GoLinks()
+    briefing = [
+        RundownItem(key="k1", title="Fill the Harbor Lights survey", why="Survey link from the Harbor Lights mail.", link=mail),
+        RundownItem(key="k2", title=hostile, why="Say <b>this</b> as text: <script>window.pwned=42</script>",
+                    link="https://example.org/poster"),
+    ]
+    go = TodoGo(links, briefing)
+    cards = [
+        parse_action_line("Todo: title=Fill the Harbor Lights survey | due=2026-11-17 | block= | acct= | link="),
+        parse_action_line("Todo: title=Send the budget notes | due=2026-11-19 | block= | acct= | link="),
+        parse_action_line(f"Todo: title={hostile} | due=2026-11-18 | block= | acct= | link="),
+    ]
+    exam = Deadline("Final exam", datetime(2026, 11, 18, 9, 0), "Calendar", agenda.ORIGIN_CALENDAR, link=event)
+    lab = NotionTodo("0123456789abcdef0123456789abcdef", "Lab write-up for the seminar", "Not started", date(2026, 11, 20),
+                     "", kind="Homework")
+
+    # the briefing's own items (part 2: NEXT UP): one that is the Notion row above (its buttons go on that row, its tick stays)
+    # and one that is no row at all (a row of its own: no tick, its Go and buttons)
+    brief = [
+        NextUpItem(title="Prepare the Contoso demo", key="c1", why="Demo on Friday.", when="Fri", link="https://example.org/demo",
+                   acts=("review", "done", "not_important"), token="0a1b2c3d", due=date(2026, 11, 20)),
+        NextUpItem(title="Lab write-up for the seminar", key="c2", why="Professor asked for it early.", acts=("review", "done"),
+                   token="1a2b3c4d"),
+    ]
+
+    def model(*finished: str) -> dict[str, Any]:
+        statuses = {card.id: ("done" if card.id in finished else STATUS_CREATED) for card in cards}
+        built = frames.from_todos(cards, [exam], frame_id="tg1", now=now, statuses=statuses, notion=[lab], go=go,
+                                  briefing=brief, next_up=True)
+        return dict(built.frame, group="g1", changed=False)
+
+    host, board = _canvas2_start(make, wait_until, pump, (1440, 900))
+    report["ready"] = board.is_ready()
+    board.set_motion("lively")
+    go_asked: list[list[Any]] = []
+    tick_asked: list[list[Any]] = []
+    briefing_asked: list[list[Any]] = []
+    board.briefingRequested.connect(lambda frame_id, row, act, token: briefing_asked.append([frame_id, row, act, token]))
+    board.goItemRequested.connect(lambda frame_id, token: go_asked.append([frame_id, token]))
+    board.todoRequested.connect(lambda frame_id, key, done: tick_asked.append([frame_id, key, done]))
+    first = model()
+    report["frame_rows"] = first["body"]["rows"]
+    report["tokens"] = {row["text"]: row.get("go", "") for row in first["body"]["rows"]}
+    _canvas2_put(board, [first])
+    pump(2.0)
+
+    def rows() -> list[dict[str, Any]]:
+        return json.loads(main_world(board, TODO_GO_ROWS))
+
+    def rect(selector: str, text: str) -> dict[str, float]:
+        script = ("JSON.stringify((function () { var r = Array.from(document.querySelectorAll('#board .td-row'))"
+                  ".find(function (x) { return x.textContent.indexOf(%s) >= 0; }).querySelector(%s)"
+                  ".getBoundingClientRect(); return {left: r.left, top: r.top, width: r.width, height: r.height}; })())")
+        return json.loads(main_world(board, script % (json.dumps(text), json.dumps(selector))))
+
+    def click(selector: str, text: str) -> None:
+        at = rect(selector, text)
+        QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         QPoint(int(at["left"] + at["width"] / 2), int(at["top"] + at["height"] / 2)))
+
+    report["before"] = rows()
+    report["next_up_title"] = main_world(board, "document.getElementById('title-tg1').textContent")
+    report["aria_missing"] = json.loads(main_world(board, """JSON.stringify(Array.from(document.querySelectorAll(
+        '#board [aria-labelledby]')).map(function (el) { return el.getAttribute('aria-labelledby').split(/\\s+/).filter(function (id) {
+          return id && !document.getElementById(id); }); }).filter(function (missing) { return missing.length > 0; }))"""))
+    report["aria_checked"] = main_world(board, "document.querySelectorAll('#board [aria-labelledby]').length")
+    report["tick_name"] = main_world(board, "(function () { var b = document.querySelector('#board button.td-box');"
+                                            "return b.getAttribute('aria-labelledby').split(' ').map(function (id) {"
+                                            "return document.getElementById(id).textContent; }).join(' | '); })()")
+    report["acts_rows"] = [row["title"] for row in report["before"]]
+    stills = os.environ.get("JARVIS_PROBE_STILLS", "")
+    if stills:
+        Path(stills).mkdir(parents=True, exist_ok=True)
+        host.grab().save(str(Path(stills) / "todo_go_1.png"))
+    report["no_leak"] = json.loads(main_world(board, """JSON.stringify({pwned: typeof window.pwned,
+        attrs: Array.from(document.querySelectorAll('#board .frame *')).some(function (el) {
+          return Array.from(el.attributes).some(function (a) { return /pwned|onerror|https?:|g[0-9a-f]{20}/.test(a.value); }); }),
+        made: document.querySelectorAll('#board .frame img, #board .frame a, #board .frame script').length,
+        links_in_text: /https?:/.test(document.querySelector('#board .frame').textContent)})"""))
+
+    # 0. a real click on a briefing item's own button asks "briefing" with the frame, the row's place, the word and its token
+    report["rows_order"] = [row["title"] for row in rows()]
+    click("button.bf-act", "Prepare the Contoso demo")
+    pump(0.4)
+    report["briefing_asked"] = [list(item) for item in briefing_asked]
+    report["tick_asked_after_act"] = [list(item) for item in tick_asked]
+    report["go_asked_after_act"] = len(go_asked)
+
+    # 1. a real click on a row's Go asks once, with the frame and the token only
+    click("button.td-go", "Harbor Lights")
+    pump(0.4)
+    report["go_asked"] = [list(item) for item in go_asked]
+    report["tick_asked_after_go"] = [list(item) for item in tick_asked]
+    # a row with no Go: its place is a gap; a click there asks nothing
+    report["budget"] = next(row for row in rows() if "budget" in row["title"])
+    click(".td-meta", "Send the budget")
+    pump(0.3)
+    report["go_asked_after_gap"] = len(go_asked)
+
+    # 2. the tick still asks "todo" alone, and the ticked row's Go goes
+    click("button.td-box", "Harbor Lights")
+    pump(0.3)
+    report["tick_asked"] = [list(item) for item in tick_asked]
+    report["ticked"] = next(row for row in rows() if "Harbor" in row["title"])
+    before = len(go_asked)
+    pump(1.2)
+    report["go_asked_after_tick"] = len(go_asked) - before
+    board.apply(model(cards[0].id))
+    pump(2.0)
+    report["done_row"] = next(row for row in rows() if "Harbor" in row["title"])
+    board.apply(model())
+    pump(1.5)
+
+    # 3. bodies the page and the protocol refuse
+    base = {"type": "frame", "id": "bad", "kind": "todos", "title": "Bad", "meta": "", "status": "ok",
+            "status_text": "", "status_meta": "", "waits": "", "changed": False, "pinned": False, "closed": False}
+    row = {"text": "x", "meta": "", "state": "open", "key": "a1b2c3d4e5f60718"}
+    token = "g0123456789abcdef0123"
+    bad = [
+        dict(base, body={"rows": [dict(row, summary="x" * 101)]}),
+        dict(base, body={"rows": [dict(row, summary="")]}),
+        dict(base, body={"rows": [dict(row, summary=7)]}),
+        dict(base, body={"rows": [dict(row, go="https://example.org/")]}),
+        dict(base, body={"rows": [dict(row, go=token + "0")]}),
+        dict(base, body={"rows": [dict(row, go=token, state="done")]}),
+        dict(base, body={"rows": [dict(row, go=token, text="", meta="+1 MORE")]}),
+        dict(base, body={"rows": [dict(row, url="https://example.org/")]}),
+        dict(base, body={"rows": [dict(row, acts=["done"])]}),                                    # a button with no token
+        dict(base, body={"rows": [dict(row, acts=["rm"], act_token="0a1b2c3d")]}),                # a word that is not a button
+        dict(base, body={"rows": [dict(row, acts=["done", "done"], act_token="0a1b2c3d")]}),
+        dict(base, body={"rows": [dict(row, acts=["done"], act_token="0a1b2c3d", state="done")]}),
+        dict(base, body={"rows": [dict(row, acts=["done"], act_token="https://example.org/")]}),
+    ]
+    report["page_refuses"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in bad]
+    refused = []
+    for item in bad:
+        try:
+            protocol.check_message(item, set())
+            refused.append(False)
+        except protocol.Refused:
+            refused.append(True)
+    report["protocol_refuses"] = refused
+    report["bad_frames"] = main_world(board, "document.querySelectorAll('#title-bad').length")
+    counts = board.counts()
+    report["blocked"] = counts.get("blocked", {})
+    report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
+    settle_end(report, board)
+    return report
+
+
+LATER_ROWS = """JSON.stringify(Array.from(document.querySelectorAll('#board .td-row')).map(function (r) {
+  var tools = r.querySelector('.td-tools');
+  var buttons = tools ? Array.from(tools.querySelectorAll('button')) : [];
+  var go = r.querySelector('button.td-go');
+  var tb = tools ? tools.getBoundingClientRect() : null, rb = r.getBoundingClientRect();
+  var side = r.querySelector('.td-meta');
+  var back = r.querySelector('.td-back');
+  return {title: r.querySelector('.td-text > span').textContent, tools: buttons.map(function (b) { return b.textContent; }),
+          opacity: tools ? parseFloat(getComputedStyle(tools).opacity) : null,
+          events: tools ? getComputedStyle(tools).pointerEvents : null,
+          inside: tb ? (tb.left >= rb.left && tb.right <= rb.right && tb.top >= rb.top - 1 && tb.bottom <= rb.bottom + 1) : null,
+          clear_of_go: tb && go ? tb.right <= go.getBoundingClientRect().left : null,
+          names: buttons.map(function (b) { return b.getAttribute('aria-labelledby').split(' ').map(function (id) {
+            return document.getElementById(id).textContent; }).join(' | '); }),
+          side: side.textContent, side_cls: side.className, back: back ? back.textContent : null,
+          has_go: !!go, cls: r.className, top: Math.round(rb.top), height: Math.round(rb.height),
+          btn_box: buttons.map(function (b) { var x = b.getBoundingClientRect(); return [Math.round(x.width), Math.round(x.height)]; })};
+}))"""
+
+LATER_POP = """JSON.stringify((function () {
+  var pop = document.querySelector('.td-pop');
+  if (!pop) { return null; }
+  var box = pop.getBoundingClientRect();
+  var active = document.activeElement;
+  return {head: pop.querySelector('.td-pop-h').textContent, role: pop.getAttribute('role'),
+          items: Array.from(pop.querySelectorAll('.td-slot')).map(function (b) {
+            return [b.firstChild.textContent, b.querySelector('small') ? b.querySelector('small').textContent : '']; }),
+          notes: Array.from(pop.querySelectorAll('.td-pop-note')).map(function (n) { return n.textContent; }),
+          days: Array.from(pop.querySelectorAll('.td-day')).map(function (b) { return [b.textContent, b.getAttribute('aria-pressed')]; }),
+          times: Array.from(pop.querySelectorAll('.td-time')).map(function (b) { return [b.textContent, b.getAttribute('aria-pressed')]; }),
+          set: pop.querySelector('.td-set') ? pop.querySelector('.td-set').disabled : null,
+          inside_view: box.left >= 0 && box.top >= 0 && box.right <= window.innerWidth && box.bottom <= window.innerHeight,
+          box: [Math.round(box.left), Math.round(box.top), Math.round(box.width), Math.round(box.height)],
+          focus: active ? (active.textContent || '').slice(0, 30) : '', focus_in: pop.contains(active),
+          z: getComputedStyle(pop).zIndex, position: getComputedStyle(pop).position,
+          open_row: Array.from(document.querySelectorAll('.td-row.tools-open')).length};
+})())"""
+
+
+def next_later_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """The Next-up plan, part 3a: Later and Schedule in the real canvas page (see the module doc's "next_later")."""
+    import tempfile
+    from datetime import date, datetime, timedelta
+
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from briefing_reader import next_up_time
+    from briefing_reader.board import frames, protocol
+    from briefing_reader.board.frames import NextUpItem
+    from briefing_reader.go_links import GoLinks, TodoGo
+    from briefing_reader.rundown import RundownItem
+    from briefing_reader.todo_notion import NotionTodo
+
+    report: dict[str, Any] = {}
+    now = datetime(2026, 11, 17, 10, 0)
+    tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    store = next_up_time.LaterStore(tmp.name)
+    mail = "https://mail.google.com/mail/u/0/#all/abc123"
+    links = GoLinks()
+    go = TodoGo(links, [RundownItem(key="k1", title="Fill the Harbor Lights survey", why="Survey link from the Harbor Lights mail.",
+                                    link=mail)])
+    rows = [NotionTodo("0123456789abcdef0123456789abcdef", "Adatum online assessment", "Not started", date(2026, 11, 20), "",
+                       kind="Homework"),
+            NotionTodo("fedcba9876543210fedcba9876543210", "Fill the Harbor Lights survey", "Not started", date(2026, 11, 18), "",
+                       kind="Homework"),
+            NotionTodo("00112233445566778899aabbccddeeff", "Lab write-up for the seminar", "Not started", date(2026, 11, 24), "",
+                       kind="Homework")]
+    brief = [NextUpItem(title="Prepare the Contoso demo", key="c1", why="Demo on Friday.", when="Fri",
+                        link="https://example.org/demo", acts=("review",), token="0a1b2c3d", due=date(2026, 11, 20))]
+    busy = [next_up_time.brief_of(type("E", (), dict(title="Class", start=datetime(2026, 11, 17, 10, 0),
+                                                      end=datetime(2026, 11, 17, 12, 0), all_day_start=None, all_day_end=None,
+                                                      free=False, declined=False, calendar_id="primary"))())]
+
+    def model(card_state: Any = None, at_: datetime = now) -> dict[str, Any]:
+        plan = next_up_time.Plan(store, at_, events=busy, card_state=card_state or (lambda _card: ""))
+        built = frames.from_todos([], [], frame_id="nl1", now=at_, notion=rows, go=go, briefing=brief, next_up=True, plan=plan)
+        return dict(built.frame, group="g1", changed=False)
+
+    host, board = _canvas2_start(make, wait_until, pump, (1440, 900))
+    report["ready"] = board.is_ready()
+    board.set_motion("lively")
+    later_asked: list[list[Any]] = []
+    sched_asked: list[list[Any]] = []
+    undo_asked: list[str] = []
+    other_asked: list[str] = []
+    board.laterRequested.connect(lambda frame_id, ref, word, at_: later_asked.append([frame_id, ref, word, at_]))
+    board.scheduleRequested.connect(lambda frame_id, ref, slot, at_: sched_asked.append([frame_id, ref, slot, at_]))
+    board.nextUndoRequested.connect(lambda token: undo_asked.append(token))
+    board.goItemRequested.connect(lambda frame_id, token: other_asked.append("go"))
+    board.todoRequested.connect(lambda frame_id, key, done: other_asked.append("todo"))
+    first = model()
+    report["frame_body_keys"] = sorted(first["body"])
+    report["refs"] = [row["ref"] for row in first["body"]["rows"]]
+    report["slots_of_rows"] = [len(row.get("slots", [])) for row in first["body"]["rows"]]
+    _canvas2_put(board, [first])
+    pump(2.0)
+
+    def table() -> list[dict[str, Any]]:
+        raw = main_world(board, LATER_ROWS)
+        return json.loads(raw)
+
+    def popup() -> Any:
+        return json.loads(main_world(board, LATER_POP))
+
+    def rect(selector: str, text: str, scope: str = "#board .td-row") -> dict[str, float]:
+        script = ("JSON.stringify((function () { var r = Array.from(document.querySelectorAll(%s))"
+                  ".find(function (x) { return x.textContent.indexOf(%s) >= 0; }).querySelector(%s)"
+                  ".getBoundingClientRect(); return {left: r.left, top: r.top, width: r.width, height: r.height}; })())")
+        return json.loads(main_world(board, script % (json.dumps(scope), json.dumps(text), json.dumps(selector))))
+
+    def centre(box: dict[str, float]) -> QPoint:
+        return QPoint(int(box["left"] + box["width"] / 2), int(box["top"] + box["height"] / 2))
+
+    def hover(row_text: str) -> None:
+        box = rect(".td-text", row_text)
+        QTest.mouseMove(board.web_view().focusProxy(), centre(box))
+        pump(0.5)
+
+    def away() -> None:
+        QTest.mouseMove(board.web_view().focusProxy(), QPoint(40, 700))
+        pump(0.5)
+
+    def click(selector: str, row_text: str) -> None:
+        hover(row_text)                                                       # (the buttons are there on hover)
+        QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         centre(rect(selector, row_text)))
+        pump(0.5)
+
+    def click_pop(selector: str, text: str) -> None:
+        script = ("JSON.stringify((function () { var r = Array.from(document.querySelectorAll('.td-pop ' + %s))"
+                  ".find(function (x) { return x.textContent.indexOf(%s) >= 0; }).getBoundingClientRect();"
+                  "return {left: r.left, top: r.top, width: r.width, height: r.height}; })())")
+        box = json.loads(main_world(board, script % (json.dumps(selector), json.dumps(text))))
+        QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre(box))
+        pump(0.4)
+
+    def key(code: Any) -> None:
+        QTest.keyClick(board.web_view().focusProxy(), code)
+        pump(0.3)
+
+    def focus_button(row_text: str, word: str) -> None:
+        main_world(board, "(function () { var r = Array.from(document.querySelectorAll('#board .td-row')).find(function (x) {"
+                          "return x.textContent.indexOf(%s) >= 0; }); Array.from(r.querySelectorAll('.td-tool')).find(function (b) {"
+                          "return b.textContent === %s; }).focus(); return 1; })()" % (json.dumps(row_text), json.dumps(word)))
+        pump(0.4)
+
+    # 1. the buttons are in every open row, there only on hover or keyboard focus within the row, left of the Go
+    away()
+    report["rest"] = table()
+    hover("Adatum online assessment")
+    report["hovered"] = {row["title"]: row for row in table()}
+    away()
+    focus_button("Lab write-up", "Later")
+    report["focused"] = {row["title"]: row for row in table()}
+    report["active_after_focus"] = main_world(board, "document.activeElement.textContent")
+    main_world(board, "document.activeElement.blur()")
+    away()
+
+    # 2. Later: a real click opens the popover with the app's choices; a real click on one posts it
+    click(".td-tool", "Adatum online assessment")
+    report["later_pop"] = popup()
+    stills = os.environ.get("JARVIS_PROBE_STILLS", "")
+    if stills:
+        Path(stills).mkdir(parents=True, exist_ok=True)
+        host.grab().save(str(Path(stills) / "next_later_1.png"))
+    click_pop(".td-slot", "Tomorrow")
+    report["later_asked"] = [list(item) for item in later_asked]
+    report["pop_after_later"] = popup()
+
+    # 3. Schedule: the row's own free times (a survey gets half hours), a real click on the second posts its index
+    away()
+    click(".td-tool:nth-child(2)", "Fill the Harbor Lights survey")
+    report["sched_pop"] = popup()
+    if stills:
+        host.grab().save(str(Path(stills) / "next_later_2.png"))
+    click_pop(".td-slot", report["sched_pop"]["items"][1][0])
+    report["sched_asked"] = [list(item) for item in sched_asked]
+    away()
+
+    # 4. Pick a time (Schedule): the days and half hours the app offered; Set posts the picked time
+    click(".td-tool:nth-child(2)", "Lab write-up")
+    click_pop(".td-pick", "Pick a time")
+    report["pick_pop"] = popup()
+    click_pop(".td-day", "Tomorrow")
+    click_pop(".td-time", "9:30 AM")
+    report["pick_after"] = popup()
+    if stills:
+        host.grab().save(str(Path(stills) / "next_later_3.png"))
+    click_pop(".td-set", "Set")
+    report["sched_asked_after_pick"] = [list(item) for item in sched_asked]
+    report["pop_after_pick"] = popup()
+    away()
+
+    # 5. the keyboard: Enter on a focused button opens it, the arrows walk it, Esc closes it and gives the button the focus back
+    focus_button("Lab write-up", "Later")
+    key(Qt.Key.Key_Return)
+    report["key_open"] = popup()
+    key(Qt.Key.Key_Down)
+    report["key_down"] = popup()["focus"]
+    key(Qt.Key.Key_Down)
+    key(Qt.Key.Key_Down)
+    report["key_down3"] = popup()["focus"]
+    key(Qt.Key.Key_Down)
+    report["key_wrap"] = popup()["focus"]
+    key(Qt.Key.Key_Escape)
+    report["key_esc"] = popup()
+    report["key_esc_focus"] = main_world(board, "document.activeElement.textContent")
+    report["key_esc_ask"] = [item for item in other_asked]
+    key(Qt.Key.Key_Return)                                                      # opens again, then Enter on a choice posts
+    key(Qt.Key.Key_Return)
+    report["later_asked_after_keys"] = [list(item) for item in later_asked]
+    away()
+
+    # 6. a press outside puts the popover away; the same button again too
+    click(".td-tool", "Adatum online assessment")
+    report["outside_open"] = popup() is not None
+    QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(80, 780))
+    pump(0.4)
+    report["outside_closed"] = popup() is None
+
+    # 7. the app's frames: a row put off is gone (and counted), one back from later marked, one with its block shows the check
+    store.hide("nt-0123456789abcdef0123456789abcdef", datetime(2026, 11, 17, 19, 0), "Tonight 7 PM", now)
+    board.apply(model())
+    pump(1.5)
+    report["after_hide"] = [row["title"] for row in table()]
+    report["meta_after_hide"] = main_world(board, "document.querySelector('#board .frame .f-meta').textContent")
+    store.hide("nt-fedcba9876543210fedcba9876543210", datetime(2026, 11, 17, 10, 30), "Today", now)
+    board.apply(model(at_=datetime(2026, 11, 17, 10, 40)))
+    pump(1.5)
+    report["after_back"] = {row["title"]: row for row in table()}
+    report["order_after_back"] = [row["title"] for row in table()]
+    store.block(report["refs"][3], "a1b2c3d4e5f60719", datetime(2026, 11, 21, 10, 0), datetime(2026, 11, 21, 11, 0), "Sat 10 AM")
+    store.block(report["refs"][1], "a1b2c3d4e5f60718", datetime(2026, 11, 21, 12, 0), datetime(2026, 11, 21, 13, 0), "Sat 12 PM")
+    board.apply(model(card_state=lambda card: "added" if card.endswith("19") else "waits", at_=datetime(2026, 11, 17, 10, 40)))
+    pump(1.5)
+    report["after_block"] = {row["title"]: row for row in table()}
+    if stills:
+        host.grab().save(str(Path(stills) / "next_later_4.png"))
+
+    # 8. the toast and its Undo
+    board.apply({"type": "toast", "text": "Later: Tomorrow 9 AM", "undo": "u0123456789ab"})
+    pump(0.6)
+    report["toast"] = json.loads(main_world(board, """JSON.stringify((function () {
+      var t = document.querySelector('.td-toast'); if (!t) { return null; }
+      var b = t.getBoundingClientRect();
+      return {text: t.querySelector('.td-toast-text').textContent, undo: t.querySelector('button') ? t.querySelector('button').textContent : null,
+              role: t.getAttribute('role'), inside: b.left >= 0 && b.right <= window.innerWidth && b.bottom <= window.innerHeight};
+    })())"""))
+    if stills:
+        host.grab().save(str(Path(stills) / "next_later_5.png"))
+    undo_box = json.loads(main_world(board, "JSON.stringify((function () { var r = document.querySelector('.td-toast button')"
+                                            ".getBoundingClientRect(); return {left: r.left, top: r.top, width: r.width, height: r.height}; })())"))
+    QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre(undo_box))
+    pump(0.4)
+    report["undo_asked"] = list(undo_asked)
+    report["toast_after_undo"] = main_world(board, "document.querySelectorAll('.td-toast').length")
+    board.apply({"type": "toast", "text": "Couldn't add it", "undo": ""})
+    pump(0.4)
+    report["toast_no_undo"] = main_world(board, "document.querySelector('.td-toast').querySelectorAll('button').length")
+
+    # 9. nothing but the app's own words is in an attribute, hostile words stay text
+    report["no_leak"] = json.loads(main_world(board, """JSON.stringify({
+        attrs: Array.from(document.querySelectorAll('#board .frame *, .td-pop *, .td-toast *')).some(function (el) {
+          return Array.from(el.attributes).some(function (a) { return /https?:|g[0-9a-f]{20}|nt-[0-9a-f]{32}|ti-[0-9a-f]{20}|2026-/.test(a.value); }); }),
+        made: document.querySelectorAll('#board .frame img, #board .frame a, #board .frame script').length})"""))
+    report["other_asked"] = list(other_asked)
+
+    # 10. bodies the page and the protocol refuse
+    base = {"type": "frame", "id": "bad", "kind": "todos", "title": "Bad", "meta": "", "status": "ok",
+            "status_text": "", "status_meta": "", "waits": "", "changed": False, "pinned": False, "closed": False}
+    row = {"text": "x", "meta": "", "state": "open", "key": "a1b2c3d4e5f60718", "ref": "a1b2c3d4e5f60718"}
+    slot = {"at": "2026-11-18T09:00", "text": "Tomorrow 9-10 AM"}
+    bad = [
+        dict(base, body={"rows": [dict(row, state="done")]}),
+        dict(base, body={"rows": [dict(row, ref="bad ref")]}),
+        dict(base, body={"rows": [dict(row, slots=[slot] * 4)]}),
+        dict(base, body={"rows": [dict(row, slots=[dict(slot, at="2026-11-18T09:15")])]}),
+        dict(base, body={"rows": [dict(row, slots=[dict(slot, url="https://example.org/")])]}),
+        dict(base, body={"rows": [dict(row, back=False)]}),
+        dict(base, body={"rows": [dict(row, sched_wait=True)]}),
+        dict(base, body={"rows": [{k: v for k, v in dict(row, slots=[slot]).items() if k != "ref"}]}),
+        dict(base, body={"rows": [row], "later": [{"word": "soon", "text": "x"}]}),
+        dict(base, body={"rows": [row], "pick": {"days": [], "h24": False}}),
+        dict(base, body={"rows": [row], "pick": {"days": [{"day": "2026-11-18", "text": "T", "from": "06:30"}], "h24": False}}),
+        dict(base, body={"rows": [row], "link": "https://example.org/"}),
+        {"type": "toast", "text": "x", "undo": "g0123456789abcdef0123"},
+        {"type": "toast", "text": "", "undo": ""},
+        {"type": "toast", "text": "x", "undo": "", "link": "https://example.org/"},
+    ]
+    report["page_refuses"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in bad]
+    refused = []
+    for item in bad:
+        try:
+            protocol.check_message(item, set())
+            refused.append(False)
+        except protocol.Refused:
+            refused.append(True)
+    report["protocol_refuses"] = refused
+    report["bad_frames"] = main_world(board, "document.querySelectorAll('#title-bad').length")
+    counts = board.counts()
+    report["blocked"] = counts.get("blocked", {})
+    report["requests_refused"] = {key_: value for key_, value in counts.items() if key_.startswith("refused:")}
+    settle_end(report, board)
+    tmp.cleanup()
+    return report
+
+
 # Part D (the new animations). D1: a frame that waits for the owner's OK breathes - its glow layer's own animation, read from the
 # page's computed style, and its opacity sampled at each paint.
 BREATH_LOOK = r"""JSON.stringify((function () {
@@ -6407,6 +6986,382 @@ SETTING_FRAME = """JSON.stringify((function () {
           cut: main && main.lastElementChild ? Math.round(main.lastElementChild.getBoundingClientRect().bottom - main.getBoundingClientRect().bottom) : 0,
           amber: getComputedStyle(f).getPropertyValue('--wait') || ''};
 })())"""
+
+
+BIG_DAY = """JSON.stringify((function () {
+  var card = document.querySelector('#big .big-card');
+  if (!card) { return null; }
+  var rows = card.querySelector('.cal-rows'), strip = card.querySelector('.cal-strip');
+  var box = function (x) { var r = x.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+  var rowTexts = Array.from(card.querySelectorAll('.cal-row')).map(function (x) { return x.children[0].textContent + ' ' + x.children[1].textContent; });
+  var parts = Array.from(card.querySelectorAll('.cal-sl, .cal-ad, .cal-st-hours span, .cal-now-mark b, .cal-sug-w, .cal-sg-t, .cal-sg-w, .cal-keep, '
+    + '.cal-rows .cal-time, .cal-rows .cal-title, .cal-rows .cal-meta, .cal-pill')).filter(function (x) {
+      return getComputedStyle(x).visibility !== 'hidden' && x.offsetParent !== null; }).map(function (x) { return [x.className + ':' + x.textContent.slice(0, 14)].concat(box(x)); });
+  var found = [];
+  for (var i = 0; i < parts.length; i += 1) {
+    for (var j = i + 1; j < parts.length; j += 1) {
+      var a = parts[i], b = parts[j];
+      if (a[1] < b[3] - 0.5 && b[1] < a[3] - 0.5 && a[2] < b[4] - 0.5 && b[2] < a[4] - 0.5) { found.push([a[0], b[0]]); }
+    }
+  }
+  return {strip: !!strip, rows_display: rows ? getComputedStyle(rows).display : null, rows: rowTexts, pills: card.querySelectorAll('.cal-pill').length,
+          now: card.querySelector('.cal-now-mark b') ? card.querySelector('.cal-now-mark b').textContent : null, touching: found,
+          strip_box: strip ? box(strip) : null, rows_box: rows ? box(rows) : null};
+})())"""
+
+
+STRIP_STATE = """JSON.stringify((function () {
+  var root = document.querySelector('#board .cal-strip');
+  if (!root) { return null; }
+  var items = Array.from(root.querySelectorAll('.cal-ev, .cal-bk')).map(function (n) {
+    var r = n.getBoundingClientRect(), cs = getComputedStyle(n), t = n.querySelector('.cal-bt'), ts = getComputedStyle(t);
+    var tr = t.getBoundingClientRect();
+    return {cls: n.className, tag: n.tagName, title: t.textContent, style: cs.borderTopStyle, anim: cs.animationDuration,
+            box: [r.left, r.top, r.right, r.bottom], names: n.querySelectorAll('.cal-bt').length,
+            clip: [ts.overflowX, ts.textOverflow, ts.whiteSpace], inside: tr.left >= r.left - 0.5 && tr.right <= r.right + 0.5,
+            sr: n.querySelector('.cal-sr').textContent, focusable: n.tagName === 'BUTTON'};
+  });
+  var keeps = Array.from(root.querySelectorAll('.cal-keep')).map(function (b) {
+    return {text: b.textContent, name: (b.getAttribute('aria-labelledby') || '').split(' ').filter(Boolean).map(function (id) {
+      var e = document.getElementById(id); return e ? e.textContent : '?'; }).join(' | '), disabled: b.getAttribute('aria-disabled'),
+      box: (function () { var x = b.getBoundingClientRect(); return [x.left, x.top, x.width, x.height]; })()};
+  });
+  var plot = root.querySelector('.cal-plot').getBoundingClientRect(), rb = root.getBoundingClientRect();
+  return {items: items, keeps: keeps, hours: Array.from(root.querySelectorAll('.cal-st-hours span')).map(function (x) { return x.textContent; }),
+          label: root.querySelector('.cal-sl') ? root.querySelector('.cal-sl').textContent : null,
+          allday: Array.from(root.querySelectorAll('.cal-ad')).map(function (x) { return x.textContent; }),
+          past: root.querySelector('.cal-past') ? root.querySelector('.cal-past').getBoundingClientRect().width : null,
+          past_bg: root.querySelector('.cal-past') ? getComputedStyle(root.querySelector('.cal-past')).backgroundImage.slice(0, 22) : null,
+          now_mark: root.querySelector('.cal-now-mark b') ? root.querySelector('.cal-now-mark b').textContent : null,
+          bar: document.querySelectorAll('#board .cal-bar, #board .cal-hours').length,
+          rows: Array.from(document.querySelectorAll('#board .cal-row')).map(function (x) { return x.children[1].textContent; }),
+          plot: [plot.left, plot.top, plot.right, plot.bottom], root: [rb.left, rb.top, rb.right, rb.bottom],
+          caption: Array.from(root.querySelectorAll('.cal-sug .cal-sg')).map(function (x) { return x.textContent; }),
+          rows_display: document.querySelector('#board .cal-rows') ? getComputedStyle(document.querySelector('#board .cal-rows')).display : null,
+          pills: document.querySelectorAll('#board .cal-pill').length,
+          clash: Array.from(root.querySelectorAll('.cal-st-hours span[data-clash]')).map(function (x) { return x.textContent; }),
+          sug_rows: Array.from(root.querySelectorAll('.cal-sug .cal-sg')).map(function (x) {
+            var t = x.querySelector('.cal-sg-t').getBoundingClientRect(), w = x.querySelector('.cal-sg-w').getBoundingClientRect();
+            var k = x.querySelector('.cal-keep').getBoundingClientRect();
+            return {top: [t.top, w.top, k.top], title: [t.left, t.right], time: [w.left, w.right], keep: [k.left, k.right, k.top, k.bottom]};
+          }),
+          sug_head: root.querySelector('.cal-sug-w') ? (function () { var h = root.querySelector('.cal-sug-w').getBoundingClientRect();
+            return [h.left, h.top, h.right, h.bottom]; })() : null,
+          both: root.querySelector('.cal-keep-all') ? (function () { var b = root.querySelector('.cal-keep-all').getBoundingClientRect();
+            return [b.left, b.top, b.right, b.bottom]; })() : null,
+          touching: (function () {
+            var parts = [];
+            Array.from(root.querySelectorAll('.cal-sl, .cal-ad, .cal-st-hours span, .cal-now-mark b, .cal-sug-w, .cal-sg-t, .cal-sg-w, .cal-keep'))
+              .forEach(function (x) {
+                if (getComputedStyle(x).visibility === 'hidden' || x.offsetParent === null) { return; }
+                var r = x.getBoundingClientRect();
+                parts.push([x.className + ':' + x.textContent.slice(0, 14), r.left, r.top, r.right, r.bottom]);
+              });
+            Array.from(document.querySelectorAll('#board .cal-rows .cal-title, #board .cal-rows .cal-time, #board .cal-pill')).forEach(function (x) {
+              if (x.offsetParent === null) { return; }
+              var r = x.getBoundingClientRect();
+              parts.push([x.className + ':' + x.textContent.slice(0, 14), r.left, r.top, r.right, r.bottom]);
+            });
+            var found = [];
+            for (var i = 0; i < parts.length; i += 1) {
+              for (var j = i + 1; j < parts.length; j += 1) {
+                var a = parts[i], b = parts[j];
+                if (a[1] < b[3] - 0.5 && b[1] < a[3] - 0.5 && a[2] < b[4] - 0.5 && b[2] < a[4] - 0.5) { found.push([a[0], b[0]]); }
+              }
+            }
+            return found;
+          })(),
+          active: document.activeElement ? (document.activeElement.className + '|' + (function (e) {
+            var c = e.cloneNode(true); c.querySelectorAll('.cal-tip').forEach(function (x) { x.remove(); }); return c.textContent; })(document.activeElement)) : ''};
+})())"""
+
+
+def day_strip_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """The Next-up plan, part 4: the Today strip of the Now group's day frame in the real canvas page (see the module doc's "day_strip")."""
+    import tempfile
+    from datetime import date, datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from briefing_reader import canvas_now, next_up_time
+    from briefing_reader.agenda import Deadline
+    from briefing_reader.board import protocol
+    from briefing_reader.gcal import CalendarEvent
+    from briefing_reader.go_links import GoLinks
+
+    report: dict[str, Any] = {}
+    zone = timezone(timedelta(hours=-8))
+    wall = datetime(2026, 12, 10, 18, 40)
+    now = wall.replace(tzinfo=zone)
+    links = GoLinks()
+    tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    store = next_up_time.LaterStore(tmp.name)
+    cards: dict[str, str] = {}
+
+    def moment(hour: int, minute: int = 0) -> datetime:
+        return datetime(2026, 12, 10, hour, minute, tzinfo=zone)
+
+    events = [CalendarEvent("Contoso design review", start=moment(19, 30), end=moment(20, 30),
+                            link="https://www.google.com/calendar/event?eid=abc123"),
+              CalendarEvent("Northwind sync with the Adatum team and Harbor Lights", start=moment(20, 0), end=moment(21, 0)),
+              CalendarEvent("<img src=x onerror=window.pwned=1>", start=moment(22, 0), end=moment(22, 30),
+                            link="https://www.google.com/calendar/event?eid=def456"),
+              CalendarEvent("Founders' day", all_day_start=date(2026, 12, 10), all_day_end=date(2026, 12, 10))]
+    deadlines = [Deadline("Fabrikam hackathon form and demo", date(2026, 12, 10), origin="page"),
+                 Deadline("Write the Tailspin lab report", date(2026, 12, 11), origin="page")]
+    plan_box: dict[str, Any] = {}
+
+    def make_now(day_events: Any = events) -> Any:
+        plan = next_up_time.Plan(store, wall, events=day_events, card_state=lambda card: cards.get(card, ""))
+        plan_box["plan"] = plan
+        host = SimpleNamespace(_actions=[], _merged_deadlines=deadlines, _store=SimpleNamespace(get=lambda _id: {}), rundown=None,
+                               _briefing=None, _next_up_keys=None, _agenda_events=day_events,
+                               next_up=SimpleNamespace(plan=lambda _h24: plan), _plan_now_wall=lambda: wall)
+        desk = SimpleNamespace(go_links=links, _now=lambda: now, _hour24=lambda: False)
+
+        class Here(SimpleNamespace):
+            _day = canvas_now.NowController._day
+            _with_strip = canvas_now.NowController._with_strip
+            _wall_zone = canvas_now.NowController._wall_zone
+            _candidates = canvas_now.NowController._candidates
+            _todos = canvas_now.NowController._todos
+            suggestion = canvas_now.NowController.suggestion
+
+            def _now(self):
+                return now
+
+            def _hour24(self):
+                return False
+
+            def _answer_shows_day(self, _built):
+                return False
+
+        return Here(host=host, desk=desk, _listed=frozenset(), _plan_seen=None, _suggested={})
+
+    def frames_now(here: Any) -> list[dict[str, Any]]:
+        day = here._day()("ds1").frame
+        todos = here._todos()("ds2").frame
+        return [dict(day, changed=False), dict(todos, changed=False)]
+
+    host, board = _canvas2_start(make, wait_until, pump, (1440, 900))
+    report["ready"] = board.is_ready()
+    board.set_motion("lively")
+    keep_asked: list[list[Any]] = []
+    go_asked: list[list[Any]] = []
+    other_asked: list[str] = []
+    board.keepBlockRequested.connect(lambda frame_id, refs: keep_asked.append([frame_id, list(refs)]))
+    board.goItemRequested.connect(lambda frame_id, token: go_asked.append([frame_id, token]))
+    board.scheduleRequested.connect(lambda *args: other_asked.append("schedule"))
+    board.laterRequested.connect(lambda *args: other_asked.append("later"))
+    board.todoRequested.connect(lambda *args: other_asked.append("todo"))
+    here = make_now()
+    first = frames_now(here)
+    report["meta"] = first[0]["meta"]
+    report["strip_keys"] = sorted(first[0]["body"]["strip"])
+    report["suggested"] = [block["ref"] for block in first[0]["body"]["strip"]["blocks"] if block["state"] == "suggest"]
+    report["tokens"] = {item["title"]: item.get("go", "") for item in first[0]["body"]["strip"]["events"]}
+
+    def put(items: list[dict[str, Any]]) -> None:
+        board.apply({"type": "group", "id": "g1", "time": "6:40 PM", "topic": "Now", "frames": [], "older": False})
+        for item in items:
+            board.apply(dict(item, group="g1"))
+        board.apply({"type": "group", "id": "g1", "time": "6:40 PM", "topic": "Now", "frames": [item["id"] for item in items],
+                     "older": False})
+        board.apply({"type": "bar", "frames": len(items), "waits": 0, "pinned": 0, "compact": False})
+        board.apply({"type": "desk", "state": "enter"})
+
+    put(first)
+    pump(2.0)
+
+    def state() -> Any:
+        return json.loads(main_world(board, STRIP_STATE))
+
+    def box_of(selector: str, text: str) -> list[float]:
+        script = ("JSON.stringify((function () { var n = Array.from(document.querySelectorAll(%s)).find(function (x) {"
+                  "return x.textContent.indexOf(%s) >= 0; }); var r = n.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; })())")
+        return json.loads(main_world(board, script % (json.dumps(selector), json.dumps(text))))
+
+    def centre(box: list[float]) -> QPoint:
+        return QPoint(int(box[0] + box[2] / 2), int(box[1] + box[3] / 2))
+
+    def click(box: list[float]) -> None:
+        QTest.mouseClick(board.web_view().focusProxy(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre(box))
+        pump(0.5)
+
+    # 1. what is drawn: events solid, suggestions dashed, one name per block, none over another, the hours from now to 11 PM
+    report["before"] = state()
+    stills = os.environ.get("JARVIS_PROBE_STILLS", "")
+    if stills:
+        Path(stills).mkdir(parents=True, exist_ok=True)
+        host.grab().save(str(Path(stills) / "day_strip_1.png"))
+
+    # 1b. the frame opened big: the rows (every event again, the free gaps) come back under the strip; no second NOW badge
+    board.apply({"type": "big", "state": "open", "id": "ds1", "x": 0, "y": 0, "w": 1440, "h": 900})
+    wait_until(lambda: main_world(board, "board.counts().big") == "open", 5)
+    pump(1.0)
+    report["big"] = json.loads(main_world(board, BIG_DAY))
+    if stills:
+        host.grab().save(str(Path(stills) / "day_strip_big.png"))
+    board.apply({"type": "big", "state": "close", "id": ""})
+    wait_until(lambda: main_world(board, "board.counts().big") != "open", 5)
+    pump(1.0)
+    report["rest_after_big"] = state()["rows_display"]
+
+    # 2. a real click on the first Keep asks once with the frame and the ref only; a second press meanwhile asks nothing
+    keep_box = state()["keeps"][0]["box"]
+    click(keep_box)
+    report["keep_one_asked"] = [list(item) for item in keep_asked]
+    report["after_keep_press"] = state()["keeps"]
+    click(keep_box)
+    report["keep_one_asked_twice"] = len(keep_asked)
+    pump(4.2)                                                              # the app never answered: pressable again
+    report["after_hold"] = [keep["disabled"] for keep in state()["keeps"]]
+
+    # 3. Keep both: the two refs, in one request
+    del keep_asked[:]
+    both = next(keep for keep in state()["keeps"] if keep["text"] == "Keep both")
+    click(both["box"])
+    report["keep_both_asked"] = [list(item) for item in keep_asked]
+
+    # 4. the keyboard: Tab reaches the Keep buttons and the event buttons, Enter presses
+    pump(4.2)
+    del keep_asked[:]
+    main_world(board, "document.querySelector('#board .cal-keep').focus(); 1")
+    pump(0.3)
+    report["focus_keep"] = state()["active"]
+    QTest.keyClick(board.web_view().focusProxy(), Qt.Key.Key_Return)
+    pump(0.4)
+    report["keep_enter_asked"] = [list(item) for item in keep_asked]
+    main_world(board, "document.querySelector('#board .cal-ev.opens').focus(); 1")
+    pump(0.2)
+    report["focus_event"] = state()["active"]
+    QTest.keyClick(board.web_view().focusProxy(), Qt.Key.Key_Return)
+    pump(0.4)
+    report["event_enter_asked"] = [list(item) for item in go_asked]
+    del go_asked[:]
+
+    # 5. a click on an event block opens it (go_item with its token); an event with no page asks nothing
+    click(box_of("#board .cal-ev", "Contoso design review"))
+    report["event_click_asked"] = [list(item) for item in go_asked]
+    click(box_of("#board .cal-ev", "Northwind sync"))
+    report["event_without_page_asked"] = len(go_asked)
+    # 5b. a real hover shows the block's whole name and time (a tip: never an attribute); away again, it is gone
+    QTest.mouseMove(board.web_view().focusProxy(), centre(box_of("#board .cal-ev", "Northwind sync")))
+    pump(0.4)
+    tip_js = ("JSON.stringify(Array.from(document.querySelectorAll('#board .cal-tip')).filter(function (t) { return "
+              "getComputedStyle(t).display !== 'none'; }).map(function (t) { var r = t.getBoundingClientRect(); "
+              "return [t.textContent, r.top >= t.parentNode.getBoundingClientRect().bottom - 1]; }))")
+    report["hover_tip"] = json.loads(main_world(board, tip_js))
+    QTest.mouseMove(board.web_view().focusProxy(), QPoint(900, 700))
+    pump(0.4)
+    report["hover_tip_away"] = json.loads(main_world(board, tip_js))
+
+    # 6. the strip a minute later: the clock's parts move, the buttons stay (and keep the keyboard)
+    board.set_motion("lively")
+    main_world(board, "document.querySelector('#board .cal-keep').focus(); 1")
+    before_nodes = main_world(board, "document.querySelectorAll('#board .cal-keep').length")
+    minute_frames = frames_now(make_now())
+    body = dict(minute_frames[0]["body"])
+    body["strip"] = dict(body["strip"], now_min=body["strip"]["now_min"] + 1)
+    main_world(board, "window.__keep = document.querySelector('#board .cal-keep'); window.__mark = document.querySelector('#board .cal-now-mark'); 1")
+    board.apply(dict(minute_frames[0], body=body, group="g1"))
+    pump(1.0)
+    report["patched"] = json.loads(main_world(board, "JSON.stringify({same: window.__keep === document.querySelector('#board .cal-keep'), "
+                                                      "mark_moved: window.__mark !== document.querySelector('#board .cal-now-mark') && "
+                                                      "document.querySelector('#board .cal-now-mark') !== null, "
+                                                      "active: document.activeElement.className, "
+                                                      "keeps: document.querySelectorAll('#board .cal-keep').length, before: %s})" % before_nodes))
+
+    # 7. Keep both turned solid: the blocks the owner asked for, no more suggestions, no Keep
+    sug = first[0]["body"]["strip"]["blocks"]                              # (the two suggested starts, as the app keeps them)
+    for block, card in zip(sug, ("a1b2c3d4e5f60001", "a1b2c3d4e5f60002")):
+        start = datetime.fromisoformat(block["at"])
+        store.block(block["ref"], card, start, start + timedelta(minutes=block["end"] - block["start"]),
+                    next_up_time.when_words(start.replace(tzinfo=None), wall))
+        cards[card] = "added"
+    here2 = make_now()
+    after = frames_now(here2)
+    put([dict(item, changed=True) for item in after])
+    pump(1.0)
+    report["after"] = state()
+    report["after_meta"] = after[0]["meta"]
+    report["after_rows"] = [row["sched"] for row in after[1]["body"]["rows"] if row.get("sched")]
+    if stills:
+        QTest.mouseMove(board.web_view().focusProxy(), QPoint(900, 700))           # (the pointer away: no frame lit, no tip)
+        pump(0.8)
+        host.grab().save(str(Path(stills) / "day_strip_2.png"))
+    report["kept_anim_lively"] = next(item["anim"] for item in report["after"]["items"] if "kept" in item["cls"])
+    board.set_motion("off")
+    pump(0.3)
+    put([dict(item, changed=True) for item in frames_now(make_now())])
+    pump(0.6)
+    report["kept_anim_off"] = next(item["anim"] for item in state()["items"] if "kept" in item["cls"])
+    board.set_motion("lively")
+
+    # 8. a block that waits on the owner's OK is dashed and has no Keep
+    cards["a1b2c3d4e5f60002"] = "waits"
+    put(frames_now(make_now()))
+    pump(0.8)
+    report["waits"] = [[item["cls"], item["style"]] for item in state()["items"] if "bk" in item["cls"]]
+
+    # 9. tomorrow after 10 PM: the label, no now mark, no hatch
+    late = datetime(2026, 12, 10, 22, 30)
+    late_events = [CalendarEvent("Early call", start=datetime(2026, 12, 11, 8, 0, tzinfo=zone), end=datetime(2026, 12, 11, 8, 30, tzinfo=zone))]
+    store._blocks.clear()
+    cards.clear()
+    plan = next_up_time.Plan(store, late, events=late_events, card_state=lambda card: cards.get(card, ""))
+    host_late = SimpleNamespace(_actions=[], _merged_deadlines=deadlines, _store=SimpleNamespace(get=lambda _id: {}), rundown=None,
+                                _briefing=None, _next_up_keys=None, _agenda_events=late_events, next_up=SimpleNamespace(plan=lambda _h24: plan),
+                                _plan_now_wall=lambda: late)
+    here3 = make_now(late_events)
+    here3.host = host_late
+    here3._now = lambda: late.replace(tzinfo=zone)
+    tomorrow = frames_now(here3)
+    put(tomorrow)
+    pump(0.8)
+    report["tomorrow"] = state()
+
+    # 10. hostile bodies refused by the page and the protocol
+    day_body = tomorrow[0]["body"]
+    strip = day_body["strip"]
+    block = strip["blocks"][0]
+    base = {"type": "frame", "id": "bad", "kind": "calendar", "title": "Bad", "meta": "", "status": "ok", "status_text": "",
+            "status_meta": "", "waits": "", "changed": False, "pinned": False, "closed": False}
+
+    def with_strip(**changes: Any) -> dict[str, Any]:
+        return dict(base, body=dict(day_body, strip=dict(strip, **changes)))
+
+    bad = [with_strip(extra=1), with_strip(day="tomorrow"), with_strip(label="LATER"), with_strip(now_min=5),
+           with_strip(first=-3), with_strip(last=strip["first"]), with_strip(ticks="x"),
+           with_strip(events=[dict(strip["events"][0], lane=3)]), with_strip(events=[dict(strip["events"][0], go="https://x.example/")]),
+           with_strip(events=[dict(strip["events"][0], url="https://x.example/")]),
+           with_strip(blocks=[dict(block, lane=1)]), with_strip(blocks=[dict(block, state="maybe")]),
+           with_strip(blocks=[dict(block, ref="bad ref")]), with_strip(blocks=[dict(block, at="2026-12-11T09:15")]),
+           with_strip(blocks=[block, block]), with_strip(allday=["a", "b", "c", "d"]),
+           with_strip(blocks=[dict(block, title="x" * 61)])]
+    report["page_refuses"] = [main_world(board, f"board.apply({json.dumps(json.dumps(item))})") for item in bad]
+    refused = []
+    for item in bad:
+        try:
+            protocol.check_message(item, set(), set())
+            refused.append(False)
+        except protocol.Refused:
+            refused.append(True)
+    report["protocol_refuses"] = refused
+    report["bad_frames"] = main_world(board, "document.querySelectorAll('#title-bad').length")
+    report["other_asked"] = list(other_asked)
+    report["no_leak"] = json.loads(main_world(board, """JSON.stringify({pwned: typeof window.pwned,
+        attrs: Array.from(document.querySelectorAll('#board .frame *')).some(function (el) {
+          return Array.from(el.attributes).some(function (a) { return /pwned|onerror|https?:|g[0-9a-f]{20}|nt-[0-9a-f]{32}/.test(a.value); }); }),
+        imgs: document.querySelectorAll('#board .cal-strip img').length})"""))
+    counts = board.counts()
+    report["blocked"] = counts.get("blocked", {})
+    report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
+    report["accepted"] = {key: value for key, value in counts.items() if key.startswith("accepted:keep_block")}
+    settle_end(report, board)
+    return report
 
 
 def settings_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:

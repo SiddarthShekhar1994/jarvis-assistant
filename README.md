@@ -7841,10 +7841,13 @@ briefing_reader/desk_view.py  Home as a desk: its geometry, the conversation col
 briefing_reader/desk_ui.py    the desk's controller: makes and feeds the board, its ways, parking
 briefing_reader/canvas_ui.py  Home as the canvas: starts its page with the window, tells it the orb and the corners, takes its buttons' words
 briefing_reader/canvas_view.py  the canvas's native half: the ask line, the caption and the one tile over the page
-briefing_reader/canvas_now.py  the resting "Now" group: what waits for your OK, today, to-dos and agents, kept current
+briefing_reader/canvas_now.py  the resting "Now" group: what waits for your OK, today, NEXT UP (the one list of to-dos, deadlines and the briefing's top items, each task once) and agents, kept current
+briefing_reader/go_links.py  the Go of a to-do row: its link kept in Python behind a token (never in the page), its one-line summary, public https only
 briefing_reader/window_chrome.py  the canvas window's Windows behaviour: snap, Win+arrows, the taskbar, Snap Layouts, the system menu
 briefing_reader/coder_ui.py    "Jarvis codes for you": the picker, the job's CODE screen, the cards only a click answers, the voice words, the pull request's confirm card
 briefing_reader/coder/        the coder's parts: argv, policy, git (checkpoint and Undo), state, runner, frames, finder (the project search), speech, pr (Open a PR)
+briefing_reader/claude_job.py  the base of Jarvis's Claude Code jobs (no Qt): the one-job slot for every kind, the process, endpoint and clocks, the approve tool and its card queue; the coder's job is its first kind
+briefing_reader/pcjob/        PC access (no Qt, nothing in the app uses it yet): the PowerShell reader and the rules every command meets (parse, policy, limits, paths), the PC job's command line (argv), its state, the source check's bookkeeping (ledger), the security reader and tripwire's states (security: reads whether the antivirus, firewall and UAC are on, only ever reads), the look tool (look, its real reader look_win, and look_secrets: when a file needs the owner's OK), Undo (journal: the PC job's undo journal, a `pc` folder beside the settings journal; undo: what is saved before a command runs and put back one click later, and undo_win: its real disk and registry) and the job itself (runner)
 briefing_reader/desk_cue.py   the lit frame and its cue line while Jarvis speaks
 briefing_reader/desk_big.py   open big
 briefing_reader/second_screen.py  the second-screen display, when it hides, and the broker of "the other screen"

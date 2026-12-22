@@ -35,7 +35,10 @@ Public API
 ``JournalError``, ``SettingsJournal(journal_folder, run_id, clock=)`` (``append(record)``, ``read()``, ``records()``,
 ``items()``, ``backup_name(seq)``, ``keep_bytes(seq, data)``, ``read_kept(seq)``, ``list_name(seq)``, ``keep_list(seq,
 files)``, ``read_list(seq)``), ``settings_folder(journal_folder)``,
-``default_folder()``, ``run_files(journal_folder)``, ``last_activity(path)``, ``purge(journal_folder, now=, days=)``.
+``default_folder()``, ``run_files(journal_folder)``, ``last_activity(path)``, ``purge(journal_folder, now=, days=)``;
+``append_line``, ``keep_file`` and ``read_lines``: the write-ahead line, the kept bytes and the reading of a journal file,
+which the PC job's undo journal (pcjob.journal) does the same way (``append_line`` and ``keep_file`` take one lock a file,
+so two threads writing the same journal take turns).
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
@@ -59,7 +63,8 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["BACKUP_SUFFIX", "LIST_SUFFIX", "DOING", "DONE", "FAILED", "PLANNED", "PURGE_DAYS", "SETTINGS_SUBFOLDER", "SKIPPED",
            "UNDONE", "UNDO_REFUSED", "STATES", "Item", "JournalError", "Record", "SettingsJournal", "default_folder",
-           "items", "last_activity", "purge", "run_files", "run_id_ok", "settings_folder"]
+           "append_line", "items", "keep_file", "last_activity", "purge", "read_lines", "run_files", "run_id_ok",
+           "settings_folder"]
 
 SETTINGS_SUBFOLDER = "settings"
 JOURNAL_SUFFIX = ".jsonl"
@@ -194,6 +199,101 @@ def default_folder() -> Path:
     return settings_folder(journal_default_folder())
 
 
+# --------------------------------------------------------------------------
+# What every journal of this kind does the same way (the PC job's undo journal, pcjob.journal, uses these too)
+# --------------------------------------------------------------------------
+
+LABEL = "Settings journal"
+
+
+_locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+def _lock_of(path: Path) -> threading.Lock:
+    """The one lock of a journal file (or kept file) in this process, by its resolved, case-folded path: two threads writing the
+    same file take turns (an append is a seek and a write, which two threads would mix)."""
+    try:
+        key = os.path.realpath(path)
+    except (OSError, ValueError):
+        key = str(path)
+    with _locks_guard:
+        return _locks.setdefault(key.casefold(), threading.Lock())
+
+
+def append_line(folder: Path, path: Path, data: bytes, label: str, run_id: str) -> None:
+    """Add ``data`` (one line) to the journal file ``path``: written, flushed and on disk (FlushFileBuffers) before this
+    returns. JournalError when it cannot be saved. ``label`` and ``run_id`` are all a log says."""
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        with _lock_of(path), open(path, "a+b") as handle:
+            if handle.seek(0, os.SEEK_END) > 0:
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    data = b"\n" + data                     # a line torn by a crash ends here; ours start afresh
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())                       # FlushFileBuffers: on the disk before the OS call
+    except OSError as exc:
+        logger.warning("%s %s: a record was not saved (%s %s)", label, run_id, type(exc).__name__,
+                       getattr(exc, "winerror", "") or "")
+        raise JournalError(getattr(exc, "errno", 0) or 0, f"the {label.lower()} could not be saved") from None
+
+
+def keep_file(folder: Path, name: str, data: bytes, cap: int, label: str, run_id: str) -> str:
+    """Keep ``data`` in ``folder`` as ``name``: a temporary name, flushed to disk, then renamed into place; the name kept.
+    JournalError when it is not bytes, is longer than ``cap`` or cannot be saved."""
+    if not isinstance(data, bytes) or len(data) > cap:
+        raise JournalError(0, "these bytes are not kept")
+    temporary = folder / f"{name}.{secrets.token_hex(3)}{_TEMP_SUFFIX}"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        with _lock_of(folder / name):
+            with open(temporary, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, folder / name)
+    except OSError as exc:
+        logger.warning("%s %s: old bytes were not kept (%s %s)", label, run_id, type(exc).__name__,
+                       getattr(exc, "winerror", "") or "")
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise JournalError(getattr(exc, "errno", 0) or 0, "the old bytes could not be kept") from None
+    return name
+
+
+def read_lines(path: Path, from_json: Callable[[Any], Any], cap: int = 0) -> tuple[list[Any], int]:
+    """The records in the journal file ``path`` (``from_json`` makes one from a decoded line, None when it is not one),
+    in order, and how many lines could not be read (a line a crash tore ...). ``cap`` (not 0): a file longer than that is
+    not read at all (JournalError)."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(cap + 1) if cap else handle.read()
+    except FileNotFoundError:
+        return [], 0
+    if cap and len(data) > cap:
+        raise JournalError(0, "this journal is too big to read")
+    records: list[Any] = []
+    bad = 0
+    for line in data.split(b"\n"):
+        if not line.strip():
+            continue
+        record = None
+        if len(line) <= _MAX_LINE:
+            try:
+                record = from_json(json.loads(line.decode("ascii")))
+            except (UnicodeDecodeError, ValueError, RecursionError, OverflowError, TypeError):
+                record = None
+        if record is None:
+            bad += 1
+        else:
+            records.append(record)
+    return records, bad
+
+
 class SettingsJournal:
     """One run's journal file, ``<journal folder>\\settings\\<run_id>.jsonl``. ``clock`` gives a record's ``at`` when
     it has none."""
@@ -213,45 +313,12 @@ class SettingsJournal:
         """Save one record (written, flushed and on disk - FlushFileBuffers - before this returns). JournalError when
         it cannot be saved: the change it was to come before is then not made."""
         stamped = record if record.at else replace(record, at=float(self._clock()))
-        data = stamped.to_line()
-        try:
-            self.folder.mkdir(parents=True, exist_ok=True)
-            with open(self.path, "a+b") as handle:
-                if handle.seek(0, os.SEEK_END) > 0:
-                    handle.seek(-1, os.SEEK_END)
-                    if handle.read(1) != b"\n":
-                        data = b"\n" + data                 # a line torn by a crash ends here; ours start afresh
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())                   # FlushFileBuffers: on the disk before the OS call
-        except OSError as exc:
-            logger.warning("Settings journal %s: a record was not saved (%s %s)", self.run_id, type(exc).__name__,
-                           getattr(exc, "winerror", "") or "")
-            raise JournalError(getattr(exc, "errno", 0) or 0, "the settings journal could not be saved") from None
+        append_line(self.folder, self.path, stamped.to_line(), LABEL, self.run_id)
         return stamped
 
     def read(self) -> tuple[list[Record], int]:
         """The records saved so far, in order, and how many lines could not be read (a line a crash tore ...)."""
-        try:
-            data = self.path.read_bytes()
-        except FileNotFoundError:
-            return [], 0
-        records: list[Record] = []
-        bad = 0
-        for line in data.split(b"\n"):
-            if not line.strip():
-                continue
-            record = None
-            if len(line) <= _MAX_LINE:
-                try:
-                    record = Record.from_json(json.loads(line.decode("ascii")))
-                except (UnicodeDecodeError, ValueError, RecursionError):
-                    record = None
-            if record is None:
-                bad += 1
-            else:
-                records.append(record)
-        return records, bad
+        return read_lines(self.path, Record.from_json)
 
     def records(self) -> list[Record]:
         return self.read()[0]
@@ -274,25 +341,7 @@ class SettingsJournal:
         return self._keep(self.backup_name(seq), data)
 
     def _keep(self, name: str, data: bytes) -> str:
-        if not isinstance(data, bytes) or len(data) > _MAX_KEPT:
-            raise JournalError(0, "these bytes are not kept")
-        temporary = self.folder / f"{name}.{secrets.token_hex(3)}{_TEMP_SUFFIX}"
-        try:
-            self.folder.mkdir(parents=True, exist_ok=True)
-            with open(temporary, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.folder / name)
-        except OSError as exc:
-            logger.warning("Settings journal %s: old bytes were not kept (%s %s)", self.run_id, type(exc).__name__,
-                           getattr(exc, "winerror", "") or "")
-            try:
-                temporary.unlink()
-            except OSError:
-                pass
-            raise JournalError(getattr(exc, "errno", 0) or 0, "the old bytes could not be kept") from None
-        return name
+        return keep_file(self.folder, name, data, _MAX_KEPT, LABEL, self.run_id)
 
     def read_kept(self, seq: int) -> bytes | None:
         """Row ``seq``'s kept old bytes; None when there are none (or they can't be read)."""

@@ -1,0 +1,2 @@
+# the recorded parse is a gzip file (mtime 0): git must not diff it, convert its line endings or merge it as text
+*.gz binary

@@ -829,6 +829,15 @@ class FrameTests(unittest.TestCase):
         fits = self.build(row_of(P1, "Essay", due=date(2026, 11, 20), code="C" * 20))["body"]["rows"][0]
         self.assertEqual(fits["meta"], "3D · " + "C" * 20)
 
+    def test_a_bare_number_in_the_course_code_is_never_shown(self) -> None:
+        for number in ("12345", "12-345", "  1234 "):
+            row = self.build(row_of(P1, "Essay", due=date(2026, 11, 20), code=number))["body"]["rows"][0]
+            self.assertEqual(row["meta"], "3D", number)                              # the due words only
+        named = self.build(row_of(P1, "Essay", due=date(2026, 11, 20), code="MATH 101"))["body"]["rows"][0]
+        self.assertEqual(named["meta"], "3D \u00b7 MATH 101")                         # a code with letters still reads as a course
+        undated = self.build(row_of(P2, "Reading", status="In progress", code="12345"))["body"]["rows"][0]
+        self.assertEqual(undated["meta"], "In progress")
+
     def test_done_rows_go_last_and_an_unsaved_one_says_so(self) -> None:
         rows = self.build(row_of(P1, "Ticked", due=date(2026, 11, 18), status="Done", unsaved=True),
                           row_of(P2, "Open", due=date(2026, 11, 25)))["body"]["rows"]
@@ -968,9 +977,11 @@ class PageTests(unittest.TestCase):
 
     def test_the_renderer_checks_the_new_fields_and_holds_no_word_of_the_data_in_an_attribute(self) -> None:
         renderer = self.renderer()
-        self.assertIn("onlyKeys(data, ['rows', 'note'])", renderer)
+        self.assertIn("onlyKeys(data, ['rows', 'note', 'later', 'pick'])", renderer)    # (later, pick: Later and Schedule)
         self.assertIn("TODO_NOTES.indexOf(data.note) < 0", renderer)
-        self.assertIn("['text', 'meta', 'state', 'key', 'unsaved']", renderer)
+        self.assertIn("['text', 'meta', 'state', 'key', 'unsaved', 'summary', 'go', 'host', 'acts', 'act_token',\n"
+                      "                             'ref', 'slots', 'back', 'sched', 'sched_wait']", renderer)
+        # (summary, go, host, acts: the Next-up plan; ref, slots, back, sched: Later and Schedule)
         self.assertIn("row.unsaved === true && row.state === 'done'", renderer)
         self.assertIn("make('p', 'td-note', TODO_NOTE_WORDS[data.note])", renderer)     # the page's own words, by code
         self.assertNotIn("innerHTML", renderer)

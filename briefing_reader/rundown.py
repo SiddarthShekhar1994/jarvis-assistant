@@ -1527,10 +1527,15 @@ _GREETING_RE = re.compile(r"^(?:good (?:morning|afternoon|evening)|morning|eveni
 _TIME_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)$", re.IGNORECASE)
 
 
+def exam_title(title: str) -> bool:
+    """The title of an exam (final, midterm, quiz, test; not a mock final, a review or a practice set)."""
+    return bool(_EXAM_RE.search(title or "")) and not _NOT_EXAM_RE.search(title or "")
+
+
 def _exam_soon(item: RundownItem, now: datetime) -> bool:
     """A school exam (final, midterm, quiz, test; not a mock final, a review or a practice set) due today, or tomorrow
     before this time of day (a date alone: yes)."""
-    if item.kind != KIND_SCHOOL or not item.when or not _EXAM_RE.search(item.title) or _NOT_EXAM_RE.search(item.title):
+    if item.kind != KIND_SCHOOL or not item.when or not exam_title(item.title):
         return False
     first, _, rest = item.when.partition(" ")
     if first == "Today":
@@ -1542,6 +1547,9 @@ def _exam_soon(item: RundownItem, now: datetime) -> bool:
         return True
     hour = int(match.group(1)) % 12 + (12 if match.group(3).upper() == "PM" else 0)
     return (hour, int(match.group(2) or 0)) <= (now.hour, now.minute)
+
+
+exam_soon = _exam_soon          # (public: the "Next up" list puts an exam due within a day first)
 
 
 def _org_tokens(title: str) -> frozenset[str]:
