@@ -1080,6 +1080,39 @@ class FakeGmailScan(FakeGmailRead):
         return FakeReadRequest(self, name, kwargs)
 
 
+class FakeBatch:
+    """service.new_batch_http_request: each added request's outcome (from the service's outcomes) goes to the
+    callback when it executes; ``fail`` raises for the whole request instead."""
+
+    def __init__(self, service: FakeGmailBatch, callback: Any) -> None:
+        self.service, self.callback, self.added = service, callback, []
+
+    def add(self, request: FakeReadRequest, request_id: str) -> None:
+        self.added.append((request, request_id))
+
+    def execute(self) -> None:
+        self.service.batches.append([request.kwargs["id"] for request, _rid in self.added])
+        if self.service.fail:
+            raise self.service.fail.pop(0)
+        for request, request_id in self.added:
+            outcome = self.service.outcomes.pop(0) if self.service.outcomes else {}
+            self.service.calls.append((request.name, request.kwargs, -1))
+            if isinstance(outcome, BaseException):
+                self.callback(request_id, None, outcome)
+            else:
+                self.callback(request_id, outcome, None)
+
+
+class FakeGmailBatch(FakeGmailScan):
+    def __init__(self) -> None:
+        super().__init__()
+        self.batches: list[list[str]] = []
+        self.fail: list[BaseException] = []
+
+    def new_batch_http_request(self, callback: Any) -> FakeBatch:
+        return FakeBatch(self, callback)
+
+
 class ScanReaderTests(SenderTestCase):
     def reader(self) -> gmail.GmailReader:
         self.read_service = FakeGmailScan()
@@ -1092,6 +1125,62 @@ class ScanReaderTests(SenderTestCase):
         self.write_token(scopes=SCOPES + [READ_SCOPE], asked=SCOPES + [READ_SCOPE])
         self.bind(confirmed=confirmed)
         return self.reader()
+
+    def batch_reader(self) -> gmail.GmailReader:
+        self.write_token(scopes=SCOPES + [READ_SCOPE], asked=SCOPES + [READ_SCOPE])
+        self.bind()
+        self.read_service = FakeGmailBatch()
+        account = GoogleAccount("work", client_secret_path=self.secret_path, data_dir=self.data_dir,
+                                features=("calendar", "gmail_send", "gmail_read"), bindings=self.bindings,
+                                flow_factory=lambda path, scopes: self, refresh=lambda creds: None)
+        return gmail.GmailReader(account, service_factory=lambda creds: self.read_service)
+
+    def test_many_headers_in_one_batch_request_one_answer_each(self) -> None:
+        reader = self.batch_reader()
+        ids = ["18c0ffee00000001", "18c0ffee00000002", "18c0ffee00000003", "18c0ffee00000004"]
+        self.read_service.outcomes = [{"id": ids[0], "messages": []},
+                                      http_error(404, "Requested entity was not found.", "notFound"),
+                                      http_error(429, "Too many concurrent requests for user.", "rateLimitExceeded"),
+                                      http_error(503, "Backend error", "backendError")]
+        answers = reader.thread_metadata_many([*ids, "bad id!"])
+        self.assertEqual(self.read_service.batches, [ids])              # the bad id never goes out
+        self.assertEqual(answers[0], {"id": ids[0], "messages": []})
+        self.assertEqual([getattr(answer, "status", None) for answer in answers[1:4]], [404, 429, 503])
+        self.assertTrue(gmail.is_rate_limited(answers[2]))
+        self.assertIsInstance(answers[4], gmail.MailReadError)
+        for name, kwargs, _ in self.read_service.calls:
+            self.assertEqual((name, kwargs["format"], kwargs["fields"], kwargs["metadataHeaders"]),
+                             ("threads.get", "metadata", gmail.SCAN_GET_FIELDS, list(gmail.SCAN_HEADERS)))
+        self.assertEqual(self.flow_results, [])
+        self.assertEqual(reader.available(), ("", ""))                   # a 404 or a rate limit refuses nothing
+        with self.assertRaises(ValueError):
+            reader.thread_metadata_many(["18c0ffee00000001"] * (gmail.SCAN_BATCH_MAX + 1))
+
+    def test_a_refused_batch_turns_reading_off_and_answers_every_id(self) -> None:
+        reader = self.batch_reader()
+        self.read_service.fail = [http_error(401, "Invalid Credentials", "authError")]
+        answers = reader.thread_metadata_many(["18c0ffee00000001", "18c0ffee00000002"])
+        self.assertEqual([answer.status for answer in answers], [401, 401])
+        self.assertNotEqual(reader.available()[0], "")
+
+    def test_a_dropped_connection_is_tried_once_more(self) -> None:
+        reader = self.batch_reader()
+        self.read_service.fail = [ConnectionResetError("reset")]
+        self.read_service.outcomes = [{"id": "18c0ffee00000001"}]
+        self.assertEqual(reader.thread_metadata_many(["18c0ffee00000001"]), [{"id": "18c0ffee00000001"}])
+        self.assertEqual(len(self.read_service.batches), 2)
+        self.read_service.fail = [ConnectionResetError("reset"), ConnectionResetError("reset")]
+        answers = reader.thread_metadata_many(["18c0ffee00000001"])
+        self.assertIsInstance(answers[0], gmail.MailNoAnswer)
+        self.assertNotIn("18c0ffee", str(answers[0]))
+
+    def test_a_404_for_the_whole_batch_says_no_thread_is_gone(self) -> None:
+        reader = self.batch_reader()
+        self.read_service.fail = [http_error(404, "Not Found", "notFound")]
+        answers = reader.thread_metadata_many(["18c0ffee00000001", "18c0ffee00000002"])
+        self.assertEqual([type(answer) for answer in answers], [gmail.MailReadError] * 2)
+        self.assertEqual([answer.status for answer in answers], [None, None])   # not a thread's 404: nothing dropped
+        self.assertEqual(len(self.read_service.batches), 1)
 
     def test_scan_ids_send_exactly_the_fixed_requests(self) -> None:
         reader = self.ready()

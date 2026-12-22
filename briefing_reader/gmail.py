@@ -66,7 +66,7 @@ import socket
 import ssl
 import threading
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from email.message import EmailMessage
@@ -724,6 +724,7 @@ SCAN_MAX_PAGES = 2            # per label
 SCAN_DAYS_MAX = 90           # a typed follow-up question's window (followup_window.MAX_WINDOW_DAYS); the scan_days
                              # setting itself stays 3..14 (config)
 SCAN_THREADS_MAX = 300
+SCAN_BATCH_MAX = 20           # threads.get calls in one batch request (thread_metadata_many)
 SCAN_LIST_FIELDS = "threads(id,historyId),nextPageToken"
 SCAN_GET_FIELDS = "id,historyId,messages(id,labelIds,internalDate,payload/headers)"
 OWN_PROFILE_FIELDS = "emailAddress"
@@ -753,6 +754,10 @@ def is_rate_limited(error: BaseException) -> bool:
 
 class MailReadError(GmailError):
     """Reading for Ask failed; nothing was changed (the message names no address or text)."""
+
+
+class MailNoAnswer(MailReadError):
+    """Gmail could not be reached or gave no answer (a dropped connection, a socket error): asking again may work."""
 
 
 _QUERY_DAY_RE = re.compile(r'"[^"]*"|(?<![\w:])(after|before):(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?![\w/-])', re.IGNORECASE)
@@ -936,6 +941,72 @@ class GmailReader:
             answer = self._execute(request, "reading a thread's headers")
         return answer if isinstance(answer, dict) else {}
 
+    def thread_metadata_many(self, thread_ids: Sequence[str]) -> list[dict[str, Any] | GmailError]:
+        """users.threads.get(format="metadata") of up to SCAN_BATCH_MAX threads in ONE Gmail batch request: the same
+        format, headers and field mask as thread_metadata. One answer per id, in order: the dict, or the
+        MailReadError that one thread's own call would have raised (a 404 stays a 404; a 401 or 403 is handled as
+        in _http_error). When the request as a whole fails, every id gets that error. The caller paces the
+        batches (10 quota units a thread); the lock is held for this one request only."""
+        ids = list(thread_ids)
+        if len(ids) > SCAN_BATCH_MAX:
+            raise ValueError("too many threads for one batch")
+        answers: list[dict[str, Any] | GmailError | None] = [None] * len(ids)
+        asked: list[int] = []
+        for index, thread_id in enumerate(ids):
+            if isinstance(thread_id, str) and _GMAIL_ID_RE.fullmatch(thread_id):
+                asked.append(index)
+            else:
+                answers[index] = MailReadError("That is not a Gmail thread id")
+        what = "reading threads' headers"
+        if asked:
+            try:
+                with self._lock:
+                    service = self._get_service()
+
+                    heard: list[int] = []
+
+                    def done(request_id: str, response: Any, exception: Exception | None) -> None:
+                        slot = int(request_id)
+                        heard.append(slot)
+                        if exception is None:
+                            answers[slot] = response if isinstance(response, dict) else {}
+                        elif isinstance(exception, GmailError):
+                            answers[slot] = exception
+                        elif _is_http_error(exception):
+                            answers[slot] = self._http_error(exception, what)
+                        else:
+                            answers[slot] = self._other_error(exception, what)
+
+                    for attempt in range(2):   # a read: a dropped connection is tried once more
+                        batch = service.new_batch_http_request(callback=done)
+                        for index in asked:
+                            batch.add(service.users().threads().get(userId="me", id=ids[index], format="metadata",
+                                                                    metadataHeaders=list(SCAN_HEADERS),
+                                                                    fields=SCAN_GET_FIELDS), request_id=str(index))
+                        try:
+                            batch.execute()
+                            break
+                        except GmailError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001 - the whole request failed (HTTP, socket, refresh)
+                            if _is_http_error(exc):
+                                error = self._http_error(exc, what)
+                                if error.status == 404:   # the batch request itself, not one thread: none is gone
+                                    raise MailReadError(f"Gmail did not take the batch request while {what}") \
+                                        from None
+                                raise error from None
+                            error = self._other_error(exc, what)
+                            if attempt or error.problem or heard:
+                                raise error from None
+                    if self._service_creds is not None:
+                        _register_credentials(self._service_creds)
+            except GmailError as exc:
+                for index in asked:
+                    if answers[index] is None:
+                        answers[index] = exc
+        gone = MailNoAnswer(f"Gmail gave no answer while {what}")
+        return [answer if answer is not None else gone for answer in answers]
+
     # ---- standing agents and rules (standing.mailwatch) -----------------------------------
 
     def list_messages(self, query: str, *, max_results: int) -> tuple[list[tuple[str, str]], int]:
@@ -1099,16 +1170,19 @@ class GmailReader:
         except GmailError:
             raise
         except Exception as exc:  # noqa: BLE001 - socket/ssl/httplib2/refresh errors share no base
-            from google.auth.exceptions import RefreshError
-
-            logger.info("%s: %s failed (%s)", self.log_name, what, type(exc).__name__)
-            if isinstance(exc, RefreshError):
-                raise MailReadError(f"Google could not refresh the {self.alias} account's sign-in just now",
-                                    problem=PROBLEM_FAILED) from None
-            raise MailReadError(f"Could not reach Gmail while {what} ({type(exc).__name__})") from None
+            raise self._other_error(exc, what) from None
         if self._service_creds is not None:
             _register_credentials(self._service_creds)
         return result
+
+    def _other_error(self, exc: Exception, what: str) -> MailReadError:
+        from google.auth.exceptions import RefreshError
+
+        logger.info("%s: %s failed (%s)", self.log_name, what, type(exc).__name__)
+        if isinstance(exc, RefreshError):
+            return MailReadError(f"Google could not refresh the {self.alias} account's sign-in just now",
+                                 problem=PROBLEM_FAILED)
+        return MailNoAnswer(f"Could not reach Gmail while {what} ({type(exc).__name__})")
 
     def _http_error(self, exc: Any, what: str) -> MailReadError:
         status = _status_of(exc)
@@ -1180,6 +1254,12 @@ def _build_service(creds: Any) -> Any:
     # description bundled with the library: no extra request.
     http = google_auth_httplib2.AuthorizedHttp(creds, http=single_send_http(HTTP_TIMEOUT_S))
     return build("gmail", "v1", http=http, cache_discovery=False, static_discovery=True)
+
+
+def _is_http_error(exc: Any) -> bool:
+    from googleapiclient.errors import HttpError
+
+    return isinstance(exc, HttpError)
 
 
 def _status_of(exc: Any) -> int:

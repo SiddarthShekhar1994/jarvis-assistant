@@ -30,7 +30,7 @@ from briefing_reader.followups import (
     make_view,
     participants_index,
 )
-from briefing_reader.gmail import MailReadError
+from briefing_reader.gmail import SCAN_BATCH_MAX, MailNoAnswer, MailReadError
 from briefing_reader.google_auth import PROBLEM_EXPIRED, PROBLEM_FAILED
 from tests.ask_fakes import FakeScanReader, gmail_meta_message, gmail_meta_thread
 
@@ -568,6 +568,173 @@ class ScannerTests(unittest.TestCase):
         reader = scan_reader(self.threads(1), errors={"thr0000000": ValueError("zq7subj")})
         with self.assertRaises(ValueError):
             self.scan(MailScanner(sleep=lambda _s: None), reader)
+
+
+class BatchScanReader(FakeScanReader):
+    """FakeScanReader with gmail.GmailReader.thread_metadata_many: ``batch_errors`` thread id -> a list of errors
+    given one per batch it is in (then its metadata); every batch's ids are recorded."""
+
+    def __init__(self, *args, batch_errors=None, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.batch_errors = {key: list(value) for key, value in (batch_errors or {}).items()}
+        self.batches: list[list[str]] = []
+
+    def thread_metadata_many(self, ids):
+        self.batches.append(list(ids))
+        assert len(ids) <= followups.BATCH_SIZE
+        answers = []
+        for thread_id in ids:
+            waiting = self.batch_errors.get(thread_id)
+            if waiting:
+                answers.append(waiting.pop(0))
+            elif thread_id in self.meta:
+                answers.append(self.meta[thread_id])
+            else:
+                answers.append(MailReadError("Gmail has no such thread", status=404))
+        return answers
+
+
+LIMITED = MailReadError("Gmail is limiting requests right now; try again later", status=429)
+
+
+class BatchedScanTests(ScannerTests):
+    """2026-12-21, real mail: one header read at a time took 85.6 s for 205 threads, a rate limit ended the work
+    account's 21-day scan partial, and the 14-day scan's 115 headers were all read again for it."""
+
+    def batch_reader(self, threads: dict, **kwargs) -> BatchScanReader:
+        return BatchScanReader("work", meta=threads, **kwargs)
+
+    def scanner(self, sleeps: list | None = None, cancel_after: int = 0, cancel=None) -> MailScanner:
+        sleeps = sleeps if sleeps is not None else []
+
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            if cancel_after and len(sleeps) >= cancel_after:
+                cancel.set()
+
+        return MailScanner(sleep=sleep)
+
+    def test_twenty_a_request_with_a_pause_between(self) -> None:
+        sleeps: list[float] = []
+        reader = self.batch_reader(self.threads(45))
+        result = self.scan(self.scanner(sleeps), reader, settings=ProductivityConfig(enabled=True, scan_max_threads=300))
+        self.assertEqual([len(batch) for batch in reader.batches], [20, 20, 5])
+        self.assertEqual(sleeps, [followups.BATCH_PAUSE_S] * 2)
+        self.assertEqual(reader.gets, [])                         # never one by one
+        self.assertEqual((result.report.listed, result.report.fetched, result.report.partial), (45, 45, False))
+        self.assertEqual(result.report.waiting, 45)
+
+    def test_two_hundred_threads_take_far_less_time(self) -> None:
+        settings = ProductivityConfig(enabled=True, scan_max_threads=300)
+        threads = self.threads(200)
+        slow_sleeps: list[float] = []
+        self.scan(MailScanner(sleep=slow_sleeps.append), scan_reader(threads), settings=settings)
+        old = sum(slow_sleeps) + 200 * 0.32                       # measured: about 0.32 s a read, plus the pauses
+        sleeps: list[float] = []
+        reader = self.batch_reader(threads)
+        self.scan(self.scanner(sleeps), reader, settings=settings)
+        new = sum(sleeps) + len(reader.batches) * 0.8             # a batch of 20 answers in well under a second
+        self.assertGreater(old, 80)
+        self.assertLess(new, 25)
+
+    def test_a_404_in_a_batch_drops_that_thread_only(self) -> None:
+        reader = self.batch_reader(self.threads(3))
+        reader.batch_errors["thr0000001"] = [MailReadError("Gmail has no such thread", status=404)]
+        result = self.scan(self.scanner(), reader)
+        self.assertEqual((result.report.fetched, result.report.partial), (2, False))
+        self.assertEqual(sorted(item.thread_id for item in result.items), ["thr0000000", "thr0000002"])
+
+    def test_a_rate_limit_waits_and_asks_again_for_the_limited_threads_only(self) -> None:
+        sleeps: list[float] = []
+        reader = self.batch_reader(self.threads(3))
+        reader.batch_errors["thr0000002"] = [LIMITED, MailReadError("Gmail could not be read just now (503)",
+                                                                    status=503)]
+        result = self.scan(self.scanner(sleeps), reader)
+        self.assertEqual(reader.batches[1:], [["thr0000002"], ["thr0000002"]])
+        self.assertEqual(sleeps, list(followups.RATE_RETRY_WAITS))
+        self.assertEqual((result.report.fetched, result.report.partial, result.report.waiting), (3, False, 3))
+
+    def test_a_rate_limit_that_lasts_ends_the_scan_partial(self) -> None:
+        reader = self.batch_reader(self.threads(3))
+        reader.batch_errors["thr0000000"] = [LIMITED, LIMITED, LIMITED]
+        result = self.scan(self.scanner(), reader)
+        self.assertEqual(len(reader.batches), 3)                  # the first try and two more
+        self.assertEqual((result.report.partial, result.report.problem), (True, followups.PROBLEM_RATE_LIMIT))
+        self.assertEqual(result.report.fetched, 2)
+
+    def test_a_dropped_answer_is_asked_again_and_a_lasting_error_is_not(self) -> None:
+        sleeps: list[float] = []
+        reader = self.batch_reader(self.threads(3))
+        reader.batch_errors["thr0000001"] = [MailNoAnswer("Gmail gave no answer")]
+        result = self.scan(self.scanner(sleeps), reader)
+        self.assertEqual((sleeps, result.report.fetched, result.report.partial), ([2.0], 3, False))
+        sleeps = []
+        reader = self.batch_reader(self.threads(3))
+        reader.batch_errors["thr0000001"] = [MailReadError("Could not start the Gmail client (OSError)")]
+        result = self.scan(self.scanner(sleeps), reader)
+        self.assertEqual((sleeps, len(reader.batches)), ([], 1))      # stops at once, as one-by-one reading did
+        self.assertEqual((result.report.partial, result.report.problem), (True, followups.PROBLEM_ERROR))
+
+    def test_a_batch_never_asks_for_more_than_gmail_reader_takes(self) -> None:
+        self.assertLessEqual(followups.BATCH_SIZE, SCAN_BATCH_MAX)
+
+    def test_a_refusal_is_never_asked_again(self) -> None:
+        reader = self.batch_reader(self.threads(3))
+        reader.batch_errors["thr0000001"] = [MailReadError("Gmail refused the work account's sign-in", status=401,
+                                                           problem=PROBLEM_EXPIRED)]
+        scanner = self.scanner()
+        result = self.scan(scanner, reader, stop_key="|1")
+        self.assertEqual(len(reader.batches), 1)
+        self.assertEqual((result.report.partial, result.report.problem), (True, followups.PROBLEM_REFUSED))
+        self.assertEqual(self.scan(scanner, reader, stop_key="|1").report.problem, followups.PROBLEM_STOPPED)
+
+    def test_cancel_between_batches_reads_no_more(self) -> None:
+        cancel = threading.Event()
+        reader = self.batch_reader(self.threads(60))
+        result = self.scan(self.scanner(cancel_after=1, cancel=cancel), reader, cancel=cancel,
+                           settings=ProductivityConfig(enabled=True, scan_max_threads=300))
+        self.assertEqual(len(reader.batches), 1)
+        self.assertEqual((result.report.partial, result.report.problem), (True, "cancelled"))
+
+    def test_a_wide_scan_reuses_whole_threads_from_the_14_day_scan(self) -> None:
+        threads = self.threads(4)
+        threads["thr0000003"] = gmail_meta_thread("thr0000003", [
+            msg("m7000001", THEM, ME, ago(days=18), subject="Budget numbers 3"),       # older than 14 days: cut
+            msg("m7000002", THEM, ME, ago(days=2), subject="Re: Budget numbers 3")])
+        reader = self.batch_reader(threads)
+        scanner = self.scanner()
+        first = self.scan(scanner, reader)
+        self.assertEqual(first.report.fetched, 4)
+        wide = scanner.scan("work", reader, now=NOW, settings=SETTINGS, known=lambda _a: False,
+                            hidden=lambda _k: False, cancel=threading.Event(), days=21)
+        self.assertEqual((wide.report.listed, wide.report.fetched, wide.report.cached), (4, 1, 3))
+        self.assertEqual(reader.batches[-1], ["thr0000003"])       # only the thread the 14-day facts were cut from
+        self.assertEqual(len(scanner._wide_cache["work"]["thr0000003"][1].messages), 2)   # read whole for 21 days
+        self.assertEqual(len(scanner._cache["work"]["thr0000003"][1].messages), 1)        # the 14-day one stays cut
+        again = scanner.scan("work", reader, now=NOW, settings=SETTINGS, known=lambda _a: False,
+                             hidden=lambda _k: False, cancel=threading.Event(), days=21)
+        self.assertEqual((again.report.fetched, again.report.cached), (0, 4))
+
+    def test_the_14_day_cache_never_holds_a_wide_scans_facts(self) -> None:
+        threads = {"thr0000009": gmail_meta_thread("thr0000009", [
+            msg("m8000001", THEM, ME, ago(days=18), subject="Old budget")])}
+        reader = self.batch_reader(threads)
+        scanner = self.scanner()
+        scanner.scan("work", reader, now=NOW, settings=SETTINGS, known=lambda _a: False, hidden=lambda _k: False,
+                     cancel=threading.Event(), days=21)
+        self.assertEqual(scanner.cached("work"), 0)
+        self.assertTrue(all(message.at >= NOW - timedelta(days=14)
+                            for _history, facts in scanner._cache.get("work", {}).values()
+                            for message in facts.messages))
+
+    def test_a_cut_thread_says_so_and_a_whole_one_does_not(self) -> None:
+        whole = facts_from_metadata(gmail_meta_thread("thr0000001", [msg("m1000001", THEM, ME, ago(days=2))]), "work",
+                                    now=NOW, days=14)
+        cut = facts_from_metadata(gmail_meta_thread("thr0000002", [msg("m2000001", THEM, ME, ago(days=20)),
+                                                                   msg("m3000001", THEM, ME, ago(days=2))]), "work",
+                                  now=NOW, days=14)
+        self.assertEqual((whole.cut, cut.cut, len(cut.messages)), (False, True, 1))
+        self.assertNotIn("Budget", repr(cut))
 
 
 class HiddenStoreTests(unittest.TestCase):
