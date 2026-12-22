@@ -1065,7 +1065,7 @@ _CODE_START = r"(?<![A-Za-z0-9_$\-/.,])"
 _BETWEEN = r"(?P<words>(?:[A-Za-z0-9][A-Za-z0-9'\u2019&.\-]{0,30}+[^\S\r\n]{1,4}+){0,3}?)"   # "Google verification "
 _NOUN = r"(?i:code|passcode|password|pin|otp)\b(?![^\S\r\n]{1,4}+(?i:review|of|base|snippet|freeze)\b)"
 _STRONG = (r"(?i:verification|security|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|access|2fa"   # never
-           r"|two[- ](?:factor|step))")                                        # "confirmation": a booking's code is that
+           r"|(?:two|2)[- ](?:factor|step))")                                        # "confirmation": a booking's code is that
 _CODE_FIRST_RE = re.compile(rf"{_CODE_START}{_CODE}\*{{0,3}}{_SP}(?i:is){_SP}(?P<whose>(?i:your|the|a|an)){_SP}"
                             rf"{_BETWEEN}(?P<noun>{_NOUN})")
 _CODE_IS_RE = re.compile(rf"\b(?i:your){_SP}{_BETWEEN}(?i:code|passcode|password|otp)\b(?:{_PAD}\((?i:otp)\))?"
@@ -1104,7 +1104,7 @@ _CODE_GIVEN_RE = re.compile(
 # "code 482913 to sign in"
 _CODE_BARE_RE = re.compile(rf"\b(?i:code|passcode|otp){_SP}{_CODE}{_SP}(?i:to){_SP}{_PURPOSE}")
 # "Use code 482913 to verify your account", "Use code 482913 for two-factor authentication".
-_SIGNING_IN = (r"(?i:2fa|two[- ](?:factor|step)(?:[- ](?:authentication|verification))?|sign[- ]?in|log[- ]?in)\b"
+_SIGNING_IN = (r"(?i:2fa|(?:two|2)[- ](?:factor|step)(?:[- ](?:authentication|verification))?|sign[- ]?in|log[- ]?in)\b"
                r"(?![^\S\r\n]{1,4}+(?i:bonus|reward|offer|gift))")                    # "for sign-in bonus" is a promo
 _CODE_USED_RE = re.compile(
     rf"\b(?i:use|enter|type|input|submit){_SP}(?:(?i:the|this|your){_SP})?"
@@ -1127,8 +1127,9 @@ _SIGN_IN_TALK_RE = re.compile(
 _YOUR_CODE_TALK_RE = re.compile(rf"(?i)\byour{_SP}{_BETWEEN}code\b(?:{_SP}is\b)?{_PAD}:?{_PAD}$")
 _SHOP_TALK_RE = re.compile(r"(?i)\b(?:promo|promotional|discount|coupon|voucher|gift)\b|% off\b")
 _CHECKOUT_RE = re.compile(r"(?i)\bcheckout\b")      # a shop's code there has letters; digits alone are a bank's
-_OTHER_NUMBER_RE = re.compile(r"(?i)\b(?:order|tracking|invoice|case|ticket|booking|reservation|reference|meeting|phone"
-                              r"|zip|postal|promo|discount|coupon)\b")
+_OTHER_NUMBER = (r"\b(?i:order|tracking|invoice|case|ticket|booking|reservation|reference|meeting|phone|zip|postal|promo"
+                 r"|discount|coupon)\b")
+_OTHER_NUMBER_RE = re.compile(_OTHER_NUMBER)
 _SPACED = r"(?P<spaced>\d(?:[ \u00a0\u2009\u202f]\d){3,7})"                       # "4 8 2 9 1 3"
 
 
@@ -1150,21 +1151,25 @@ _ALONE_LINE_CAP = 80                  # a code alone on its line: the line is sh
 _LINES_AFTER_TALK = 3                 # lines with anything on them after the words about a code
 _UNLABELLED_REACH = 2_000             # before a part: further than a card, a code's sentence, lines or list reach
 # A list of backup codes. A code: two halves or a run of digits, groups joined by hyphens ("a1b2c-3d4e5", "abcd-1234"),
-# or letters with a digit. A row: one code or a few, each maybe numbered, bulleted or boxed.
+# or letters with a digit. Read one after another by _backup_items, never by one pattern over a whole row: a code fits
+# more than one of these forms, and a pattern that repeats them would try every way to mix them.
 _BACKUP_TALK = (rf"\b(?i:(?:back[- ]?up|recovery)(?:{_SP}(?:verification|security|log[- ]?in|sign[- ]?in))?"
                 rf"{_SP}codes?)\b")
 _BACKUP_TALK_RE = re.compile(_BACKUP_TALK)
-_BACKUP_CODE = (r"(?P<code>\d{4}[ \-]\d{4}|\d{5}[ \-]\d{5}|\d{6,10}|[A-Za-z0-9]{4,6}(?:-[A-Za-z0-9]{4,6}){1,4}"
-                r"|(?=[A-Za-z]{0,15}\d)[A-Za-z0-9]{8,16})(?![A-Za-z0-9\-])")
-_BACKUP_BARE = _BACKUP_CODE.replace("?P<code>", "?:")
-_BACKUP_MARKER = r"(?:(?:\d{1,2}[.):]|[-*\u2022\u00b7\u25aa\u2023\u25e6\u2610]|\[ ?\])[^\S\r\n]{0,4}+){0,2}"   # "- [ ] "
-_BACKUP_ITEM_RE = re.compile(_BACKUP_MARKER + _BACKUP_CODE)
-_BACKUP_ROW_RE = re.compile(rf"(?:[\s|>]{{0,8}}{_BACKUP_MARKER}{_BACKUP_BARE}){{1,4}}[\s|]{{0,8}}")
-_BACKUP_INLINE_RE = re.compile(       # "Recovery codes: a1b2c-3d4e5, f6g7h-8i9j0"
-    rf"{_BACKUP_TALK}{_PAD}:{_PAD}(?P<list>{_BACKUP_BARE}(?:[,;]?{_SP}{_BACKUP_BARE}){{0,19}})"
-    rf"(?={_PAD}\.?{_PAD}(?:[\r\n]|$))")
+_BACKUP_COLON_RE = re.compile(rf"{_BACKUP_TALK}[*_]{{0,3}}{_PAD}:[*_]{{0,3}}")            # "Recovery codes: a1b2c-3d4e5"
+_BACKUP_GAP_CHAR = r"[ \t\-\u00a0\u2009\u202f]"
+_BACKUP_ITEM_RE = re.compile(
+    r"(?:[|>*_`,;]|[^\S\r\n]){0,32}+"                                                   # after the one before it
+    r"(?:(?:\d{1,2}[.):]|[-\u2022\u00b7\u25aa\u2023\u25e6\u2610]|\[ ?\])(?:[|*_`]|[^\S\r\n]){0,8}+){0,2}"      # "- [ ] "
+    rf"(?P<code>\d{{4}}{_BACKUP_GAP_CHAR}\d{{4}}|\d{{5}}{_BACKUP_GAP_CHAR}\d{{5}}|\d{{6,10}}"
+    r"|[A-Za-z0-9]{4,6}(?:-[A-Za-z0-9]{4,6}){1,4}|(?=[A-Za-z]{0,15}\d)[A-Za-z0-9]{7,16})(?![A-Za-z0-9\-])")
+_BACKUP_ROW_END_RE = re.compile(r"[*_`]{0,3}[^\S\r\n]{0,4}(?:\([^()\r\n]{1,20}\))?[\s|.,;*_`]{0,16}")     # "48291375 (used)"
+_BACKUP_NUMBER_RE = re.compile(r"(?i)\W{0,4}(?:code\W{0,3})?\d{1,2}\W{0,4}")      # "1." or "Code 1", its code on the next line
+_BACKUP_OTHER_RE = re.compile(rf"\W{{0,4}}(?i:(?:your|the){_SP})?{_OTHER_NUMBER}"     # "Order number:", another's label
+                              r"(?i:\W{1,4}(?:number|no|id|code)s?)?\W{0,4}")
 _BACKUP_LINE_CAP = 120                # a row of codes: two columns are well within it
 _BACKUP_GAP = 3                       # lines of words that may stand between "backup codes" and the list
+_BACKUP_GAP_CAP = 300                 # and how long each may be: scrub_part's reach covers them
 _BACKUP_CODES_CAP = 20                # codes one list loses at most: services give 8 to 16
 _WORD_BEFORE_RE = re.compile(r"(?<![A-Za-z\-])([A-Za-z\-]{1,20})[^\S\r\n]{1,4}$")
 _EXTRAS_AFTER_A_CARD = 3              # short groups after a card in one run: its month, year, own code, a ZIP
@@ -1349,17 +1354,26 @@ def _codes_alone(text: str) -> list[tuple[int, int]]:
     return found
 
 
+def _backup_items(line: str, at: int = 0) -> tuple[list[tuple[int, int]], int]:
+    """(the backup codes that follow one another in ``line`` from ``at``, _BACKUP_CODES_CAP at most; where they end)."""
+    found: list[tuple[int, int]] = []
+    while len(found) < _BACKUP_CODES_CAP:
+        item = _BACKUP_ITEM_RE.match(line, at)
+        if item is None:
+            break
+        found.append(item.span("code"))
+        at = item.end()
+    return found, at
+
+
 def _backup_codes(text: str) -> list[tuple[int, int]]:
     """Where the codes of a list under "Backup codes" or "Recovery codes" stand: the lines after those words that
-    hold codes and nothing else, up to the first that does not, _BACKUP_CODES_CAP codes at most; or the codes after
-    those words and a colon. Up to _BACKUP_GAP lines of words may come first ("Keep them safe."), and then one code
-    is no list: it may be anything's."""
+    hold codes and nothing else, up to the first that does not, _BACKUP_CODES_CAP codes at most; and the codes right
+    after those words and a colon. Up to _BACKUP_GAP lines of words may come first ("Keep them safe."), and then one
+    code is no list: it may be anything's. A mark counts as the code it stands for."""
     found: list[tuple[int, int]] = []
     if _BACKUP_TALK_RE.search(text) is None:
         return found
-    for said in _BACKUP_INLINE_RE.finditer(text):
-        found += [(said.start("list") + item.start("code"), said.start("list") + item.end("code"))
-                  for item in _BACKUP_ITEM_RE.finditer(said.group("list"))]
     here = count = gap = 0
     listing = False
     held: list[tuple[int, int]] = []                     # the first code after a gap, until a second one follows
@@ -1368,21 +1382,33 @@ def _backup_codes(text: str) -> list[tuple[int, int]]:
         if not line.strip():
             continue
         shown = line.rstrip("\r\n")
-        if listing and len(shown) <= _BACKUP_LINE_CAP and _BACKUP_ROW_RE.fullmatch(shown):
-            for item in _BACKUP_ITEM_RE.finditer(shown):
-                if count < _BACKUP_CODES_CAP:
-                    held.append((start + item.start("code"), start + item.end("code")))
-                    count += 1
-            if not gap or count > 1:
-                found += held
-                held = []
-            continue
-        held = []
         if _BACKUP_TALK_RE.search(shown) is not None:
-            listing, count, gap = True, 0, 0
-        elif listing:
-            gap += 1
-            listing = not count and gap <= _BACKUP_GAP and _OTHER_NUMBER_RE.search(shown[:_BACKUP_LINE_CAP]) is None
+            listing, count, gap, held = True, shown.count(SECRET_MARK), 0, []
+            for said in _BACKUP_COLON_RE.finditer(shown):
+                items, _end = _backup_items(shown, said.end())
+                found += [(start + first, start + last) for first, last in items]
+                count += len(items)
+            continue
+        if not listing:
+            continue
+        if SECRET_MARK in shown:                         # scrubbed before
+            count += shown.count(SECRET_MARK)
+            continue
+        if len(shown) <= _BACKUP_LINE_CAP:
+            items, end = _backup_items(shown)
+            if items and _BACKUP_ROW_END_RE.fullmatch(shown, end):
+                held += [(start + first, start + last) for first, last in items[:max(0, _BACKUP_CODES_CAP - count)]]
+                count += len(items)
+                if not gap or count > 1:
+                    found += held
+                    held = []
+                continue
+            if _BACKUP_NUMBER_RE.fullmatch(shown):
+                continue
+        held = []
+        gap += 1
+        listing = (not count and gap <= _BACKUP_GAP and len(shown) <= _BACKUP_GAP_CAP
+                   and _BACKUP_OTHER_RE.fullmatch(shown) is None)
     return found
 
 

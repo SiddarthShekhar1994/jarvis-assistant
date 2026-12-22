@@ -889,7 +889,7 @@ class UnlabelledSecretTests(unittest.TestCase):
             "4111 1111 1111 1111 94305", "4111111111111111 94305",
             "Here is the Steam Guard code you need to login to account riley:\n\nR4XQ9", "Steam Guard code\n\nK7Q4M\n",
             "Your Steam Guard code:\n\nKQWRT", "Steam Guard code\nEnter this code to sign in\n\nR4XQ9",
-            "Use code 482913 for two-factor authentication", "Use code 482913 for 2FA.",
+            "Use code 482913 for two-factor authentication", "Use code 482913 for 2FA.", "Use code 482913 for 2-Step Verification",
             "Use code 482913 for two-step verification", "Use this code 482913 for your sign-in",
             "Enter code 482913 for login", "Enter the following code to verify your email\n\n4 8 2 9 1 3",
             "Your verification code\n\n4 8 2 9")
@@ -943,8 +943,17 @@ class UnlabelledSecretTests(unittest.TestCase):
                  ["4829", "9921"]),
                 ("> Backup codes:\n> \u2022 48291375\n> - [ ] 99210034", ["48291375", "99210034"]),
                 ("Here are your backup codes.\nKeep them safe. Each works once.\n\n1. 4829 1375\n2. 9921 0034",
-                 ["4829", "9921"]),
-                ("Here are your recovery codes: a1b2c-3d4e5, f6g7h-8i9j0", ["a1b2c", "f6g7h"])):
+                 ["4829", "1375", "9921", "0034"]),
+                ("Here are your recovery codes: a1b2c-3d4e5, f6g7h-8i9j0", ["a1b2c", "3d4e5", "f6g7h", "8i9j0"]),
+                ("Your backup codes\nUse these if you lose your phone, in case it breaks.\n\n48291375\n99210034",
+                 ["48291375", "99210034"]),
+                ("Backup codes:\n4829\u00a01375\n9921\t0034", ["4829", "1375", "9921", "0034"]),
+                ("Backup codes:\n**4829 1375**\n`abcd-1234`,", ["4829", "1375", "abcd", "1234"]),
+                ("Backup codes:\n1. 4829 1375          6. 9921 0034", ["4829", "1375", "9921", "0034"]),
+                ("Backup codes:\n| 1. | a1b2c-3d4e5 |\n| 2. | f6g7h-8i9j0 |", ["a1b2c", "3d4e5", "f6g7h", "8i9j0"]),
+                ("Backup codes:\n48291375 (used)\n99210034", ["48291375", "99210034"]),
+                ("Backup codes:\n1.\n4829 1375\nCode 2\n9921 0034", ["4829", "1375", "9921", "0034"]),
+                ("**Backup codes:** 48291375, 99210034 (each works once)", ["48291375", "99210034"])):
             with self.subTest(text=ascii(text[:40])):
                 shown, count = guard.scrub_secrets(text)
                 for code in codes:
@@ -967,6 +976,12 @@ class UnlabelledSecretTests(unittest.TestCase):
         text = "Hello\n" * 400 + "Recovery codes:\n\n" + "\n".join(github) + "\n"
         first = text.index(github[-1])                                     # the part starts at the sixteenth code
         self.assertNotIn(github[-1], guard.scrub_part(text, first, len(text), 200)[0])
+        words = "\n".join("Keep these somewhere safe and dry. " * 8 for _ in range(guard._BACKUP_GAP))
+        text = "Hello\n" * 400 + "Recovery codes\n" + words + "\n" + "\n".join(github) + "\n"
+        for code in github:
+            self.assertNotIn(code, guard.scrub_part(text, text.index(code), len(text), 200)[0])
+        again = guard.scrub_secrets("Backup codes:\n48291375\nAlready used:\n99210034\n88210011")[0]
+        self.assertEqual(guard.scrub_secrets(again), (again, 0))
 
     def test_two_cards_on_one_line_both_go(self) -> None:
         for text in ("4111 1111 1111 1111 5555 5555 5555 4444", "4111111111111111 5555555555554444",
@@ -1028,7 +1043,9 @@ class UnlabelledSecretTests(unittest.TestCase):
                             ("spaced code", "enter this code\n4 8 2 9 1 3\n"),
                             ("backup", "backup codes\n1. 4829 1375  9. abcd-1234\n"),
                             ("backup tail", "recovery codes\n" + "12345678 " * 12 + "!\n"),
-                            ("backup words", "backup codes ")):
+                            ("backup words", "backup codes "),
+                            ("backup line", "Backup codes: " + "12345678 " * 20 + "x\n"),
+                            ("backup marks", "Backup codes: " + "*" * 40)):
             text = (piece * (size // len(piece) + 1))[:size]
             with self.subTest(name):
                 started = time.perf_counter()
