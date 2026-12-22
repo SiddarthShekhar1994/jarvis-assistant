@@ -886,7 +886,13 @@ class UnlabelledSecretTests(unittest.TestCase):
             "App Store verification code is 739204", "Your school login code is 739204",
             "739204 is your school sign-in code", "Product security code: 739204",
             "To finish checkout, enter this code: 482913", "To finish checkout, enter this code:\n\n482913",
-            "4111 1111 1111 1111 94305", "4111111111111111 94305")
+            "4111 1111 1111 1111 94305", "4111111111111111 94305",
+            "Here is the Steam Guard code you need to login to account riley:\n\nR4XQ9", "Steam Guard code\n\nK7Q4M\n",
+            "Your Steam Guard code:\n\nKQWRT", "Steam Guard code\nEnter this code to sign in\n\nR4XQ9",
+            "Use code 482913 for two-factor authentication", "Use code 482913 for 2FA.", "Use code 482913 for 2-Step Verification",
+            "Use code 482913 for two-step verification", "Use this code 482913 for your sign-in",
+            "Enter code 482913 for login", "Enter the following code to verify your email\n\n4 8 2 9 1 3",
+            "Your verification code\n\n4 8 2 9")
 
     KEEP = ("Your order number is 482913", "Order #112-4829133-1234567 has shipped",
             "Confirmation code: ABC123 for your flight", "Use code SAVE20 at checkout", "Use code 20OFF for 20% off",
@@ -919,7 +925,68 @@ class UnlabelledSecretTests(unittest.TestCase):
             "Your school code: 004590", "Conference call access code: 123456", "Dial-in access code: 123456",
             "Enter this code at checkout: SAVE2026", "At checkout, enter this code: SAVE2026",
             "At checkout, enter the code below:\nSAVE2026", "Use this coupon at checkout: 482913",
-            "Your gift code is 482913")
+            "Your gift code is 482913", "Room\nB1204", "Sign-in code for the lab\nB1204",
+            "Enter this code to sign in\nCS213", "Steam Guard code\n\nSTEAM\nHELLO\n", "Use code 482913 for two tickets",
+            "Use code BONUS25 for sign-in bonus", "Ratings\n1 2 3 4 5",
+            "Enter this code to sign in\n1 2 3 4 5 6 7 8 9", "Backup codes are in the drawer",
+            "Backup codes are in the drawer.\nSee you at 4829 1375 Main", "Country codes:\n1. 4829 1375",
+            "Error codes:\n1. 4829", "Recovery codes\nwritten down somewhere\n48291375",
+            "Backup codes:\nOrder 48291375", "Recovery codes\n2026-10-12\n408-555-0142")
+
+    def test_a_list_of_backup_codes_goes_whole(self) -> None:
+        github = [f"a1b2{end}-3d4e{end}" for end in "0123456789abcdef"]
+        for text, codes in (
+                ("Backup codes:\n1. 4829 1375\n2. 9921 0034\n\nKeep them safe.", ["4829", "9921", "0034"]),
+                ("Your recovery codes:\n\n" + "\n".join(github), github),
+                ("Recovery codes\n\n- abcd-1234\n- efgh-wxyz", ["abcd-1234", "efgh-wxyz"]),
+                ("SAVE YOUR BACKUP CODES\nKeep these backup codes safe.\n\n1. 4829 1375    6. 9921 0034",
+                 ["4829", "9921"]),
+                ("> Backup codes:\n> \u2022 48291375\n> - [ ] 99210034", ["48291375", "99210034"]),
+                ("Here are your backup codes.\nKeep them safe. Each works once.\n\n1. 4829 1375\n2. 9921 0034",
+                 ["4829", "1375", "9921", "0034"]),
+                ("Here are your recovery codes: a1b2c-3d4e5, f6g7h-8i9j0", ["a1b2c", "3d4e5", "f6g7h", "8i9j0"]),
+                ("Your backup codes\nUse these if you lose your phone, in case it breaks.\n\n48291375\n99210034",
+                 ["48291375", "99210034"]),
+                ("Backup codes:\n4829\u00a01375\n9921\t0034", ["4829", "1375", "9921", "0034"]),
+                ("Backup codes:\n**4829 1375**\n`abcd-1234`,", ["4829", "1375", "abcd", "1234"]),
+                ("Backup codes:\n1. 4829 1375          6. 9921 0034", ["4829", "1375", "9921", "0034"]),
+                ("Backup codes:\n| 1. | a1b2c-3d4e5 |\n| 2. | f6g7h-8i9j0 |", ["a1b2c", "3d4e5", "f6g7h", "8i9j0"]),
+                ("Backup codes:\n48291375 (used)\n99210034", ["48291375", "99210034"]),
+                ("Backup codes:\n48291375 - used\n99210034 [used]\n88210011", ["48291375", "99210034", "88210011"]),
+                ("Backup codes:\n4829 1375 (used)    9921 0034", ["4829", "1375", "9921", "0034"]),
+                ("Backup codes\n" + "Keep them somewhere safe. " * 14 + "\n\n48291375\n99210034", ["48291375", "99210034"]),
+                ("Backup codes: time-based, keep safe\nEach works once.\n\n48291375\n99210034", ["48291375", "99210034"]),
+                ("Backup codes:\n1.\n4829 1375\nCode 2\n9921 0034", ["4829", "1375", "9921", "0034"]),
+                ("**Backup codes:** 48291375, 99210034 (each works once)", ["48291375", "99210034"])):
+            with self.subTest(text=ascii(text[:40])):
+                shown, count = guard.scrub_secrets(text)
+                for code in codes:
+                    self.assertNotIn(code, shown)
+                self.assertGreaterEqual(count, 2)
+                self.assertEqual(guard.scrub_secrets(shown), (shown, 0))
+        for text in ("Backup codes are off for this account.\n\nOrder number\n48291375\n48291376",
+                     "Your backup codes were used.\nCall us at\n48291375", "Your backup codes\nA\nB\nC\nD\n48291375\n99210034",
+                     "Backup codes: see the mail of 2026-12-21", "Backup codes: time-based, keep them safe",
+                     "Backup codes:\nlong-term storage"):
+            with self.subTest(kept=text):
+                self.assertEqual(guard.scrub_secrets(text), (text, 0))
+        for text in ("Steam Guard code: R4XQ9", "Your Steam Guard code is R4XQ9"):
+            with self.subTest(text=text):
+                self.assertNotIn("R4XQ9", guard.scrub_secrets(text)[0])
+        for text in ("Steam Guard code expired in 2024", "Steam Guard code: EMAIL", "Steam Guard is on. Room B1204"):
+            with self.subTest(kept=text):
+                self.assertEqual(guard.scrub_secrets(text), (text, 0))
+        many = "Backup codes:\n" + "\n".join(f"4829 {number:04d}" for number in range(40))
+        self.assertEqual(guard.scrub_secrets(many)[1], guard._BACKUP_CODES_CAP)
+        text = "Hello\n" * 400 + "Recovery codes:\n\n" + "\n".join(github) + "\n"
+        first = text.index(github[-1])                                     # the part starts at the sixteenth code
+        self.assertNotIn(github[-1], guard.scrub_part(text, first, len(text), 200)[0])
+        words = "\n".join("Keep these somewhere safe and dry. " * 28 for _ in range(guard._BACKUP_GAP))
+        text = "Hello\n" * 400 + "Recovery codes\n" + words + "\n" + "\n".join(github) + "\n"
+        for code in github:
+            self.assertNotIn(code, guard.scrub_part(text, text.index(code), len(text), 200)[0])
+        again = guard.scrub_secrets("Backup codes:\n48291375\nAlready used:\n99210034\n88210011")[0]
+        self.assertEqual(guard.scrub_secrets(again), (again, 0))
 
     def test_two_cards_on_one_line_both_go(self) -> None:
         for text in ("4111 1111 1111 1111 5555 5555 5555 4444", "4111111111111111 5555555555554444",
@@ -976,7 +1043,14 @@ class UnlabelledSecretTests(unittest.TestCase):
                             ("abbreviations", "otp Rs. "), ("enter", "enter 123456 "), ("colon", "your code: "),
                             ("to sign in", "to sign in, enter "), ("label", "login code "), ("bare", "code 482913 to "),
                             ("given", "enter this code "), ("dash", "otp - "), ("card runs", "4111 1111 1111 1111 "),
-                            ("given codes", "use this otp:1234 "), ("given, wide", "use this otp:1234 \U0001f600 ")):
+                            ("given codes", "use this otp:1234 "), ("given, wide", "use this otp:1234 \U0001f600 "),
+                            ("used for", "use code 482913 for "), ("steam", "Steam Guard code\nR4XQ9\n"),
+                            ("spaced code", "enter this code\n4 8 2 9 1 3\n"),
+                            ("backup", "backup codes\n1. 4829 1375  9. abcd-1234\n"),
+                            ("backup tail", "recovery codes\n" + "12345678 " * 12 + "!\n"),
+                            ("backup words", "backup codes "),
+                            ("backup line", "Backup codes: " + "12345678 " * 20 + "x\n"),
+                            ("backup marks", "Backup codes: " + "*" * 40)):
             text = (piece * (size // len(piece) + 1))[:size]
             with self.subTest(name):
                 started = time.perf_counter()

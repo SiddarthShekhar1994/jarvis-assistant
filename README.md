@@ -3453,8 +3453,9 @@ wifi is ...") can't be told from any other sentence, so those reach him.
 **Codes and card numbers, and where else this applies.** With no label before it, these go too: a
 payment card's number (a card network's prefix and length, and its check digit), a one-time code
 named by a sentence ("482913 is your verification code", "Your code is 482913", "Your code: 482913",
-"Use 482913 to sign in") and a code alone on its line under words about a sign-in code. Order, tracking, booking and
-promo codes, phone numbers, dates and postal codes stay. The same is taken out of the mail Ask,
+"Use 482913 to sign in") and a code alone on its line under words about a sign-in code (digits spaced out too, and
+Steam Guard's five characters). So do the codes listed under "Backup codes" or "Recovery codes". Order, tracking,
+booking and promo codes, phone numbers, dates and postal codes stay. The same is taken out of the mail Ask,
 a meeting brief and a draft read, of the follow-up subjects Ask and the rundown get, and of a web
 page's title, text, link words, search results and listed controls (addresses stay as they are, and
 so do pictures of a page). It is a rule about plain forms, not a promise about everything.
