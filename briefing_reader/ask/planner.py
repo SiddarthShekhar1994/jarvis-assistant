@@ -2407,7 +2407,7 @@ class AskPlanner:
         logger.info("Local model: answered (%s; %d prompt token(s), %d output token(s), %.1f s, loaded in %.1f s, %s, "
                     "%s)", reason, answer.prompt_tokens, answer.output_tokens, answer.ms / 1000,
                     answer.load_ms / 1000, answer.device or "-", answer.model)
-        label = local_llm.label_note(reason, limit)
+        label = local_llm.label_note(reason, limit, answer.model)
         if failed is None:
             return AskOutcome(True, "ok", label, say=answer.text, local=report)
         return AskOutcome(True, "ok", label, say=answer.text, runs=failed.runs, init=failed.init, stats=failed.stats,

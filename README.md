@@ -5733,8 +5733,8 @@ What it does:
   instructions. The larger model (`qwen3.5:9b`) is also given today's calendar
   (each event's time and title, today only), as a list of free and busy times
   that Jarvis works out itself. The smaller model (`qwen3.5:2b`) is **never**
-  given the calendar: it got calendar questions wrong about half the time. It
-  says it can't check the calendar right now.
+  given the calendar: it got calendar questions wrong about half the time. Its
+  label adds "that can't see your calendar" in the bar and the conversation.
 - LIVE shows it as one step, "Answered on this PC": the model, why it
   answered, what it was given (counts), the device, the tokens in and out and
   the time. Never the text it was given.
@@ -5759,9 +5759,12 @@ ollama pull qwen3.5:9b
 ollama pull qwen3.5:2b
 ```
 
-One of the two is enough; with only the smaller one, the calendar is never
-given. Jarvis talks to Ollama on this PC only (`127.0.0.1:11434`, no proxy) and
-never uses a cloud model, even one Ollama lists under one of these names.
+One of the two is enough. The smaller one is never given the calendar. In the
+bar and the conversation its answers are labelled as from a model that can't see
+it, and a plain question such as "Am I busy tonight?" gets "I can't check" instead
+of a guess. Jarvis talks to Ollama on
+this PC only (`127.0.0.1:11434`, no proxy) and never uses a cloud model, even one
+Ollama lists under one of these names.
 Settings > Ask says whether it answers ("Answers on this PC") and which models
 are installed ("Model on this PC").
 
@@ -5771,8 +5774,9 @@ running), else `qwen3.5:2b` on the card with 3.8 GB free, else `qwen3.5:2b` on
 the processor, so that a game keeps its room on the card. A game counts as
 running when a program on Windows' own list of your games is, even behind other
 windows, or when a full-screen window that isn't Jarvis's is in front (a game
-launcher's too); when Jarvis can't tell, it keeps to 7.0 GB. A game Windows has
-not listed yet counts only while it is in front, full screen. Jarvis reads
+launcher's too); when Jarvis can't tell, it keeps to 7.0 GB. A new game that
+Windows has not listed yet counts by its name when that is an Unreal or Unity game's
+usual one, and otherwise only while it is in front, full screen. Jarvis reads
 program names only, never the game. A model Ollama already has loaded is used
 where it is. If the larger model, or anything on the card, has not said a word
 after 20 seconds, the smaller one answers on the processor instead. Without an

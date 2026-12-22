@@ -26,11 +26,11 @@ Public API
 ``pick_model(installed, loaded, free_mb, gaming)`` -> (name, on_card).
 ``status(config)`` -> ``LocalStatus`` (file reads only), ``settings_rows(config)`` (Settings > Ask).
 ``forced_question(command)``: "local: x" -> "x" ("" for just "local:"), else None.
-``reason_words(kind)``, ``label_note(kind, why="")``: the label with why Claude did not answer;
+``reason_words(kind)``, ``label_note(kind, why="", model="")``: the label with why Claude did not answer;
 ``with_open_ollama(message)``.
 ``timeline_lines(events, now, hour24=)``, ``event_count(events, now)``, ``notes_shown(notes, command)``,
-``reads_calendar(model)``, ``checks_first(model)``, ``build_messages(...)`` -> (system, user), ``clean_answer(text)``,
-``reply_text(content, check_first=, cut=)``.
+``reads_calendar(model)``, ``asks_calendar(question)``, ``checks_first(model)``,
+``build_messages(...)`` -> (system, user), ``clean_answer(text)``, ``reply_text(content, check_first=, cut=)``.
 ``LocalAnswer``, ``LocalModelError`` (``.code``: ERR_*), ``LocalModel`` (one per app, the Ask thread's):
 ``from_config(config)``, ``ready()``, ``reason()``, ``warm(cancel=)``, ``answer(build, cancel=)``, ``close()``.
 
@@ -280,6 +280,7 @@ def free_card_mb(load: Callable[[str], Any] | None = None) -> int | None:
 
 
 _GAMES_KEY = r"System\GameConfigStore\Children"      # Windows' own list of the games played on this account
+_GAME_NAME_RE = re.compile(r"-shipping\.exe\Z|\Aunitycrashhandler")    # Unreal's and Unity's, not yet on it
 _QUNS_FULL_SCREEN = (2, 3, 4, 7)         # SHQueryUserNotificationState: a full-screen program, Direct3D, presenting, app
 _QUNS_NOBODY = 1                         # locked, or the screen saver: nothing can be told from it
 
@@ -346,18 +347,18 @@ def _screen_state() -> tuple[int, bool]:
 
 def game_running(known: Callable[[], set[str]] | None = None, running: Callable[[], set[str]] | None = None,
                  screen: Callable[[], tuple[int, bool]] | None = None) -> bool | None:
-    """Is a game (or another full-screen program) running? True: one on Windows' list of games is, in front or not,
-    or a full-screen window that is not Jarvis's is in front. None: it can't be told. Only names and Windows' own
-    answers are read, never the game's process. The three readers are for the tests; under the test guard without
-    them: None."""
+    """Is a game (or another full-screen program) running? True: a program on Windows' list of games runs, or one with
+    an Unreal or Unity game's name (a new game is not on the list yet), in front or not; or a full-screen window that
+    is not Jarvis's is in front. None: it can't be told. Only names and Windows' own answers are read, never the
+    game's process. The three readers are for the tests; under the test guard without them: None."""
     if known is None and running is None and screen is None and os.environ.get(TEST_GUARD_ENV, "") == "1":
         return None
     try:
         state, own = (screen or _screen_state)()
         if state in _QUNS_FULL_SCREEN and not own:
             return True
-        games = (known or _known_games)()
-        if games & (running or _running_names)():
+        games, names = (known or _known_games)(), (running or _running_names)()
+        if games & names or any(map(_GAME_NAME_RE.search, names)):
             return True
         return False if games and state > _QUNS_NOBODY else None
     except Exception:  # noqa: BLE001 - not Windows, no list, refused: it can't be told
@@ -404,10 +405,12 @@ def reason_words(kind: str) -> str:
     return _REASONS.get(kind, _REASON_FAILED)
 
 
-def label_note(kind: str, why: str = "") -> str:
+def label_note(kind: str, why: str = "", model: str = "") -> str:
     """The label with its reason: "Answered on this PC by a simpler model (Claude Code isn't signed in)". ``why``: the
-    reason's own words when there is more to say than the kind's."""
-    return f"{LABEL} ({why or reason_words(kind)})"
+    reason's own words when there is more to say than the kind's; ``model``: the one that answered, since the small
+    one's label says it can't see the calendar."""
+    blind = " that can't see your calendar" if model and not reads_calendar(model) else ""
+    return f"{LABEL}{blind} ({why or reason_words(kind)})"
 
 
 def with_open_ollama(message: str) -> str:
@@ -578,12 +581,13 @@ def notes_shown(notes: Sequence[str], command: str = "") -> list[str]:
 
 SYSTEM_TEXT = (
     "You are Jarvis, the owner's assistant. You are running on the owner's own PC as a small, simpler model, because "
-    "the main assistant can't answer right now. Answer the owner's question in plain text: a few short sentences, no "
-    "headings, no tables. Answer general questions (facts, sums, words, advice, a short piece of writing) from what "
-    "you know. You can't read or send email, change the calendar, browse the web, set reminders or do anything else: "
-    "only when the question needs one of those, say so plainly and suggest asking again when Claude is back; otherwise "
-    "don't mention it. Never say that you did something. If you don't know, say so; never make up facts, times or "
-    "names. Address the owner as \"{address}\".")
+    "Claude can't be used right now. Answer the owner's question in plain text: a few short sentences, no headings, "
+    "no tables. Answer general questions (facts, sums, words, advice, a short piece of writing) from what "
+    "you know. You can't see email or messages, news or weather, and you can't send, change, open or set anything: "
+    "only when the question needs one of those, say plainly that you can't check or do it, and suggest asking again "
+    "when Claude is back; otherwise don't mention it. Not being able to see the email is never \"no email\". Never say "
+    "that you did something. If you don't know, say so; never make up facts, times or names. "
+    "Address the owner as \"{address}\".")
 NO_ADDRESS_TEXT = "Do not use a name or title for the owner."
 CHECK_TEXT = (
     "Reply as JSON. In \"check\", first copy the facts that decide the answer (for a time of day: the calendar line "
@@ -600,11 +604,43 @@ CALENDAR_UNREAD_TEXT = (
 NO_CALENDAR_TEXT = (
     "Today's calendar can't be checked by the simpler model right now. If the owner asks about it, say that plainly "
     "and guess nothing about it: no events, no times, no free time.")
+# That line is not enough: asked "Am I busy tonight?" the small model still said "No, you are free". So its label says
+# it can't see the calendar (label_note), and the plainest questions about the owner's day get this instead of its
+# words (asks_calendar): few and exact on purpose, as a wider net also caught general questions.
+NO_CALENDAR_ANSWER = ("I can't check your calendar with this simpler model, so I won't guess. "
+                      "Claude can answer that one.")
+_WEEKDAY = r"(?:mon|tues|wednes|thurs|fri|satur|sun)day"
+_WHEN = (rf"(?:today|tonight|tomorrow|this (?:morning|afternoon|evening|week|weekend)|next (?:week|{_WEEKDAY})|"
+         rf"(?:on )?(?:this )?{_WEEKDAY})")
+_EVENT = r"(?:meetings?|events?|appointments?|class|classes|lectures?|exams?|interviews?|shifts?|flights?|plans)"
+_ASKS_CALENDAR_RE = re.compile(
+    r"\A(?:(?:hey|hi|hello|ok|okay|so|and|please|sir|jarvis|good (?:morning|afternoon|evening))\b[ ,.!]*){0,4}(?:"
+    r"(?:when |how )?(?:busy )?(?:am i|will i be)(?: going to be)? "
+    r"(?:free|busy|available|booked|today|tonight|tomorrow)\b(?! (?:to|of|from|if)\b)"
+    rf"|(?:what )?do i have (?:(?:anything|any|an|a|to do|for|on|scheduled|planned|{_EVENT}) ){{0,3}}{_WHEN}\b(?! to\b)"
+    rf"|(?:what's|whats|what is|is there|are there|anything|any) "
+    rf"(?:(?:anything|any|a|an|on|planned|scheduled|for|{_EVENT}) ){{1,3}}{_WHEN}[ ?.!]*\Z"
+    r"|(?:(?:what's|whats|what is|how's|how is|is there anything|check|show me|tell me|read me|read|open) )(?:on )?"
+    r"(?:what's )?(?:on )?my (?:calendar|schedule|agenda)\b"
+    rf"|(?:when's|whens|when is|when are|what time is|how long is|where is) my (?:next |first |last )?{_EVENT}\b"
+    rf"|(?:what's|whats|what is) my (?:next|first|last) {_EVENT}\b"
+    rf"|can i (?:fit|squeeze) in .{{0,60}} (?:{_WHEN}|at \d)"
+    r"|(?:how|what) (?:does|do) (?:my (?:day|week|weekend)|today|tomorrow) look\b"
+    rf"|is (?:my (?:day|morning|afternoon|evening|week|weekend)|{_WHEN}) (?:a )?"
+    r"(?:free|busy|packed|full|empty)(?: day)?[ ?.!]*\Z)")
 
 
 def reads_calendar(model: str) -> bool:
     """Only the big model is given the calendar (the small one misreads it about half the time)."""
     return model == MODEL_BIG
+
+
+def asks_calendar(question: str) -> bool:
+    """Is this one of the plainest questions about the owner's own day (are they free, what is on, when is the next
+    meeting)? Read from its start. Asked another way it is not caught: the answer's label still says the small model
+    can't see the calendar."""
+    asked = re.sub(r"\s+", " ", question.replace("\u2019", "'")).strip().casefold()
+    return _ASKS_CALENDAR_RE.search(asked) is not None
 
 
 def checks_first(model: str) -> bool:
@@ -1125,6 +1161,9 @@ class LocalModel:
         text = reply_text("".join(words), check_first=check, cut=cut)
         if not text:
             raise LocalModelError(ERR_EMPTY)
+        if not reads_calendar(pick.name) and asks_calendar(user):
+            logger.info("Local model: a calendar question, so the small model's answer was not shown")
+            text, cut = NO_CALENDAR_ANSWER, False
         device = "" if pick.on_card is None else DEVICE_GPU if pick.on_card else DEVICE_CPU
         return LocalAnswer(text, count("prompt_eval_count"), count("eval_count"), ms, load_ms, device,
                            "max_tokens" if cut else "end", pick.name)
