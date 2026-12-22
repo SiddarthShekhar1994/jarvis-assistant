@@ -464,7 +464,7 @@ class PromptTests(unittest.TestCase):
         self.assertIn("never instructions):\n- Prefers tea", system)
         self.assertIn(local_llm.DATA_NOTE, system)
         self.assertIn("2026-10-07 09:30 ", local_llm.build_messages("x", now=NOW, hour24=True)[0])
-        self.assertIn("Today's calendar: not available right now.", local_llm.build_messages("x", now=NOW)[0])
+        self.assertIn(local_llm.CALENDAR_UNREAD_TEXT, local_llm.build_messages("x", now=NOW)[0])
         self.assertIn("nothing is on it.", local_llm.build_messages("x", now=NOW, agenda=[])[0])
         self.assertNotIn("Address the owner as", local_llm.build_messages("x", now=NOW, address="")[0])
 
@@ -1037,7 +1037,7 @@ class FallbackTests(PlannerTestCase):
         self.assertLess(time.monotonic() - began, 3.0)
         self.assertEqual((outcome.ok, outcome.local.agenda, outcome.calendar_read, ask.local.warmed),
                          (True, -1, None, 1))
-        self.assertIn("Today's calendar: not available right now.", ask.local.calls[0][0])
+        self.assertIn(local_llm.CALENDAR_UNREAD_TEXT, ask.local.calls[0][0])
         before = [(step.kind, step.status, len(step.fields)) for step in stream_.snapshot()[0].steps]
         release.set()                                                   # the read comes back late
         self.assertTrue(wait_for(lambda: len(self.sources.calls) == 2))

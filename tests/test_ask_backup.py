@@ -292,6 +292,35 @@ class WhileReachableTests(unittest.TestCase):
             backup.while_reachable(lambda: self.release.wait(5), reach)
         self.assertEqual(answers, [])
 
+    def test_a_slow_backup_holds_up_neither_cancel_nor_a_read_that_ends(self) -> None:
+        reach = self.reach()
+        reach._ready = lambda: not self.release.wait(3)             # Ollama is slow to say
+        read = threading.Event()
+        threading.Timer(1.1, read.set).start()                      # asked at 0.4 s, the calendar comes at 1.1 s
+        self.assertEqual(backup.while_reachable(lambda: read.wait(10) and "read", reach), "read")
+        cancel, began = threading.Event(), time.monotonic()
+        threading.Timer(1.1, cancel.set).start()
+        with self.assertRaises(backup.GaveUp):
+            backup.while_reachable(lambda: self.release.wait(10), reach, cancel)
+        self.assertLess(time.monotonic() - began, 2.5)
+
+    def test_after_a_no_the_network_is_tried_again_too(self) -> None:
+        up, answers = [False], [False, True]
+
+        def connect(address: Any, timeout: float) -> Socket:
+            if up[0]:
+                return Socket()
+            raise OSError("no route")
+
+        def ready() -> bool:
+            up[0] = True                                            # it comes back while the backup says no
+            return answers.pop(0)
+
+        reach = backup.Reach(lambda: {}, ready=ready, connect=connect)
+        with mock.patch.object(backup, "MAY_AGAIN_S", 0.2):
+            self.assertEqual(backup.while_reachable(lambda: self.release.wait(1.5) or "read", reach), "read")
+        self.assertEqual(answers, [True])
+
     def test_each_read_asks_afresh(self) -> None:
         up = [True]
 

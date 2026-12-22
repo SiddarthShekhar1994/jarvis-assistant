@@ -35,7 +35,8 @@ REACH_PORT = 443
 REACH_TRIES = 2
 REACH_TRY_S = 2.0
 REACH_GIVE_UP_S = 4.0            # nothing connected in this long (a name lookup that hangs): not reachable
-MAY_AGAIN_S = 3.0                # the model on this PC could not answer: asked again after this
+MAY_WAIT_S = 0.5                 # the model on this PC is asked whether it can answer: waited for this long at first
+MAY_AGAIN_S = 3.0                # it could not: asked again after this
 REMEMBER_S = 30.0
 REMEMBER_LIMIT_S = 300.0         # a plan limit: until it resets, at most this long
 CALENDAR_CAP_S = 2.5
@@ -75,9 +76,9 @@ class Reach:
     on the first call has failed REACH_TRIES times, or nothing connected in REACH_GIVE_UP_S. ``answered(result)`` after
     the run: an answer from a server the check called unreachable means the check is wrong on this network, and it is
     not trusted again this session. ``may_stop()``: ``ready`` says the model on this PC can answer (asked only when a
-    run is about to be stopped: it connects to Ollama; a no only holds MAY_AGAIN_S, as a busy PC's Ollama can be slow
-    to say). ``connect`` (tests) replaces socket.create_connection; without
-    it, under the test guard, nothing is connected to."""
+    run is about to be stopped: it connects to Ollama, which a busy PC can make slow to say, so it is asked on a thread
+    of its own and a no only holds MAY_AGAIN_S; the check itself then starts afresh too). ``connect`` (tests) replaces
+    socket.create_connection; without it, under the test guard, nothing is connected to."""
 
     def __init__(self, environ: Callable[[], Mapping[str, str]], *, ready: Callable[[], bool] = lambda: True,
                  connect: Callable[..., Any] | None = None, clock: Callable[[], float] = time.monotonic) -> None:
@@ -95,13 +96,41 @@ class Reach:
         self._said = False
         self._may = False
         self._may_from = float("-inf")       # when may_stop() may ask (again)
+        self._look: tuple[threading.Event, list[bool]] | None = None     # its question on the way
         return self
 
     def may_stop(self) -> bool:
-        if not self._may and self._clock() >= self._may_from:    # not at every look: with Ollama closed one takes 0.5 s
-            self._may = bool(self._ready())
+        if self._may:
+            return True
+        if self._look is None:
+            if self._clock() < self._may_from:
+                return False
+            self._look = self._ask_ready()
+            self._look[0].wait(MAY_WAIT_S)       # never longer: Cancel, Claude's words or the read may come meanwhile
+        done, said = self._look
+        if not done.is_set():
+            return False
+        self._look = None
+        self._may = bool(said and said[0])
+        if not self._may:
             self._may_from = self._clock() + MAY_AGAIN_S
+            self._started, self._connected, self._failed = None, threading.Event(), threading.Event()
         return self._may
+
+    def _ask_ready(self) -> tuple[threading.Event, list[bool]]:
+        done: threading.Event = threading.Event()
+        said: list[bool] = []
+
+        def ask() -> None:
+            try:
+                said.append(bool(self._ready()))
+            except Exception:  # noqa: BLE001 - unknown: a no
+                pass
+            finally:
+                done.set()
+
+        threading.Thread(target=ask, name="ask-ready", daemon=True).start()
+        return done, said
 
     def __call__(self) -> bool:
         if not self.trusted:
@@ -278,7 +307,8 @@ def while_reachable(work: Callable[[], Any], unreachable: Reach, cancel: threadi
         if cancel is not None and cancel.is_set():
             raise GaveUp
         waited = time.monotonic() - began
-        if waited >= READ_FROM_S and unreachable() and waited >= READ_STOP_S and unreachable.may_stop():
+        if waited >= READ_FROM_S and unreachable() and waited >= READ_STOP_S and unreachable.may_stop() \
+                and not done.is_set():
             raise GaveUp
     if raised:
         raise raised[0]
