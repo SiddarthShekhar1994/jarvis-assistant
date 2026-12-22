@@ -1103,10 +1103,13 @@ _CODE_GIVEN_RE = re.compile(
     rf"{_PAD}[*\"']{{0,3}}{_CODE}")
 # "code 482913 to sign in"
 _CODE_BARE_RE = re.compile(rf"\b(?i:code|passcode|otp){_SP}{_CODE}{_SP}(?i:to){_SP}{_PURPOSE}")
+# "Use code 482913 to verify your account", "Use code 482913 for two-factor authentication".
+_SIGNING_IN = (r"(?i:2fa|two[- ](?:factor|step)(?:[- ](?:authentication|verification))?|sign[- ]?in|log[- ]?in)\b"
+               r"(?![^\S\r\n]{1,4}+(?i:bonus|reward|offer|gift))")                    # "for sign-in bonus" is a promo
 _CODE_USED_RE = re.compile(
     rf"\b(?i:use|enter|type|input|submit){_SP}(?:(?i:the|this|your){_SP})?"
-    rf"(?:(?:(?:{_STRONG}|(?i:confirmation)){_SP})?(?i:code|passcode|otp){_SP})?{_CODE}\*{{0,3}}{_SP}(?i:to){_SP}"
-    rf"{_PURPOSE}")
+    rf"(?:(?:(?:{_STRONG}|(?i:confirmation)){_SP})?(?i:code|passcode|otp){_SP})?{_CODE}\*{{0,3}}{_SP}"
+    rf"(?:(?i:to){_SP}{_PURPOSE}|(?i:for){_SP}(?:(?i:your|the){_SP})?{_SIGNING_IN})")
 # Words between "your" and "code" that make it another code ("promo code", "zip code"), and ones that make it no code's
 # name at all ("2026 is your year to code").
 _OTHER_CODES = frozenset("""promo promotional promotion discount coupon voucher gift referral reward rewards offer sale
@@ -1126,10 +1129,43 @@ _SHOP_TALK_RE = re.compile(r"(?i)\b(?:promo|promotional|discount|coupon|voucher|
 _CHECKOUT_RE = re.compile(r"(?i)\bcheckout\b")      # a shop's code there has letters; digits alone are a bank's
 _OTHER_NUMBER_RE = re.compile(r"(?i)\b(?:order|tracking|invoice|case|ticket|booking|reservation|reference|meeting|phone"
                               r"|zip|postal|promo|discount|coupon)\b")
-_ALONE_RE = re.compile(rf"[\s*_>|#\[(]{{0,16}}{_CODE}[\s*_.|<\])]{{0,16}}")
+_SPACED = r"(?P<spaced>\d(?:[ \u00a0\u2009\u202f]\d){3,7})"                       # "4 8 2 9 1 3"
+
+
+def _alone_re(codes: str) -> re.Pattern[str]:
+    """A line that holds one of ``codes`` and nothing but what may stand beside it."""
+    return re.compile(rf"[\s*_>|#\[(]{{0,16}}(?:{codes})[\s*_.|<\])]{{0,16}}")
+
+
+_ALONE_RE = _alone_re(f"{_CODE}|{_SPACED}")
+# Steam Guard's code is 5 capitals and digits, under its own name only: a room or a course number is as short. With no
+# digit it is of the letters Steam uses (no vowel), so a word on its own line stays.
+_STEAM_TALK = rf"\b(?i:steam{_SP}guard{_SP}code)\b"
+_STEAM_TALK_RE = re.compile(_STEAM_TALK)
+_STEAM_CODE = r"(?P<steam>(?=[A-Z]{0,4}\d)[A-Z0-9]{5}|[BCDFGHJKMNPQRTVWXY]{5})"
+_STEAM_ALONE_RE = _alone_re(f"{_CODE}|{_SPACED}|{_STEAM_CODE}")
+_STEAM_SAID_RE = re.compile(rf"{_STEAM_TALK}"
+                            rf"(?:{_PAD}[:\-]|{_SP}(?i:is)\b{_PAD}:?){_PAD}[*\"']{{0,3}}{_STEAM_CODE}(?![A-Za-z0-9_\-])")
 _ALONE_LINE_CAP = 80                  # a code alone on its line: the line is short
 _LINES_AFTER_TALK = 3                 # lines with anything on them after the words about a code
-_UNLABELLED_REACH = 2_000             # before a part: further than a card, a code's sentence or its lines reach
+_UNLABELLED_REACH = 2_000             # before a part: further than a card, a code's sentence, lines or list reach
+# A list of backup codes. A code: two halves or a run of digits, groups joined by hyphens ("a1b2c-3d4e5", "abcd-1234"),
+# or letters with a digit. A row: one code or a few, each maybe numbered, bulleted or boxed.
+_BACKUP_TALK = (rf"\b(?i:(?:back[- ]?up|recovery)(?:{_SP}(?:verification|security|log[- ]?in|sign[- ]?in))?"
+                rf"{_SP}codes?)\b")
+_BACKUP_TALK_RE = re.compile(_BACKUP_TALK)
+_BACKUP_CODE = (r"(?P<code>\d{4}[ \-]\d{4}|\d{5}[ \-]\d{5}|\d{6,10}|[A-Za-z0-9]{4,6}(?:-[A-Za-z0-9]{4,6}){1,4}"
+                r"|(?=[A-Za-z]{0,15}\d)[A-Za-z0-9]{8,16})(?![A-Za-z0-9\-])")
+_BACKUP_BARE = _BACKUP_CODE.replace("?P<code>", "?:")
+_BACKUP_MARKER = r"(?:(?:\d{1,2}[.):]|[-*\u2022\u00b7\u25aa\u2023\u25e6\u2610]|\[ ?\])[^\S\r\n]{0,4}+){0,2}"   # "- [ ] "
+_BACKUP_ITEM_RE = re.compile(_BACKUP_MARKER + _BACKUP_CODE)
+_BACKUP_ROW_RE = re.compile(rf"(?:[\s|>]{{0,8}}{_BACKUP_MARKER}{_BACKUP_BARE}){{1,4}}[\s|]{{0,8}}")
+_BACKUP_INLINE_RE = re.compile(       # "Recovery codes: a1b2c-3d4e5, f6g7h-8i9j0"
+    rf"{_BACKUP_TALK}{_PAD}:{_PAD}(?P<list>{_BACKUP_BARE}(?:[,;]?{_SP}{_BACKUP_BARE}){{0,19}})"
+    rf"(?={_PAD}\.?{_PAD}(?:[\r\n]|$))")
+_BACKUP_LINE_CAP = 120                # a row of codes: two columns are well within it
+_BACKUP_GAP = 3                       # lines of words that may stand between "backup codes" and the list
+_BACKUP_CODES_CAP = 20                # codes one list loses at most: services give 8 to 16
 _WORD_BEFORE_RE = re.compile(r"(?<![A-Za-z\-])([A-Za-z\-]{1,20})[^\S\r\n]{1,4}$")
 _EXTRAS_AFTER_A_CARD = 3              # short groups after a card in one run: its month, year, own code, a ZIP
 
@@ -1268,6 +1304,7 @@ def _said_codes(text: str) -> list[tuple[int, int]]:
         if _SHOP_TALK_RE.search(line) is None and (      # "For your discount enter this code: ..."
                 _CHECKOUT_RE.search(line) is None or _digits_alone(said.group("code"))):
             found.append(said.span("code"))
+    found += [said.span("steam") for said in _STEAM_SAID_RE.finditer(text)]
     for pattern in (_CODE_BARE_RE, _CODE_USED_RE, *_CODE_ENTERED_RES):
         found += [said.span("code") for said in pattern.finditer(text)]
     return found
@@ -1278,26 +1315,31 @@ def _codes_alone(text: str) -> list[tuple[int, int]]:
     order's or another number's line between them ends that)."""
     found: list[tuple[int, int]] = []
     lines = text.splitlines(keepends=True)
-    if not any(len(line) <= _ALONE_LINE_CAP and _ALONE_RE.fullmatch(line.rstrip("\r\n")) for line in lines[1:]):
+    widest = _STEAM_ALONE_RE if _STEAM_TALK_RE.search(text) else _ALONE_RE
+    if not any(len(line) <= _ALONE_LINE_CAP and widest.fullmatch(line.rstrip("\r\n")) for line in lines[1:]):
         return found                                     # no line could be one: no need to read for the words
     here = left = 0
-    checkout = False
+    checkout = steam = False
     for line in lines:
         start, here = here, here + len(line)
         if not line.strip():
             continue
         shown = line.rstrip("\r\n")
-        alone = _ALONE_RE.fullmatch(shown) if left and len(shown) <= _ALONE_LINE_CAP else None
+        pattern = _STEAM_ALONE_RE if steam else _ALONE_RE
+        alone = pattern.fullmatch(shown) if left and len(shown) <= _ALONE_LINE_CAP else None
         if alone is not None:
-            if not checkout or _digits_alone(alone.group("code")):
-                found.append((start + alone.start("code"), start + alone.end("code")))
+            kind = alone.lastgroup                       # "code", "spaced" or "steam"
+            if not checkout or _digits_alone(alone.group(kind)):
+                found.append((start + alone.start(kind), start + alone.end(kind)))
             left -= 1
             continue
         stripped = shown.rstrip()
         yours = _YOUR_CODE_TALK_RE.search(stripped)
         talk = any(not _a_place_s_code(stripped, said.start()) for said in _SIGN_IN_TALK_RE.finditer(stripped))
         named = yours is not None and not _another_code(yours.group("words"))
-        if talk and _SHOP_TALK_RE.search(stripped) is None or named:
+        guarded = _STEAM_TALK_RE.search(stripped) is not None
+        if talk and _SHOP_TALK_RE.search(stripped) is None or named or guarded:
+            steam = guarded or steam and left > 0
             left = _LINES_AFTER_TALK
             checkout = not named and _CHECKOUT_RE.search(stripped) is not None
         elif _OTHER_NUMBER_RE.search(stripped) is not None:
@@ -1307,9 +1349,46 @@ def _codes_alone(text: str) -> list[tuple[int, int]]:
     return found
 
 
+def _backup_codes(text: str) -> list[tuple[int, int]]:
+    """Where the codes of a list under "Backup codes" or "Recovery codes" stand: the lines after those words that
+    hold codes and nothing else, up to the first that does not, _BACKUP_CODES_CAP codes at most; or the codes after
+    those words and a colon. Up to _BACKUP_GAP lines of words may come first ("Keep them safe."), and then one code
+    is no list: it may be anything's."""
+    found: list[tuple[int, int]] = []
+    if _BACKUP_TALK_RE.search(text) is None:
+        return found
+    for said in _BACKUP_INLINE_RE.finditer(text):
+        found += [(said.start("list") + item.start("code"), said.start("list") + item.end("code"))
+                  for item in _BACKUP_ITEM_RE.finditer(said.group("list"))]
+    here = count = gap = 0
+    listing = False
+    held: list[tuple[int, int]] = []                     # the first code after a gap, until a second one follows
+    for line in text.splitlines(keepends=True):
+        start, here = here, here + len(line)
+        if not line.strip():
+            continue
+        shown = line.rstrip("\r\n")
+        if listing and len(shown) <= _BACKUP_LINE_CAP and _BACKUP_ROW_RE.fullmatch(shown):
+            for item in _BACKUP_ITEM_RE.finditer(shown):
+                if count < _BACKUP_CODES_CAP:
+                    held.append((start + item.start("code"), start + item.end("code")))
+                    count += 1
+            if not gap or count > 1:
+                found += held
+                held = []
+            continue
+        held = []
+        if _BACKUP_TALK_RE.search(shown) is not None:
+            listing, count, gap = True, 0, 0
+        elif listing:
+            gap += 1
+            listing = not count and gap <= _BACKUP_GAP and _OTHER_NUMBER_RE.search(shown[:_BACKUP_LINE_CAP]) is None
+    return found
+
+
 def _unlabelled_values(text: str) -> list[tuple[int, int]]:
     """Card numbers and one-time codes that no label before them names."""
-    return [*_card_values(text), *_said_codes(text), *_codes_alone(text)]
+    return [*_card_values(text), *_said_codes(text), *_codes_alone(text), *_backup_codes(text)]
 
 
 def _invisible_spots(text: str) -> list[int]:
@@ -1371,9 +1450,10 @@ def scrub_secrets(text: Any) -> tuple[str, int]:
     masked number under a card's or an account's label, is no secret, whatever its label; nor is a postal code. With no
     label before it: a payment card's number (_card_values: a network's prefix and length, and Luhn's check), a code a
     sentence names (_said_codes: "482913 is your verification code", "Your code is 482913", "Use 482913 to sign in") and
-    a code alone on its line under words about a sign-in code (_codes_alone). Not a promise about everything: a password
-    in a longer sentence stays what it is. Read as it will arrive, invisible characters aside. Bounded: every pattern
-    looks at a bounded stretch, or a run it then moves past."""
+    a code alone on its line under words about a sign-in code (_codes_alone), and the codes of a list of backup codes
+    (_backup_codes). Not a promise about everything: a password in a longer sentence stays what it is. Read as it will
+    arrive, invisible characters aside. Bounded: every pattern looks at a bounded stretch, or a run it then moves
+    past."""
     if not isinstance(text, str) or not text:
         return text if isinstance(text, str) else "", 0
     spots = _invisible_spots(text)
