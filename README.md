@@ -5769,7 +5769,7 @@ Settings > Ask says whether it answers ("Answers on this PC") and which models
 are installed ("Model on this PC").
 
 **Which model answers.** It is picked each time, from the graphics card's free
-memory: `qwen3.5:9b` on the card with 7.0 GB free (6.25 GB when no game is
+memory: `qwen3.5:9b` on the card with 7.0 GB free (5.9 GB when no game is
 running), else `qwen3.5:2b` on the card with 3.8 GB free, else `qwen3.5:2b` on
 the processor, so that a game keeps its room on the card. A game counts as
 running when a program on Windows' own list of your games is, even behind other
@@ -5794,6 +5794,10 @@ answer and, with a model ready, this PC takes over. To tell, Jarvis may open a
 plain connection to `api.anthropic.com` (or your HTTPS proxy), sending nothing.
 The same goes for reading your calendar first: if that hangs and Claude can't be
 reached either, this PC answers without the calendar and says so.
+The briefing's rundown stops early in the same way, so a question asked meanwhile
+is not held up: Jarvis's own ranking shows, and Claude makes the rundown again once
+it has answered a request, or (at most twice for a page) after a later calendar
+read. A Claude that is only slow or busy is still waited for.
 For the next 30 seconds after Claude couldn't be used (a plan limit: until it
 resets, at most 5 minutes), with a model ready, a new request goes straight to
 this PC without asking Claude.

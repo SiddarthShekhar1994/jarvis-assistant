@@ -1204,6 +1204,7 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
     turns = 0
     output = False       # an event other than Claude Code's own start came
     retried = False      # Claude Code said it is trying the server again (system/api_retry)
+    served = False       # ... and its server gave an error at one of them
     due: AskFailure | None = None        # ... and the early stop that calls for, until due_until
     due_until = 0.0
     try:
@@ -1274,6 +1275,9 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
             elif unreachable is not None and not output and event.get("subtype") == "api_retry":
                 retried = True
                 due, due_until = _retry_stop(event), clock() - started + RETRY_HOLD_S
+                served = served or isinstance(event.get("error_status"), int)
+                if served and not getattr(unreachable, "busy_stops", True):
+                    due = None           # the rundown: Claude's server is there, only busy
             if event.get("type") == "stream_event":
                 if watch is not None:
                     try:

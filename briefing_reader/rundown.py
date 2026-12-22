@@ -95,7 +95,7 @@ import tempfile
 import threading
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -146,6 +146,7 @@ KIND_EXTRACURRICULAR, KIND_PERSONAL, KIND_ADMIN = "extracurricular", "personal",
 KINDS = (KIND_SCHOOL, KIND_CAREER, KIND_JOB, KIND_EXTRACURRICULAR, KIND_PERSONAL, KIND_ADMIN)
 DEFAULT_IGNORE = ("Ignore",)
 DEFAULT_TIMEOUT_S = 90.0
+OFFLINE_REASON = "offline"      # Rundown.reason: Claude couldn't be reached
 DAY_KEY_PREFIX = "day:"
 CAREER_GROUP_KEY = "career:overdue"   # the one card of the overdue career to-dos (career.GROUP_PREFIX)
 TODAY_GROUP_PREFIX = "today:"
@@ -1964,9 +1965,12 @@ def schema_text() -> str:
 
 
 def _claude_rundown(request: RundownRequest, engine: ClaudeEngine | None, *, ask_enabled: bool, timeout_s: float,
-                    cancel: threading.Event | None) -> tuple[Rundown | None, str]:
-    """(the Claude rundown, "") or (None, why not: a fixed word)."""
+                    cancel: threading.Event | None,
+                    run_text: Callable[..., Any] | None = None) -> tuple[Rundown | None, str]:
+    """(the Claude rundown, "") or (None, why not: a fixed word). ``run_text``: AskPlanner.run_text, which stops early
+    when Claude can't be reached (None: the engine's own)."""
     from .ask import cli
+    from .ask.stream import OFFLINE
     from .desktop.backend import real_backend_blocked
 
     if not ask_enabled:
@@ -1979,12 +1983,15 @@ def _claude_rundown(request: RundownRequest, engine: ClaudeEngine | None, *, ask
     if cancel is not None and cancel.is_set():
         return None, "cancelled"
     try:
-        result = engine.run_text(request.prompt, prompt_file=PROMPT_FILE, schema=schema_text(), read=_read_result,
-                                 timeout_s=timeout_s, cancel=cancel, what="briefing rundown")
+        result = (run_text or engine.run_text)(request.prompt, prompt_file=PROMPT_FILE, schema=schema_text(),
+                                               read=_read_result, timeout_s=timeout_s, cancel=cancel,
+                                               what="briefing rundown")
     except Exception as exc:  # noqa: BLE001 - a failed run falls back, it never stops the briefing
         logger.warning("Rundown: the Claude run failed (%s)", type(exc).__name__)
         return None, "error"
     if result.failure is not None:
+        if result.failure.kind == OFFLINE:
+            return None, OFFLINE_REASON          # made again once Claude is back (rundown_ui.remake_offline)
         return None, result.failure.detail or result.failure.kind
     raw = result.answer
     if not isinstance(raw, _RawAnswer):
@@ -2020,15 +2027,17 @@ def cached_rundown(request: RundownRequest, cache: RundownCache | None, *, answe
 
 def make_rundown(request: RundownRequest, *, engine: ClaudeEngine | None = None, ask_enabled: bool = True,
                  timeout_s: float = DEFAULT_TIMEOUT_S, cancel: threading.Event | None = None,
-                 cache: RundownCache | None = None, force: bool = False) -> Rundown:
+                 cache: RundownCache | None = None, force: bool = False,
+                 run_text: Callable[..., Any] | None = None) -> Rundown:
     """The rundown of this page (see the module docs): the cache's, else Claude's, else the fallback; with the
-    saved answers applied. Never raises for a failed run. ``force``: run again even when the cache has this page."""
+    saved answers applied. Never raises for a failed run. ``force``: run again even when the cache has this page.
+    ``run_text``: see _claude_rundown."""
     if not force:
         cached = cached_rundown(request, cache)
         if cached is not None:
             return cached
     rundown, why = _claude_rundown(request, engine, ask_enabled=ask_enabled, timeout_s=float(timeout_s),
-                                   cancel=cancel)
+                                   cancel=cancel, run_text=run_text)
     if rundown is None:
         fallback = fallback_rundown(request, reason=why)
         logger.info("Rundown: Jarvis's own ranking (%s): %s", why or "-", fallback.counts)

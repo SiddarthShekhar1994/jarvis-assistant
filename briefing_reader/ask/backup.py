@@ -5,6 +5,7 @@ a run has said nothing; stream.run_cli stops the run early on a no.
 ``DownMemory``: Claude just couldn't be used, so the next Ask goes straight to this PC for a little while.
 ``caps_words``: why Ask's own count refused, for the label.
 ``capped`` and ``Gate``: the calendar read for the model on this PC, given up on when it is slow.
+``unreachable_text``: the briefing rundown's run, stopped early the same way.
 ``while_reachable``: a Google read before Claude's run, given up on once Claude can't be reached either.
 
 Nothing here logs anything but error types.
@@ -89,7 +90,8 @@ class Reach:
         self.trusted = True
         self.begin()
 
-    def begin(self) -> Reach:
+    def begin(self, *, busy_stops: bool = True) -> Reach:
+        self.busy_stops = busy_stops         # False (the rundown): a busy server is not an unreachable one
         self._started: float | None = None
         self._connected = threading.Event()
         self._failed = threading.Event()
@@ -271,6 +273,18 @@ def capped(work: Callable[[], Any], cap_s: float, cancel: threading.Event | None
     while not done.wait(0.05) and time.monotonic() < until and not (cancel is not None and cancel.is_set()):
         pass
     return found[0] if done.is_set() and found else None
+
+
+def unreachable_text(engine: Any, reach: Reach | None, down: DownMemory, prompt: str, **run: Any) -> RunResult:
+    """``engine.run_text`` (the briefing rundown) stopped early as an Ask is when Claude can't be reached (``reach``: the
+    planner's, None while the model on this PC may not answer), and the next Ask knows it. A reachable Claude is waited
+    for however slow or busy, and only "can't be reached" is remembered: any other failure may be this one run's."""
+    if reach is None:
+        return engine.run_text(prompt, **run)
+    result = engine.run_text(prompt, unreachable=reach.begin(busy_stops=False), **run)
+    down.note(result, mark=result.failure is not None and result.failure.kind == OFFLINE)
+    reach.answered(result)
+    return result
 
 
 def unreachable_result() -> RunResult:

@@ -186,7 +186,7 @@ class RemakeTests(unittest.TestCase):
         self.assertEqual(fake.started, [("k", "request")])
 
     def test_claude_or_other_fallbacks_are_kept(self) -> None:
-        for origin, reason in (("claude", ""), ("fallback", "limit"), ("fallback", "error")):
+        for origin, reason in (("claude", ""), ("fallback", "limit"), ("fallback", "error"), ("fallback", "offline")):
             fake = self.controller(origin, reason)
             self.assertFalse(fake.remake())
             self.assertEqual(fake.started, [])
