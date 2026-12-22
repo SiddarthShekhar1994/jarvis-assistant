@@ -1102,6 +1102,15 @@ class DriveSession(WebSession):
         control = self._lookup(ref)
         return control.name if control is not None else ""
 
+    def known_as(self, ref: Any) -> tuple[str, str, str, bool]:
+        """(the page's address, the control's role, its name, whether no other control listed there has both): what tells
+        one control from another when a page renumbers its refs (agent.repeats). Empty when ``ref`` is not listed."""
+        control, tab = self._lookup(ref), self._active
+        if control is None or tab is None or tab.book is None:
+            return "", "", "", False
+        twins = sum(1 for other in tab.book.controls if (other.role, other.name) == (control.role, control.name))
+        return tab.address(), control.role, control.name, twins == 1
+
     def host_shown(self) -> str:
         tab = self._active
         return _host_of(tab.address()) if tab is not None else ""

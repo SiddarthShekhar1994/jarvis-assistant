@@ -336,6 +336,14 @@ def card_message(state: Any, ending: str) -> str:
     return CARD_DONE_TEXT.format(what=_card_counts(state, outcome))
 
 
+def card_done(state: Any, ending: str) -> int:
+    """How many rows of a file card's batch were really carried out: 0 at any other end."""
+    outcome = getattr(state, "outcome", None)
+    if ending != CARD_CARRIED or outcome is None or getattr(outcome, "code", ""):
+        return 0
+    return len(state.done_numbers())
+
+
 def _card_counts(state: Any, outcome: Any) -> str:
     done = len(state.done_numbers())
     chosen = len(state.chosen)
@@ -1747,7 +1755,8 @@ class OwnerAccess:
             return error(CARD_NOT_SHOWN_TEXT, DESK_GONE)
         logger.info("Agent %s: %d card(s) wait in Approvals (%d refused)", self.run_id or "-", len(valid), len(reasons))
         text = ACTION_WAIT_TEXT.format(count=_count_of(len(valid), "line is", "lines are"))
-        return ToolResult(" ".join([text, *reasons]), code=WAITING, note=f"{_count_of(len(valid), 'card')} waiting")
+        return ToolResult(" ".join([text, *reasons]), code=WAITING, note=f"{_count_of(len(valid), 'card')} waiting",
+                          made=tuple(card.kind for card in valid))
 
 
 ERROR_CODES.update({OFF: "the owner turned this off", CAP: "that was the most for one task",
