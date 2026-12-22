@@ -1160,6 +1160,8 @@ def main(case: str) -> dict[str, Any]:
         report.update(canvas_resting_case(make, wait_until, pump, main_world, settle_end))
     elif case == "send_these":
         report.update(send_these_case(make, wait_until, pump, main_world, settle_end))
+    elif case == "followup_rows":
+        report.update(followup_rows_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_now":
         report.update(canvas_now_case(make, wait_until, pump, main_world, settle_end))
     elif case == "canvas_now_open":
@@ -5159,6 +5161,123 @@ def send_these_case(make: Any, wait_until: Any, pump: Any, main_world: Any, sett
     report["blocked"] = counts.get("blocked", {})
     report["messages_refused"] = {key: value for key, value in counts.items() if key.startswith("refused:")}
     report["console"] = {key: value for key, value in counts.items() if key.startswith("console:")}
+    settle_end(report, board)
+    return report
+
+
+FOLLOWUP_LOOK = r"""JSON.stringify((function () {
+  return Array.prototype.map.call(document.querySelectorAll('#board .ml-row'), function (row) {
+    var frame = row.closest('.frame');
+    return {frame: frame.getAttribute('aria-labelledby').replace('title-', ''), role: row.getAttribute('role'),
+            tab: row.getAttribute('tabindex'), cursor: getComputedStyle(row).cursor,
+            outline: getComputedStyle(row).outlineStyle, attrs: Array.prototype.map.call(row.attributes,
+              function (a) { return a.name; }).sort()};
+  });
+})())"""
+
+
+def followup_rows_case(make: Any, wait_until: Any, pump: Any, main_world: Any, settle_end: Any) -> dict[str, Any]:
+    """The FOLLOW-UPS frame's rows in the real page: a row with a ref is a button for the pointer and the keyboard and
+    posts "followup" with the frame and the ref only; a script's click is dropped; a mail list without refs is as it
+    was; hostile refs are refused."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from briefing_reader.board import frames as board_frames
+    from briefing_reader.followups import OWED, WAITING, FollowupItem
+
+    report: dict[str, Any] = {}
+    host, board = _canvas2_start(make, wait_until, pump, CANVAS3_SIZE)
+    report["ready"] = board.is_ready()
+    board.set_motion("off")
+    asked: list[list[str]] = []
+    opened: list[str] = []
+    board.followupRequested.connect(lambda frame_id, ref: asked.append([frame_id, ref]))
+    board.openRequested.connect(opened.append)
+    items = [FollowupItem("0123456789abcdef", "k1", WAITING, "work", thread_id="t", last_gmail_id="g", who="Ana Example", subject="Lab budget"),
+             FollowupItem("fedcba9876543210", "k2", OWED, "work", thread_id="u", last_gmail_id="h", who="Ben Example", subject="Room booking")]
+    follow = board_frames.from_followups(items, frame_id="m1").messages[0]
+    plain = {"type": "frame", "id": "m2", "kind": "mail_list", "title": "Unread", "meta": "1 unread", "status": "ok",
+             "status_text": "", "status_meta": "", "waits": "", "changed": False, "pinned": False, "closed": False,
+             "body": {"rows": [{"sender": "Cleo Example", "time": "", "subject": "Poster", "meta": "", "unread": True}]}}
+    _canvas2_put(board, [dict(follow), plain])
+    pump(0.8)
+    target = board.web_view().focusProxy()
+
+    def middle(selector_index: int) -> QPoint:
+        at = json.loads(main_world(board, "JSON.stringify((function () { var r = document.querySelectorAll("
+                                          "'#board .ml-row')[%d].getBoundingClientRect(); return {x: r.left + r.width / 2,"
+                                          " y: r.top + r.height / 2}; })())" % selector_index))
+        return QPoint(int(at["x"]), int(at["y"]))
+
+    def click(index: int, button: Any = Qt.MouseButton.LeftButton) -> None:
+        QTest.mouseClick(target, button, Qt.KeyboardModifier.NoModifier, middle(index))
+        pump(0.3)
+
+    def key(name: Any, modifier: Any = Qt.KeyboardModifier.NoModifier) -> list[list[str]]:
+        del asked[:]
+        QTest.keyClick(target, name, modifier)
+        pump(0.3)
+        return list(asked)
+
+    report["look"] = json.loads(main_world(board, FOLLOWUP_LOOK))
+    main_world(board, "document.querySelector('#board .ml-row.opens').click(); 1")
+    pump(0.2)
+    report["script_click"] = list(asked)
+    click(0)
+    report["click"] = list(asked)
+    del asked[:]
+    click(1)
+    report["click_second"] = list(asked)
+    del asked[:]
+    click(0, Qt.MouseButton.RightButton)
+    report["right_click"] = list(asked)
+    del asked[:]
+    click(2)
+    report["plain_click"] = list(asked)
+    main_world(board, "document.querySelectorAll('#board .ml-row')[0].focus(); 1")
+    pump(0.2)
+    report["enter"] = key(Qt.Key.Key_Return)
+    report["focus_outline"] = json.loads(main_world(board, FOLLOWUP_LOOK))[0]["outline"]     # (once a key was used)
+    report["space"] = key(Qt.Key.Key_Space)
+    report["menu_key"] = key(Qt.Key.Key_Menu)
+    report["shift_f10"] = key(Qt.Key.Key_F10, Qt.KeyboardModifier.ShiftModifier)
+    report["letter"] = key(Qt.Key.Key_A)
+    report["opened_big"] = list(opened)
+
+    def focused() -> str:
+        return main_world(board, "(function () { var a = document.activeElement; if (!a || a === document.body) "
+                                 "{ return 'body'; } var s = a.querySelector('.ml-sender'); return a.classList.contains("
+                                 "'ml-row') ? s.textContent : a.tagName; })()")
+
+    def redraw(*names: str) -> str:
+        rows = [FollowupItem("%016x" % (ord(name[0]) * 7), "k", WAITING, "work", thread_id="t", last_gmail_id="g",
+                             who=name, subject="x") for name in names]
+        built = board_frames.from_followups(rows, frame_id="m1", empty="" if rows else "scanning...").messages[0]
+        board.apply(dict(built, group="g1"))
+        pump(0.3)
+        return focused()
+
+    def focus_row(index: int) -> None:
+        main_world(board, "document.querySelectorAll('#board .ml-row.opens')[%d].focus(); 1" % index)
+        pump(0.1)
+
+    redraw("Ana", "Ben", "Cleo", "Dev")
+    focus_row(1)
+    report["kept"] = [redraw("Ana", "Ben", "Cleo", "Dev", "Eve"), redraw("Cleo", "Ben", "Ana"), redraw("Ben", "Cleo")]
+    report["next"] = redraw("Cleo", "Dev")                                   # Ben left: the row after it
+    focus_row(1)
+    report["before"] = redraw("Cleo", "Eve")                                 # Dev left, nothing after: the one before
+    report["none_left"] = redraw()
+    base = dict(follow, id="m9", changed=False, pinned=False, closed=False)
+    row = {"sender": "x", "time": "", "subject": "y", "meta": "", "unread": False}
+    tries = {"short": "0123", "upper": "0123456789ABCDEF", "number": 7, "empty": "", "ok": "0123456789abcdef"}
+    hostile = [dict(base, body={"rows": [dict(row, ref=ref)]}) for ref in tries.values()]
+    report["page_refused"] = dict(zip(tries, json.loads(main_world(
+        board, "JSON.stringify(%s.map(function (m) { return board.apply(JSON.stringify(m)); }))" % json.dumps(hostile)))))
+    counts = board.counts()
+    report["blocked"] = counts.get("blocked", {})
+    report["messages_refused"] = {name: value for name, value in counts.items() if name.startswith("refused:")}
     settle_end(report, board)
     return report
 

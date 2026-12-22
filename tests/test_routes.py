@@ -210,6 +210,23 @@ class FollowupsRouteTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(route(text, self.FLAGS).kind, ROUTE_FOLLOWUPS)
 
+    def test_which_side_a_typed_question_asks_about(self) -> None:
+        from briefing_reader.ask.routes import followups_asked
+        from briefing_reader.followups import OWED, WAITING
+
+        for side, texts in ((OWED, ("who am I still waiting on a reply from? check my sent emails from the last 3 weeks",
+                                    "what am I waiting on?", "who owes me a reply?", "who hasn\u2019t replied to me",
+                                    "who haven't replied to me", "what replies am I waiting for?")),
+                            (WAITING, ("who do I owe a reply to?", "who do I still owe an answer",
+                                       "what replies do I owe?", "who haven't I replied to?", "what's waiting on me?",
+                                       "anyone I still need to reply to", "anyone waiting on me?")),
+                            ("", ("any follow-ups?", "my follow-ups", "what follow-ups do I have?",
+                                  "do I have any follow-ups?"))):
+            for text in texts:
+                with self.subTest(text=text):
+                    self.assertEqual(route(text, self.FLAGS).kind, ROUTE_FOLLOWUPS)
+                    self.assertEqual(followups_asked(text), side)
+
     def test_never_a_followups_route(self) -> None:
         for text in ("follow up with Ana", "remember to follow up", "what's waiting on Ana?", "who owes me money",
                      "web: any follow-ups?", "plan my day"):

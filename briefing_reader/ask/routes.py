@@ -201,6 +201,25 @@ def _followups_tail_ok(tail: str) -> bool:
     return only_filler(rest) if days is not None else only_filler(words, polite_only=True)
 
 
+_ASKED_OWED_RE = re.compile(
+    r"\b(?:am\s+i\s+(?:still\s+)?waiting|i'?m\s+(?:still\s+)?waiting|owes\s+me"
+    r"|(?:has|have)" + _NEVER + r"\s+(?:replied|responded|answered|got(?:ten)?\s+back))\b", re.IGNORECASE)
+_ASKED_WAITING_RE = re.compile(
+    r"\b(?:do\s+i\s+(?:still\s+)?owe|(?:haven't|havent|have\s+not)\s+i|waiting\s+on\s+me"
+    r"|i\s+(?:still\s+)?(?:need|have|ought)\s+to)\b", re.IGNORECASE)
+
+
+def followups_asked(text: str) -> str:
+    """Which side of the follow-up list a typed question asks about: followups.OWED (a reply the owner waits for),
+    followups.WAITING (one the owner owes), "" for the list as a whole."""
+    from ..followups import OWED, WAITING
+
+    words = " ".join(str(text or "").replace("\u2019", "'").split())
+    if _ASKED_OWED_RE.search(words):
+        return OWED
+    return WAITING if _ASKED_WAITING_RE.search(words) else ""
+
+
 def _plan_part(what: str) -> str:
     words = " ".join(what.casefold().split())
     if words.endswith("tomorrow"):

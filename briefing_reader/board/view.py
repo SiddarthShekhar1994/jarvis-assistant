@@ -12,6 +12,7 @@ its place when it can't be.
                           keyboard focus: its Bring back stays offered), retryRequested(id) (a failed frame's Try
                           again: only one the app sent with "retry", once per sending), todoRequested(id, key, done) (the
                           box of a to-do frame's row: ticked or not), goItemRequested(id, token) (a to-do row's Go: the app holds the link),
+                          followupRequested(id, ref) (a press on a FOLLOW-UPS row: the app shows that row's menu),
                           laterRequested / scheduleRequested / nextUndoRequested (a NEXT UP row's Later and Schedule, the toast's Undo),
                           keepBlockRequested(id, refs) (Keep on the Today strip's suggested blocks), hackathonRequested(id, ref, key)
                           (a Hackathons card's Not for me; its Later is laterRequested),
@@ -548,6 +549,7 @@ class BoardView(QWidget):
     briefingRequested = Signal(str, int, str, str)   # a briefing frame's button: the frame, its row, the word
     #                                                  (BRIEFING_ACTS) and the row's token
     goItemRequested = Signal(str, str)               # a to-do row's Go: the frame, the row's Go token (the app holds the link)
+    followupRequested = Signal(str, str)             # a FOLLOW-UPS row's press: the frame, the row's ref (the app's menu)
     laterRequested = Signal(str, str, str, str)      # a NEXT UP row's Later: the frame, the row's ref, a choice word, a picked time
     scheduleRequested = Signal(str, str, int, str)   # ... its Schedule: the frame, the ref, an offered slot's index (-1 none), a picked time
     nextUndoRequested = Signal(str)                  # the toast's Undo: its token
@@ -1232,6 +1234,8 @@ class BoardView(QWidget):
             self.todoRequested.emit(request.frame_id, request.key, request.on)
         elif kind == "go_item":
             self.goItemRequested.emit(request.frame_id, request.token)
+        elif kind == "followup":
+            self.followupRequested.emit(request.frame_id, request.ref)
         elif kind == "later":
             self.laterRequested.emit(request.frame_id, request.ref, request.when, request.at)
         elif kind == "schedule":

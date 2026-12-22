@@ -432,6 +432,26 @@ class FollowupTests(unittest.TestCase):
         timeless = frame_of(frames.from_followups(items, frame_id="f2"))
         self.assertEqual([row["time"] for row in timeless["body"]["rows"]], ["", ""])
 
+    def test_more_follow_ups_than_it_holds_show_both_kinds_the_asked_one_first(self) -> None:
+        def shown(waiting: int, owed: int, first: str = "") -> tuple:
+            items = [self.item(WAITING, f"W{n}", "s", 2) for n in range(waiting)]
+            items += [self.item(OWED, f"O{n}", "s", 2) for n in range(owed)]
+            frame = frame_of(frames.from_followups(items, frame_id="f1", now=NOW, first=first))
+            rows = frame["body"]["rows"]
+            self.assertEqual(frame["meta"], persona.followups_meta(waiting, owed))
+            return [row["sender"] for row in rows if row["sender"]], rows[-1]["meta"]
+
+        self.assertEqual(shown(20, 6), (["W0", "W1", "W2", "W3", "O0", "O1", "O2"], "+19 MORE"))
+        self.assertEqual(shown(20, 6, OWED), (["O0", "O1", "O2", "O3", "W0", "W1", "W2"], "+19 MORE"))
+        self.assertEqual(shown(20, 1, OWED), (["O0", "W0", "W1", "W2", "W3", "W4", "W5"], "+14 MORE"))
+        self.assertEqual(shown(1, 20), (["W0", "O0", "O1", "O2", "O3", "O4", "O5"], "+14 MORE"))
+        self.assertEqual(shown(0, 9)[0], [f"O{n}" for n in range(7)])
+        self.assertEqual(shown(2, 2, OWED)[0], ["O0", "O1", "W0", "W1"])                # all of them: no "+N MORE"
+
+    def test_an_empty_follow_ups_list_can_say_why(self) -> None:
+        frame = frame_of(frames.from_followups([], frame_id="f3", empty=persona.FOLLOWUPS_OFF_LINE))
+        self.assertEqual((frame["status"], frame["status_text"]), ("empty", persona.FOLLOWUPS_OFF_LINE))
+
     def test_none_is_the_empty_state_and_hostile_subjects_are_words(self) -> None:
         empty = frame_of(frames.from_followups([], frame_id="f3"))
         self.assertEqual((empty["status"], empty["status_text"]), ("empty", persona.FOLLOWUPS_EMPTY))

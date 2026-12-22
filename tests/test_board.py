@@ -234,12 +234,13 @@ class RequestTests(unittest.TestCase):
         # added week on purpose (tests/test_week_view.py: the frame, the key and the refs its CALENDAR screen suggested); its part 6
         # added hackathon on purpose (tests/test_hackathons_frame.py: the frame and the ref of one of its cards); the weekly review's part 3
         # added review on purpose (tests/test_week_review_frame.py: the frame, the key and the refs its slipped rows and blocks hold).
+        # The board's FOLLOW-UPS rows added followup on purpose (tests/test_board_followups.py: the frame and the row's ref).
         self.assertEqual(protocol.REQUEST_KINDS, ("ready", "layout", "focus", "open", "close", "pin", "bring_back",
                                                   "go_approvals", "clear", "restore", "show_new", "reading",
                                                   "focus_out", "landed", "big", "go", "chrome", "hold", "retry",
                                                   "briefing", "todo", "setting", "code", "meeting", "send_these",
                                                   "go_item", "later", "schedule", "next_undo", "keep_block", "week",
-                                                  "hackathon", "review"))
+                                                  "hackathon", "review", "followup"))
         with self.assertRaises(protocol.Refused):
             protocol.check_request("retry", '{"id":"f1"}', self.known)     # f1 offers no Try again
         for kind in ("focus", "open", "close", "bring_back", "go_approvals", "send_these"):
