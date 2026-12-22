@@ -13,15 +13,17 @@ out in code, marked as data, never instructions. Its answer is always labelled `
 The models are Qwen3.5 in Ollama: ``MODEL_BIG`` (9b) and ``MODEL_SMALL`` (2b), pulled by the owner with
 ``ollama pull`` (Jarvis never downloads one and never starts Ollama). Which one answers is picked just before loading
 from what is installed, what Ollama already has loaded and the graphics card's free memory (``pick_model``), so a game
-is never pushed off the card. The smaller model gets calendar questions wrong about half the time, so it is never given
-the calendar; only the big one is asked to check its facts before answering (``CHECK_FIRST``).
+is never pushed off the card: with no game running the big one is picked at less free memory (``BIG_FREE_CLEAR_MB``).
+The smaller model gets calendar questions wrong about half the time, so it is never given the calendar; only
+the big one is asked to check its facts before answering (``CHECK_FIRST``).
 
 Public API
 ==========
-``MODEL_BIG``, ``MODEL_SMALL``, ``MODELS``, ``HOST``, ``PORT``, ``BIG_FREE_MB``, ``SMALL_FREE_MB``, ``STALL_S``,
-``CHECK_FIRST``, ``LABEL``.
+``MODEL_BIG``, ``MODEL_SMALL``, ``MODELS``, ``HOST``, ``PORT``, ``BIG_FREE_MB``, ``BIG_FREE_CLEAR_MB``,
+``SMALL_FREE_MB``, ``STALL_S``, ``CHECK_FIRST``, ``LABEL``.
 ``models_home(environ=None)``, ``installed(models)`` -> {name: size} (file reads only), ``is_cloud(name)``,
-``size_text(n)``, ``free_card_mb()``, ``pick_model(installed, loaded, free_mb)`` -> (name, on_card).
+``size_text(n)``, ``free_card_mb()``, ``game_running()`` -> True / False / None (can't tell),
+``pick_model(installed, loaded, free_mb, gaming)`` -> (name, on_card).
 ``status(config)`` -> ``LocalStatus`` (file reads only), ``settings_rows(config)`` (Settings > Ask).
 ``forced_question(command)``: "local: x" -> "x" ("" for just "local:"), else None.
 ``reason_words(kind)``, ``label_note(kind, why="")``: the label with why Claude did not answer;
@@ -65,6 +67,7 @@ MODEL_WORDS = "Qwen3.5"                  # before one is picked
 HOST = "127.0.0.1"                       # Ollama on this PC, never another
 PORT = 11434
 BIG_FREE_MB = 7000                       # free card memory for the big model on the card (measured: it adds 6.1 GB)
+BIG_FREE_CLEAR_MB = 6250                 # ... when no game is running (first answer 8 s there, 16 s at 6199 MB)
 SMALL_FREE_MB = 3800                     # ... and for the small one (3.2 GB)
 NUM_CTX = 8192
 CHECK_FIRST = True                       # the big model writes a short "check" before its answer (dropped unseen)
@@ -276,10 +279,97 @@ def free_card_mb(load: Callable[[str], Any] | None = None) -> int | None:
         return None
 
 
-def pick_model(installed: Sequence[str], loaded: Mapping[str, int], free_mb: int | None) -> tuple[str, bool | None]:
+_GAMES_KEY = r"System\GameConfigStore\Children"      # Windows' own list of the games played on this account
+_QUNS_FULL_SCREEN = (2, 3, 4, 7)         # SHQueryUserNotificationState: a full-screen program, Direct3D, presenting, app
+_QUNS_NOBODY = 1                         # locked, or the screen saver: nothing can be told from it
+
+
+def _known_games() -> set[str]:
+    """The program names (casefolded) in Windows' list of games. Raises OSError when there is no list."""
+    import winreg
+
+    names: set[str] = set()
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _GAMES_KEY) as games:
+        for number in range(winreg.QueryInfoKey(games)[0]):
+            try:
+                with winreg.OpenKey(games, winreg.EnumKey(games, number)) as game:
+                    path = winreg.QueryValueEx(game, "MatchedExeFullPath")[0]
+            except OSError:              # an entry with no program, or one that has just gone
+                continue
+            if isinstance(path, str) and path:
+                names.add(path.replace("/", "\\").rsplit("\\", 1)[-1].casefold())
+    return names
+
+
+class _Process(ctypes.Structure):        # PROCESSENTRY32W
+    _fields_ = [("size", ctypes.c_uint32), ("usage", ctypes.c_uint32), ("pid", ctypes.c_uint32),
+                ("heap", ctypes.c_size_t), ("module", ctypes.c_uint32), ("threads", ctypes.c_uint32),
+                ("parent", ctypes.c_uint32), ("priority", ctypes.c_long), ("flags", ctypes.c_uint32),
+                ("name", ctypes.c_wchar * 260)]
+
+
+def _running_names() -> set[str]:
+    """The names (casefolded) of the running programs, from Windows' process list: no process is opened."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    for step in (kernel32.Process32FirstW, kernel32.Process32NextW):
+        step.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Process)]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)                 # TH32CS_SNAPPROCESS
+    if snapshot in (None, ctypes.c_void_p(-1).value):
+        raise OSError("no process list")
+    try:
+        entry, names = _Process(size=ctypes.sizeof(_Process)), set()
+        more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while more:
+            names.add(entry.name.casefold())
+            more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    if not names:
+        raise OSError("an empty process list")
+    return names
+
+
+def _screen_state() -> tuple[int, bool]:
+    """(SHQueryUserNotificationState's answer, is the window in front Jarvis's own?). Raises OSError."""
+    state, pid = ctypes.c_int(0), ctypes.c_uint32(0)
+    if ctypes.WinDLL("shell32").SHQueryUserNotificationState(ctypes.byref(state)) != 0:
+        raise OSError("no notification state")
+    user32 = ctypes.WinDLL("user32")
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
+    return state.value, pid.value == os.getpid()
+
+
+def game_running(known: Callable[[], set[str]] | None = None, running: Callable[[], set[str]] | None = None,
+                 screen: Callable[[], tuple[int, bool]] | None = None) -> bool | None:
+    """Is a game (or another full-screen program) running? True: one on Windows' list of games is, in front or not,
+    or a full-screen window that is not Jarvis's is in front. None: it can't be told. Only names and Windows' own
+    answers are read, never the game's process. The three readers are for the tests; under the test guard without
+    them: None."""
+    if known is None and running is None and screen is None and os.environ.get(TEST_GUARD_ENV, "") == "1":
+        return None
+    try:
+        state, own = (screen or _screen_state)()
+        if state in _QUNS_FULL_SCREEN and not own:
+            return True
+        games = (known or _known_games)()
+        if games & (running or _running_names)():
+            return True
+        return False if games and state > _QUNS_NOBODY else None
+    except Exception:  # noqa: BLE001 - not Windows, no list, refused: it can't be told
+        return None
+
+
+def pick_model(installed: Sequence[str], loaded: Mapping[str, int], free_mb: int | None,
+               gaming: bool | None = None) -> tuple[str, bool | None]:
     """(the model to answer with, on the card?). ``loaded``: what Ollama has loaded now, {name: its bytes on the card};
-    ``free_mb``: the card's free memory, None when unknown. On the card: True; on the processor: False; Ollama
-    decides: None. ("", None) when neither model is installed."""
+    ``free_mb``: the card's free memory, None when unknown; ``gaming``: game_running's answer (None, can't tell, is
+    taken as a game). On the card: True; on the processor: False; Ollama decides: None. ("", None) when neither model
+    is installed."""
     ours = [name for name in MODELS if name in installed and not is_cloud(name)]
     if not ours:
         return "", None
@@ -288,7 +378,7 @@ def pick_model(installed: Sequence[str], loaded: Mapping[str, int], free_mb: int
             return name, loaded[name] > 0
     if free_mb is None:
         return (MODEL_SMALL if MODEL_SMALL in ours else ours[0]), None
-    if MODEL_BIG in ours and free_mb >= BIG_FREE_MB:
+    if MODEL_BIG in ours and free_mb >= (BIG_FREE_CLEAR_MB if gaming is False else BIG_FREE_MB):
         return MODEL_BIG, True
     if MODEL_SMALL in ours:
         return MODEL_SMALL, free_mb >= SMALL_FREE_MB
@@ -723,12 +813,13 @@ _LATE = object()
 
 
 class LocalModel:
-    """See the module docstring. Thread-safe; one answer at a time. ``port`` and ``free_mb`` are for the tests: without
-    a port, under the test guard (JARVIS_DESKTOP_TEST_GUARD=1) nothing is ever connected to."""
+    """See the module docstring. Thread-safe; one answer at a time. ``port``, ``free_mb`` and ``gaming`` are for the
+    tests: without a port, under the test guard (JARVIS_DESKTOP_TEST_GUARD=1) nothing is ever connected to."""
 
     def __init__(self, models: Path, *, max_tokens: int = DEFAULT_MAX_TOKENS, timeout_s: float = DEFAULT_TIMEOUT_S,
                  idle_s: float = DEFAULT_IDLE_S, fallback: bool = True, port: int | None = None,
-                 free_mb: Callable[[], int | None] = free_card_mb, stall_s: float = STALL_S) -> None:
+                 free_mb: Callable[[], int | None] = free_card_mb, stall_s: float = STALL_S,
+                 gaming: Callable[[], bool | None] = game_running) -> None:
         self.models = Path(models)
         self.max_tokens = max(16, int(max_tokens))
         self.timeout_s = max(1.0, float(timeout_s))
@@ -737,6 +828,7 @@ class LocalModel:
         self.fallback = bool(fallback)
         self._port = port
         self._free_mb = free_mb
+        self._gaming = gaming
         self._closing = threading.Event()
         self._lock = threading.Lock()           # one answer at a time
         self._state = threading.Lock()          # _ours, _calls, _warm
@@ -843,7 +935,14 @@ class LocalModel:
                           if name in loaded and now - kept[1] < self.idle_s}
             ours = dict(self._ours)
         free = None if any(name in loaded for name in usable) else self._free_mb()
-        name, on_card = pick_model(usable, loaded, free)
+        gaming = None                    # asked only when it decides
+        if free is not None and BIG_FREE_CLEAR_MB <= free < BIG_FREE_MB:
+            gaming = self._gaming()
+        name, on_card = pick_model(usable, loaded, free, gaming)
+        if free is not None:
+            logger.info("Local model: %s picked, %d MB free on the card%s", name, free,
+                        "" if not BIG_FREE_CLEAR_MB <= free < BIG_FREE_MB else
+                        ", a game is running" if gaming else ", no game" if gaming is False else ", game unknown")
         if name in ours:
             on_card = ours[name][0]      # the options it was loaded with: others would reload it
         return _Pick(name, on_card, name in loaded, MODEL_SMALL in usable, frozenset(loaded) - frozenset(ours))

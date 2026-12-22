@@ -5766,12 +5766,17 @@ Settings > Ask says whether it answers ("Answers on this PC") and which models
 are installed ("Model on this PC").
 
 **Which model answers.** It is picked each time, from the graphics card's free
-memory: `qwen3.5:9b` on the card with 7.0 GB free, else `qwen3.5:2b` on the
-card with 3.8 GB free, else `qwen3.5:2b` on the processor, so a game is never
-pushed off the card. A model Ollama already has loaded is used where it is. If
-the larger model, or anything on the card, has not said a word after 20
-seconds, the smaller one answers on the processor instead. Without an NVIDIA
-card the smaller model is used and Ollama decides where it runs.
+memory: `qwen3.5:9b` on the card with 7.0 GB free (6.25 GB when no game is
+running), else `qwen3.5:2b` on the card with 3.8 GB free, else `qwen3.5:2b` on
+the processor, so that a game keeps its room on the card. A game counts as
+running when a program on Windows' own list of your games is, even behind other
+windows, or when a full-screen window that isn't Jarvis's is in front (a game
+launcher's too); when Jarvis can't tell, it keeps to 7.0 GB. A game Windows has
+not listed yet counts only while it is in front, full screen. Jarvis reads
+program names only, never the game. A model Ollama already has loaded is used
+where it is. If the larger model, or anything on the card, has not said a word
+after 20 seconds, the smaller one answers on the processor instead. Without an
+NVIDIA card the smaller model is used and Ollama decides where it runs.
 
 **Memory and time.** The model loads on the first answer and stays loaded for
 `[local_model] idle_minutes` (5), then Ollama frees it. When Jarvis closes it

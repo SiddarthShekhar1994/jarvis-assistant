@@ -10,6 +10,7 @@ import json
 import os
 import select
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -328,6 +329,19 @@ class PickTests(unittest.TestCase):
             with self.subTest(free=free):
                 self.assertEqual(local_llm.pick_model(both, {}, free), expected)
 
+    def test_less_free_memory_will_do_with_no_game_running(self) -> None:
+        both = [BIG, SMALL]
+        for free, gaming, expected in (
+                (6999, False, (BIG, True)), (6349, False, (BIG, True)), (6250, False, (BIG, True)),
+                (6249, False, (SMALL, True)), (3799, False, (SMALL, False)),
+                (6999, True, (SMALL, True)), (6250, True, (SMALL, True)), (7000, True, (BIG, True)),
+                (6999, None, (SMALL, True)), (6250, None, (SMALL, True)), (7000, None, (BIG, True)),
+                (None, False, (SMALL, None))):
+            with self.subTest(free=free, gaming=gaming):
+                self.assertEqual(local_llm.pick_model(both, {}, free, gaming), expected)
+        self.assertEqual(local_llm.pick_model([BIG], {}, 6250, False), (BIG, True))
+        self.assertEqual(local_llm.pick_model([BIG], {}, 6250, True), (BIG, False))
+
     def test_a_loaded_one_is_kept_where_it_is(self) -> None:
         both = [BIG, SMALL]
         self.assertEqual(local_llm.pick_model(both, {BIG: 5_000_000}, 100), (BIG, True))
@@ -358,6 +372,75 @@ class PickTests(unittest.TestCase):
         self.assertIsNone(local_llm.free_card_mb(missing))
         self.assertIsNone(local_llm.free_card_mb(nvml(9)))
         self.assertEqual(local_llm.free_card_mb(nvml(0)), 8000)
+
+
+class GameTests(unittest.TestCase):
+    KNOWN = {"game.exe", "other.exe"}
+    DESKTOP = {"explorer.exe", "playnite.fullscreenapp.exe", "wallpaper32.exe"}
+
+    def running(self, *, known: Any = None, running: Any = None, state: int = 5, own: bool = False) -> bool | None:
+        def reader(value: Any) -> Any:
+            return mock.Mock(side_effect=value) if isinstance(value, Exception) else lambda: value
+
+        return local_llm.game_running(reader(self.KNOWN if known is None else known),
+                                      reader(self.DESKTOP if running is None else running),
+                                      reader((state, own)))
+
+    def test_no_game_on_the_everyday_desktop(self) -> None:
+        self.assertIs(self.running(), False)
+        self.assertIs(self.running(state=6), False)                    # quiet time
+
+    def test_a_game_behind_other_windows_is_running(self) -> None:
+        self.assertIs(self.running(running=self.DESKTOP | {"game.exe"}), True)
+
+    def test_a_full_screen_program_in_front_counts(self) -> None:
+        for state in (2, 3, 4, 7):
+            with self.subTest(state=state):
+                self.assertIs(self.running(state=state), True)
+                self.assertIs(self.running(state=state, own=True), False)          # Jarvis's own full screen
+        self.assertIs(self.running(state=2, own=True, running={"game.exe"}), True)
+
+    def test_what_cannot_be_told_is_unknown(self) -> None:
+        broken = OSError("refused")
+        self.assertIsNone(self.running(known=broken))
+        self.assertIsNone(self.running(running=broken))
+        self.assertIsNone(self.running(known=set()))                   # an empty list says nothing
+        self.assertIsNone(self.running(state=1))                       # locked
+        self.assertIsNone(local_llm.game_running(lambda: self.KNOWN, lambda: self.DESKTOP, mock.Mock(side_effect=broken)))
+
+    def test_the_tests_never_read_this_pc(self) -> None:
+        with mock.patch.dict(os.environ, {local_llm.TEST_GUARD_ENV: "1"}), \
+                mock.patch.object(local_llm, "_screen_state") as screen, \
+                mock.patch.object(local_llm, "_known_games") as known:
+            self.assertIsNone(local_llm.game_running())
+        self.assertEqual((screen.call_count, known.call_count), (0, 0))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_the_list_of_running_programs(self) -> None:
+        self.assertIn(Path(sys.executable).name.casefold(), local_llm._running_names())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_windows_list_of_games(self) -> None:
+        import winreg
+
+        entries = {"a": "C:\\Games\\One\\Game.EXE", "b": None, "c": "D:/two/Other.exe", "d": 7}
+
+        def open_key(_parent: Any, name: str) -> Any:
+            key = mock.MagicMock()
+            key.__enter__.return_value = name
+            return key
+
+        def value(key: str, name: str) -> Any:
+            self.assertEqual(name, "MatchedExeFullPath")
+            if entries[key] is None:
+                raise FileNotFoundError(name)
+            return entries[key], 1
+
+        with mock.patch.multiple(winreg, OpenKey=open_key, QueryInfoKey=lambda _key: (len(entries), 0, 0),
+                                 EnumKey=lambda _key, number: list(entries)[number], QueryValueEx=value):
+            self.assertEqual(local_llm._known_games(), {"game.exe", "other.exe"})
+        with mock.patch.object(winreg, "OpenKey", side_effect=FileNotFoundError):
+            self.assertRaises(OSError, local_llm._known_games)
 
 
 # --------------------------------------------------------------------------
@@ -615,6 +698,22 @@ class ClientTests(ClientCase):
         self.assertEqual((answer.text, answer.model, prompts.models), (ANSWER, SMALL, [SMALL]))
         self.assertNotIn("format", body)
         self.assertNotIn(TITLE, json.dumps(body))
+
+    def test_the_everyday_desktop_gets_the_big_model_and_a_game_keeps_its_memory(self) -> None:
+        for gaming, name in ((False, BIG), (True, SMALL), (None, SMALL)):
+            with self.subTest(gaming=gaming):
+                self.ollama.ps = []                                    # nothing loaded: it picks afresh
+                model = self.model(free=6349, gaming=lambda gaming=gaming: gaming)
+                self.assertEqual(model.answer(Prompts()).model, name)
+
+    def test_a_game_is_looked_for_only_when_it_decides(self) -> None:
+        for free, asked in ((7000, 0), (6999, 1), (6250, 1), (6249, 0), (None, 0)):
+            with self.subTest(free=free):
+                self.ollama.ps = []
+                gaming = mock.Mock(return_value=False)
+                self.model(free=free, gaming=gaming).answer(Prompts())
+                self.assertEqual(gaming.call_count, asked)
+        self.assertIs(local_llm.LocalModel(self.models)._gaming, local_llm.game_running)
 
     def test_no_room_on_the_card_is_the_processor(self) -> None:
         answer = self.model(free=100).answer(Prompts())
