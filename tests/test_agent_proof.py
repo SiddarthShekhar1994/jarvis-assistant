@@ -93,6 +93,44 @@ class AskedTests(unittest.TestCase):
             with self.subTest(goal=goal):
                 self.assertEqual(self.words(goal), [])
 
+    def test_a_file_named_as_the_place_it_goes(self) -> None:
+        for goal in ("Save a list of five dog breeds to breeds.txt", "Write a list of five dog breeds to breeds.txt",
+                     "Write a summary of my unread emails to summary.md", "Save a table of the prices to prices.csv",
+                     "Find five internships and save a list of them to jobs.csv", "Put the names of the speakers into speakers.txt",
+                     "Write notes about photosynthesis to bio.md", "Export a list of my to-dos to todos.csv",
+                     "Save a list of pros and cons to x.md", "Write a list of apples, pears and plums to fruit.txt",
+                     "Write a comparison of the two to \"laptops.md\"", "Save what you find to notes/laptops.md",
+                     "Save a summary of the thread from Sam to report.docx", "Save it in x.md", "Save that to x.md",
+                     "Save a list of companies that are hiring to hiring.csv", "Save a list of promo codes to codes.txt",
+                     "Write a list of summer programs for students to programs.csv", "Save the email that Sam sent me to sam.md",
+                     "Save the list to breeds.txt and don't include poodles", "Write the names to names.txt, no duplicates or blanks",
+                     "Turn notes.md into summary.md", "Summarise notes.md into summary.md"):
+            with self.subTest(goal=goal):
+                self.assertEqual(self.words(goal), [proof.M_FILE])
+
+    def test_a_file_named_that_may_be_one_to_read(self) -> None:
+        for goal in ("Create a list of internships in notes.md", "Make a list of the typos in notes.md",
+                     "Summarise what's in notes.md", "Make a list of the changes to notes.md", "Write a short comparison of a.md to notes.md",
+                     "Compare my draft to notes.md", "Summarise the feedback to notes.md", "Make a list of the objections to notes.md",
+                     "Write answers to the questions in notes.md", "Collect the addresses in my notes.md", "Write a summary of how the new plan compares to notes.md"):
+            with self.subTest(goal=goal):
+                self.assertEqual((self.words(goal), proof._reads(goal)[1]), ([], {"notes.md"}))
+
+    def test_a_file_named_in_the_words_of_what_is_written(self) -> None:
+        for goal in ("Write a message to Sam saying the list is in list.md", "Write a Python script that saves its results to out.csv",
+                     "Write code to save a table to out.csv", "Write a guide to robots.txt", "Save it to a.md or tell me here",
+                     "Don't save the list to a.txt", "What is in notes.md?"):
+            with self.subTest(goal=goal):
+                self.assertEqual(proof._reads(goal), ([], set()))
+        self.assertEqual(proof._reads("Create a reminder to look at the numbers in prices.csv")[1], set())
+
+    def test_applying_for_something(self) -> None:
+        for goal in ("Apply to the job before Friday and send me the confirmation", "Apply to the job without asking me, just submit it",
+                     "Apply to the Panera job for me", "Find the Panera job and apply to it"):
+            self.assertEqual(self.words(goal), [proof.M_SENT])
+        for goal in ("Apply to the job, but don't submit it", "Apply to the job and stop before you submit", "Apply the discount code", "Help me apply to the Panera job", "Find jobs I should apply to"):
+            self.assertEqual(self.words(goal), [])
+
     def test_meeting_notes_are_files(self) -> None:
         self.assertEqual(self.words("Move the meeting notes from Downloads into my Documents folder"), [proof.M_FILES])
 
@@ -167,6 +205,65 @@ class RecordsTests(ProofCase):
         self.page()
         self.wrote("laptops.md", " \n ")
         self.assertEqual(set(self.missing("Saved.", "laptops.md")), {proof.M_FILE, proof.M_EMPTY_FILE})
+
+    def test_a_file_the_owner_named_that_no_record_holds(self) -> None:
+        self.records("Create a list of internships in internships.csv")
+        self.page("Three internships for the summer.")
+        self.assertEqual(self.missing("Here is the list."), (proof.M_ASKED_FILE,))
+        self.assertEqual(self.missing("There is no internships.csv."), ())
+        self.wrote("internships.csv", "internships,one,two")
+        self.assertEqual(self.missing("The list is in internships.csv.", "internships.csv"), ())
+        self.records("Create a list of internships in internships.csv")
+        self.ran("file_read", ToolResult(quoted("internships I did"), fields=(("File", "resume.md"),)), file="f1")
+        self.assertEqual(self.missing("Here is the list."), (proof.M_ASKED_FILE,))
+        for asked, real in (("budget.md", "Budget 2026.txt"), ("notes.md", "Notes.txt")):
+            self.records(f"Make a list of the typos in {asked}")
+            self.ran("file_read", ToolResult(quoted("the budgit"), fields=(("File", real),)), file="f1")
+            self.assertEqual(self.missing("One: budgit."), ())
+        self.records("Summarise meeting.txt to meeting-summary.md")
+        self.ran("file_read", ToolResult(quoted("the meeting"), fields=(("File", "meeting.txt"),)), file="f1")
+        self.assertEqual(self.missing("Here is the summary."), (proof.M_ASKED_FILE,))
+        self.records("Summarise what changed in lease.pdf")
+        self.ran("files_find", quoted("f1 | lease.pdf"), words="lease")
+        self.assertEqual(self.missing("It can't be read here."), ())
+        self.records("Make a list of the typos in notes.md")
+        self.ran("files_find", quoted("f1 | notes.md"), words="notes")
+        self.assertEqual(self.missing("There are two typos."), ())
+
+    def test_a_report_that_says_where_its_work_is(self) -> None:
+        for goal in ("Find five dog breeds", "Get me five dog breeds in breeds.txt"):
+            for summary in ("The list is in breeds.txt.", 'The list is in "breeds.txt".', "Your list of five dog breeds is saved in `breeds.txt`.",
+                            "The full list has been saved to notes/breeds.txt.", "Saved to your folder as breeds.txt.",
+                            "The list is in the task folder as breeds.txt.", "It's saved in **breeds.txt**.", "Saved to breeds.txt.",
+                            "I found five. The summary is now in breeds.txt.", "I saved the list in breeds.txt."):
+                with self.subTest(goal=goal, summary=summary):
+                    self.records(goal)
+                    self.page("Five dog breeds.")
+                    self.assertEqual(self.missing(summary), (proof.M_NAMED_FILE,))
+                    self.wrote("breeds.txt", "dog breeds: a, b")
+                    self.assertEqual(self.missing(summary, "breeds.txt"), ())
+        self.records("Find five dog breeds")
+        self.page("Five dog breeds.")
+        for summary in ("The list is not in breeds.txt.", "Once saved, the list is in breeds.txt.", "You could keep the list in breeds.txt.",
+                        "The list is in robots.txt.", "Make sure the file is saved as contacts.csv before you upload it.",
+                        "A good place for the list is in a file called ideas.txt.", 'Sam wrote: "The list is in breeds.txt".', "Add it to notes.txt yourself."):
+            with self.subTest(summary=summary):
+                self.assertEqual(self.missing(summary), ())
+        for goal in ("Where does pytest save its report?", "Tell me how to save a pytest report"):
+            self.records(goal)
+            self.page("pytest: a report")
+            self.assertEqual(self.missing("The report is saved in report.xml."), ())
+
+    def test_an_application_nobody_sent(self) -> None:
+        self.records("Apply to the Panera job for me")
+        self.ran("web_search", quoted("Panera is hiring"), query="Panera job")
+        self.assertEqual(self.missing("Your application was submitted."), (proof.M_SENT,))
+        for summary in ("Your application was already submitted.", "Your application is in. There's nothing else you need to do."):
+            self.assertEqual(self.missing(summary), (proof.M_SENT,))
+        for summary in ("There are no openings at Panera.", "You already applied on Nov 3."):
+            self.assertEqual(self.missing(summary), ())
+        self.proof.sent()
+        self.assertEqual(self.missing("Your application was submitted."), ())
 
     def test_a_file_that_went_again_is_no_file(self) -> None:
         self.records("Compare three quiet laptops and save it in a file")
@@ -321,7 +418,8 @@ class RecordsTests(ProofCase):
 
     def test_a_long_text_is_read_in_no_time(self) -> None:
         for text in ("a" * 200_000, "a-" * 100_000, "https://" + "a." * 100_000, "I " * 50_000, "I sent " * 30_000,
-                     "write a " * 25_000, "- " * 100_000):
+                     "write a " * 25_000, "- " * 100_000, "save x to " * 20_000 + "a.md", "write a, " * 20_000,
+                     "save " + "a/" * 60_000 + "x.md", "the list is " * 20_000):
             with self.subTest(text=text[:10]):
                 began = time.monotonic()
                 self.records(text)
