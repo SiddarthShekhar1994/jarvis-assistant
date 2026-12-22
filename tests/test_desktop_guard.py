@@ -952,6 +952,10 @@ class UnlabelledSecretTests(unittest.TestCase):
                 ("Backup codes:\n1. 4829 1375          6. 9921 0034", ["4829", "1375", "9921", "0034"]),
                 ("Backup codes:\n| 1. | a1b2c-3d4e5 |\n| 2. | f6g7h-8i9j0 |", ["a1b2c", "3d4e5", "f6g7h", "8i9j0"]),
                 ("Backup codes:\n48291375 (used)\n99210034", ["48291375", "99210034"]),
+                ("Backup codes:\n48291375 - used\n99210034 [used]\n88210011", ["48291375", "99210034", "88210011"]),
+                ("Backup codes:\n4829 1375 (used)    9921 0034", ["4829", "1375", "9921", "0034"]),
+                ("Backup codes\n" + "Keep them somewhere safe. " * 14 + "\n\n48291375\n99210034", ["48291375", "99210034"]),
+                ("Backup codes: time-based, keep safe\nEach works once.\n\n48291375\n99210034", ["48291375", "99210034"]),
                 ("Backup codes:\n1.\n4829 1375\nCode 2\n9921 0034", ["4829", "1375", "9921", "0034"]),
                 ("**Backup codes:** 48291375, 99210034 (each works once)", ["48291375", "99210034"])):
             with self.subTest(text=ascii(text[:40])):
@@ -962,7 +966,8 @@ class UnlabelledSecretTests(unittest.TestCase):
                 self.assertEqual(guard.scrub_secrets(shown), (shown, 0))
         for text in ("Backup codes are off for this account.\n\nOrder number\n48291375\n48291376",
                      "Your backup codes were used.\nCall us at\n48291375", "Your backup codes\nA\nB\nC\nD\n48291375\n99210034",
-                     "Backup codes: see the mail of 2026-12-21", "Backup codes:\nlong-term storage"):
+                     "Backup codes: see the mail of 2026-12-21", "Backup codes: time-based, keep them safe",
+                     "Backup codes:\nlong-term storage"):
             with self.subTest(kept=text):
                 self.assertEqual(guard.scrub_secrets(text), (text, 0))
         for text in ("Steam Guard code: R4XQ9", "Your Steam Guard code is R4XQ9"):
@@ -976,7 +981,7 @@ class UnlabelledSecretTests(unittest.TestCase):
         text = "Hello\n" * 400 + "Recovery codes:\n\n" + "\n".join(github) + "\n"
         first = text.index(github[-1])                                     # the part starts at the sixteenth code
         self.assertNotIn(github[-1], guard.scrub_part(text, first, len(text), 200)[0])
-        words = "\n".join("Keep these somewhere safe and dry. " * 8 for _ in range(guard._BACKUP_GAP))
+        words = "\n".join("Keep these somewhere safe and dry. " * 28 for _ in range(guard._BACKUP_GAP))
         text = "Hello\n" * 400 + "Recovery codes\n" + words + "\n" + "\n".join(github) + "\n"
         for code in github:
             self.assertNotIn(code, guard.scrub_part(text, text.index(code), len(text), 200)[0])

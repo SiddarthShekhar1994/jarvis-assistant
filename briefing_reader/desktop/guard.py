@@ -1149,7 +1149,7 @@ _STEAM_SAID_RE = re.compile(rf"{_STEAM_TALK}"
                             rf"(?:{_PAD}[:\-]|{_SP}(?i:is)\b{_PAD}:?){_PAD}[*\"']{{0,3}}{_STEAM_CODE}(?![A-Za-z0-9_\-])")
 _ALONE_LINE_CAP = 80                  # a code alone on its line: the line is short
 _LINES_AFTER_TALK = 3                 # lines with anything on them after the words about a code
-_UNLABELLED_REACH = 2_000             # before a part: further than a card, a code's sentence, lines or list reach
+_UNLABELLED_REACH = 4_000             # before a part: further than a card, a code's sentence, lines or list reach
 # A list of backup codes. A code: two halves or a run of digits, groups joined by hyphens ("a1b2c-3d4e5", "abcd-1234"),
 # or letters with a digit. Read one after another by _backup_items, never by one pattern over a whole row: a code fits
 # more than one of these forms, and a pattern that repeats them would try every way to mix them.
@@ -1159,17 +1159,19 @@ _BACKUP_TALK_RE = re.compile(_BACKUP_TALK)
 _BACKUP_COLON_RE = re.compile(rf"{_BACKUP_TALK}[*_]{{0,3}}{_PAD}:[*_]{{0,3}}")            # "Recovery codes: a1b2c-3d4e5"
 _BACKUP_GAP_CHAR = r"[ \t\-\u00a0\u2009\u202f]"
 _BACKUP_ITEM_RE = re.compile(
-    r"(?:[|>*_`,;]|[^\S\r\n]){0,32}+"                                                   # after the one before it
+    r"(?:[|>*_`,;]|[^\S\r\n]){0,32}+(?:\([^()\r\n]{1,20}\)(?:[|*_`,;]|[^\S\r\n]){1,32}+)?"   # after the one before it
     r"(?:(?:\d{1,2}[.):]|[-\u2022\u00b7\u25aa\u2023\u25e6\u2610]|\[ ?\])(?:[|*_`]|[^\S\r\n]){0,8}+){0,2}"      # "- [ ] "
     rf"(?P<code>\d{{4}}{_BACKUP_GAP_CHAR}\d{{4}}|\d{{5}}{_BACKUP_GAP_CHAR}\d{{5}}|\d{{6,10}}"
     r"|[A-Za-z0-9]{4,6}(?:-[A-Za-z0-9]{4,6}){1,4}|(?=[A-Za-z]{0,15}\d)[A-Za-z0-9]{7,16})(?![A-Za-z0-9\-])")
-_BACKUP_ROW_END_RE = re.compile(r"[*_`]{0,3}[^\S\r\n]{0,4}(?:\([^()\r\n]{1,20}\))?[\s|.,;*_`]{0,16}")     # "48291375 (used)"
+_BACKUP_ROW_END_RE = re.compile(r"[*_`]{0,3}[^\S\r\n]{0,4}"
+                                r"(?:\([^()\r\n]{1,40}\)|[\[\-\u2013\u2014][^\S\r\n]{0,2}(?i:already[^\S\r\n])?(?i:un)?(?i:used)\]?)?"
+                                r"[\s|.,;*_`]{0,16}")                                     # "48291375 (used)", "- used"
 _BACKUP_NUMBER_RE = re.compile(r"(?i)\W{0,4}(?:code\W{0,3})?\d{1,2}\W{0,4}")      # "1." or "Code 1", its code on the next line
 _BACKUP_OTHER_RE = re.compile(rf"\W{{0,4}}(?i:(?:your|the){_SP})?{_OTHER_NUMBER}"     # "Order number:", another's label
                               r"(?i:\W{1,4}(?:number|no|id|code)s?)?\W{0,4}")
 _BACKUP_LINE_CAP = 120                # a row of codes: two columns are well within it
 _BACKUP_GAP = 3                       # lines of words that may stand between "backup codes" and the list
-_BACKUP_GAP_CAP = 300                 # and how long each may be: scrub_part's reach covers them
+_BACKUP_GAP_CAP = 1_000               # and how long each may be: scrub_part's reach covers them
 _BACKUP_CODES_CAP = 20                # codes one list loses at most: services give 8 to 16
 _WORD_BEFORE_RE = re.compile(r"(?<![A-Za-z\-])([A-Za-z\-]{1,20})[^\S\r\n]{1,4}$")
 _EXTRAS_AFTER_A_CARD = 3              # short groups after a card in one run: its month, year, own code, a ZIP
@@ -1385,7 +1387,10 @@ def _backup_codes(text: str) -> list[tuple[int, int]]:
         if _BACKUP_TALK_RE.search(shown) is not None:
             listing, count, gap, held = True, shown.count(SECRET_MARK), 0, []
             for said in _BACKUP_COLON_RE.finditer(shown):
-                items, _end = _backup_items(shown, said.end())
+                items, end = _backup_items(shown, said.end())
+                if len(items) == 1 and not any(char.isdigit() for char in shown[slice(*items[0])]) \
+                        and _BACKUP_ROW_END_RE.fullmatch(shown, end) is None:
+                    continue                             # "Backup codes: time-based, keep them safe"
                 found += [(start + first, start + last) for first, last in items]
                 count += len(items)
             continue
