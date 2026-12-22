@@ -32,7 +32,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 
 from .actions import (CALENDAR, EMAIL, MODE_PLAN, REPLY, STANDING_MODES, STATUS_CREATED, STATUS_EXISTS, STATUS_FAILED,
-                      STATUS_UNKNOWN, TODO, UNSUBSCRIBE, UNSUBSCRIBE_ONE_CLICK, ProposedAction, card_view)
+                      STATUS_UNKNOWN, TODO, UNSUBSCRIBE, UNSUBSCRIBE_ONE_CLICK, ProposedAction, card_view,
+                      reply_subject_marked)
 
 logger = logging.getLogger(__name__)
 
@@ -190,13 +191,14 @@ def groupable(action: ProposedAction, *, decided: Collection[str], jobs: Collect
     """A card "Send these N" (a Reply / Email) or "Unsubscribe these N" (an Unsubscribe) may take, as far as the card
     itself goes: decidable, not decided, not running (``jobs``), not tried before (``tried``: a failed or unknown result
     waits for its own Retry), no amber note of its own (``warnings``), not a standing agent's or rule's Reply (its
-    thread is read again first, on its own click) and an Unsubscribe whose way is the one-click link. The app adds
-    what only it knows (the account, the recipients, a long message that was not read)."""
+    thread is read again first, on its own click), not a Reply whose subject had a part left out (its own card says
+    which subject goes) and an Unsubscribe whose way is the one-click link. The app adds what only it knows (the
+    account, the recipients, a long message that was not read)."""
     if action.kind not in (REPLY, EMAIL, UNSUBSCRIBE) or not action.decidable or not action.actionable:
         return False
     if action.id in decided or action.id in jobs or action.id in tried or action.warnings:
         return False
-    if action.kind == REPLY and action.mode in STANDING_MODES:
+    if action.kind == REPLY and (action.mode in STANDING_MODES or reply_subject_marked(action)):
         return False
     return action.kind != UNSUBSCRIBE or action.field("method") == UNSUBSCRIBE_ONE_CLICK
 

@@ -104,6 +104,7 @@ from typing import TYPE_CHECKING, Any
 from . import atomic, career
 from .actions import OPEN, REPLY, ProposedAction
 from .agenda import Deadline, calendar_wins
+from .desktop import guard
 from .briefing_prefs import (
     DROP_VERDICTS,
     TEXT_WORDS_CAP,
@@ -929,7 +930,7 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
     for item in followups:
         kind = str(getattr(item, "kind", "") or "").casefold()
         who = _one_line(getattr(item, "who", "") or "")
-        subject = _one_line(getattr(item, "subject", "") or "")
+        subject = _one_line(guard.scrub_secrets(getattr(item, "subject", "") or "")[0])   # no code or card goes out
         hours = getattr(item, "hours", 0)
         waiting = "they wait for his reply" if kind == "owed" else "he waits for their reply"
         followup_rows.append(f"{who or 'someone'} | {subject or '(no subject)'} | {waiting} | {hours} h")

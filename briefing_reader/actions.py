@@ -72,7 +72,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from . import atomic
-from .format_chars import invisible_char
+from .format_chars import drop_format, invisible_char
 from .models import DIVIDER, HEADING, PARAGRAPH, FlatLine
 
 logger = logging.getLogger(__name__)
@@ -2258,6 +2258,9 @@ SENT_TEXT = "Sent"
 NO_MSGID_NOTE = "No Message-ID on this line: the reply joins the thread in Gmail only"
 ENCODED_WORD_PROBLEM = ('The subject contains "=?...?=" (an encoded word that mail apps would show '
                         "differently), so Jarvis won't send it - Copy it instead")
+LEFT_OUT_PROBLEM = ("This draft holds a spot where Jarvis left out a code, card number or password; "
+                    "edit it before sending")
+THREAD_SUBJECT_NOTE = "If this is sent, it uses the thread's own subject, with any part left out above"
 EMPTY_MAIL_PROBLEM = "The message is empty - Edit it first"
 _SENT_TEXTS = {(RSVP, "yes"): "Accepted", (RSVP, "no"): "Declined", (RSVP, "maybe"): "Answered maybe",
                (MOVE, ""): "Moved", (CANCEL, ""): "Cancelled", (REPLY, ""): SENT_TEXT,
@@ -2411,8 +2414,11 @@ def card_view(action: ProposedAction, today: date) -> CardView:
     if action.kind in (MOVE, CANCEL) and action.body and action.changes_event:
         notes.append(NOTE_NOT_SENT)
     if action.sends_mail:
-        notes += [mail_problem(action), NO_MSGID_NOTE if action.kind == REPLY and not action.field("msgid") else "",
+        notes += [mail_problem(action), THREAD_SUBJECT_NOTE if reply_subject_marked(action) else "",
+                  NO_MSGID_NOTE if action.kind == REPLY and not action.field("msgid") else "",
                   links_note(action.body)]
+    if action.kind == RSVP and action.changes_event and holds_left_out(action.body):
+        notes.append(LEFT_OUT_PROBLEM)
     body = action.body
     if action.kind == RSVP and body and action.changes_event:
         body = RSVP_NOTE_PREFIX + body
@@ -2441,14 +2447,48 @@ def result_text(action: ProposedAction, status: str) -> str:
     return ""
 
 
+def holds_left_out(text: str) -> bool:
+    """``text`` holds the words of guard.SECRET_MARK (where Jarvis took a secret out of what was read), in any case
+    and spacing, with or without its brackets."""
+    from .desktop import guard   # here: guard imports this module
+    words = guard.SECRET_MARK.strip("[]").casefold()
+    return words in " ".join(drop_format(text).split()).casefold()
+
+
+def mark_trace(text: str) -> bool:
+    """``text`` shows any trace of guard.SECRET_MARK: its words with or without brackets, its opening, or a part of
+    it that a length cap left at the end."""
+    from .desktop import guard   # here: guard imports this module
+    mark = guard.SECRET_MARK.casefold()
+    words = mark.strip("[]")
+    folded = " ".join(drop_format(text).split()).casefold()
+    if "[left out" in folded or words[:len("left out: looks")] in folded:
+        return True
+    tail = folded.rstrip(" .\u2026")
+    return any(tail.endswith(mark[:size]) for size in range(len("[left o"), len(mark))) \
+        or any(tail.endswith(words[:size]) for size in range(len("left out: l"), len(words)))
+
+
+def reply_subject_marked(action: ProposedAction) -> bool:
+    """A Reply whose subject shows a trace of the mark: executor sends its thread's own subject, or nothing."""
+    return action.kind == REPLY and mark_trace(action.field("subject") or action.title)
+
+
 def mail_problem(action: ProposedAction) -> str:
     """Why Jarvis would not send this Reply / Email as it stands ("" when it would, or when it is
     not one): a subject with an encoded word ("=?utf-8?b?...?=") would reach the recipients as
-    other text than the card shows; an empty message."""
+    other text than the card shows; a text, a recipient or an Email's subject still holds the mark
+    of a left-out secret (a Reply's marked subject is not sent: executor puts the thread's own back);
+    an empty message."""
     if not action.sends_mail:
         return ""
     if _has_encoded_word(action.title):
         return ENCODED_WORD_PROBLEM
+    texts = [action.body, action.field("to"), action.field("cc")]
+    if action.kind != REPLY:
+        texts += [action.title, action.field("subject")]
+    if any(holds_left_out(text) for text in texts):
+        return LEFT_OUT_PROBLEM
     if not action.body.strip():
         return EMPTY_MAIL_PROBLEM
     return ""

@@ -2761,7 +2761,8 @@ class TheValueGoesNotTheMessage(Corpus):
         """Live warns, in true words with no word of it; the model is told, so it reports nothing as missing."""
         values = f"{count} value" + ("" if count == 1 else "s")
         self.assertTrue(result.warn)
-        self.assertEqual(dict(result.fields)["Left out"], f"{values} left out: what looks like a key or a password")
+        self.assertEqual(dict(result.fields)["Left out"],
+                         f"{values} left out: what looks like a code, a card number, a key or a password")
         self.assertIn(f"Jarvis took out {values} here, marked {self.MARK}", result.text)
         self.assertIn("It is not missing", result.text)
         shown = " ".join([result.note, *(value for _label, value in result.fields)])
@@ -4408,10 +4409,12 @@ class HonestLimitTests(Corpus):
     def test_what_the_secret_reading_leaves(self) -> None:
         # Group A's limits, as decided: a bare "code" names no secret, a password in a longer sentence can't be told from
         # any other sentence, and a line with no mark at its end is a label only as a few words ending in a secret's name.
-        for text in ("Your code: 482913", "The password for the wifi is Hunter22Zq",
+        for text in ("Code: 482913", "The password for the wifi is Hunter22Zq",
                      "Here is the password we chose for you\nHunter22Zq"):
             with self.subTest(text=text):
                 self.assertEqual(guard.scrub_secrets(text), (text, 0))
+        # "Your code: ..." is one-time-code mail's own wording: since codes are hidden from the model, it goes.
+        self.assertEqual(guard.scrub_secrets("Your code: 482913"), (f"Your code: {guard.SECRET_MARK}", 1))
 
     def test_a_word_of_the_request_in_an_address_a_clean_run_goes(self) -> None:
         # fw-2's limit, as decided: in a clean run only the owner's numbers hold an address the model wrote. A word of

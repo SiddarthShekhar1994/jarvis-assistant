@@ -15,6 +15,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import tokenize
 import unittest
 import uuid
@@ -848,6 +849,213 @@ class RealBackendMethodTests(unittest.TestCase):
         for method, target in bad:
             with self.subTest(method=method, target=ascii(target)):
                 self.assertNotEqual(dbk.open_problem(method, target), "")
+
+
+class UnlabelledSecretTests(unittest.TestCase):
+    """A card number and a one-time code with no label before them (scrub_secrets, scrub_part). The card numbers are
+    the networks' test numbers; every code is invented."""
+
+    HIDE = ("482913 is your verification code", "G-482913 is your Google verification code",
+            "482913 is your Example code", "482913 is your OTP", "123456 is your Example login code.",
+            "482913 is the verification code for your account", "Your code is 482913. Don't share it.",
+            "Your Example code is 482913", "Your sign-in code is 482913", "Your one-time code is: 482 913",
+            "Your Example verification code is **482913**", "Use code 482913 to verify your account",
+            "Enter the code 482913 to sign in", "Use 482913 to sign in to Example.",
+            "Use the verification code 482913 to log in.", "Enter code 482913 to confirm your email",
+            "Enter this code to sign in:\n\n482913\n\nIt expires in 10 minutes.",
+            "Enter this code to sign in:\r\n\r\nHi Sam,\r\n\r\n482913\r\n", "Here is your one-time code\n\n  482 913\n",
+            "Your code is\n\n482913", "Your Example code:\n482913", "Enter the following code:\n\nK7Q2M9",
+            "Use this security code:\n4829 1333", "*Your verification code*\n\n482\u00a0913",
+            "Your verification code is 48\u200b2913", "card 4111 1111 1111 1111 exp 04/29", "4111111111111111",
+            "4111 1111 1111 1111 04/29", "card 4111 1111 1111 1111 123", "Dec 21 4111111111111111",
+            "(4111-1111-1111-1111)", "4222222222222", "Amex 3782 822463 10005", "5555-5555-5555-4444 was used",
+            "2221 0000 0000 0009", "6011 1111 1111 1117", "3530111333300000", "3056 930902 5904",
+            "Use the code below to log in to Contoso:\n739204",
+            "Use the following code to verify your account:\n739204", "Here's your code:\n739204",
+            "Copy this code to sign in\n\n739204", "Your OTP for the transaction of Rs. 500 is 739204",
+            "Your verification code for Contoso is 739204",
+            "Your one-time password for the payment at Contoso Inc. is 739204.",
+            "To finish signing in, enter 739204 on the sign-in page.",
+            "To finish signing in, please enter 739204.", "Enter 739204 on the verification screen.",
+            "Your code: 739204", "Your Contoso code: 739204", "Here is your code: 739204",
+            "Login code: 739204", "Sign-in code: 739204", "Authentication code: 739204", "2FA code: 739204",
+            "Verification code - 739204", "One-time passcode: 73920418", "Use this code to sign in: 739204",
+            "Enter this code: 739204", "Enter the code 739204 to continue signing in", "code 739204 to sign in",
+            "4111111111111111 123", "4111 1111 1111 1111 04 29", "378282246310005 1234",
+            "Card 5555 5555 5555 4444 04 29 123 thanks",
+            "App Store verification code is 739204", "Your school login code is 739204",
+            "739204 is your school sign-in code", "Product security code: 739204",
+            "To finish checkout, enter this code: 482913", "To finish checkout, enter this code:\n\n482913",
+            "4111 1111 1111 1111 94305", "4111111111111111 94305",
+            "Here is the Steam Guard code you need to login to account riley:\n\nR4XQ9", "Steam Guard code\n\nK7Q4M\n",
+            "Your Steam Guard code:\n\nKQWRT", "Steam Guard code\nEnter this code to sign in\n\nR4XQ9",
+            "Use code 482913 for two-factor authentication", "Use code 482913 for 2FA.", "Use code 482913 for 2-Step Verification",
+            "Use code 482913 for two-step verification", "Use this code 482913 for your sign-in",
+            "Enter code 482913 for login", "Enter the following code to verify your email\n\n4 8 2 9 1 3",
+            "Your verification code\n\n4 8 2 9")
+
+    KEEP = ("Your order number is 482913", "Order #112-4829133-1234567 has shipped",
+            "Confirmation code: ABC123 for your flight", "Use code SAVE20 at checkout", "Use code 20OFF for 20% off",
+            "Tracking 9400 1112 0255 5512 3456 78", "Meeting ID: 845 1234 5678", "Call 408-555-0142",
+            "Your code review is due 12212026", "Course code: 482913 MATH 42", "The zip code is 95112",
+            "Invoice 20261221 total $482.91", "Error code 500123 in the build", "Room code 1204",
+            "Case ID 4829131234567890", "promo code: 482913", "Your promo code is 482913",
+            "Your discount code is SAVE2026", "Ticket 2026122112345678", "Dec 21 2026 at 1:30 PM",
+            "Your verification code expires in 10 minutes", "See code 2026 of the handbook",
+            "Your order code is 482913", "Your shipment code is 739204", "Your zip code is 95112", "Your confirmation code is ABC123",
+            "Your booking code is QX7P2L", "Your meeting code is 482 913", "Your referral code is ABC123X",
+            "482913 is your order number", "482913 is your ticket number", "12345 is the zip code",
+            "Use code 482913 to confirm your order", "Use code WELCOME10 to save",
+            "Enter this code at checkout:\n\nSAVE2026", "Enter the promo code:\n\n482913",
+            "Never share your verification code.\n\nOrder number:\n482913",
+            "Enter this code to sign in.\n\nA\nB\nC\n482913", "https://example.com/p/4111111111111111",
+            "https://example.com/?id=4111111111111111&x=1", "ID AB-4111111111111111", "ref_4111111111111111",
+            "X4111111111111111", "41111111111111110000", "+4111111111111111", "1234567812345678",
+            "4111 1111 1111 1112", "UPS 1Z999AA10123456784", "Flight UA 4829, confirmation ABC123",
+            "Your confirmation code\n\nQX7P2L", "Flight confirmation code:\nABC123", "ABC123 is the confirmation code",
+            "Promo code: 482913", "Your class code: 482913", "Your booking code: 482913", "Code: 482913",
+            "Your verification code for Contoso is on its way. Order 739204 is ready.",
+            "Your sign-in was blocked. The ticket number is 739204.", "Enter 739204 students on the roster page.",
+            "Your login code is valid for 1000 seconds", "Copy this code to the repository\n\n739204",
+            "Use the code below to get 20% off:\nSAVE2026", "Our security code of conduct is 2026 edition.",
+            "Your school code is 004590", "Your employee code: 48213", "Conference access code:\n123456",
+            "Meeting access code: 123456", "Login code: see the app", "Security code review: 2026",
+            "Enter this code: see section 2026.1", "For your discount enter this code: 482913",
+            "Order 4111 1111 1111 1111 9400 1112 0255 5512 3456 is on its way", "Tracking 9400 1118 9956 1234 5678 90",
+            "Your school code: 004590", "Conference call access code: 123456", "Dial-in access code: 123456",
+            "Enter this code at checkout: SAVE2026", "At checkout, enter this code: SAVE2026",
+            "At checkout, enter the code below:\nSAVE2026", "Use this coupon at checkout: 482913",
+            "Your gift code is 482913", "Room\nB1204", "Sign-in code for the lab\nB1204",
+            "Enter this code to sign in\nCS213", "Steam Guard code\n\nSTEAM\nHELLO\n", "Use code 482913 for two tickets",
+            "Use code BONUS25 for sign-in bonus", "Ratings\n1 2 3 4 5",
+            "Enter this code to sign in\n1 2 3 4 5 6 7 8 9", "Backup codes are in the drawer",
+            "Backup codes are in the drawer.\nSee you at 4829 1375 Main", "Country codes:\n1. 4829 1375",
+            "Error codes:\n1. 4829", "Recovery codes\nwritten down somewhere\n48291375",
+            "Backup codes:\nOrder 48291375", "Recovery codes\n2026-10-12\n408-555-0142")
+
+    def test_a_list_of_backup_codes_goes_whole(self) -> None:
+        github = [f"a1b2{end}-3d4e{end}" for end in "0123456789abcdef"]
+        for text, codes in (
+                ("Backup codes:\n1. 4829 1375\n2. 9921 0034\n\nKeep them safe.", ["4829", "9921", "0034"]),
+                ("Your recovery codes:\n\n" + "\n".join(github), github),
+                ("Recovery codes\n\n- abcd-1234\n- efgh-wxyz", ["abcd-1234", "efgh-wxyz"]),
+                ("SAVE YOUR BACKUP CODES\nKeep these backup codes safe.\n\n1. 4829 1375    6. 9921 0034",
+                 ["4829", "9921"]),
+                ("> Backup codes:\n> \u2022 48291375\n> - [ ] 99210034", ["48291375", "99210034"]),
+                ("Here are your backup codes.\nKeep them safe. Each works once.\n\n1. 4829 1375\n2. 9921 0034",
+                 ["4829", "1375", "9921", "0034"]),
+                ("Here are your recovery codes: a1b2c-3d4e5, f6g7h-8i9j0", ["a1b2c", "3d4e5", "f6g7h", "8i9j0"]),
+                ("Your backup codes\nUse these if you lose your phone, in case it breaks.\n\n48291375\n99210034",
+                 ["48291375", "99210034"]),
+                ("Backup codes:\n4829\u00a01375\n9921\t0034", ["4829", "1375", "9921", "0034"]),
+                ("Backup codes:\n**4829 1375**\n`abcd-1234`,", ["4829", "1375", "abcd", "1234"]),
+                ("Backup codes:\n1. 4829 1375          6. 9921 0034", ["4829", "1375", "9921", "0034"]),
+                ("Backup codes:\n| 1. | a1b2c-3d4e5 |\n| 2. | f6g7h-8i9j0 |", ["a1b2c", "3d4e5", "f6g7h", "8i9j0"]),
+                ("Backup codes:\n48291375 (used)\n99210034", ["48291375", "99210034"]),
+                ("Backup codes:\n48291375 - used\n99210034 [used]\n88210011", ["48291375", "99210034", "88210011"]),
+                ("Backup codes:\n4829 1375 (used)    9921 0034", ["4829", "1375", "9921", "0034"]),
+                ("Backup codes\n" + "Keep them somewhere safe. " * 14 + "\n\n48291375\n99210034", ["48291375", "99210034"]),
+                ("Backup codes: time-based, keep safe\nEach works once.\n\n48291375\n99210034", ["48291375", "99210034"]),
+                ("Backup codes:\n1.\n4829 1375\nCode 2\n9921 0034", ["4829", "1375", "9921", "0034"]),
+                ("**Backup codes:** 48291375, 99210034 (each works once)", ["48291375", "99210034"])):
+            with self.subTest(text=ascii(text[:40])):
+                shown, count = guard.scrub_secrets(text)
+                for code in codes:
+                    self.assertNotIn(code, shown)
+                self.assertGreaterEqual(count, 2)
+                self.assertEqual(guard.scrub_secrets(shown), (shown, 0))
+        for text in ("Backup codes are off for this account.\n\nOrder number\n48291375\n48291376",
+                     "Your backup codes were used.\nCall us at\n48291375", "Your backup codes\nA\nB\nC\nD\n48291375\n99210034",
+                     "Backup codes: see the mail of 2026-12-21", "Backup codes: time-based, keep them safe",
+                     "Backup codes:\nlong-term storage"):
+            with self.subTest(kept=text):
+                self.assertEqual(guard.scrub_secrets(text), (text, 0))
+        for text in ("Steam Guard code: R4XQ9", "Your Steam Guard code is R4XQ9"):
+            with self.subTest(text=text):
+                self.assertNotIn("R4XQ9", guard.scrub_secrets(text)[0])
+        for text in ("Steam Guard code expired in 2024", "Steam Guard code: EMAIL", "Steam Guard is on. Room B1204"):
+            with self.subTest(kept=text):
+                self.assertEqual(guard.scrub_secrets(text), (text, 0))
+        many = "Backup codes:\n" + "\n".join(f"4829 {number:04d}" for number in range(40))
+        self.assertEqual(guard.scrub_secrets(many)[1], guard._BACKUP_CODES_CAP)
+        text = "Hello\n" * 400 + "Recovery codes:\n\n" + "\n".join(github) + "\n"
+        first = text.index(github[-1])                                     # the part starts at the sixteenth code
+        self.assertNotIn(github[-1], guard.scrub_part(text, first, len(text), 200)[0])
+        words = "\n".join("Keep these somewhere safe and dry. " * 28 for _ in range(guard._BACKUP_GAP))
+        text = "Hello\n" * 400 + "Recovery codes\n" + words + "\n" + "\n".join(github) + "\n"
+        for code in github:
+            self.assertNotIn(code, guard.scrub_part(text, text.index(code), len(text), 200)[0])
+        again = guard.scrub_secrets("Backup codes:\n48291375\nAlready used:\n99210034\n88210011")[0]
+        self.assertEqual(guard.scrub_secrets(again), (again, 0))
+
+    def test_two_cards_on_one_line_both_go(self) -> None:
+        for text in ("4111 1111 1111 1111 5555 5555 5555 4444", "4111111111111111 5555555555554444",
+                     "4111 1111 1111 1111 123 378282246310005"):
+            with self.subTest(text=text):
+                shown, count = guard.scrub_secrets(text)
+                self.assertEqual(count, 2, shown)
+                for piece in ("1111", "5555", "8224"):
+                    self.assertNotIn(piece, shown)
+
+
+    def test_hidden(self) -> None:
+        for text in self.HIDE:
+            with self.subTest(text=ascii(text)):
+                shown, count = guard.scrub_secrets(text)
+                self.assertEqual((count, shown.count(guard.SECRET_MARK)), (1, 1), ascii(shown))
+                self.assertTrue(guard.holds_secret(text))
+
+    def test_kept(self) -> None:
+        for text in self.KEEP:
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(guard.scrub_secrets(text), (text, 0))
+
+    def test_only_the_value_goes(self) -> None:
+        self.assertEqual(guard.scrub_secrets("G-482913 is your Google verification code"),
+                         (f"{guard.SECRET_MARK} is your Google verification code", 1))
+        self.assertEqual(guard.scrub_secrets("Card 4111 1111 1111 1111 04/29."),
+                         (f"Card {guard.SECRET_MARK} 04/29.", 1))
+
+    def test_scrubbing_twice_changes_nothing_more(self) -> None:
+        for text in (*self.HIDE, *self.KEEP, "\n".join(self.HIDE), "\n\n".join(self.KEEP)):
+            with self.subTest(text=ascii(text[:60])):
+                once = guard.scrub_secrets(text)[0]
+                self.assertEqual(guard.scrub_secrets(once), (once, 0))
+
+    def test_a_part_reads_as_in_its_place(self) -> None:
+        text = "Hello\n" * 400 + "Enter this code to sign in:\n\n482913\nand card 4111 1111 1111 1111 now\n"
+        for found in ("482913", "4111 1111"):
+            first = text.index(found) + 2                 # the part starts inside the value
+            shown, count = guard.scrub_part(text, first, len(text), 200)
+            self.assertNotIn("2913", shown)
+            self.assertNotIn("1111", shown)
+            self.assertGreaterEqual(count, 1)
+
+    def test_hostile_text_costs_its_length(self) -> None:
+        size = 400_000
+        for name, piece in (("digits", "4"), ("spaced", "4 "), ("hyphens", "4-"), ("groups", "4111 "),
+                            ("code is", "code is "), ("your code", "your code "), ("your code is", "your code is "),
+                            ("is your", "482913 is your "), ("use code", "use code "),
+                            ("talk", "enter this code\n"), ("cards", "4111111111111111\n"),
+                            ("addresses", "http://a.example "), ("alone", "verification code\n482913\n"),
+                            ("spaces", "your verification code is" + " " * 1000), ("capitals", "AAAA-"),
+                            ("blank", "\n"), ("otp", "your otp "), ("named", "verification code for x "),
+                            ("abbreviations", "otp Rs. "), ("enter", "enter 123456 "), ("colon", "your code: "),
+                            ("to sign in", "to sign in, enter "), ("label", "login code "), ("bare", "code 482913 to "),
+                            ("given", "enter this code "), ("dash", "otp - "), ("card runs", "4111 1111 1111 1111 "),
+                            ("given codes", "use this otp:1234 "), ("given, wide", "use this otp:1234 \U0001f600 "),
+                            ("used for", "use code 482913 for "), ("steam", "Steam Guard code\nR4XQ9\n"),
+                            ("spaced code", "enter this code\n4 8 2 9 1 3\n"),
+                            ("backup", "backup codes\n1. 4829 1375  9. abcd-1234\n"),
+                            ("backup tail", "recovery codes\n" + "12345678 " * 12 + "!\n"),
+                            ("backup words", "backup codes "),
+                            ("backup line", "Backup codes: " + "12345678 " * 20 + "x\n"),
+                            ("backup marks", "Backup codes: " + "*" * 40)):
+            text = (piece * (size // len(piece) + 1))[:size]
+            with self.subTest(name):
+                started = time.perf_counter()
+                guard.scrub_secrets(text)
+                self.assertLess(time.perf_counter() - started, 2.0)
 
 
 if __name__ == "__main__":
