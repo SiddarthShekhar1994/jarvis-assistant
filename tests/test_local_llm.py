@@ -65,6 +65,7 @@ class FakeOllama:
         self.content: dict[str, str] = {}
         self.done_reason = "stop"
         self.delay = 0.0
+        self.list_delay = 0.0
         self.hang_unload = False
         self.gone = threading.Event()
         self.stopping = threading.Event()
@@ -78,6 +79,7 @@ class FakeOllama:
 
             def do_GET(self) -> None:
                 fake.requests.append((self.path, {}))
+                fake.stopping.wait(fake.list_delay)
                 self.send_json({"models": fake.tags if self.path == "/api/tags" else fake.ps})
 
             def do_POST(self) -> None:
@@ -653,6 +655,10 @@ class ClientTests(ClientCase):
         loads = [body for body in self.ollama.sent(loads=True) if body["messages"] == []]
         self.assertEqual((len(loads), loads[0]["model"], len(self.ollama.sent())), (1, BIG, 1))
         self.assertGreater(answer.load_ms, 200)
+
+    def test_an_ollama_slow_to_list_its_models_is_running(self) -> None:
+        self.ollama.list_delay = 3.3                                    # 3.18 s seen on a busy PC, just after a game
+        self.assertEqual(self.model().reason(), "")
 
     def test_not_running_is_asked_again_next_time(self) -> None:
         port = closed_port()

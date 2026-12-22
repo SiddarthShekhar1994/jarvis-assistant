@@ -50,12 +50,24 @@ class AddressTests(unittest.TestCase):
                       {"HTTPS_PROXY": same, "HTTP_PROXY": "http://other.example:1"}):
             self.assertIsNone(backup.reach_address(other))           # another way out: nothing is said to be down
 
-    def test_the_backup_is_asked_once_a_run(self) -> None:
+    def test_the_backup_is_not_asked_at_every_look(self) -> None:
         asked: list[int] = []
         reach = backup.Reach(lambda: {}, ready=lambda: bool(asked.append(1)))
         self.assertEqual((reach.may_stop(), reach.may_stop(), len(asked)), (False, False, 1))
         reach.begin().may_stop()
         self.assertEqual(len(asked), 2)
+
+    def test_a_no_from_the_backup_holds_a_few_seconds_and_a_yes_for_the_run(self) -> None:
+        answers, now = [False, True], [100.0]
+        reach = backup.Reach(lambda: {}, ready=lambda: answers.pop(0), clock=lambda: now[0])
+        self.assertFalse(reach.may_stop())
+        now[0] += backup.MAY_AGAIN_S - 0.1
+        self.assertFalse(reach.may_stop())
+        now[0] += 0.2
+        self.assertTrue(reach.may_stop())                       # Ollama was only slow to say
+        now[0] += 60
+        self.assertTrue(reach.may_stop())
+        self.assertEqual(answers, [])
 
     def test_a_timeout_while_claude_was_answering_is_not_down(self) -> None:
         down = backup.DownMemory(lambda: NOW)
@@ -271,6 +283,14 @@ class WhileReachableTests(unittest.TestCase):
     def test_a_read_that_is_only_slow_is_kept(self) -> None:        # unreachable at 0.1 s, the read done before 0.4 s
         self.assertEqual(backup.while_reachable(lambda: self.release.wait(0.25) or "read", self.reach()), "read")
         self.assertEqual(backup.READ_STOP_S, 0.4)
+
+    def test_a_hung_read_is_given_up_on_once_a_busy_backup_says_it_can_answer(self) -> None:
+        answers = [False, True]                                     # Ollama too slow to say the first time
+        reach = self.reach()
+        reach._ready = lambda: answers.pop(0)
+        with mock.patch.object(backup, "MAY_AGAIN_S", 0.3), self.assertRaises(backup.GaveUp):
+            backup.while_reachable(lambda: self.release.wait(5), reach)
+        self.assertEqual(answers, [])
 
     def test_each_read_asks_afresh(self) -> None:
         up = [True]

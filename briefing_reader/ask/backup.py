@@ -35,6 +35,7 @@ REACH_PORT = 443
 REACH_TRIES = 2
 REACH_TRY_S = 2.0
 REACH_GIVE_UP_S = 4.0            # nothing connected in this long (a name lookup that hangs): not reachable
+MAY_AGAIN_S = 3.0                # the model on this PC could not answer: asked again after this
 REMEMBER_S = 30.0
 REMEMBER_LIMIT_S = 300.0         # a plan limit: until it resets, at most this long
 CALENDAR_CAP_S = 2.5
@@ -74,7 +75,8 @@ class Reach:
     on the first call has failed REACH_TRIES times, or nothing connected in REACH_GIVE_UP_S. ``answered(result)`` after
     the run: an answer from a server the check called unreachable means the check is wrong on this network, and it is
     not trusted again this session. ``may_stop()``: ``ready`` says the model on this PC can answer (asked only when a
-    run is about to be stopped: it connects to Ollama). ``connect`` (tests) replaces socket.create_connection; without
+    run is about to be stopped: it connects to Ollama; a no only holds MAY_AGAIN_S, as a busy PC's Ollama can be slow
+    to say). ``connect`` (tests) replaces socket.create_connection; without
     it, under the test guard, nothing is connected to."""
 
     def __init__(self, environ: Callable[[], Mapping[str, str]], *, ready: Callable[[], bool] = lambda: True,
@@ -91,12 +93,14 @@ class Reach:
         self._connected = threading.Event()
         self._failed = threading.Event()
         self._said = False
-        self._may: bool | None = None
+        self._may = False
+        self._may_from = float("-inf")       # when may_stop() may ask (again)
         return self
 
     def may_stop(self) -> bool:
-        if self._may is None:            # once a run: with Ollama closed each look takes half a second
+        if not self._may and self._clock() >= self._may_from:    # not at every look: with Ollama closed one takes 0.5 s
             self._may = bool(self._ready())
+            self._may_from = self._clock() + MAY_AGAIN_S
         return self._may
 
     def __call__(self) -> bool:
