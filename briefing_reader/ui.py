@@ -382,6 +382,7 @@ from .persona import (
     nudge_waiting_text,
     followups_activity,
     followups_confirm_text,
+    followups_i_owe_text,
     followups_not_started_text,
     followups_read_off_text,
     followups_meta,
@@ -16554,6 +16555,7 @@ class AppController(QObject):
         link = ("", "")
         if controller is None:
             return
+        from .ask.routes import asks_what_i_owe
         from .followup_window import window_days
 
         days = window_days(text, self._now())       # "last 3 weeks", "since Monday": in code, never the model
@@ -16581,9 +16583,20 @@ class AppController(QObject):
                 answer = followups_not_started_text(address)
         else:
             partial = any(report.partial and report.problem == "rate_limit" for report in view.reports)
-            answer = followups_text(len(view.waiting), len(view.owed), self._offer_wall(view.scanned_at), address,
-                                    partial=partial, hour24=self.config.display.hour24, window_days=days)
-            if view.waiting or view.owed:
+            unread = not view.reports or any(report.partial or not report.scanned for report in view.reports)
+            new_hours = self.config.productivity.waiting_after_hours    # newer mail is not listed yet
+            if asks_what_i_owe(text):              # "do I owe anyone an email?": WAITING ON YOU, with names
+                answer = followups_i_owe_text([item.who or item.who_address for item in view.waiting],
+                                              self._offer_wall(view.scanned_at), address, partial=partial,
+                                              unread=unread, hour24=self.config.display.hour24, window_days=days,
+                                              too_new_hours=new_hours)
+                listed = view.waiting
+            else:
+                answer = followups_text(len(view.waiting), len(view.owed), self._offer_wall(view.scanned_at), address,
+                                        partial=partial, unread=unread, hour24=self.config.display.hour24,
+                                        window_days=days, too_new_hours=new_hours)
+                listed = view.waiting or view.owed
+            if listed:
                 link = (FOLLOWUPS_SHOW_LINK, FOLLOWUPS_SHOW)
         self._jarvis(answer, tone=hud.TONE_DONE, link=link)
         if self.ask is not None:

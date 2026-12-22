@@ -931,7 +931,8 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
         who = _one_line(getattr(item, "who", "") or "")
         subject = _one_line(getattr(item, "subject", "") or "")
         hours = getattr(item, "hours", 0)
-        waiting = "they wait for his reply" if kind == "owed" else "he waits for their reply"
+        # followups' kinds: "owed" = owed to him (he wrote last); "waiting" = they wrote last and wait on him.
+        waiting = "he waits for their reply" if kind == "owed" else "they wait for his reply"
         followup_rows.append(f"{who or 'someone'} | {subject or '(no subject)'} | {waiting} | {hours} h")
         followup_ids.append(repr((kind, who.casefold(), subject.casefold())))
     note_rows = [_one_line(note) for note in notes if isinstance(note, str) and note.strip()]

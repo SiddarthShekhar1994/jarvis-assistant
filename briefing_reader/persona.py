@@ -1287,6 +1287,16 @@ FOLLOWUPS_NONE_TEXT = "Nothing waits on you or on anyone else, {sir} (checked {a
 FOLLOWUPS_CONFIRM_TEXT = 'Confirm which Google account "{alias}" is first.'
 FOLLOWUPS_NOT_STARTED_TEXT = "I couldn't start checking your mail headers just now, {sir}."
 FOLLOWUPS_PARTIAL = " (partial - Gmail asked me to slow down)"
+# A typed "do I owe anyone an email?": the threads waiting on the owner, with the list's names.
+FOLLOWUPS_I_OWE_NONE_TEXT = "Nothing waits on your answer, {sir} (checked {at})"
+FOLLOWUPS_I_OWE_UNSURE_TEXT = ("I saw nothing waiting on your answer, {sir}, but I couldn't read all your mail "
+                               "(checked {at})")
+FOLLOWUPS_UNREAD = " (partial - not all your mail could be read)"
+FOLLOWUPS_UNSURE_TEXT = ("I saw nothing waiting on you or on anyone else, {sir}, but I couldn't read all your mail "
+                         "(checked {at})")
+FOLLOWUPS_TOO_NEW = " Mail from the last {hours} isn't counted yet."   # too new to be listed (waiting_after_hours)
+FOLLOWUPS_NAMED = 3           # people named in that answer; the rest are "and others"
+FOLLOWUPS_NAME_CAP = 40       # a sender's display name is their own text: one line, cut short
 FOLLOWUPS_SHOW_LINK = "Show follow-ups"
 FOLLOWUPS_ON_LINK = "Turn on"
 FOLLOWUPS_CONFIRM_LINK = "Confirm"
@@ -1363,20 +1373,56 @@ def _threads(count: int) -> str:
     return f"{count} thread{'' if count == 1 else 's'}"
 
 
+def _too_new(hours: int, nothing: bool, window_days: int | None) -> str:
+    """The clause for mail too new to be listed, when it matters: nothing was found, or the asked window is shorter
+    than or within a day of those ``hours`` (0: never said)."""
+    if not hours or not (nothing or (window_days and window_days * 24 <= hours + 24)):
+        return ""
+    return FOLLOWUPS_TOO_NEW.replace("{hours}", "hour" if hours == 1 else f"{hours} hours")
+
+
 def followups_text(waiting: int, owed: int, at: datetime | None, address: str = "sir", *, partial: bool = False,
-                   hour24: bool = False, window_days: int | None = None) -> str:
+                   unread: bool = False, hour24: bool = False, window_days: int | None = None,
+                   too_new_hours: int = 0) -> str:
     """A typed "follow-ups" with a list (R45): "3 threads wait on your answer and 1 on someone else's
     (checked 10:41 AM)." / "Nothing waits on you or on anyone else, sir (checked 10:41 AM)."; a
     partial scan adds "(partial - Gmail asked me to slow down)". ``window_days``: the question's own time
-    window ("last 3 weeks"), said as "(last 21 days)"."""
+    window ("last 3 weeks"), said as "(last 21 days)". ``unread``: any other mail not read - with no thread found,
+    that (or ``partial``) is never "nothing waits". ``too_new_hours``: see _too_new."""
     checked = clock_text(at, hour24) if at is not None else "just now"
     if waiting or owed:
         verb = "waits" if waiting == 1 else "wait"
         text = f"{_threads(waiting)} {verb} on your answer and {owed} on someone else's (checked {checked})"
     else:
-        text = with_address(FOLLOWUPS_NONE_TEXT.replace("{at}", checked), address)
+        template = FOLLOWUPS_UNSURE_TEXT if partial or unread else FOLLOWUPS_NONE_TEXT
+        text = with_address(template.replace("{at}", checked), address)
     window = f" (last {window_days} day{'' if window_days == 1 else 's'})" if window_days else ""
-    return text + window + (FOLLOWUPS_PARTIAL if partial else "") + "."
+    note = FOLLOWUPS_PARTIAL if partial else FOLLOWUPS_UNREAD if unread and (waiting or owed) else ""
+    return text + window + note + "." + _too_new(too_new_hours, not (waiting or owed), window_days)
+
+
+def followups_i_owe_text(names: Sequence[str], at: datetime | None, address: str = "sir", *, partial: bool = False,
+                         unread: bool = False, hour24: bool = False, window_days: int | None = None,
+                         too_new_hours: int = 0) -> str:
+    """A typed "do I owe anyone an email?": "2 threads wait on your answer: Ana Lima and Ben Fu (checked
+    10:41 AM)." ``names``: one per waiting thread, as the list shows it, oldest first. ``partial``: Gmail asked to
+    slow down; ``unread``: any other mail not read - with no thread found, that is never "nothing waits".
+    ``too_new_hours``: see _too_new."""
+    checked = clock_text(at, hour24) if at is not None else "just now"
+    if names:
+        shown = list(dict.fromkeys(" ".join(str(name or "").split())[:FOLLOWUPS_NAME_CAP].strip() for name in names))
+        shown = [name for name in shown if name]
+        if len(shown) > FOLLOWUPS_NAMED:
+            shown = shown[:FOLLOWUPS_NAMED] + ["others"]
+        people = ", ".join(shown[:-1]) + " and " + shown[-1] if len(shown) > 1 else "".join(shown)
+        verb = "waits" if len(names) == 1 else "wait"
+        text = f"{_threads(len(names))} {verb} on your answer{': ' if people else ''}{people} (checked {checked})"
+    else:
+        template = FOLLOWUPS_I_OWE_UNSURE_TEXT if partial or unread else FOLLOWUPS_I_OWE_NONE_TEXT
+        text = with_address(template.replace("{at}", checked), address)
+    window = f" (last {window_days} day{'' if window_days == 1 else 's'})" if window_days else ""
+    note = FOLLOWUPS_PARTIAL if partial else FOLLOWUPS_UNREAD if unread and names else ""
+    return text + window + note + "." + _too_new(too_new_hours, not names, window_days)
 
 
 def followups_scanning_text(address: str = "sir") -> str:

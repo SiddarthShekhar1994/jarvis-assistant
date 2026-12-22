@@ -985,11 +985,44 @@ class FollowupSentenceTests(unittest.TestCase):
                          "1 thread waits on your answer and 0 on someone else's (checked 10:41 AM).")
         self.assertEqual(persona.followups_text(0, 0, at, "sir"),
                          "Nothing waits on you or on anyone else, sir (checked 10:41 AM).")
-        self.assertEqual(persona.followups_text(0, 0, at, "sir", partial=True),
-                         "Nothing waits on you or on anyone else, sir (checked 10:41 AM) (partial - Gmail asked me "
-                         "to slow down).")
+        self.assertEqual(persona.followups_text(0, 0, at, "sir", partial=True),     # read partly: never "nothing waits"
+                         "I saw nothing waiting on you or on anyone else, sir, but I couldn't read all your mail "
+                         "(checked 10:41 AM) (partial - Gmail asked me to slow down).")
+        self.assertEqual(persona.followups_text(0, 0, at, "sir", unread=True),
+                         "I saw nothing waiting on you or on anyone else, sir, but I couldn't read all your mail "
+                         "(checked 10:41 AM).")
+        self.assertEqual(persona.followups_text(2, 0, at, "sir", unread=True),
+                         "2 threads wait on your answer and 0 on someone else's (checked 10:41 AM) (partial - not all "
+                         "your mail could be read).")
         self.assertEqual(persona.followups_scanning_text("sir"),
                          "I'm checking your mail headers now, sir - FOLLOW-UPS fills in shortly.")
+        self.assertEqual(persona.followups_i_owe_text(["Ana Lima"], at, "sir"),
+                         "1 thread waits on your answer: Ana Lima (checked 10:41 AM).")
+        self.assertEqual(persona.followups_i_owe_text(["Ana Lima", "Ana Lima", "Ben\n Fu"], at, "sir", window_days=14),
+                         "3 threads wait on your answer: Ana Lima and Ben Fu (checked 10:41 AM) (last 14 days).")
+        self.assertEqual(persona.followups_i_owe_text(["A", "B", "C", "D", "E"], at, "sir", partial=True, unread=True),
+                         "5 threads wait on your answer: A, B, C and others (checked 10:41 AM) (partial - Gmail asked "
+                         "me to slow down).")
+        self.assertEqual(persona.followups_i_owe_text(["x" * 60], at, "sir", unread=True),
+                         f"1 thread waits on your answer: {'x' * 40} (checked 10:41 AM) (partial - not all your mail "
+                         "could be read).")
+        self.assertEqual(persona.followups_i_owe_text([], at, "sir"),
+                         "Nothing waits on your answer, sir (checked 10:41 AM).")
+        tail = " Mail from the last 20 hours isn't counted yet."
+        for text in (persona.followups_i_owe_text([], at, "sir", too_new_hours=20),
+                     persona.followups_i_owe_text(["Ana"], at, "sir", too_new_hours=20, window_days=1),
+                     persona.followups_text(0, 0, at, "sir", too_new_hours=20),
+                     persona.followups_text(1, 1, at, "sir", too_new_hours=20, window_days=1)):
+            self.assertTrue(text.endswith("." + tail), text)
+        for text in (persona.followups_i_owe_text(["Ana"], at, "sir", too_new_hours=20),
+                     persona.followups_i_owe_text(["Ana"], at, "sir", too_new_hours=20, window_days=2),
+                     persona.followups_text(1, 1, at, "sir", too_new_hours=20, window_days=14)):
+            self.assertNotIn("isn't counted", text)
+        self.assertTrue(persona.followups_i_owe_text(["Ana"], at, "sir", too_new_hours=72, window_days=4)
+                        .endswith(" Mail from the last 72 hours isn't counted yet."))
+        for flags in ({"partial": True}, {"unread": True}):
+            self.assertTrue(persona.followups_i_owe_text([], at, "sir", **flags).startswith(
+                "I saw nothing waiting on your answer, sir, but I couldn't read all your mail (checked 10:41 AM)"))
         self.assertEqual(persona.followups_confirm_text("work"), 'Confirm which Google account "work" is first.')
 
 
