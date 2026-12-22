@@ -709,10 +709,11 @@ class MicrosoftConfig:
 class LocalModelConfig:
     """``[local_model]``: plain answers made on this PC by a simpler model (owner decision 2026-11-28; on by default;
     the table may be absent from config.toml: these defaults hold). ``fallback``: when Ask can't use Claude (Claude
-    Code missing or signed out, a plan limit, offline, a failed run) and the model is installed, it answers instead;
-    "local: ..." asks it directly either way. It only answers in words: never cards, mail search, web research or
-    actions. ``max_tokens`` caps one answer, ``timeout_seconds`` its time, and ``idle_minutes`` how long the model
-    stays loaded after its last answer (then its memory goes back to the voice models)."""
+    Code missing or signed out, a limit, offline, a failed run), a model is installed in Ollama (``ollama pull
+    qwen3.5:9b`` / ``qwen3.5:2b``, run by the owner) and Ollama is open, it answers instead; "local: ..." asks it
+    directly either way. It only answers in words: never cards, mail search, web research or actions. ``max_tokens``
+    caps one answer, ``timeout_seconds`` its time, and ``idle_minutes`` how long Ollama keeps the model loaded after
+    its last answer (then its memory goes back to the voice models)."""
 
     enabled: bool = True
     fallback: bool = True

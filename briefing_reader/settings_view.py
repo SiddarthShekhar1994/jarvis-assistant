@@ -14,8 +14,9 @@ Public API
     ``set_paths(config_path, data_dir)``). Accounts show only their names and whether they are connected
     (``set_connected({alias: True | False})``, from the app's own sign-in check; "Not checked yet" before it); an
     Outlook account's row says "Outlook - ..." and its Connect / Disconnect is outlook_ui's part under the rows.
-    Ask also says whether the simpler model on this PC answers when Claude can't, and whether it is installed and
-    its size (local_llm.settings_rows: file reads only; it is put in by hand, so there is no Download).
+    Ask also says whether the simpler model on this PC answers when Claude can't, and which of its models Ollama has
+    installed and their sizes (local_llm.settings_rows: file reads only; the owner pulls them, so there is no
+    Download).
     LIVE and privacy also says whether other AI apps may read the board (``MCP_LABEL``: [mcp] enabled, set in
     config.toml only - it widens who reads what Jarvis keeps, so it never has a Change), and has "Sites Jarvis may use
     signed in" as its own part under the rows (site_signins_ui.SitesPanel: kept in site_signins.json, never in
@@ -303,7 +304,7 @@ def settings_rows(config: Any, group: str, connected: Mapping[str, bool] | None 
                  else "Off"),
                 ("Undo after Send or Cancel event", f"{getattr(actions, 'undo_seconds', 5)} seconds"),
                 ("Undo after a calendar change", "10 minutes")]
-        # Answers on this PC when Claude can't (local_llm): whether the model is there and its size (file reads only).
+        # Answers on this PC when Claude can't (local_llm): which models are installed (file reads only).
         return rows + local_llm.settings_rows(config)
     if group == "accounts":
         connected = connected or {}

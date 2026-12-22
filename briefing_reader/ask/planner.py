@@ -33,11 +33,13 @@ through ask.research_validate (AskOutcome.research holds the answer and the sour
 
 Answers on this PC (local_llm, owner decision 2026-11-28): with ``AskPlanner.local`` set (the app's
 local_llm.LocalModel), a request that starts with "local:" goes to the simpler model on this PC only, and an Ask that
-ends with a LOCAL_FALLBACK kind (Claude Code missing or signed out, a limit, a failed run) is answered there instead
-while [local_model] fallback is on and the model is ready. It is given today's calendar lines (the read Ask made, or
-one made now) and the owner's notes, as data; never mail, the briefing, the conversation, cards, a search, web
-research or an action. Its outcome is ok with ``local`` (LocalReport), its words as ``say`` and its label
-(local_llm.label_note) as ``message``; when the model can't answer either, Claude's own failure stands.
+ends with a LOCAL_FALLBACK kind (Claude Code missing or signed out, a limit, offline, a failed run) is answered there
+instead while [local_model] fallback is on and the model is ready. It is given the owner's notes and, the big model
+only, today's calendar (the read Ask made, or one made now and capped), as data; never mail, the briefing, the
+conversation, cards, a search, web research or an action. Its outcome is ok with ``local`` (LocalReport), its words as
+``say`` and its label (local_llm.label_note) as ``message``; when the model can't answer either, Claude's own failure
+stands. With the model there, Ask's runs stop early when Claude can't be reached, and for a little while after Claude
+couldn't be used the next Ask goes straight to this PC (ask.backup).
 
 An Ask: caps and readiness first (refused without a run), then the context: the calendar of every
 signed-in account, the briefing, and the text of briefing threads the request clearly names (on
@@ -168,6 +170,7 @@ import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -304,7 +307,7 @@ from .usage import (KIND_RESEARCH, LIMIT_DAY, LIMIT_HOUR, LIMIT_READ_PREFIX, OUT
                     CapCheck, UsageLog, limit_read_text, limit_words)
 from .validate import (LINE_CARD, LINE_OVER_CAP, LINE_REFUSED, LINE_REPEAT, PLAIN_ASK_KINDS, Cards, keep_valid,
                        to_cards)
-from . import capture_read, dayplan, desktop_mode, docs_mode, meeting_summary, modes, prep, revise
+from . import backup, capture_read, dayplan, desktop_mode, docs_mode, meeting_summary, modes, prep, revise
 from ..desktop import executor as desktop_executor
 from ..desktop import validate as desktop_validate
 from .modes import (MODE_CAPTURE, MODE_DESKTOP, MODE_DOC, MODE_KINDS, MODE_MAX_LINES, MODE_MEETING, MODE_NUDGE,
@@ -346,13 +349,11 @@ LOCAL_NOT_READY = "local_not_ready"            # local: while the model is not i
 LOCAL_FAILED = "local_failed"                  # local: and the model gave no answer
 # An Ask that ends with one of these kinds could not use Claude: with [local_model] fallback on and the model ready, the
 # simpler model on this PC answers it instead (plain words only). Claude Code missing, not ready or signed out, a plan
-# limit or the extra-usage pause (LIMIT), the extra-usage hold (CAPS with caps.held), and a run that failed - offline
-# included (Claude Code then fails or times out). Never a Cancel, an empty request, Ask off, busy, web research's own
-# refusals, or Jarvis's own counts (an Ask limit the owner set, the bundle's daily cap: CAPS without a hold; see
-# AskPlanner._local_fallback): those say their limit words and load nothing.
+# limit or the extra-usage pause (LIMIT), the extra-usage hold and Jarvis's own Ask count (CAPS), and a run that failed
+# - offline included. Never a Cancel, an empty request, Ask off, busy or web research's own refusals.
 LOCAL_FALLBACK = frozenset({NOT_SIGNED_IN, NOT_SUBSCRIPTION, CLI_MISSING, "cli_unsupported", WORKDIR, NOT_READY,
                             "error", "limit", CAPS, "timeout", "garbled", "schema_retries", "max_turns", GUARD,
-                            "server_busy"})
+                            "server_busy", "offline"})
 
 AUTH_FRESH_S = 5.0        # run() trusts an auth status this recent; older, it asks again
 # A meeting summary reads a long transcript and writes the overview and the key points by topic (a 90-minute talk:
@@ -521,14 +522,16 @@ class ClaudeEngine:
             progress: Callable[[str, Any], None] | None = None, capture: bool = False,
             allow_web: bool = False, allow_remember: bool = False,
             on_words: Callable[[str, bool], None] | None = None, slot: str = "",
-            allow_agent: bool = False, allow_standing: bool = False, allow_doc: bool = False) -> RunResult:
+            allow_agent: bool = False, allow_standing: bool = False, allow_doc: bool = False,
+            unreachable: Callable[[], bool] | None = None) -> RunResult:
         """One planner run with ``prompt`` on stdin, after preflight(). ``progress`` / ``capture``:
         stream.run_planner's (the LIVE view; neither changes the run). ``allow_web``: the run may
         hand the request to web research (planner run 1 only); ``allow_remember``: it may suggest
         one note to remember (planner run 1 without mail, with [productivity] memory_suggestions); ``allow_agent``:
         it may hand the request to a task (planner run 1, while the agent is on).
         ``on_words``: the say's words as they are written; ``slot``: the prestart slot this run may take a process
-        from and fills again (a first run; "" starts cold and leaves the slots alone)."""
+        from and fills again (a first run; "" starts cold and leaves the slots alone). ``unreachable``: stream.run_cli's
+        early stop when Claude can't be reached (Ask's runs only)."""
         from .stream import failure
 
         ready, refused = self.preflight()
@@ -546,7 +549,7 @@ class ClaudeEngine:
                                timeout_s=float(self.ask.timeout_seconds), allow_search=allow_search, cancel=cancel,
                                clock=self._clock, progress=progress, capture=capture, allow_web=allow_web,
                                allow_remember=allow_remember, on_words=on_words, process=process, after_start=after,
-                               allow_agent=allow_agent)
+                               allow_agent=allow_agent, unreachable=unreachable)
 
         result = self._started(slot, argv, env, go, cancel)
         init = result.init
@@ -1322,7 +1325,8 @@ class AskOutcome:
 class LocalReport:
     """An answer made on this PC (AskOutcome.local): the model, why it answered (an Ask failure kind, or
     local_llm.REASON_FORCED for "local:"), the tokens in and out, how long it took (and loading, when this answer loaded
-    it), the device, and how many calendar lines and notes it was given (agenda -1: the calendar was not read)."""
+    it), the device, and how many calendar events and notes the model that answered was given (agenda -1: no calendar -
+    it was not read, or that model is not given it)."""
 
     model: str
     reason: str
@@ -1448,6 +1452,9 @@ class AskPlanner:
         self._monotonic = monotonic
         self._busy = threading.Lock()
         self._reads = threading.local()   # .calendar: this thread's last calendar read (plan() hands it on)
+        self._down = backup.DownMemory(lambda: self.clock())
+        self._reach = backup.Reach(lambda: cli.clean_env(self.engine._env_source()),
+                                   ready=lambda: not self._backup_reason())
 
     # ---- context ------------------------------------------------------------------------------
 
@@ -1464,7 +1471,7 @@ class AskPlanner:
         ask = self.config.ask
         timing = getattr(self._reads, "timing", None)
         began = self._monotonic()
-        accounts = self.sources.accounts()
+        accounts = self._google(self.sources.accounts, cancel)
         if timing is not None:
             timing.accounts_s = self._monotonic() - began
         start, end = day_window(now, ask.days_back, ask.days_ahead)
@@ -1480,10 +1487,11 @@ class AskPlanner:
                 updated.append(account)
                 continue
             if callable(recent):   # sources that keep no recent read (tests) read every time
-                briefs, status, age = recent(account.alias, start, end, ask.calendars)
+                briefs, status, age = self._google(partial(recent, account.alias, start, end, ask.calendars), cancel)
                 oldest = max(oldest, age)
             else:
-                briefs, status = self.sources.event_briefs(account.alias, start, end, ask.calendars)
+                briefs, status = self._google(
+                    partial(self.sources.event_briefs, account.alias, start, end, ask.calendars), cancel)
             if status == "yes":
                 events[account.alias] = tuple(briefs)
             _calendar_account(calendar, account.alias, status, briefs if status == "yes" else None)
@@ -1498,18 +1506,31 @@ class AskPlanner:
         notes: list[str] = []
         threads: list[MailThread] = []
         readable = {account.alias for account in updated if account.read_mail == "yes"}
-        if briefing is not None and readable:
-            for ref in briefing_threads(command, briefing.pending, readable):
-                if cancel is not None and cancel.is_set():
-                    break
-                thread = self._read_thread(ref.account, ref.thread_id, notes, live, WHY_BRIEFING, threads_shown)
-                if thread is not None:
-                    threads.append(thread)
-        ctx = AskContext(now=now, time_zone=self.sources.time_zone(), command=command, accounts=tuple(updated),
-                         events=events, briefing=briefing, mail=tuple(trim_threads(threads)), owner=self._owner(),
+        try:
+            if briefing is not None and readable:
+                for ref in briefing_threads(command, briefing.pending, readable):
+                    if cancel is not None and cancel.is_set():
+                        break
+                    thread = self._read_thread(ref.account, ref.thread_id, notes, live, WHY_BRIEFING, threads_shown,
+                                               cancel)
+                    if thread is not None:
+                        threads.append(thread)
+            zone = self._google(self.sources.time_zone, cancel)
+        except backup.GaveUp:        # the calendar was read before the network went: the answer on this PC has it
+            self._reads.ctx = AskContext(now=now, time_zone="", command=command, accounts=tuple(updated), events=events,
+                                         memory=self._memory_notes())
+            raise
+        ctx = AskContext(now=now, time_zone=zone, command=command, accounts=tuple(updated), events=events,
+                         briefing=briefing, mail=tuple(trim_threads(threads)), owner=self._owner(),
                          memory=self._memory_notes(), conversation=tuple(conversation),
                          files=self._named_files(command))
         return ctx, notes
+
+    def _google(self, read: Callable[[], Any], cancel: threading.Event | None) -> Any:
+        """One Google read for an Ask's context. While the model on this PC may answer instead (_plan sets
+        ``_reads.reach``), it is given up on once Claude can't be reached either: raises backup.GaveUp."""
+        reach = getattr(self._reads, "reach", None)
+        return read() if reach is None else backup.while_reachable(read, reach, cancel)
 
     def _named_files(self, command: str) -> tuple[Any, ...]:
         """The files ``command`` names by their full path, read or refused (() without a reader; never raises)."""
@@ -1549,14 +1570,17 @@ class AskPlanner:
         return bool(getattr(display, "hour24", False))
 
     def _read_thread(self, alias: str, thread_id: str, notes: list[str], live: LiveTask = NO_TASK, why: str = "",
-                     threads_shown: dict[tuple[str, str], LiveStep] | None = None) -> MailThread | None:
+                     threads_shown: dict[tuple[str, str], LiveStep] | None = None,
+                     cancel: threading.Event | None = None) -> MailThread | None:
         step = _thread_step(live, alias, thread_id, why)
         reader = self.sources.reader(alias)
         if reader is None:
             step.done(STATUS_BLOCKED, summary=f"Not read: Jarvis can't read the {alias} account's mail")
             return None
         try:
-            thread = thread_from_api(reader.thread(thread_id), alias)
+            thread = thread_from_api(self._google(partial(reader.thread, thread_id), cancel), alias)
+        except backup.GaveUp:
+            raise
         except GmailError as exc:
             note = f"Jarvis couldn't read a {alias} thread ({exc})"
             if note not in notes:
@@ -1620,12 +1644,18 @@ class AskPlanner:
                 extra["on_words"] = on_words
             if slot and getattr(self.engine, "prestart", None) is not None:   # the same
                 extra["slot"] = slot
+            unreachable = None
+            if not mode and self._backup_on():
+                unreachable = extra["unreachable"] = self._reach.begin()   # stop early when Claude can't be reached
             if timing is not None and number == 1:
                 timing.sent_s = self._monotonic() - timing.started
             if mode:
                 result = self.engine.run_mode(prompt, mode, cancel=cancel, **extra)
             else:
                 result = self.engine.run(prompt, allow_search=allow_search, cancel=cancel, **extra)
+            self._down.note(result, mark=not mode)
+            if unreachable is not None:
+                unreachable.answered(result)
             if timing is not None and number == 1:
                 timing.start = result.start
             if result.limit is not None and result.limit.overage:
@@ -1674,6 +1704,7 @@ class AskPlanner:
         started = self._monotonic()
         self._reads.calendar = None
         self._reads.ctx = None
+        self._reads.hung = False              # its calendar read was given up on: not tried a second time
         self._reads.run = ""                  # this Ask's last run (an earlier Ask's is never relabelled)
         self._reads.timing = _AskTiming(started)
         words = " ".join((command or "").split())[:COMMAND_CAP]
@@ -1685,8 +1716,7 @@ class AskPlanner:
                 logger.warning("Ask: stopped by an unexpected error (%s)", type(exc).__name__)
                 task.current().done(STATUS_FAILED, summary=f"unexpected error ({type(exc).__name__})")
                 outcome = AskOutcome(False, "error", "Ask stopped because of an unexpected error; nothing was proposed")
-            if self._local_fallback(outcome, cancel):
-                outcome = self._local_answer(words, outcome.kind, cancel, on_stage, task, failed=outcome)
+            outcome = self._or_this_pc(words, outcome, cancel, on_stage, task)
         except Exception as exc:  # noqa: BLE001 - the answer on this PC must never take the app down either
             logger.warning("Ask: the answer on this PC stopped by an unexpected error (%s)", type(exc).__name__)
             task.current().done(STATUS_FAILED, summary=f"unexpected error ({type(exc).__name__})")
@@ -1887,13 +1917,22 @@ class AskPlanner:
         refusal = self._refusal(live)
         if refusal is not None:
             return refusal
+        down = self._claude_down()
+        if down is not None:
+            return down
         now = self.clock()
         shown: dict[tuple[str, str], LiveStep] = {}   # the mail.thread steps (this call's memory only)
         ahead = getattr(self.engine, "sign_in_ahead", None)
         if callable(ahead):
             ahead()                                   # alongside the context: the run asks again only if it is old
         timing = getattr(self._reads, "timing", None)
-        ctx, notes = self._context(command, briefing, now, on_stage, cancel, live, shown, conversation)
+        self._reads.reach = self._reach.begin() if self._backup_on() else None
+        try:
+            ctx, notes = self._context(command, briefing, now, on_stage, cancel, live, shown, conversation)
+        except backup.GaveUp:
+            return self._gave_up(cancel, live)
+        finally:
+            self._reads.reach = None
         if followups is not None:                     # a question about replies / follow-ups: the list's rows
             followups = readable_followups(followups, ctx.accounts) if self.config.ask.read_mail else None
         if followups is not None:
@@ -2182,20 +2221,57 @@ class AskPlanner:
 
     # ---- answers on this PC (local_llm) -----------------------------------------------------
 
-    def _local_fallback(self, outcome: AskOutcome, cancel: threading.Event | None) -> bool:
-        """Should the simpler model on this PC answer this Ask? Only one Claude could not answer (LOCAL_FALLBACK, never
-        a Cancel), with [local_model] fallback on and the model ready (file reads only); never raises."""
-        local = self.local
-        if local is None or outcome.ok or outcome.kind not in LOCAL_FALLBACK or not getattr(local, "fallback", True):
-            return False
-        if outcome.kind == CAPS and not getattr(outcome.caps, "held", False):
-            return False       # Jarvis's own count (Ask, bundle) said no: it says so in words; the local model stays unloaded
+    def _backup_on(self) -> bool:
+        return self.local is not None and bool(getattr(self.local, "fallback", True))
+
+    def _gave_up(self, cancel: threading.Event | None, live: LiveTask) -> AskOutcome:
+        """The context's Google read hung and Claude can't be reached (or Cancel was clicked): no run, and the model on
+        this PC answers without reading the calendar a second time."""
         if cancel is not None and cancel.is_set():
-            return False
+            live.current().done(STATUS_CANCELLED, summary="Cancel clicked")
+            return AskOutcome(False, CANCELLED, "Cancelled; nothing was proposed")
+        live.current().done(STATUS_WARN, summary="Not read: no answer from the network")
+        logger.info("Ask: Google did not answer and Claude can't be reached; not asked")
+        self._reads.hung = True
+        result = backup.unreachable_result()
+        self._down.note(result)
+        return AskOutcome(False, result.failure.kind, result.failure.message)
+
+    def _backup_reason(self) -> str:
+        """"" when the model on this PC may answer an Ask and can, else why not (local_llm.ERR_*); never raises."""
+        local = self.local
+        if not self._backup_on():
+            return local_llm.ERR_OFF
         try:
-            return bool(local.ready())
+            return local.reason()
         except Exception:  # noqa: BLE001 - unknown: Claude's own failure stands
-            return False
+            return local_llm.ERR_FAILED
+
+    def _claude_down(self) -> AskOutcome | None:
+        """Claude couldn't be used moments ago and the model on this PC is ready: that failure again with no process
+        started, so the model answers at once. None: Claude is tried."""
+        found = self._down.active()
+        if found is None or self._backup_reason():
+            return None
+        logger.info("Ask: Claude couldn't be used moments ago (%s); not asked", found[0])
+        return AskOutcome(False, found[0], found[1])
+
+    def _or_this_pc(self, command: str, outcome: AskOutcome, cancel: threading.Event | None,
+                    on_stage: Callable[[str], None], live: LiveTask) -> AskOutcome:
+        """``outcome``, or for one Claude could not answer (LOCAL_FALLBACK, never a Cancel) the answer of the model on
+        this PC. With a model installed but Ollama closed, Claude's message stands and says the backup needs it."""
+        if outcome.ok or outcome.kind not in LOCAL_FALLBACK or (cancel is not None and cancel.is_set()):
+            return outcome
+        if outcome.kind == CAPS and not getattr(outcome.caps, "held", False) and forced_question(command) is not None:
+            return outcome         # "web:" refused by a count says so: the model on this PC can't look things up
+        reason = self._backup_reason()
+        if not reason:
+            return self._local_answer(command, outcome.kind, cancel, on_stage, live, failed=outcome)
+        if reason != local_llm.ERR_OFF:
+            logger.info("Local model: not asked (%s; %s)", outcome.kind, reason)
+        if reason == local_llm.ERR_NOT_RUNNING:
+            return replace(outcome, message=local_llm.with_open_ollama(outcome.message))
+        return outcome
 
     def _local_only(self, question: str, cancel: threading.Event | None, on_stage: Callable[[str], None],
                     live: LiveTask = NO_TASK) -> AskOutcome:
@@ -2209,73 +2285,114 @@ class AskPlanner:
             return AskOutcome(False, LOCAL_OFF, local_llm.OFF_MESSAGE)
         reason = self.local.reason()
         if reason:
-            message = local_llm.NOT_READY_MESSAGES.get(reason.split(":", 1)[0],
-                                                       local_llm.NOT_READY_MESSAGES[local_llm.ERR_MODEL])
+            message = local_llm.NOT_READY_MESSAGES.get(reason, local_llm.FAILED_MESSAGE)
             live.step(ASK_CHECKS, CHECKS_TITLE, status=STATUS_BLOCKED, summary=message)
             logger.info("Local model: not asked (%s)", reason)
             return AskOutcome(False, LOCAL_NOT_READY, message)
         return self._local_answer(question, local_llm.REASON_FORCED, cancel, on_stage, live)
 
+    def _calendar_now(self, now: datetime, cancel: threading.Event | None, live: LiveTask) -> AskContext | None:
+        """The calendar for the model on this PC, read on a thread of its own and given up on after
+        backup.CALENDAR_CAP_S (a slow or hung Google read must not hold the answer). None: unknown."""
+        task = backup.Gate(live)
+
+        def read() -> tuple[AskContext, CalendarRead | None]:
+            ctx, _notes = self._context("", None, now, lambda _stage: None, cancel, task, None, ())
+            return ctx, getattr(self._reads, "calendar", None)   # that thread's own: handed back below
+
+        found = backup.capped(read, backup.CALENDAR_CAP_S, cancel)
+        if found is None:
+            task.shut()                                          # a late read writes nothing
+            cancelled = cancel is not None and cancel.is_set()
+            live.current().done(STATUS_CANCELLED if cancelled else STATUS_WARN,
+                                summary="Cancel clicked" if cancelled else "Not read (too slow, or it failed)")
+            return None
+        ctx, self._reads.calendar = found
+        return ctx
+
     def _local_answer(self, command: str, reason: str, cancel: threading.Event | None,
                       on_stage: Callable[[str], None], live: LiveTask = NO_TASK, *,
                       failed: AskOutcome | None = None) -> AskOutcome:
-        """The simpler model on this PC answers ``command`` in plain words: given today's calendar lines (from the
-        calendar Ask read, or read now) and the owner's notes, as data; never mail, the briefing, the conversation,
-        cards, a search, web research or an action. ``failed``: Claude's own outcome, which stands when the model
-        can't answer either. The LIVE view gets one step (never the prompt); the log counts and times only."""
+        """The simpler model on this PC answers ``command`` in plain words: given the owner's notes and, the big model
+        only, today's calendar (the one Ask read, or read now), as data; never mail, the briefing, the conversation,
+        cards, a search, web research or an action. ``failed``: Claude's own outcome, which stands when the model can't
+        answer either. The LIVE view gets one step (never the prompt); the log counts and times only."""
         on_stage(STAGE_LOCAL)
+        try:
+            self.local.warm(cancel)                  # it loads while the calendar is read
+        except Exception as exc:  # noqa: BLE001 - the answer loads it itself
+            logger.info("Local model: not loaded ahead (%s)", type(exc).__name__)
         now = self.clock()
         ctx = getattr(self._reads, "ctx", None)
-        if ctx is None:
-            try:   # Claude refused before any read (or "local:"): the calendar is read now, the briefing never
-                ctx, _notes = self._context(command, None, now, lambda _stage: None, cancel, live, None, ())
-            except Exception as exc:  # noqa: BLE001 - it answers without the calendar
-                logger.info("Local model: the calendar could not be read (%s)", type(exc).__name__)
-                ctx = None
+        if ctx is None and not getattr(self._reads, "hung", False):
+            # Claude refused before any read (or "local:"): read now, the briefing never
+            ctx = self._calendar_now(now, cancel, live)
         if cancel is not None and cancel.is_set():
             return AskOutcome(False, CANCELLED, "Cancelled; nothing was answered")
         agenda: list[str] | None = None
+        events = 0
         notes: Sequence[str] = ()
         zone = self._research_zone()
         if ctx is not None:
-            if any(account.calendar == "yes" for account in ctx.accounts):
-                agenda = local_llm.agenda_lines(ctx.events, ctx.now, hour24=self._hour24())
+            read = {account.calendar for account in ctx.accounts}
+            missing = any(account.calendar == "error" or account.calendar == "not signed in" and account.address
+                          for account in ctx.accounts)
+            if "yes" in read and not missing:             # one of his calendars missing: no line could say "free"
+                agenda = local_llm.timeline_lines(ctx.events, ctx.now, self._hour24())
+                events = local_llm.event_count(ctx.events, ctx.now)
             notes, zone, now = ctx.memory, ctx.time_zone or zone, ctx.now
         else:
             notes = self._memory_notes()
         shown = local_llm.notes_shown(notes, command)
-        system, user = local_llm.build_messages(command, now=now, time_zone=zone, agenda=agenda, notes=shown,
-                                                address=self._owner())
+        limit = ""
+        if failed is not None and reason == CAPS:          # Ask's own count: which, and when it frees up
+            limit = backup.caps_words(failed.caps, getattr(self.usage, "max_per_hour", 0),
+                                      getattr(self.usage, "max_per_day", 0), self.clock())
+        why = "You asked with local:" if reason == local_llm.REASON_FORCED else limit or local_llm.reason_words(reason)
         step = live.step(LOCAL_ANSWER, local_llm.LIVE_TITLE)
         step.field("Model", f"{local_llm.MODEL_WORDS}, on this PC")
-        step.field("Why", "You asked with local:" if reason == local_llm.REASON_FORCED
-                   else f"{local_llm.reason_words(reason)[:1].upper()}{local_llm.reason_words(reason)[1:]}")
+        step.field("Why", why[:1].upper() + why[1:])
         if failed is not None and failed.message:
             step.field("Claude's answer", failed.message)
-        step.field("Given", ("today's calendar not read" if agenda is None
-                             else f"today's calendar ({len(agenda)} event{'' if len(agenda) == 1 else 's'})")
-                   + f", {len(shown)} note{'' if len(shown) == 1 else 's'}")
+        step.field("Given", "nothing yet")
         step.field("Never given", "your mail, the briefing, the conversation, web research or any action")
         if len(command) > local_llm.MAX_QUESTION_CHARS:
             step.field("Your words", f"the first {local_llm.MAX_QUESTION_CHARS:,} characters")
+        address, hour24 = self._owner(), self._hour24()
+        given = [-1]                 # the calendar events the model that answers was given (-1: no calendar)
+
+        def build(model: str) -> tuple[str, str]:
+            reads = local_llm.reads_calendar(model)
+            given[0] = events if reads and agenda is not None else -1
+            if given[0] >= 0:
+                calendar = f"today's calendar ({events} event{'' if events == 1 else 's'})"
+            else:
+                calendar = "today's calendar not read" if reads \
+                    else "today's calendar not given: the smaller model misreads it"
+            step.field("Model", f"{model}, on this PC")
+            step.field("Given", f"{calendar}, {len(shown)} note{'' if len(shown) == 1 else 's'}")
+            return local_llm.build_messages(command, now=now, time_zone=zone, agenda=agenda, notes=shown,
+                                            address=address, hour24=hour24, model=model)
+
         began = self._monotonic()
         try:
-            answer = self.local.answer(system, user, cancel=cancel)
+            answer = self.local.answer(build, cancel=cancel)
         except local_llm.LocalModelError as exc:
-            code = exc.code.split(":", 1)[0]
+            code = exc.code
             took = self._monotonic() - began
-            logger.info("Local model: no answer (%s; %s) after %.1f s", reason, exc.code, took)
+            logger.info("Local model: no answer (%s; %s) after %.1f s", reason, code, took)
             if code == local_llm.ERR_CANCELLED or (cancel is not None and cancel.is_set()):
                 step.done(STATUS_CANCELLED, summary="Cancelled")
                 return AskOutcome(False, CANCELLED, "Cancelled; nothing was answered")
+            self._down.clear()                        # this PC can't either: the next Ask tries Claude
             words = local_llm.FAILED_MESSAGES.get(code) or local_llm.NOT_READY_MESSAGES.get(code) \
                 or local_llm.FAILED_MESSAGE
-            step.done(STATUS_FAILED, summary=f"{words} ({exc.code})")
-            if failed is not None:
-                return failed                          # Claude's own failure stands: it says what to fix
-            return AskOutcome(False, LOCAL_FAILED, words)
-        finally:
-            del system, user
+            step.done(STATUS_FAILED, summary=f"{words} ({code})")
+            if failed is None:
+                return AskOutcome(False, LOCAL_FAILED, words)
+            if code == local_llm.ERR_NOT_RUNNING:     # closed just now
+                return replace(failed, message=local_llm.with_open_ollama(failed.message))
+            return failed                             # Claude's own failure stands: it says what to fix
         device = local_llm.DEVICE_WORDS.get(answer.device, "this PC")
         step.field("Device", device)
         step.field("Loaded", elapsed_text(answer.load_ms / 1000) if answer.load_ms else "already loaded")
@@ -2285,15 +2402,16 @@ class AskPlanner:
             step.field("Stopped", "at the answer's length limit ([local_model] max_tokens)")
         step.done(STATUS_WARN if answer.stopped == "max_tokens" else STATUS_OK,
                   summary=f"{answer.output_tokens:,} tokens on the {device} in {answer.ms / 1000:.1f} s")
-        report = LocalReport(local_llm.MODEL_NAME, reason, answer.prompt_tokens, answer.output_tokens, answer.ms,
-                             answer.load_ms, answer.device, -1 if agenda is None else len(agenda), len(shown))
-        logger.info("Local model: answered (%s; %d prompt token(s), %d output token(s), %.1f s, loaded in %.1f s, %s)",
-                    reason, answer.prompt_tokens, answer.output_tokens, answer.ms / 1000, answer.load_ms / 1000,
-                    answer.device or "-")
+        report = LocalReport(answer.model, reason, answer.prompt_tokens, answer.output_tokens, answer.ms,
+                             answer.load_ms, answer.device, given[0], len(shown))
+        logger.info("Local model: answered (%s; %d prompt token(s), %d output token(s), %.1f s, loaded in %.1f s, %s, "
+                    "%s)", reason, answer.prompt_tokens, answer.output_tokens, answer.ms / 1000,
+                    answer.load_ms / 1000, answer.device or "-", answer.model)
+        label = local_llm.label_note(reason, limit, answer.model)
         if failed is None:
-            return AskOutcome(True, "ok", local_llm.label_note(reason), say=answer.text, local=report)
-        return AskOutcome(True, "ok", local_llm.label_note(reason), say=answer.text, runs=failed.runs,
-                          init=failed.init, stats=failed.stats, mail=failed.mail, local=report)
+            return AskOutcome(True, "ok", label, say=answer.text, local=report)
+        return AskOutcome(True, "ok", label, say=answer.text, runs=failed.runs, init=failed.init, stats=failed.stats,
+                          mail=failed.mail, local=report)
 
     # ---- planner modes (the productivity bundle) ---------------------------------------------
 
