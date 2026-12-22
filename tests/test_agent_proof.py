@@ -265,7 +265,7 @@ class RecordsTests(ProofCase):
                      "Research the best way to turn a spreadsheet into data.json", "Compare tools that turn a page into page.html",
                      "Get me three apps that turn a sheet into data.json", "Give me ideas for a file called ideas.md",
                      "Make a chart from the file called leads.csv", "Make a chart from a sheet named leads.csv", "Make a chart using the sheet called leads.csv",
-                     "Remind me to check the list and save it to list.md", "Reply to Sam that he should check it and save it to report.csv", "Summarise my last email from Sam, no need to turn it into summary.md",
+                     "Remind me to check the list and save it to list.md", "Remind me to buy milk and create a budget spreadsheet on Friday", "Reply to Sam that he should check it and save it to report.csv", "Summarise my last email from Sam, no need to turn it into summary.md",
                      "Summarise my last email from Sam but no need to put it into summary.md", "Summarise the file called notes.md",
                      "List the files named notes.txt", "Pull up a file called q3.csv", "I need help opening a file called data.json",
                      "Give me tips on importing a sheet called leads.csv", 'Translate "save it as notes.txt" into French',
@@ -297,7 +297,7 @@ class RecordsTests(ProofCase):
                      "Write a list of sites that download videos to x.md", "Draft a reply to Sam saying thanks, and then save a copy to x.md",
                      "Remind me to call Sam at 5 and save a packing list to x.md", "Reply to the email that Sam sent and save a summary to x.md",
                      "Create the file called x.md with my ideas", "Make my packing list called x.md", "Create a guide called x.md",
-                     'Save the list to "notes/x.md"', 'Save it to "my x.md"'):
+                     'Save the list to "notes/x.md"', 'Save it to "my x.md"', 'Save my tasks to "to-do.md"'):
             with self.subTest(goal=goal):
                 self.assertIn(proof.M_FILE, [words for _kinds, words in asks_of(goal)])
 

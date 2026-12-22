@@ -178,7 +178,7 @@ _IN_ONE_RE = re.compile(r"\bin(?:to)?\s+an?\s+(?:[\w-]+\s+){0,2}$", re.IGNORECAS
 # task's own, up to a ", then".
 _THEN_RE = re.compile(r"(?:,\s*|\s+)(?:and\s+)?then\s+", re.IGNORECASE)
 _REMINDS_RE = re.compile(r"^remind\s+(?:me|us)\b", re.IGNORECASE)
-_A_NEW_RE = re.compile(rf"^(?:{_WRITES}|{_PUTS})\s+(?:me\s+)?an?\s", re.IGNORECASE)      # "remind me to call Sam and save a list to x.md"
+_A_NEW_RE = re.compile(rf"^(?:{_WRITES}|{_PUTS})\s+(?:me\s+)?an?\s.*{_NAMED}", re.IGNORECASE)      # "remind me to call Sam and save a list to x.md"
 _SAYING = r"(?:say|saying|says|tell|telling|ask|asking|letting|reminding|explaining\s+that)"
 _SAYS_RE = re.compile(rf"^(?:(?:e-?mail|reply|respond|message|text)\s+(?!me\b|us\b|(?:to\s+)?(?:the|that|this|my)\s+(?:[\w-]+\s+)?(?:e-?mail|mail|"
                       rf"message|note|letter|text)\s+(?:that|which)\b).*\b(?:that|{_SAYING})\b"
@@ -299,7 +299,7 @@ _ASKS_HOW_RE = re.compile(r"^(?:(?:tell|show|remind)\s+(?:me|us)\s+|(?:find|look
 _ADVICE_RE = re.compile(r"\b(?:should|must|make\s+sure|check\s+that|ensure|can|could|may|might|"
                         r"(?:best|good|better)\s+(?:place|way|name|to))\b", re.IGNORECASE)
 _QUOTED_NAME_RE = re.compile(rf"[\"\u201c]({_NAMED})[\"\u201d]", re.IGNORECASE)
-_QUOTED_PLACE_RE = re.compile(rf"[\"\u201c]((?:(?!\b(?:to|as|in|into)\b)[^\"\u201c\u201d\n]){{1,120}}?\.(?:{_KINDS}|{_DOC_KINDS}))[\"\u201d]", re.IGNORECASE)      # "my notes.md"
+_QUOTED_PLACE_RE = re.compile(rf"[\"\u201c]((?:(?!\s(?:to|as|in|into)\s)[^\"\u201c\u201d\n]){{1,120}}?\.(?:{_KINDS}|{_DOC_KINDS}))[\"\u201d]", re.IGNORECASE)      # "my notes.md"
 # In the clause of the deed, before it: it is no deed yet, or someone else's words.
 _NOT_YET_RE = re.compile(r"\b(?:if|once|until|when|whether|unless|not|nothing|never|no|say|says|said|as though|would)\b",
                          re.IGNORECASE)
