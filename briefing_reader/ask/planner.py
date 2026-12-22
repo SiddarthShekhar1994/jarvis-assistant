@@ -678,11 +678,12 @@ class ClaudeEngine:
 
     def run_text(self, prompt: str, *, prompt_file: Path, schema: str,
                  read: Callable[[Mapping[str, Any], Any], Any], timeout_s: float,
-                 cancel: threading.Event | None = None, what: str = "text") -> RunResult:
+                 cancel: threading.Event | None = None, what: str = "text",
+                 unreachable: Callable[[], bool] | None = None) -> RunResult:
         """One text-only run with its own system prompt (``prompt_file``) and answer schema (``schema``, compact JSON)
         after preflight(), on Ask's command line otherwise: the same Claude Code, clean environment, empty work folder,
         deny-all settings, no tools, no MCP, nothing saved, the prompt on plain stdin. ``read`` reads its result event
-        (stream.run_cli: a value lands in RunResult.answer). The briefing rundown's run (briefing_reader.rundown).
+        (stream.run_cli: a value lands in RunResult.answer; ``unreachable``: its early stop). The briefing rundown's run.
         Logs the outcome, time, turns and token counts, and ``what`` (a fixed word). Refused with the real runner
         while JARVIS_DESKTOP_TEST_GUARD=1 (a GUARD failure, before anything is checked or started): the callers check
         it too, this is the last line."""
@@ -702,7 +703,7 @@ class ClaudeEngine:
         argv = cli.build_argv(ready.exe.path, model=self.ask.model, max_turns=self.ask.max_turns, schema=schema,
                               hardened=ready.hardened, prompt_file=prompt_file, streaming=False)
         result = run_cli(self.runner, argv, prompt, env=env, cwd=self.work_folder, timeout_s=float(timeout_s),
-                         read=read, cancel=cancel, clock=self._clock)
+                         read=read, cancel=cancel, clock=self._clock, unreachable=unreachable)
         init = result.init
         logger.info("Ask: %s run %s in %.1f s (%d turn(s), %d in / %d out / %d cached tokens; structured output %s, "
                     "exit %s)", what, result.outcome, result.stats.duration_ms / 1000, result.stats.turns,
@@ -2223,6 +2224,10 @@ class AskPlanner:
 
     def _backup_on(self) -> bool:
         return self.local is not None and bool(getattr(self.local, "fallback", True))
+
+    def run_text(self, prompt: str, **run: Any) -> RunResult:
+        """engine.run_text for the briefing rundown, stopped early when Claude can't be reached (the ask thread only)."""
+        return backup.unreachable_text(self.engine, self._reach if self._backup_on() else None, self._down, prompt, **run)
 
     def _gave_up(self, cancel: threading.Event | None, live: LiveTask) -> AskOutcome:
         """The context's Google read hung and Claude can't be reached (or Cancel was clicked): no run, and the model on

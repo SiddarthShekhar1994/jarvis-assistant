@@ -338,15 +338,15 @@ class PickTests(unittest.TestCase):
     def test_less_free_memory_will_do_with_no_game_running(self) -> None:
         both = [BIG, SMALL]
         for free, gaming, expected in (
-                (6999, False, (BIG, True)), (6349, False, (BIG, True)), (6250, False, (BIG, True)),
-                (6249, False, (SMALL, True)), (3799, False, (SMALL, False)),
-                (6999, True, (SMALL, True)), (6250, True, (SMALL, True)), (7000, True, (BIG, True)),
-                (6999, None, (SMALL, True)), (6250, None, (SMALL, True)), (7000, None, (BIG, True)),
+                (6999, False, (BIG, True)), (5996, False, (BIG, True)), (5900, False, (BIG, True)),
+                (5899, False, (SMALL, True)), (3799, False, (SMALL, False)),
+                (6999, True, (SMALL, True)), (5900, True, (SMALL, True)), (7000, True, (BIG, True)),
+                (6999, None, (SMALL, True)), (5900, None, (SMALL, True)), (7000, None, (BIG, True)),
                 (None, False, (SMALL, None))):
             with self.subTest(free=free, gaming=gaming):
                 self.assertEqual(local_llm.pick_model(both, {}, free, gaming), expected)
-        self.assertEqual(local_llm.pick_model([BIG], {}, 6250, False), (BIG, True))
-        self.assertEqual(local_llm.pick_model([BIG], {}, 6250, True), (BIG, False))
+        self.assertEqual(local_llm.pick_model([BIG], {}, 5900, False), (BIG, True))
+        self.assertEqual(local_llm.pick_model([BIG], {}, 5900, True), (BIG, False))
 
     def test_a_loaded_one_is_kept_where_it_is(self) -> None:
         both = [BIG, SMALL]
@@ -780,11 +780,11 @@ class ClientTests(ClientCase):
         for gaming, name in ((False, BIG), (True, SMALL), (None, SMALL)):
             with self.subTest(gaming=gaming):
                 self.ollama.ps = []                                    # nothing loaded: it picks afresh
-                model = self.model(free=6349, gaming=lambda gaming=gaming: gaming)
+                model = self.model(free=5996, gaming=lambda gaming=gaming: gaming)
                 self.assertEqual(model.answer(Prompts()).model, name)
 
     def test_a_game_is_looked_for_only_when_it_decides(self) -> None:
-        for free, asked in ((7000, 0), (6999, 1), (6250, 1), (6249, 0), (None, 0)):
+        for free, asked in ((7000, 0), (6999, 1), (5900, 1), (5899, 0), (None, 0)):
             with self.subTest(free=free):
                 self.ollama.ps = []
                 gaming = mock.Mock(return_value=False)
