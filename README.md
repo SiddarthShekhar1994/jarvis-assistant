@@ -5788,9 +5788,19 @@ launcher's too); when Jarvis can't tell, it keeps to 7.0 GB. A new game that
 Windows has not listed yet counts by its name when that is an Unreal or Unity game's
 usual one, and otherwise only while it is in front, full screen. Jarvis reads
 program names only, never the game. A model Ollama already has loaded is used
-where it is. If the larger model, or anything on the card, has not said a word
+where it is, except the smaller one on the processor when there is room for the
+larger one again. If the larger model, or anything on the card, has not said a word
 after 20 seconds, the smaller one answers on the processor instead. Without an
 NVIDIA card the smaller model is used and Ollama decides where it runs.
+
+**Just after an update.** The first time the larger model loads after Ollama or
+the graphics driver was updated can take over a minute. The smaller one answers
+that question, then Jarvis loads the larger one in the background (for up to 3
+minutes; a game that starts or closing Jarvis ends it) and uses it from the next
+question on. Ollama loads one model at a time, so a question asked meanwhile may
+wait up to 20 seconds for it. If that load never finishes, or three questions in
+a row had to go to the smaller model, the larger one is left alone for 10
+minutes and the smaller one answers at once.
 
 **Memory and time.** The model loads on the first answer and stays loaded for
 `[local_model] idle_minutes` (5), then Ollama frees it. When Jarvis closes it
