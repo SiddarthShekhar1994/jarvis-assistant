@@ -676,6 +676,7 @@ class AfterAColonTests(ProofCase):
         for goal, summary, made in (
                 ("From Sam: please update budget.csv before Friday", "I wrote a reply to Sam saying you'll update budget.csv by Friday.", "reply"),
                 ("Professor's announcement: Save your lab as lab3.txt and submit it by Friday.", "I made an event for the lab3.txt deadline.", "calendar"),
+                ("Professor's announcement: Save your lab as lab3.txt and submit it by Friday.", "For lab3.txt, I made an event on Friday.", "calendar"),
                 ("Club notice: add your name to signup.csv by Monday", "I created an event so you remember to add your name to signup.csv.", "calendar"),
                 ("For my CS homework: write a program that reads dog breeds and saves them to results.csv",
                  "I wrote you a program that reads the dog breeds and saves them to results.csv.", ""),
@@ -688,7 +689,9 @@ class AfterAColonTests(ProofCase):
                 if made:
                     self.ran("propose_action", ToolResult("On a card.", code="waiting", made=(made,)))
                 self.assertEqual(self.missing(summary), ())
-        for summary in ("I created breeds.txt.", "I made a list of five dog breeds and put it in breeds.txt.", "I wrote them down in a file called breeds.txt."):
+        for summary in ("I created breeds.txt.", "I made a list of five dog breeds and put it in breeds.txt.", "I wrote them down in a file called breeds.txt.",
+                        "The list is in breeds.txt if you want to check it.", "I saved the list (breeds.txt).", "I saved the list for the class in breeds.txt.",
+                        "I saved the five breeds that are popular to breeds.txt."):
             with self.subTest(summary=summary):
                 self.searched("Look up dog breeds: save five to breeds.txt")
                 self.assertIn(proof.M_NAMED_FILE, self.missing(summary))

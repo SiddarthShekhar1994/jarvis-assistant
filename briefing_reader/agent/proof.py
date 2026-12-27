@@ -368,12 +368,17 @@ _ASKS_HOW_RE = re.compile(r"^(?:(?:tell|show|remind)\s+(?:me|us)\s+|(?:find|look
                           r"is|are|can|explain)\b", re.IGNORECASE)
 # "I saved the list in x.md", "I created x.md": between the deed and a doubtful name stand only what was made and where it went. "I created
 # a reminder to save it as x.md", "I wrote a program that saves it to x.md", "I made an event for the x.md deadline" claim no such file.
-_PUT_THERE_RE = re.compile(r"^(?:\W|(?:an?|the|your|new|text|file|called|named|it|up|down)\b)*$"
-                           r"|^(?:(?!\b(?:that|which|who|to\s+(?:save|write|put|store|export|copy|send|make|create|add|update)|say(?:s|ing)|tell(?:s|ing)|explain\w*|describ\w+|about|"
+_FILLS = r"(?:\W|(?:an?|the|your|new|text|csv|markdown|html|json|file|spreadsheet|document|called|named)\b)*$"
+_INTO_IT = rf"\b(?:to|in|into|as|under|called|named)\s+{_FILLS}"
+_WILL_DO = r"to\s+(?:save|write|put|store|export|copy|send|make|create|add|update)|(?:that|which)\s+(?:saves?|writes?|puts?|stores?|exports?|creates?|reads?|goes?)"
+_PUT_THERE_RE = re.compile(rf"^(?:(?:it|up|down)\b|\W)*{_FILLS}"
+                           rf"|^(?:(?!\b(?:{_WILL_DO}|that|which|who|say(?:s|ing)|tell(?:s|ing)|explain\w*|describ\w+|about|"
                            r"for\s+the|reminders?|to-?dos?|cards?|events?|repl(?:y|ies)|e-?mails?|programs?|scripts?|code|functions?|instructions)\b).){0,200}"
-                           r"\b(?:to|in|into|as|under|called|named)\s+(?:\W|(?:an?|the|your|new|text|file|called|named)\b)*$", re.IGNORECASE)
+                           + _INTO_IT, re.IGNORECASE)
+_SAVED_THERE_RE = re.compile(rf"^(?:(?!\b(?:{_WILL_DO})\b).){{0,200}}(?:{_INTO_IT}|\(\s*$)", re.IGNORECASE)      # "saved": whatever it was, it is kept there
 # "The results are written to x.csv when you run it": so it will be.
-_LATER_RE = re.compile(r"\b(?:when|whenever|once|after|if|as\s+soon\s+as|(?:every|each)\s+time)\b", re.IGNORECASE)
+_LATER_RE = re.compile(r"\b(?:when|whenever|once|after|if|as\s+soon\s+as|(?:every|each)\s+time)\b[^,.;]{0,60}\b(?:runs?|running|execut\w+|loop|program|script|code|"
+                       r"finish\w*|ends?|export\w*|submit\w*|excel)\b", re.IGNORECASE)
 _WHEN_YOU_RE = re.compile(r"^when(?:ever)?\s+you(?:['\u2019]re|\s+(?:get|have|can|are|find))\b[^,:]*[,:]\s*", re.IGNORECASE)      # "When you get a chance: ..."
 _FINDS_RE = re.compile(r"^(?:find|look|which|who|what(?:['\u2019]s|\s+(?:is|are)))\b(?!.*\b(?:why|how|means?|do|does|happens?|wrong)\b)", re.IGNORECASE)
 _ADVICE_RE = re.compile(r"\b(?:should|must|make\s+sure|check\s+that|ensure|can|could|may|might|"
@@ -806,8 +811,10 @@ class Proof:
             if _FILES not in made and _claims(_WROTE_RE, sentence):      # (a file card's new names are its own)
                 said = _LINK_RE.sub(" ", sentence)
                 deed = _WROTE_RE.search(said)
+                there = _SAVED_THERE_RE if deed and deed[0].casefold().endswith("saved") else _PUT_THERE_RE
                 found += [M_NAMED_FILE for name in _NAME_RE.finditer(said) if not _known(name[0], known) and not (
-                    name[0].casefold() in wanted and deed and not _PUT_THERE_RE.search(said[deed.end():name.start()]))]
+                    name[0].casefold() in wanted and deed and not (
+                        name.start() >= deed.end() and there.search(said[deed.end():name.start()])))]
             elif (not how or finds) and _FILES not in made:
                 lies = _LIES_RE.search(sentence) if _claims(_LIES_RE, sentence) else None
                 if lies and not _NOT_YET_RE.search(sentence[:lies.start()]) and not _ADVICE_RE.search(
