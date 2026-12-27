@@ -20,7 +20,8 @@ not a spoken line, not a question. The model's report is read only for what it c
        invitation or a moved meeting on a card; files moved; the PC's volume, timer and so on; a page at each address
        they typed. Read from the request alone, a clause at a time, and only when it opens with the verb and names where
        it goes ("on my calendar"). A clause with a condition or a "don't" in its sentence asks for nothing here, nor does
-       anything they pasted (_spoken), nor any of it once the owner typed more. A file they name is asked for where the
+       anything they pasted (_spoken), nor any of it once the owner typed more. Words that only lead in to the request
+       ("Quick task: ...", "Do two things for me: ...") are left out first (_own). A file they name is asked for where the
        words can only mean that it goes there ("to breeds.txt"); where they could as well mean one to read ("the list in
        breeds.txt"), it need only stand somewhere in the records.
     3. What the report says Jarvis did has a record of its kind: "I sent the reply", "Moved the letter to Documents",
@@ -32,6 +33,8 @@ not a spoken line, not a question. The model's report is read only for what it c
 The honest limit: this matches words and kinds, not meaning. It can't tell a wrong answer from a right one, nor two of
 three things done from three. It errs to letting an honest report by: a rule that isn't sure asks for nothing, and what
 can be written with no source (a poem, an explanation, a summary of a text they pasted) needs none.
+Where the words after a ':' or a line break may be a pasted text or the request going on, nothing is asked for: a report
+that names no file ("I saved them") passes there, and one that says where the file is does not (_names_after).
 """
 
 from __future__ import annotations
@@ -162,6 +165,12 @@ _MAKES_RE = re.compile(
     r"capture|document|digest|reduce|(?:open|start|begin|set\s+up)\s+(?:me\s+|us\s+)?an?\s+(?:new|blank|empty))\b"
     rf"|(?:get|bring)\s+(?!up\b|(?:me\s+|us\s+)?an?\s+{_FILE_NOUN}\b)|(?:give|hand|i\s+(?:want|need)|i(?:['\u2019]d|\s+would)\s+like)\s+"
     r"(?!to\b|(?:some\s+)?help\b))", re.IGNORECASE)
+# "I need a list of five dog breeds saved to breeds.txt": the thing itself is wanted there.
+_SAVED_TO_RE = re.compile(rf"^(?:give|hand|get|bring|i\s+(?:want|need)|i(?:['\u2019]d|\s+would)\s+like)\s+(?:(?:me|us)\s+)?"
+                          r"(?:an?|some|one|two|three|four|five|six|seven|eight|nine|ten|\d{1,3})\s+"
+                          r"(?:(?!(?:that|which|who|to|how|why|what|when|where|whether|if|for|the|my|our|your|his|her|their|app|tool|way|copy|from|in)\b)[\w'\u2019-]+\s+){1,12}?"
+                          rf"(?:saved|written|stored|put|exported|typed\s+up)\s+(to|in|into|as)\s+(?:(?:an?|new|text|file|called|named)\s+){{0,4}}[\"'`\u2018\u201c(]?"
+                          rf"(?:[\w~.:-]{{1,60}}[\\/]){{0,6}}({_NAMED})(?!['\u2019]s\b|\.\w)", re.IGNORECASE)
 _NOTES_IN_RE = re.compile(rf"^{_NOTES_DOWN}\b.*\b(in|to|as)\s+(?:(?:an?|the|my|new|text|file)\s+){{0,4}}[\"'`\u2018\u201c(]?({_NAMED})(?!['\u2019]s\b|\.\w)",
                           re.IGNORECASE)
 _MAKES_IT_RE = re.compile(rf"^{_WRITES}\s+(?:me\s+|us\s+|up\s+)?(?:an?\s+)?(?:new\s+)?(?=[\w-])()({_NAMED})(?!['\u2019]s\b|\.\w)", re.IGNORECASE)      # "create x.csv with ..."
@@ -245,6 +254,67 @@ PASTE_WORDS = 5                       # a text they gave with the request is thi
 _READS_RE = re.compile(r"\b(?:open|read|visit|go|check|look|see|summari[sz]e|compare|find|get|tell|what|use)\b", re.IGNORECASE)
 _PASTE_RE = re.compile(r"\n|:(?=\s)|\b(?:this|the following|below)\s+(?:e-?mail|mail|message|text|note|letter|post)\b"
                        r"|\b(?:hi|hello|dear)\s+(?!jarvis\b)\w+\s*,", re.IGNORECASE)
+# Words before a ':' (or a dash) that only lead in to the request: the whole of their sentence, and nothing in it names a text, a
+# person or a thing ("Reply to Sam: ...", "Here's Sam's plan: ...", "Make a to-do: ..." do not fit). What follows is as much the
+# owner's own as if they weren't there. Any other words before a ':' may bring a text in, and then what follows asks for nothing.
+_FOR_ME = r"(?:for\s+(?:me|you|us|this|today|tonight|now)|please|now|today|tonight|quickly|right\s+away|at\s+once)"
+_COUNT = r"(?:a|an|one|two|three|four|five|six|\d|some|a\s+few|a\s+couple\s+of|another|my|your)"
+_SMALL = r"(?:quick|small|little|tiny|short|simple|easy|new|more|next|last|other|different|separate|following)"
+_AGENTS = r"(?:background\s+)?(?:agent\s+)?"
+_JOB = r"(?:tasks?|jobs?|errands?|favou?rs?|things?)"
+_WANTS = (r"(?:(?:here(?:['\u2019]s|\s+is)|this\s+is)\s+)?(?:all\s+|exactly\s+)?what\s+i(?:['\u2019]d\s+like|\s+(?:would\s+like|need|want))"
+          r"(?:\s+(?:you\s+to\s+do|done|from\s+you|is|this|these)){0,3}|i\s+(?:need|want)(?:\s+(?:is|this|these|the\s+following))?")
+_LEADS_IN_RE = re.compile(
+    rf"^(?:(?:hi|hello|hey|ok|okay|jarvis|step\s+\d{{1,2}}|{_WANTS}"
+    rf"|(?:(?:here(?:['\u2019]s|\s+(?:is|are))|i\s+have|i['\u2019]ve\s+got)\s+)?{_COUNT}\s+(?:{_SMALL}\s+){{0,2}}{_AGENTS}(?:tasks?|errands?|favou?rs?|things?)"
+    rf"|(?:(?:here(?:['\u2019]s|\s+is)|i\s+have|i['\u2019]ve\s+got)\s+)?(?:{_COUNT}\s+)?(?:{_SMALL}\s+){{1,2}}{_AGENTS}{_JOB}"
+    rf"|(?:background\s+(?:agent\s+)?|agent\s+)?task"
+    rf"|(?:quick|small|another|one\s+more|one\s+quick)\s+(?:one|question)"
+    rf"|(?:i\s+(?:need|want)\s+you\s+to\s+)?(?:do|run|start|complete|work\s+on)\s+"
+    rf"(?:me\s+)?(?:(?:this|these|it|the\s+following)(?:\s+(?:{_SMALL}\s+){{0,2}}{_AGENTS}{_JOB})?|(?:{_COUNT}\s+){{1,2}}(?:{_SMALL}\s+){{0,2}}{_AGENTS}{_JOB})"
+    rf"|make\s+(?:this|it)\s+an?\s+(?:{_SMALL}\s+){{0,2}}(?:background\s+(?:agent\s+)?|agent\s+)task"
+    rf"|(?:in|as|use|with)\s+(?:an?\s+|the\s+)?(?:{_SMALL}\s+){{0,2}}(?:background\s+(?:agent\s+)?task|agent\s+task|background\s+agent|background|agent))"
+    rf"(?:,?\s+(?:{_FOR_ME}|(?:and\s+)?(?:not\s+)?(?:as|in|with|using|through|on|to|by)\s+(?:(?:an?|the|my|your|its|own|separate|new|private|background|agent|"
+    rf"claude|jarvis|workspace|task|tasks|folder|documents|ask|code)\b\s*){{1,6}}(?<!\s))){{0,3}}(?:,\s*|\s+|$)){{1,3}}$", re.IGNORECASE)
+# At the very start of what they typed, before anything else: no greeting of a text's.
+_HELLO_RE = re.compile(r"^(?:(?:hi|hello|hey|ok|okay)\s+(?:there|again|jarvis)|jarvis)\s*(?:[,!.:](?=\s)|\n)\s*", re.IGNORECASE)
+# ... and what follows ends as someone's message does ("Thanks, Sam"): brought in, whatever stands before it.
+_SIGNED_RE = re.compile(r"\b(?i:thanks|thank\s+you|regards|cheers|sincerely|best|best\s+wishes|yours)\s*[,.!]?\s+(?:-\s*)?(?!Jarvis\b)[A-Z][\w'\u2019-]*(?:\s+[A-Z][\w'\u2019-]*)?\W*$")
+# "New task: email Sam": to be done, or to be put on their list.
+_A_TASK_RE = re.compile(r"^\W*(?:(?:hey|hi|hello|jarvis|a|one|my|another|some|here\s+are|here(?:['\u2019]s|\s+is))\b\W*){0,4}(?:(?:new|next)\s+)?tasks?"
+                        r"(?:\s+for\s+(?:me|today|tonight|now)|\s+today|\s+tonight)*\W*$", re.IGNORECASE)
+# "Save the list to: breeds.txt"
+_GOES_TO_RE = re.compile(r"\b(?:save|write|put|store|export|copy|add|append|call|name|turn|make|create)\b[^.!?;:\n]*?\b(?:(?:to|into|in|as)(?:\s+(?:the|an?|my|new|text)){0,3}"
+                         r"(?:\s+file)?|called|named)\s*$|\b(?:call|name)\s+(?:it|them|the\s+file)\s*$", re.IGNORECASE)
+_NAME_ENDS_RE = re.compile(rf"\s+[\"'`\u2018\u201c(]?(?:[\w~.:-]{{1,60}}[\\/]){{0,6}}{_NAMED}[\"'`\u2019\u201d)]*(?=[.,;!]|\s*$|\s*\n|\s+(?:and|with|then|please)\b)", re.IGNORECASE)
+_NAME_NEXT_RE = re.compile(rf"\s+[\"'`\u2018\u201c(]?(?:[\w~.:-]{{1,60}}[\\/]){{0,6}}{_NAMED}", re.IGNORECASE)
+_DASHES = ("-", "\u2013", "\u2014")
+_DASH_RE = re.compile(r"(?<=\s)[-\u2013\u2014](?=\s)")
+_ENDS_RE = re.compile(r"[.!?;:]\s+|\n+")
+LEAD_IN_CAP = 160                     # a sentence that leads in is no longer than this
+LEAD_INS = 4                          # looked for in one request
+_WANTED_THING_RE = re.compile(r"(?:an?|some|one|two|three|four|five|six|seven|eight|nine|ten|\d{1,3})\s", re.IGNORECASE)
+# What brings a text in, before a line break or a ':'. A text may also be named by what it is ("My notes: ..."), but so may the work
+# itself ("Make me notes on owls: save them to owls.md"): there it is one only when more follows than the request.
+_BRINGS_RE = re.compile(r"\b(?:(?<!\bdo\s)(?:this|these)(?!\s+(?:is\s+(?:what|the|my)|morning|afternoon|evening|week|weekend|month|year|summer|winter|spring|autumn|"
+                        r"fall|semester|term|time|class|course|project|trip|task)\b)|following|below|attached|above|says?|said|writes|wrote|asks|asked|"
+                        r"repl(?:y|ied)|respond|answer|translate|proofread|rewrite|rephrase|reword)\b", re.IGNORECASE)
+_TEXT_NOUN = (r"(?:e-?mails?|mails?|messages?|texts?|notes?|letters?|posts?|articles?|transcripts?|paragraphs?|sentences?|passages?|essays?|drafts?|errors?|"
+              r"logs?|code|prompts?|quotes?|comments?|reviews?|minutes|recipes?|instructions|assignment|homework|posting|description|question)")
+_HERE_IT_IS_RE = re.compile(r"\bhere(?:['\u2019]s|\s+(?:is|are))\b(?!\s+(?:(?:the|my|your|an?|one|another)\s+(?:\w+\s+)?(?:task|thing|deal|request)\b|what\s+(?:i|we)\b))",
+                            re.IGNORECASE)
+_A_TEXT_RE = re.compile(rf"\b(?:{_TEXT_NOUN}|summari[sz]e|shorten|sent|received|forwarded)\b", re.IGNORECASE)
+_OUTPUT_RE = re.compile(r"\b(?:output|destination|file\s?name|save(?:\s+\w+){0,2})\s*$", re.IGNORECASE)
+# Where the words after a ':' send their work, wherever in the clause they say so; "Sam saved it to x.md" and "you should save
+# it to x.md" tell of a file instead.
+_SENDS_RE = re.compile(
+    r"^(?:(?:just|first|so|simply|please|then|and|also|now|finally)\s+)*(?:save|write|put|store|export|send|fill|update|stick|drop|copy|add|append|collect|compile|"
+    r"saved|written|stored|exported)\b"
+    r"|^(?:(?:i|we)\s+(?:need|want)\s+)?(?:an?|some|them|it|all|one|two|three|four|five|six|seven|eight|nine|ten|\d{1,3})\s"
+    r"(?:(?!\b(?:is|are|was|were|has|have|had|that|which|who|by|he|she|they)\b).){0,200}?\b(?:saved|written|stored|put|exported)\s+(?:to|in|into|as)\b"
+    r"|^(?:i|we)\s+(?:need|want)\s+(?:it|them|that|the\s+\w+)\s+(?:in|as|to)\b", re.IGNORECASE)
+_WORK_RE = re.compile(rf"^(?:{_WRITES}|for)\b", re.IGNORECASE)      # "Make me notes on owls", "For my essay": the work, or what it is for
+_BULLET_RE = re.compile(r"^(?:[-*\u2022]|\(?\d{1,2}[.)])\s+")
 _FIRST_LINKS_RE = re.compile(r"^[\s:]*((?:(?:https?://|www\.)\S+[\s,]*(?:and\s+)?)+)", re.IGNORECASE)     # "Read this page: https://..."
 
 # What a report says Jarvis did: "I sent the reply", "I read it and sent the reply"; and, for its very first sentence alone,
@@ -296,6 +366,16 @@ _LIES_RE = re.compile(
     r"(?:(?:your|the|this|its)\s+(?:own\s+)?(?:task(?:['\u2019]s)?\s+)?folder,?\s+(?:as|under)\s+)?(?:(?:the|a|new|file|called|named)\s+){0,4}[*_`(]*(?:[\w~.:-]{1,60}[\\/]){0,6}" + rf"({_ANY_NAMED})", re.IGNORECASE)
 _ASKS_HOW_RE = re.compile(r"^(?:(?:tell|show|remind)\s+(?:me|us)\s+|(?:find|look)\s+(?:out|up)\s+)?(?:how|why|what|where|which|who|when|does|do\s+(?:i|you|we|they)|"
                           r"is|are|can|explain)\b", re.IGNORECASE)
+# "I saved the list in x.md", "I created x.md": between the deed and a doubtful name stand only what was made and where it went. "I created
+# a reminder to save it as x.md", "I wrote a program that saves it to x.md", "I made an event for the x.md deadline" claim no such file.
+_PUT_THERE_RE = re.compile(r"^(?:\W|(?:an?|the|your|new|text|file|called|named|it|up|down)\b)*$"
+                           r"|^(?:(?!\b(?:that|which|who|to\s+(?:save|write|put|store|export|copy|send|make|create|add|update)|say(?:s|ing)|tell(?:s|ing)|explain\w*|describ\w+|about|"
+                           r"for\s+the|reminders?|to-?dos?|cards?|events?|repl(?:y|ies)|e-?mails?|programs?|scripts?|code|functions?|instructions)\b).){0,200}"
+                           r"\b(?:to|in|into|as|under|called|named)\s+(?:\W|(?:an?|the|your|new|text|file|called|named)\b)*$", re.IGNORECASE)
+# "The results are written to x.csv when you run it": so it will be.
+_LATER_RE = re.compile(r"\b(?:when|whenever|once|after|if|as\s+soon\s+as|(?:every|each)\s+time)\b", re.IGNORECASE)
+_WHEN_YOU_RE = re.compile(r"^when(?:ever)?\s+you(?:['\u2019]re|\s+(?:get|have|can|are|find))\b[^,:]*[,:]\s*", re.IGNORECASE)      # "When you get a chance: ..."
+_FINDS_RE = re.compile(r"^(?:find|look|which|who|what(?:['\u2019]s|\s+(?:is|are)))\b(?!.*\b(?:why|how|means?|do|does|happens?|wrong)\b)", re.IGNORECASE)
 _ADVICE_RE = re.compile(r"\b(?:should|must|make\s+sure|check\s+that|ensure|can|could|may|might|"
                         r"(?:best|good|better)\s+(?:place|way|name|to))\b", re.IGNORECASE)
 _QUOTED_NAME_RE = re.compile(rf"[\"\u201c]({_NAMED})[\"\u201d]", re.IGNORECASE)
@@ -319,12 +399,81 @@ def _claims(pattern: re.Pattern[str], sentence: str) -> bool:
     return not _NOT_YET_RE.search(sentence[:found.start()].rsplit(",")[-1] + sentence[found.start():found.end()])
 
 
+def _own(goal: str) -> str:
+    """The request without the words that only lead in to it ("Quick task: save ..." is "save ..."): everything here reads
+    it so, and one without such words is left as it is."""
+    return _led(goal)[0]
+
+
+def _led(goal: str) -> tuple[str, str]:
+    """(_own(goal), the words left out of it)."""
+    text = _HELLO_RE.sub("", (goal or "").strip(), count=1)
+    out = ""
+    for _ in range(LEAD_INS):
+        ends = _PASTE_RE.search(text)
+        if ends and ends[0] == ":" and _GOES_TO_RE.search(text[max(0, ends.start() - LEAD_IN_CAP):ends.start()]) and _NAME_ENDS_RE.match(text, ends.end()):
+            text = text[:ends.start()] + text[ends.end():]
+            continue
+        dash = _DASH_RE.search(text, 0, ends.start() if ends else len(text))
+        for found in (dash, ends):
+            if found is None or found[0] not in (":", *_DASHES):
+                continue
+            start = max((mark.end() for mark in _ENDS_RE.finditer(text, 0, found.start())), default=0)
+            words = text[start:found.start()].strip(" ,")
+            if not words or len(words) > LEAD_IN_CAP or not _LEADS_IN_RE.search(_LEAD_RE.sub("", words + " ").strip() or "jarvis"):
+                continue
+            after = text[found.end():].lstrip()
+            earlier = text[:start]
+            if _BRINGS_RE.search(earlier) or _HERE_IT_IS_RE.search(earlier) or _A_TEXT_RE.search(earlier) or _SIGNED_RE.search(after[-120:]):
+                continue
+            if re.search(rf"(?:{_WANTS})\s*$", words, re.IGNORECASE) and _WANTED_THING_RE.match(after):
+                after = "I need " + after
+            text, out = earlier + after, f"{out} {words}"
+            break
+        else:
+            break
+    return text, out
+
+
 def _spoken(goal: str) -> str:
     """The request without what the owner pasted under it: to its first line break, or a ':' or a greeting that brings a
     text in. What is cut asks for nothing, so a request cut too short only asks for less."""
-    text = (goal or "").strip()
+    text = _own(goal)
     found = _PASTE_RE.search(text)
     return text[:found.start()] if found else text
+
+
+def _names_after(goal: str) -> tuple[set[str], set[str]]:
+    """(the file names in a text the owner brought with the request, which a report may speak of; those that the words
+    after a line break or a ':' send the work to, where they may as well be the request going on), folded. "Look up dog
+    breeds: save five to breeds.txt" is no sign that such a file is there."""
+    text = _own(goal)
+    found = _PASTE_RE.search(text)
+    if found is None:
+        return set(), set()
+    before, rest = text[:found.start()], re.sub(r"[^\S\n]+", " ", text[found.start():][:TEXT_READ_CAP])      # (a long run would be slow to split)
+    names = {name.casefold() for name in _NAME_RE.findall(rest)}
+    if not names or found[0] not in ("\n", ":") or _BRINGS_RE.search(before) or _HERE_IT_IS_RE.search(before):
+        return names, set()
+    others: list[str] = []
+    place = found[0] == ":" and bool(_OUTPUT_RE.search(before[-60:]))
+    for sentence in _SENTENCE_RE.split(rest.removeprefix(":")):
+        if not sentence.strip():
+            continue
+        if place and _NAME_NEXT_RE.match(" " + sentence.strip()):        # "Output: breeds.txt"
+            place = False
+            continue
+        place = sentence.endswith(":") and bool(_OUTPUT_RE.search(sentence[-60:-1]))
+        for clause in _CLAUSE_RE.split(sentence):
+            opens = _LEAD_RE.sub("", _BULLET_RE.sub("", clause.strip()))
+            if _SAVES_RE.search(opens) or _MAKES_RE.search(opens) or _SENDS_RE.search(opens):
+                break                     # (to the end of its sentence: "save a list of cats, dogs and owls to x.md")
+            others.append(clause)
+    opening = _LEAD_RE.sub("", (_ENDS_RE.split(before.strip()) or [""])[-1])
+    if _A_TEXT_RE.search(before) and not _WORK_RE.search(opening):
+        return names, set()
+    known = {name.casefold() for name in _NAME_RE.findall("\n".join(others))}
+    return known, names - known
 
 
 def _stem(word: str) -> str:
@@ -402,7 +551,7 @@ def _made_in(clause: str) -> set[str]:
     if not _MAKES_RE.search(clause):
         return set()
     named = set()
-    for found in (*_CALLED_RE.finditer(clause), *_NOTES_IN_RE.finditer(clause), *_MAKES_IT_RE.finditer(clause)):
+    for found in (*_CALLED_RE.finditer(clause), *_NOTES_IN_RE.finditer(clause), *_MAKES_IT_RE.finditer(clause), *_SAVED_TO_RE.finditer(clause)):
         before, way = clause[:found.start(1)], found[1].casefold()
         if (_ITS_WORDS_RE.search(before) or (_HOW_TO_RE.search(before) and not _IN_ONE_RE.search(before)
                                                  and (way not in ("called", "named") or _A_SHEET_RE.search(before))) or (way in ("called", "named") and _THERE_RE.search(before))
@@ -464,6 +613,8 @@ def _pc_asks(goal: str) -> set[str]:
     """The PC controls the request asks for at once, as agent.owner reads the owner's words before it lets one through."""
     from . import owner                   # (it brings the desktop's modules: only when a task ends)
 
+    own = _own(goal)
+    goal = goal if own == goal.strip() else own       # (a line break before it all is a sign of a paste to agent.owner)
     asks, _opens = owner._wanted([(goal, False)])
     short = len(goal.split()) <= PC_WORDS             # ("Resume and cover letter for ...": no word to a player)
     return {asked.kind for _key, asked in asks if short or asked.kind != "media"}
@@ -472,7 +623,7 @@ def _pc_asks(goal: str) -> set[str]:
 def _sites_asked(goal: str) -> set[str]:
     """The sites whose addresses the owner typed, but in a sentence that may leave them out."""
     found: set[str] = set()
-    text = (goal or "").strip()
+    text = _own(goal)
     spoken = _spoken(goal)
     paste = _PASTE_RE.search(text)
     links = _FIRST_LINKS_RE.match(text[paste.end():]) if paste else None
@@ -486,12 +637,12 @@ def _sites_asked(goal: str) -> set[str]:
 
 
 def _from_itself(goal: str) -> bool:
-    return bool(_FROM_ITSELF_RE.search(_LEAD_RE.sub("", (goal or "").strip()))) and not _THEIRS_RE.search(goal)
+    return bool(_FROM_ITSELF_RE.search(_LEAD_RE.sub("", _own(goal)))) and not _THEIRS_RE.search(_own(goal))
 
 
 def _brings_its_text(goal: str) -> bool:
     """"Summarise this email: ...": what the request is about came with it."""
-    text = (goal or "").strip()
+    text = _own(goal)
     found = _PASTE_RE.search(text)
     if found is None or not _POINTS_AT_RE.search(_LEAD_RE.sub("", text[:found.end()])):
         return False
@@ -610,7 +761,9 @@ class Proof:
             if any(str(name).replace("\\", "/").casefold() in self._empty for name in outputs):
                 found.append(M_EMPTY_FILE)
             made = self._made | ({"file"} if full else set())
-            if not self._more:            # (what they typed since may have taken any of it back)
+            lead = _led(self._goal)[1]
+            as_a_to_do = bool(_A_TASK_RE.search(lead)) and bool(self._made & _TODO)
+            if not self._more and not as_a_to_do:            # (what they typed since may have taken any of it back)
                 told = bool(_NOTHING_TO_DO_RE.search((summary or "")[:TEXT_READ_CAP]))
                 found += [words for kinds, words in self._asks if not kinds & made and (words == M_FILE or not told)]
                 known = files | self._names
@@ -638,9 +791,12 @@ class Proof:
         found = []
         # (a name in the request itself is no record: "save it to breeds.txt", "The list is in breeds.txt"; in a text they
         # pasted it is)
-        known = files | self._names | {name.casefold() for name in _NAME_RE.findall(self._goal[len(_spoken(self._goal)):])}
+        theirs, wanted = _names_after(self._goal)
+        known = files | self._names | theirs
         text = _QUOTED_RE.sub(" ", _QUOTED_NAME_RE.sub(r"\1", (summary or "")[:TEXT_READ_CAP]))
-        how = bool(_ASKS_HOW_RE.search(_LEAD_RE.sub("", self._goal.strip())))      # "It is saved in settings.json" answers it
+        own = _LEAD_RE.sub("", _own(self._goal))
+        how = bool(_ASKS_HOW_RE.search(_WHEN_YOU_RE.sub("", own)))      # "It is saved in settings.json" answers it
+        finds = bool(wanted) and bool(_FINDS_RE.search(_spoken(own))) and not self._goal.rstrip().endswith("?")      # "Find out which are popular: save five to x.txt"
         a_reply = bool(made & _MAIL) or any(words == M_MAIL for _kinds, words in self._asks)
         for place, sentence in enumerate(_SENTENCE_RE.split(text.strip())):
             sentence = sentence[:SENTENCE_CAP]
@@ -648,13 +804,17 @@ class Proof:
             if a_reply and _SENT not in made and _claims(_REPLY_SENT_RE, sentence):
                 found.append(M_SENT)
             if _FILES not in made and _claims(_WROTE_RE, sentence):      # (a file card's new names are its own)
-                found += [M_NAMED_FILE for name in _NAME_RE.findall(_LINK_RE.sub(" ", sentence))
-                          if not _known(name, known)]
-            elif not how and _FILES not in made:
+                said = _LINK_RE.sub(" ", sentence)
+                deed = _WROTE_RE.search(said)
+                found += [M_NAMED_FILE for name in _NAME_RE.finditer(said) if not _known(name[0], known) and not (
+                    name[0].casefold() in wanted and deed and not _PUT_THERE_RE.search(said[deed.end():name.start()]))]
+            elif (not how or finds) and _FILES not in made:
                 lies = _LIES_RE.search(sentence) if _claims(_LIES_RE, sentence) else None
                 if lies and not _NOT_YET_RE.search(sentence[:lies.start()]) and not _ADVICE_RE.search(
                         sentence[:lies.start()]) and not (
-                        lies[1].casefold() in _COMMON_FILES or _known(lies[1], known)):
+                        lies[1].casefold() in _COMMON_FILES or _known(lies[1], known)) and (
+                        not how or lies[1].casefold() in wanted) and not (
+                        lies[1].casefold() in wanted and _LATER_RE.search(sentence[lies.end():])):
                     found.append(M_NAMED_FILE)
         named = _hosts(text)
         if named and not named & (self._seen | self._reached | _hosts(self._words())):

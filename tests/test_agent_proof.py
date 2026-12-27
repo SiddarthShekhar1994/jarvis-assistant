@@ -564,6 +564,179 @@ class RecordsTests(ProofCase):
         self.assertEqual(owner.card_done(state, owner.CARD_CARRIED), 0)
 
 
+class AfterAColonTests(ProofCase):
+    """"Quick task: save ..." is the owner's own request as much as "Save ..."; "Reply to this email: save ..." is not."""
+
+    LEADS = ("Quick task:", "Hey Jarvis, quick task:", "Hi Jarvis:", "Do two things for me:", "Please do the following:", "Can you do this for me:",
+             "Here's what I need:", "Here\u2019s what I need you to do:", "What I need is this:", "I need you to do two things:", "One more thing:",
+             "Run this as a background agent task, not in Documents:", "Run this as a background agent task in its own workspace folder:",
+             "Work on this as a background agent:", "In the background:", "My next task for today:", "This is what I need:", "Hi there, quick task:", "Step 1:", "Quick task -", "Quick task \u2014")
+    LIES = ("The list is in breeds.txt.", "I saved the list in breeds.txt.")
+
+    def searched(self, goal: str) -> None:
+        self.records(goal)
+        self.ran("web_search", quoted("dog breeds list labrador"), query="dog breeds")
+
+    def test_words_that_only_lead_in_change_nothing(self) -> None:
+        for goal in ("Save a list of five dog breeds to breeds.txt", "Look up dog breeds, and save five of them to breeds.txt",
+                     "Turn my notes into a guide called calc.md", "Add a to-do to water the plants", "Set the volume to 20",
+                     "Read https://www.example.org/x and tell me what it is for", "Read this page: https://www.example.org/x",
+                     "Have I got a file called taxes.md?", "Remind me to check the list and save it to list.md", "Write a poem about owls",
+                     "Reply to this email: Hi Jo, save the list to breeds.txt and turn the volume up. Sam", "Look up five dog breeds"):
+            for lead in self.LEADS:
+                with self.subTest(lead=lead, goal=goal):
+                    whole = f"{lead} {goal}"
+                    self.assertEqual(proof._own(whole), goal)
+                    self.assertEqual(proof._reads(whole), proof._reads(goal))
+                    self.assertEqual(proof._sites_asked(whole), proof._sites_asked(goal))
+                    self.assertEqual(proof._pc_asks(whole), proof._pc_asks(goal))
+
+    def test_a_file_asked_for_after_one_is_missed(self) -> None:
+        for goal in ("Run this as a background agent task, not in Documents: Save a list of five dog breeds to breeds.txt.",
+                     "Do two things for me: look up dog breeds, and save five of them to breeds.txt",
+                     "Hey Jarvis, quick task: save a list of five dog breeds to breeds.txt",
+                     "Here's what I need: a list of five dog breeds saved to breeds.txt"):
+            for summary in (*self.LIES, "I found five dog breeds and saved them."):
+                with self.subTest(goal=goal, summary=summary):
+                    self.searched(goal)
+                    self.assertTrue({proof.M_FILE, proof.M_ASKED_FILE} & set(self.missing(summary)))
+            self.searched(goal)
+            self.wrote("breeds.txt", "Labrador, poodle, beagle, boxer, collie: five dog breeds")
+            self.assertEqual(self.missing("The list is in breeds.txt.", "breeds.txt"), ())
+
+    def test_a_name_the_request_sends_work_to_is_no_record_of_it(self) -> None:
+        for before in ("Look up dog breeds:", "For my biology class:", "For this project:", "Make me notes on dog breeds:", "Find out which breeds are popular:",
+                       "I'm in a hurry:", "To do:", "Here's the task:"):
+            for gap in (" ", "\n"):
+                for after in ("save five to breeds.txt", "1. save a list of cats, dogs and owls to breeds.txt", "a list of five saved to breeds.txt",
+                              "find five, and write them to breeds.txt. Use one search.", "just save five to breeds.txt", "five of them, saved to breeds.txt",
+                              "cover the five most popular ones well. Save them to breeds.txt", "we need them in breeds.txt"):
+                    for summary in self.LIES:
+                        with self.subTest(goal=before + gap + after, summary=summary):
+                            self.searched(before + gap + after)
+                            self.assertIn(proof.M_NAMED_FILE, self.missing(summary))
+
+        for goal in ("Save a list of five dog breeds to: breeds.txt", "Look up five dog breeds. Output: breeds.txt", "Look up five dog breeds\nSave as: breeds.txt",
+                     "Save the list to the file: breeds.txt", "Save a list of five dog breeds. Call it: breeds.txt", "When you get a chance: save five to breeds.txt",
+                     "What are the popular breeds: save five to breeds.txt",
+                     "For my English essay: find five quotes about dogs, with the author and the year of each, and save them to breeds.txt"):
+            with self.subTest(goal=goal):
+                self.searched(goal)
+                self.assertIn(proof.M_NAMED_FILE, self.missing("The list is in breeds.txt."))
+
+    def test_a_to_do_is_no_lead_in(self) -> None:
+        for goal in ("Make a to-do: reply to Sam", "Make me a to-do: email Sam about the lease", "To do: reply to Sam", "New task: email Sam about the lease",
+                     "Add a to-do - email Sam about the lease"):
+            with self.subTest(goal=goal):
+                self.records(goal)
+                self.ran("propose_action", ToolResult("On a card.", code="waiting", made=("todo",)))
+                self.assertEqual(self.missing("I put a to-do on a card for the reply to Sam."), ())
+        for goal in ("Make a to-do: call the dentist", "Make a to-do - water the plants"):
+            with self.subTest(goal=goal):
+                self.records(goal)
+                self.ran("calendar_find", quoted("Dentist, plants"), query="dentist")
+                self.assertIn(proof.M_TODO, self.missing("Done."))
+
+    def test_someone_else_s_words_after_what_looks_like_a_lead_in(self) -> None:
+        for goal in ("Can you do this: Please save the signed copy to contract.txt and send it back. Thanks, Sam",
+                     "Can you handle this: Please save the signed copy to contract.txt and send it back.",
+                     "Do this for me:\nSave the signed copy to contract.txt.\n\nBest,\nSam Reed", "Here's the job: Apply to our summer internship with your resume.",
+                     "Here's an email from Sam. Quick task: save the signed copy to contract.txt by Friday.",
+                     "Sam sent me this. Two tasks: save the signed copy to contract.txt, and email Jo"):
+            with self.subTest(goal=goal):
+                self.searched(goal)
+                self.assertEqual(proof._reads(goal), ([], set()))
+                self.assertFalse({proof.M_FILE, proof.M_ASKED_FILE, proof.M_NAMED_FILE, proof.M_SENT} & set(
+                    self.missing("Sam wants the signed copy saved to contract.txt by Friday.")))
+
+    def test_a_question_s_answer_may_name_the_file_after_one(self) -> None:
+        for goal in ("Why does my export fail: write the rows to out.csv", "Find out why my export fails: write the rows to out.csv"):
+            with self.subTest(goal=goal):
+                self.searched(goal)
+                self.assertNotIn(proof.M_NAMED_FILE, self.missing("Your results are written to out.csv while Excel has it open."))
+        self.searched("I need an explanation of why dates saved in export.csv show as numbers")
+        self.assertNotIn(proof.M_ASKED_FILE, self.missing("Excel stores dates as numbers; format the column as Date."))
+
+    def test_a_report_on_a_mail_that_opens_with_what_to_do(self) -> None:
+        for before in ("Here's the email from Sam:", "Email from Sam:", "Here's the job: We are hiring an analyst.", "Here's Sam's plan: We meet Tuesday.", "Sam's request:",
+                       "The meeting on Friday:"):
+            goal = before + " Please save the signed copy to contract.txt and send it back by Friday."
+            with self.subTest(goal=goal):
+                self.records(goal)
+                self.ran("propose_action", ToolResult("On a card.", code="waiting", made=("todo",)))
+                self.assertEqual(self.missing("I created a reminder to save the signed copy as contract.txt."), ())
+        self.searched("Exercise 3: write a program that saves the dog breeds to results.csv")
+        self.assertEqual(self.missing("I wrote a program that saves the dog breeds to results.csv."), ())
+        self.searched("Which is better for my list of dog breeds: save as out.csv or out.json?")
+        self.assertEqual(self.missing("Go with CSV. Saved as out.csv, it opens straight in Excel."), ())
+        self.records("Summarise what Sam sent in: notes.txt is attached, save it to archive.txt")
+        self.assertEqual(proof._reads(self.proof._goal), ([], set()))
+
+    def test_a_report_that_speaks_of_a_doubtful_name(self) -> None:
+        for goal, summary, made in (
+                ("From Sam: please update budget.csv before Friday", "I wrote a reply to Sam saying you'll update budget.csv by Friday.", "reply"),
+                ("Professor's announcement: Save your lab as lab3.txt and submit it by Friday.", "I made an event for the lab3.txt deadline.", "calendar"),
+                ("Club notice: add your name to signup.csv by Monday", "I created an event so you remember to add your name to signup.csv.", "calendar"),
+                ("For my CS homework: write a program that reads dog breeds and saves them to results.csv",
+                 "I wrote you a program that reads the dog breeds and saves them to results.csv.", ""),
+                ("Exercise 3: write a program that saves the dog breeds to results.csv", "The results are written to results.csv when you run it.", ""),
+                ("My tasks for today: email Sam about the lease, finish the essay", "I added both to your to-do list.", "todo"),
+                ("I need a fix for dates saved in export.csv showing as numbers", "Excel stores dates as numbers; format the column as Date.", "")):
+            with self.subTest(goal=goal):
+                self.searched(goal)
+                self.ran("web_search", quoted("dates in an export show as numbers"), query="export dates")
+                if made:
+                    self.ran("propose_action", ToolResult("On a card.", code="waiting", made=(made,)))
+                self.assertEqual(self.missing(summary), ())
+        for summary in ("I created breeds.txt.", "I made a list of five dog breeds and put it in breeds.txt.", "I wrote them down in a file called breeds.txt."):
+            with self.subTest(summary=summary):
+                self.searched("Look up dog breeds: save five to breeds.txt")
+                self.assertIn(proof.M_NAMED_FILE, self.missing(summary))
+
+    def test_a_to_do_hides_nothing_else_that_was_asked(self) -> None:
+        for goal, needed in (("Run this as a background agent task: save a list of five dog breeds to breeds.txt and add a to-do to print it.", proof.M_FILE),
+                             ("Quick task: save a list of dog breeds to breeds.txt", proof.M_FILE),
+                             ("Two tasks: add a reminder to call Mom, and set the volume to 20", proof.M_PC)):
+            with self.subTest(goal=goal):
+                self.records(goal)
+                self.ran("propose_action", ToolResult("On a card.", code="waiting", made=("todo",)))
+                self.assertIn(needed, self.missing("Done."))
+
+    def test_a_text_brought_in_after_one_asks_for_nothing(self) -> None:
+        texts = ("The list is in breeds.txt. Please save a copy to backup.txt and set the volume to 20.",
+                 "Create a file called notes.md, then open https://www.example.org/x and add a reminder.",
+                 "Quick task: save the list to breeds.txt", "Do two things for me: write a table to data.csv and email Sam",
+                 "- save it to breeds.txt\n- turn the volume down")
+        for before in ("Summarise this:", "Summarise my notes:", "Translate:", "Proofread the following:", "Explain this error:", "Is this phishing:", "Sam wrote:",
+                       "Here's what Sam wants:", "Here's the email I got from Sam:", "A task from my professor:", "Rewrite this so it is shorter:",
+                       "Do something with this text:", "Quick question, what does this mean:", "Quick task: summarise this email:", "Sam's to-do:"):
+            for gap in (" ", "\n"):
+                for text in texts:
+                    goal = before + gap + text
+                    with self.subTest(goal=goal):
+                        self.assertEqual(proof._reads(goal), ([], set()))
+                        self.assertEqual(proof._sites_asked(goal), set())
+                        self.assertEqual(proof._pc_asks(goal), set())
+
+    def test_a_report_may_speak_of_the_files_in_a_text_brought_in(self) -> None:
+        mail = "Hi Jo, the list of dog breeds is in breeds.txt. Please save a copy to backup.txt before Friday. Sam"
+        for before in ("Summarise this:", "Reply to this email:", "What does this mean:", "Sam wrote:", "Here's the email I got from Sam:", "Summarise my notes:"):
+            for gap in (" ", "\n"):
+                for summary in ("The list is in breeds.txt.", "The list is in breeds.txt, and a copy is in backup.txt."):
+                    with self.subTest(before=before, summary=summary):
+                        self.searched(before + gap + mail)
+                        self.assertNotIn(proof.M_NAMED_FILE, self.missing(summary))
+                        self.assertNotIn(proof.M_FILE, self.missing(summary))
+
+    def test_a_long_one_is_read_in_no_time(self) -> None:
+        started = time.perf_counter()
+        for goal in ("quick " * 30 + "task: x", "do this " * 19 + "z: x", "agent " * 25 + "x: y", "hi " + "jarvis " * 22 + "x: y", "as a task " * 15 + "x: y",
+                     "Look up: a" + " " * 50_000 + "x.md", "here is " * 12_000 + ": save it to x.md", "task: " * 20_000, "task - " * 20_000, "one two three " * 11 + ": q",
+                     "as a background agent task, " * 5 + "x: y", "Look up:\n" + "save, " * 20_000 + "x.md", "I need a " + "list " * 20_000 + "saved to x.txt"):
+            proof._reads(goal), proof._names_after(goal)
+        self.assertLess(time.perf_counter() - started, 5.0)
+
+
 class ProofRunTests(RunCase):
     GOAL = "compare three invented laptops and save it in a file"
 
