@@ -5743,8 +5743,8 @@ What it does:
   instructions. The larger model (`qwen3.5:9b`) is also given today's calendar
   (each event's time and title, today only), as a list of free and busy times
   that Jarvis works out itself. The smaller model (`qwen3.5:2b`) is **never**
-  given the calendar: it got calendar questions wrong about half the time. It
-  says it can't check the calendar right now.
+  given the calendar: it got calendar questions wrong about half the time. Its
+  label adds "that can't see your calendar" in the bar and the conversation.
 - LIVE shows it as one step, "Answered on this PC": the model, why it
   answered, what it was given (counts), the device, the tokens in and out and
   the time. Never the text it was given.
@@ -5769,19 +5769,28 @@ ollama pull qwen3.5:9b
 ollama pull qwen3.5:2b
 ```
 
-One of the two is enough; with only the smaller one, the calendar is never
-given. Jarvis talks to Ollama on this PC only (`127.0.0.1:11434`, no proxy) and
-never uses a cloud model, even one Ollama lists under one of these names.
+One of the two is enough. The smaller one is never given the calendar. In the
+bar and the conversation its answers are labelled as from a model that can't see
+it, and a plain question such as "Am I busy tonight?" gets "I can't check" instead
+of a guess. Jarvis talks to Ollama on
+this PC only (`127.0.0.1:11434`, no proxy) and never uses a cloud model, even one
+Ollama lists under one of these names.
 Settings > Ask says whether it answers ("Answers on this PC") and which models
 are installed ("Model on this PC").
 
 **Which model answers.** It is picked each time, from the graphics card's free
-memory: `qwen3.5:9b` on the card with 7.0 GB free, else `qwen3.5:2b` on the
-card with 3.8 GB free, else `qwen3.5:2b` on the processor, so a game is never
-pushed off the card. A model Ollama already has loaded is used where it is. If
-the larger model, or anything on the card, has not said a word after 20
-seconds, the smaller one answers on the processor instead. Without an NVIDIA
-card the smaller model is used and Ollama decides where it runs.
+memory: `qwen3.5:9b` on the card with 7.0 GB free (5.9 GB when no game is
+running), else `qwen3.5:2b` on the card with 3.8 GB free, else `qwen3.5:2b` on
+the processor, so that a game keeps its room on the card. A game counts as
+running when a program on Windows' own list of your games is, even behind other
+windows, or when a full-screen window that isn't Jarvis's is in front (a game
+launcher's too); when Jarvis can't tell, it keeps to 7.0 GB. A new game that
+Windows has not listed yet counts by its name when that is an Unreal or Unity game's
+usual one, and otherwise only while it is in front, full screen. Jarvis reads
+program names only, never the game. A model Ollama already has loaded is used
+where it is. If the larger model, or anything on the card, has not said a word
+after 20 seconds, the smaller one answers on the processor instead. Without an
+NVIDIA card the smaller model is used and Ollama decides where it runs.
 
 **Memory and time.** The model loads on the first answer and stays loaded for
 `[local_model] idle_minutes` (5), then Ollama frees it. When Jarvis closes it
@@ -5795,6 +5804,10 @@ answer and, with a model ready, this PC takes over. To tell, Jarvis may open a
 plain connection to `api.anthropic.com` (or your HTTPS proxy), sending nothing.
 The same goes for reading your calendar first: if that hangs and Claude can't be
 reached either, this PC answers without the calendar and says so.
+The briefing's rundown stops early in the same way, so a question asked meanwhile
+is not held up: Jarvis's own ranking shows, and Claude makes the rundown again once
+it has answered a request, or (at most twice for a page) after a later calendar
+read. A Claude that is only slow or busy is still waited for.
 For the next 30 seconds after Claude couldn't be used (a plan limit: until it
 resets, at most 5 minutes), with a model ready, a new request goes straight to
 this PC without asking Claude.

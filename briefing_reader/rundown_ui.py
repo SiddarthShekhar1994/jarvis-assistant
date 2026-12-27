@@ -64,7 +64,7 @@ from .briefing_prefs import (VERDICT_DONE, VERDICT_IMPORTANT, VERDICT_NOT_IMPORT
                              prefs_path)
 from .models import ITEM_INTRO, ITEM_NOTE, ITEM_TEXT, Briefing, Script, ScriptItem, Section
 from .persona import count_words, sentences, with_address
-from .rundown import (KIND_CAREER, KIND_JOB, BLIND_CALENDAR, BLIND_FOLLOWUPS, NO_FOLLOWUPS_PART, ORIGIN_CLAUDE, Rundown, RundownCache, RundownItem, RundownRequest, apply_prefs,
+from .rundown import (KIND_CAREER, KIND_JOB, BLIND_CALENDAR, BLIND_FOLLOWUPS, NO_FOLLOWUPS_PART, OFFLINE_REASON, ORIGIN_CLAUDE, Rundown, RundownCache, RundownItem, RundownRequest, apply_prefs,
                       build_request, cache_path, cached_rundown, calendar_entries, exam_soon, fallback_rundown, mentioned_day, make_rundown,
                       stamp_of, template_say)
 from .standing.inbox import enabled as inbox_enabled, latest_inbox_counts
@@ -99,6 +99,8 @@ EXCERPT_CAP = 140
 HOST_CAP = 60                   # the host shown on a row (cut from its start: its end says whose site it is)
 WAIT_GRACE_S = 8.0              # Play while the rundown is made: past this, Jarvis's own ranking plays at once
 CALENDAR_WAIT_S = 8.0           # a page's rundown waits at most this long for the window's first calendar read
+OFFLINE_TRIES = 2               # a page made with no Claude to reach is tried again at most so often on a guess ...
+OFFLINE_GAP_S = 120.0           # ... and never sooner than this after the last one
 DAYS_AHEAD = 7
 _OPENER_RE = re.compile(r"^here'?s your (?:morning |evening )?rundown\.?$", re.IGNORECASE)
 _WEEKDAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
@@ -190,7 +192,7 @@ def item_acts(item: RundownItem, action: ProposedAction | None, *, decided: bool
 
 def run_rundown(request: RundownRequest, *, engine: Any = None, usage: Any = None, ask_enabled: bool = True,
                 timeout_s: float = 90.0, cache: RundownCache | None = None,
-                cancel: threading.Event | None = None) -> Rundown:
+                cancel: threading.Event | None = None, run_text: Callable[..., Any] | None = None) -> Rundown:
     """One page's rundown (see the module docs). Blocks: a worker thread only. Never raises for a failed run."""
     if cancel is not None and cancel.is_set():
         return fallback_rundown(request, reason="cancelled")       # nothing checked, nothing counted
@@ -231,7 +233,7 @@ def run_rundown(request: RundownRequest, *, engine: Any = None, usage: Any = Non
     outcome = "error"
     try:
         result = make_rundown(request, engine=engine, ask_enabled=True, timeout_s=timeout_s, cancel=cancel,
-                              cache=cache)
+                              cache=cache, run_text=run_text)
         outcome = "ok" if result.origin == ORIGIN_CLAUDE else (result.reason or "fallback")
         return result
     finally:
@@ -427,6 +429,7 @@ class RundownController(QObject):
         self.clock: Callable[[], float] = time.monotonic
         self._made: dict[str, _Made] = {}               # page key -> its rundown (two pages kept)
         self._hidden_days: set[str] = set()             # a packed day's Done (this session only: never kept)
+        self._offline: tuple[str, int, float] = ("", 0, 0.0)     # the last page made with Claude unreachable: tries, when
         self._cancel = threading.Event()
         self._rows: dict[str, list[tuple[str, str, str]]] = {}   # board frame id -> per row (what, key, token)
         self._frames: dict[str, str] = {}               # board frame id -> its source
@@ -644,17 +647,30 @@ class RundownController(QObject):
             threading.Thread(target=self._job(seq, key, request, claude=False), name="rundown", daemon=True).start()
         logger.info("Rundown: started on the %s", where)
 
-    def remake_fallback(self) -> bool:
+    def remake_offline(self, *, sure: bool) -> bool:
+        """The shown page's rundown is Jarvis's own ranking because Claude couldn't be reached, and that may be over: made
+        again with Claude. ``sure``: Claude just answered an Ask (twice OFFLINE_TRIES at most, those on a guess counted:
+        each costs a run). Else the calendar was only read again, so the network is back: tried OFFLINE_TRIES times at
+        most, OFFLINE_GAP_S apart. True when a run started."""
+        key, tries, at = self._offline
+        if not key or tries >= OFFLINE_TRIES * (2 if sure else 1) or not sure and self.clock() - at < OFFLINE_GAP_S:
+            return False
+        if not self.remake_fallback(OFFLINE_REASON):
+            return False
+        self._offline = (key, tries + 1, at)
+        return True
+
+    def remake_fallback(self, reason: str = "not_ready") -> bool:
         """Claude Code is signed in again (signin_watch): the shown page's rundown, when it is Jarvis's own ranking made
-        because Claude Code was not ready, is made again with Claude (one run on the ask thread; the fallback shows
-        meanwhile). True when a run started."""
+        because Claude Code was not ready (``reason``), is made again with Claude (one run on the ask thread; the
+        fallback shows meanwhile). True when a run started."""
         briefing = getattr(self.app, "_briefing", None)
         if not self.enabled or briefing is None:
             return False
         key = self.key_of(briefing)
         made = self._made.get(key)
         if (made is None or self._running == key or made.shown.origin == ORIGIN_CLAUDE
-                or made.shown.reason != "not_ready"):
+                or made.shown.reason != reason):
             return False
         try:
             request = self._request(briefing)
@@ -725,10 +741,11 @@ class RundownController(QObject):
             usage = getattr(planner, "usage", None)
             ask_enabled = claude and ask is not None and bool(getattr(self.app.config.ask, "enabled", False))
             cache, timeout = self.cache, self.timeout_s
+            run_text = getattr(planner, "run_text", None)        # it stops early when Claude can't be reached
 
             def maker(req: RundownRequest, stop: threading.Event) -> Rundown:
                 return run_rundown(req, engine=engine, usage=usage, ask_enabled=ask_enabled, timeout_s=timeout,
-                                   cache=cache, cancel=stop)
+                                   cache=cache, cancel=stop, run_text=run_text)
 
         bridge = self._bridge
 
@@ -760,6 +777,8 @@ class RundownController(QObject):
         if rundown is None:
             rundown = Rundown(say=template_say((), (), (), request.run), page_stamp=request.page_stamp,
                               reason="error")
+        if rundown.reason == OFFLINE_REASON:
+            self._offline = (key, self._offline[1] if self._offline[0] == key else 0, self.clock())
         self._made[key] = _Made(request, self._session(apply_prefs(rundown, self.prefs.entries(),
                                                                    max_questions=self.max_questions)))
         while len(self._made) > 2:

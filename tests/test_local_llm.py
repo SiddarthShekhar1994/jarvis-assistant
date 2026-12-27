@@ -10,6 +10,7 @@ import json
 import os
 import select
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -33,6 +34,7 @@ from tests.test_ask_planner import COMMAND, CONFIG, PlannerTestCase
 BIG, SMALL = local_llm.MODEL_BIG, local_llm.MODEL_SMALL
 ANSWER = "You have a standup at 11:00 AM today, sir."
 QUESTION = "what's on today and should I prepare anything?"
+GENERAL = "what should I pack for a day hike?"          # the small model answers these in its own words
 TITLE = "Zebra planning"
 CHECKED = json.dumps({"check": "11:00 AM to 12:00 PM: BUSY", "answer": ANSWER})
 
@@ -273,6 +275,11 @@ class WordsTests(unittest.TestCase):
         self.assertEqual(local_llm.label_note("garbled"), "Answered on this PC by a simpler model (Claude couldn't answer)")
         for kind in planner.LOCAL_FALLBACK:
             self.assertTrue(local_llm.label_note(kind).startswith(local_llm.LABEL))
+
+    def test_the_small_model_s_label_says_it_can_t_see_the_calendar(self) -> None:
+        self.assertEqual(local_llm.label_note("offline", "", SMALL), "Answered on this PC by a simpler model that can't "
+                                                                     "see your calendar (Claude can't be reached)")
+        self.assertEqual(local_llm.label_note("offline", "", BIG), local_llm.label_note("offline"))
         self.assertIn("offline", planner.LOCAL_FALLBACK)
 
     def test_the_ollama_line_and_sizes(self) -> None:
@@ -328,6 +335,19 @@ class PickTests(unittest.TestCase):
             with self.subTest(free=free):
                 self.assertEqual(local_llm.pick_model(both, {}, free), expected)
 
+    def test_less_free_memory_will_do_with_no_game_running(self) -> None:
+        both = [BIG, SMALL]
+        for free, gaming, expected in (
+                (6999, False, (BIG, True)), (5996, False, (BIG, True)), (5900, False, (BIG, True)),
+                (5899, False, (SMALL, True)), (3799, False, (SMALL, False)),
+                (6999, True, (SMALL, True)), (5900, True, (SMALL, True)), (7000, True, (BIG, True)),
+                (6999, None, (SMALL, True)), (5900, None, (SMALL, True)), (7000, None, (BIG, True)),
+                (None, False, (SMALL, None))):
+            with self.subTest(free=free, gaming=gaming):
+                self.assertEqual(local_llm.pick_model(both, {}, free, gaming), expected)
+        self.assertEqual(local_llm.pick_model([BIG], {}, 5900, False), (BIG, True))
+        self.assertEqual(local_llm.pick_model([BIG], {}, 5900, True), (BIG, False))
+
     def test_a_loaded_one_is_kept_where_it_is(self) -> None:
         both = [BIG, SMALL]
         self.assertEqual(local_llm.pick_model(both, {BIG: 5_000_000}, 100), (BIG, True))
@@ -358,6 +378,83 @@ class PickTests(unittest.TestCase):
         self.assertIsNone(local_llm.free_card_mb(missing))
         self.assertIsNone(local_llm.free_card_mb(nvml(9)))
         self.assertEqual(local_llm.free_card_mb(nvml(0)), 8000)
+
+
+class GameTests(unittest.TestCase):
+    KNOWN = {"game.exe", "other.exe"}
+    DESKTOP = {"explorer.exe", "playnite.fullscreenapp.exe", "wallpaper32.exe"}
+
+    def running(self, *, known: Any = None, running: Any = None, state: int = 5, own: bool = False) -> bool | None:
+        def reader(value: Any) -> Any:
+            return mock.Mock(side_effect=value) if isinstance(value, Exception) else lambda: value
+
+        return local_llm.game_running(reader(self.KNOWN if known is None else known),
+                                      reader(self.DESKTOP if running is None else running),
+                                      reader((state, own)))
+
+    def test_no_game_on_the_everyday_desktop(self) -> None:
+        self.assertIs(self.running(), False)
+        self.assertIs(self.running(state=6), False)                    # quiet time
+
+    def test_a_game_behind_other_windows_is_running(self) -> None:
+        self.assertIs(self.running(running=self.DESKTOP | {"game.exe"}), True)
+
+    def test_a_new_game_windows_has_not_listed_yet_is_running(self) -> None:
+        for name in ("newgame-win64-shipping.exe", "newgame-wingdk-shipping.exe", "unitycrashhandler64.exe"):
+            with self.subTest(name=name):
+                self.assertIs(self.running(running=self.DESKTOP | {name}), True)
+        for name in ("shipping.exe", "royal-shipping-tracker.exe", "crashhandler.exe", "unity.exe"):
+            with self.subTest(name=name):
+                self.assertIs(self.running(running=self.DESKTOP | {name}), False)
+
+    def test_a_full_screen_program_in_front_counts(self) -> None:
+        for state in (2, 3, 4, 7):
+            with self.subTest(state=state):
+                self.assertIs(self.running(state=state), True)
+                self.assertIs(self.running(state=state, own=True), False)          # Jarvis's own full screen
+        self.assertIs(self.running(state=2, own=True, running={"game.exe"}), True)
+
+    def test_what_cannot_be_told_is_unknown(self) -> None:
+        broken = OSError("refused")
+        self.assertIsNone(self.running(known=broken))
+        self.assertIsNone(self.running(running=broken))
+        self.assertIsNone(self.running(known=set()))                   # an empty list says nothing
+        self.assertIsNone(self.running(state=1))                       # locked
+        self.assertIsNone(local_llm.game_running(lambda: self.KNOWN, lambda: self.DESKTOP, mock.Mock(side_effect=broken)))
+
+    def test_the_tests_never_read_this_pc(self) -> None:
+        with mock.patch.dict(os.environ, {local_llm.TEST_GUARD_ENV: "1"}), \
+                mock.patch.object(local_llm, "_screen_state") as screen, \
+                mock.patch.object(local_llm, "_known_games") as known:
+            self.assertIsNone(local_llm.game_running())
+        self.assertEqual((screen.call_count, known.call_count), (0, 0))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_the_list_of_running_programs(self) -> None:
+        self.assertIn(Path(sys.executable).name.casefold(), local_llm._running_names())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_windows_list_of_games(self) -> None:
+        import winreg
+
+        entries = {"a": "C:\\Games\\One\\Game.EXE", "b": None, "c": "D:/two/Other.exe", "d": 7}
+
+        def open_key(_parent: Any, name: str) -> Any:
+            key = mock.MagicMock()
+            key.__enter__.return_value = name
+            return key
+
+        def value(key: str, name: str) -> Any:
+            self.assertEqual(name, "MatchedExeFullPath")
+            if entries[key] is None:
+                raise FileNotFoundError(name)
+            return entries[key], 1
+
+        with mock.patch.multiple(winreg, OpenKey=open_key, QueryInfoKey=lambda _key: (len(entries), 0, 0),
+                                 EnumKey=lambda _key, number: list(entries)[number], QueryValueEx=value):
+            self.assertEqual(local_llm._known_games(), {"game.exe", "other.exe"})
+        with mock.patch.object(winreg, "OpenKey", side_effect=FileNotFoundError):
+            self.assertRaises(OSError, local_llm._known_games)
 
 
 # --------------------------------------------------------------------------
@@ -476,6 +573,52 @@ class PromptTests(unittest.TestCase):
         self.assertNotIn("Reply as JSON", system)
         self.assertIn("Today's calendar can't be checked by the simpler model right now.", system)
         self.assertIn("- Prefers tea", system)
+
+    def test_what_it_can_t_do_names_claude_and_nobody_else(self) -> None:
+        system, _user = local_llm.build_messages("x", now=NOW)
+        self.assertIn("suggest asking again when Claude is back", system)
+        self.assertIn("never \"no email\"", system)
+        self.assertNotIn("main assistant", system)
+
+    def test_the_plainest_questions_about_the_owner_s_day_are_told_apart(self) -> None:
+        for question in (
+                "Am I busy tonight?", "Am I free?", "When am I free?", "How busy am I today?", "Am I going to be busy tomorrow?",
+                "Am I free at 3 pm today?", "Good morning, am I free today?", "What do I have tomorrow?",
+                "What do I have to do today?", "Do I have anything on Friday?", "Do I have class on Monday?",
+                "Do I have any plans this weekend?", "Can I fit in a gym session at 4?", "What's on my calendar this week?",
+                "what's on today", "whats on today", "Hello Jarvis, what's planned today?", "Is there anything on tonight?",
+                "Are there any meetings today?", "When is my next meeting?", "whens my next meeting", "What\u2019s my schedule?",
+                "Check my calendar", "Tell me my schedule", "What's my next class?", "How long is my next event today?", "ANY EXAM TODAY?",
+                "How does my day look?", "What does tomorrow look like?", "Is my afternoon free?", "Is tomorrow a free day?",
+                "Am I free at 3? Sam sent me a message asking."):
+            self.assertTrue(local_llm.asks_calendar(question), question)
+        for question in (
+                "Is Sunday parking free?", "Is today a holiday?", "Is this sentence clear?", "Is this website free?",
+                "What are your thoughts on this paragraph?", "Any feedback on this intro?", "Any tips for today's exam?",
+                "I'm busy this semester, how can I study better?", "I'm free this weekend, what should I cook?",
+                "Am I free to cancel my lease early?", "Am I free of tax on a gift?", "Do I have to tip in Japan?",
+                "Do I have the right to vote on campus?", "Do I have this right: mitochondria make ATP?",
+                "What rights do I have on a student visa?", "What happens on the night of a lunar eclipse?",
+                "Can I squeeze a lemon before cooking fish?", "What's next on the periodic table after iron?",
+                "Summarize my lecture notes: the Krebs cycle", "Go over my exam answers",
+                "How will my final exam score change my grade?", "How do I make a weekly schedule?",
+                "Give me a short text to Sam saying I can't make it tonight", "Give me advice for my job interview",
+                "Write a text asking Sam if I'm free on Friday", "Translate 'are we free Saturday?' into Spanish",
+                "How do I prepare for an exam tomorrow?", "If I work 4 shifts a week, how many in 4 weeks?",
+                "My schedule is packed, how can I find time to study?", "My calendar app won't sync, how do I fix it?",
+                "What's my exam average if I got 80, 90 and 70?", "What does the day look like for a nurse?",
+                "What's my interview answer for 'what is your weakness'?", "Are there any flights on Friday to Seattle?",
+                "What do I have to do on Friday to submit my form?", "Will I be busy if I take 18 credits?",
+                "What should I wear to my interview?", "Do I have any new emails today?", "Will it rain this afternoon?",
+                "What's the weather tomorrow?", "What day is it today?", "Remind me to call Sam at 6.", ""):
+            self.assertFalse(local_llm.asks_calendar(question), question)
+
+    def test_long_hostile_text_is_read_quickly(self) -> None:
+        began = time.perf_counter()
+        for start in ("", "what ", "do i have ", "can i fit in ", "is ", "is on the ", "are there "):
+            for piece in ("hey ", "a ", "any ", "on ", "9", " ", "my ", "today ", "can i fit in a "):
+                local_llm.asks_calendar((start + piece * 4000)[:local_llm.MAX_QUESTION_CHARS])
+        self.assertLess(time.perf_counter() - began, 1.0)
 
     def test_no_data_or_question_can_open_or_end_a_turn(self) -> None:
         system, user = local_llm.build_messages(
@@ -609,12 +752,45 @@ class ClientTests(ClientCase):
         self.assertEqual(prompts.models, [BIG])
 
     def test_the_small_model_gets_plain_text_and_no_calendar(self) -> None:
-        model, prompts = self.model(free=5000), Prompts()
+        model, prompts = self.model(free=5000), Prompts(GENERAL)
         answer = model.answer(prompts)
         body = self.ollama.sent()[0]
         self.assertEqual((answer.text, answer.model, prompts.models), (ANSWER, SMALL, [SMALL]))
         self.assertNotIn("format", body)
         self.assertNotIn(TITLE, json.dumps(body))
+
+    def test_the_small_model_s_guess_about_the_calendar_is_not_shown(self) -> None:
+        def build(name: str) -> tuple[str, str]:
+            return local_llm.build_messages("Am I busy tonight?", now=NOW, agenda=[], model=name)
+
+        guess = "No, you are free."
+        with mock.patch.object(local_llm, "reply_text", return_value=guess):
+            with self.assertLogs(local_llm.logger, "INFO") as logs:
+                answer = self.model(free=5000).answer(build)
+            self.assertEqual((answer.text, answer.model), (local_llm.NO_CALENDAR_ANSWER, SMALL))
+            self.assertNotIn("free.", " ".join(logs.output))
+            self.ollama.ps = []
+            answer = self.model().answer(build)                        # the big one was given it
+            self.assertEqual((answer.text, answer.model), (guess, BIG))
+            self.ollama.ps, self.ollama.behave = [], {BIG: "hang"}
+            answer = self.model(stall_s=0.2).answer(build)             # and its stand-in was not
+            self.assertEqual((answer.text, answer.model), (local_llm.NO_CALENDAR_ANSWER, SMALL))
+
+    def test_the_everyday_desktop_gets_the_big_model_and_a_game_keeps_its_memory(self) -> None:
+        for gaming, name in ((False, BIG), (True, SMALL), (None, SMALL)):
+            with self.subTest(gaming=gaming):
+                self.ollama.ps = []                                    # nothing loaded: it picks afresh
+                model = self.model(free=5996, gaming=lambda gaming=gaming: gaming)
+                self.assertEqual(model.answer(Prompts()).model, name)
+
+    def test_a_game_is_looked_for_only_when_it_decides(self) -> None:
+        for free, asked in ((7000, 0), (6999, 1), (5900, 1), (5899, 0), (None, 0)):
+            with self.subTest(free=free):
+                self.ollama.ps = []
+                gaming = mock.Mock(return_value=False)
+                self.model(free=free, gaming=gaming).answer(Prompts())
+                self.assertEqual(gaming.call_count, asked)
+        self.assertIs(local_llm.LocalModel(self.models)._gaming, local_llm.game_running)
 
     def test_no_room_on_the_card_is_the_processor(self) -> None:
         answer = self.model(free=100).answer(Prompts())
@@ -689,7 +865,7 @@ class ClientTests(ClientCase):
                 self.ollama.behave = {BIG: mode, SMALL: mode}
                 self.assertEqual(self.code(self.model()), local_llm.ERR_FAILED)
                 self.ollama.behave = {BIG: mode}          # only the big one fails (no room): the small one answers
-                answer = self.model().answer(Prompts())
+                answer = self.model().answer(Prompts(GENERAL))
                 self.assertEqual((answer.model, answer.device, answer.text), (SMALL, "cpu", ANSWER))
         self.ollama.behave = {}
         self.ollama.tags = [{"name": BIG, "pad": "x" * (local_llm.MAX_REPLY_BYTES + 1)}]
@@ -715,7 +891,7 @@ class ClientTests(ClientCase):
                 self.ollama.requests.clear()
                 self.ollama.ps = []
                 self.ollama.behave, self.ollama.loads = how.get("behave", {}), how.get("loads", {})
-                model, prompts = self.model(stall_s=0.4, timeout_s=8), Prompts()
+                model, prompts = self.model(stall_s=0.4, timeout_s=8), Prompts(GENERAL)
                 if name == "load":
                     model.warm()
                 answer = model.answer(prompts)
@@ -1076,6 +1252,7 @@ class FallbackTests(PlannerTestCase):
         fields = self.step(stream_, live.LOCAL_ANSWER)[1]
         self.assertEqual(fields["Given"], "today's calendar not given: the smaller model misreads it, 0 notes")
         self.assertEqual(fields["Model"], "qwen3.5:2b, on this PC")
+        self.assertIn("can't see your calendar", outcome.message)
 
     def test_local_prefix_never_uses_claude(self) -> None:
         ask = self.make()

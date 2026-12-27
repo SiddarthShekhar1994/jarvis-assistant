@@ -11612,6 +11612,8 @@ class AppController(QObject):
         if mine:
             self._rescan_answered(todo_rescan.SOURCE_CALENDAR, ok=not problem)
         self.rundown.inputs_landed()     # a rundown waiting for the calendar (or made before it) goes on
+        if not problem:
+            self.rundown.remake_offline(sure=False)      # the network is back: Claude may be too
 
     def rundown_calendar_pending(self, *, ask: bool) -> bool:
         """The window's first calendar read has not landed yet (rundown_ui waits a few seconds for it): ``ask``
@@ -13601,6 +13603,12 @@ class AppController(QObject):
                 logger.info("Web research answer not spoken as written (it claimed something was done)")
             self._say(KIND_REPLY, reply.text)
 
+    def _rundown_after_ask(self) -> None:
+        """Claude answered: a rundown made while it couldn't be reached is made again (after the next answer when another
+        request already runs: it never waits behind this)."""
+        if self.state != STATE_QUITTING and not (self.ask is not None and self.ask.busy):
+            self.rundown.remake_offline(sure=True)
+
     def _on_ask_outcome(self, outcome: Any) -> None:
         """A finished Ask: its cards go under ASK (above the briefing's; a hold on another card goes
         on), the conversation gets the whole answer (and Jarvis says it), and ACTIVITY
@@ -13609,6 +13617,9 @@ class AppController(QObject):
             return
         self._look_call("on_ask_answer")                 # the answer came: no thinking sound
         self._remember_ask_read(outcome)
+        if (outcome.ok and outcome.runs and getattr(outcome, "local", None) is None and not outcome.question
+                and self.rundown is not None):       # (a question: its reply would wait behind the run)
+            QTimer.singleShot(0, self._rundown_after_ask)    # once what this answer itself starts is under way
         self._note_doc_tables(outcome)                   # [docs]: the board's tables a document run may be given
         if getattr(outcome, "mode", "") == MODE_DOC:
             self._on_doc_outcome(outcome)
