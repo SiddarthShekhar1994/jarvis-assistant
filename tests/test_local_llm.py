@@ -55,8 +55,11 @@ def install(models: Path, name: str, size: int = 64, *, layer: bool = True) -> P
 
 class FakeOllama:
     """/api/tags, /api/ps, /api/chat and /api/generate on a random port. ``behave[model]`` (and ``loads[model]`` for the
-    empty load request) say how a chat goes: "ok", "hang", "words_then_hang", "slow", "error_line", "no_done", "500",
-    "redirect", "huge". ``gone`` is set when the client gave up a request it was being made to wait for."""
+    empty load request) say how a chat goes: "ok", "hang", "held" (until ``release`` is set), "words_then_hang", "slow",
+    "error_line", "no_done", "500", "redirect", "huge". ``gone`` is set when the client gave up a request it was being
+    made to wait for. Like Ollama 0.40.26, one model loads at a time and the others wait their turn (/api/ps answers
+    meanwhile, without the one loading: seen on this PC); with ``evicts`` the small one is dropped as the big one starts
+    to load (the card has too little room for Ollama's taste)."""
 
     def __init__(self) -> None:
         self.tags = [{"name": BIG, "model": BIG}, {"name": SMALL, "model": SMALL}]
@@ -70,6 +73,9 @@ class FakeOllama:
         self.list_delay = 0.0
         self.hang_unload = False
         self.gone = threading.Event()
+        self.release = threading.Event()
+        self.evicts = False
+        self.turn = threading.Lock()
         self.stopping = threading.Event()
         fake = self
 
@@ -117,14 +123,20 @@ class FakeOllama:
         self.server.shutdown()
         self.server.server_close()
 
-    def hang(self, handler: Any) -> None:
-        """Say nothing until the client gives the request up."""
+    def hang(self, handler: Any, over: Any = lambda: False) -> bool:
+        """Say nothing until the client gives the request up (False) or ``over()``."""
         until = time.monotonic() + 10
         while not self.stopping.is_set() and time.monotonic() < until:
+            if over():
+                return True
             if select.select([handler.connection], [], [], 0.02)[0] and not handler.connection.recv(1, socket.MSG_PEEK):
                 self.gone.set()
                 break
         handler.close_connection = True
+        return False
+
+    def names(self) -> list[str]:
+        return [entry["name"] for entry in self.ps]
 
     def now_loaded(self, body: dict) -> None:
         if not any(entry["name"] == body["model"] for entry in self.ps):
@@ -138,11 +150,28 @@ class FakeOllama:
                 return self.hang(handler)
             self.ps = [entry for entry in self.ps if entry["name"] != name]
             return handler.send_json({"done": True, "done_reason": "unload"})
+        if name in self.names():
+            return self.chat(handler, body)
+        if not self.hang(handler, lambda: self.turn.acquire(blocking=False)):
+            return None
+        try:
+            if name in self.names():                                    # the load before this one brought it in
+                return self.chat(handler, body)
+            if name == BIG and self.evicts:
+                self.ps = [entry for entry in self.ps if entry["name"] != SMALL]
+            return self.chat(handler, body)
+        finally:
+            self.turn.release()
+
+    def chat(self, handler: Any, body: dict) -> None:
+        name = body["model"]
         loading = not body["messages"]
         mode = (self.loads if loading else self.behave).get(name, "ok")
         time.sleep(self.delay if loading else 0)
         if mode == "hang":
             return self.hang(handler)
+        if mode == "held" and not self.hang(handler, self.release.is_set):
+            return None
         if mode == "500":
             return handler.send_json({"error": "no"}, 500)
         if mode == "redirect":
@@ -351,8 +380,18 @@ class PickTests(unittest.TestCase):
     def test_a_loaded_one_is_kept_where_it_is(self) -> None:
         both = [BIG, SMALL]
         self.assertEqual(local_llm.pick_model(both, {BIG: 5_000_000}, 100), (BIG, True))
-        self.assertEqual(local_llm.pick_model(both, {SMALL: 0}, 20_000), (SMALL, False))
+        self.assertEqual(local_llm.pick_model(both, {SMALL: 5}, 20_000), (SMALL, True))
+        self.assertEqual(local_llm.pick_model([SMALL], {SMALL: 0}, 20_000), (SMALL, False))
         self.assertEqual(local_llm.pick_model(both, {"other:1b": 5}, 20_000), (BIG, True))
+
+    def test_the_small_one_on_the_processor_wins_only_when_the_big_one_would_not_be_picked(self) -> None:
+        both, on_processor = [BIG, SMALL], {SMALL: 0}
+        for free, gaming, expected in (
+                (7000, None, (BIG, True)), (5900, False, (BIG, True)), (6999, True, (SMALL, False)),
+                (6999, None, (SMALL, False)), (5899, False, (SMALL, False)), (None, False, (SMALL, False))):
+            with self.subTest(free=free, gaming=gaming):
+                self.assertEqual(local_llm.pick_model(both, on_processor, free, gaming), expected)
+        self.assertEqual(local_llm.pick_model(both, {SMALL: 0, BIG: 5}, 100), (BIG, True))
 
     def test_only_one_installed(self) -> None:
         self.assertEqual(local_llm.pick_model([BIG], {}, 8000), (BIG, True))
@@ -816,7 +855,7 @@ class ClientTests(ClientCase):
 
     def test_one_loaded_before_is_kept_where_it_is(self) -> None:
         self.ollama.ps = [{"name": SMALL, "size_vram": 0}]
-        model = self.model()
+        model = self.model(free=100)
         answer = model.answer(Prompts())
         self.assertEqual((answer.model, answer.device, answer.load_ms), (SMALL, "cpu", 0))
         self.assertNotIn("keep_alive", self.ollama.sent()[-1])         # its own time to stay stands
@@ -902,6 +941,7 @@ class ClientTests(ClientCase):
                 self.assertNotIn(TITLE, json.dumps(body))
                 self.assertEqual(prompts.models[-1], SMALL)
                 self.assertTrue(wait_for(lambda: BIG in self.ollama.unloaded()))
+                model.close()                            # its load behind the scenes would hold the next one's up
 
     def test_a_stall_on_the_card_moves_the_small_one_to_the_processor(self) -> None:
         model = self.model(free=5000, stall_s=0.4, timeout_s=8)
@@ -1005,6 +1045,262 @@ class ClientTests(ClientCase):
             self.model(stall_s=0.3, timeout_s=8).answer(Prompts())
         text = "\n".join(logs.output)
         for secret in (QUESTION, TITLE, ANSWER, "Prefers tea"):
+            self.assertNotIn(secret, text)
+
+
+class SlowLoadTests(ClientCase):
+    """The big model's first load after an update of Ollama or the driver can take over a minute."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ollama.loads = {BIG: "held"}
+        self.gaming: bool | None = False
+        patcher = mock.patch.object(local_llm, "GAME_CHECK_S", 0.1)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def model(self, **more: Any) -> local_llm.LocalModel:
+        return super().model(**{"stall_s": 0.4, "timeout_s": 8, "gaming": lambda: self.gaming, **more})
+
+    def ask(self, model: local_llm.LocalModel, **more: Any) -> str:
+        """One question as Ask asks it (the load ahead, then the answer): the model that answered."""
+        model.warm(more.get("cancel"))
+        return model.answer(Prompts(GENERAL), **more).model
+
+    def loads(self) -> int:
+        return len([body for body in self.ollama.sent(loads=True) if body["model"] == BIG and not body["messages"]])
+
+    def stalled(self, **more: Any) -> local_llm.LocalModel:
+        """A model whose small one has just answered for the big one, which loads behind the scenes."""
+        model = self.model(**more)
+        self.assertEqual(self.ask(model), SMALL)
+        self.assertTrue(wait_for(lambda: self.loads() == 2 and self.ollama.turn.locked()))
+        self.ollama.gone.clear()
+        return model
+
+    def stalled_again(self) -> local_llm.LocalModel:
+        self.ollama.requests.clear()
+        return self.stalled()
+
+    def loaded_behind(self, model: local_llm.LocalModel) -> bool:
+        return model._behind.done.wait(3) and model._behind.loaded
+
+    def test_the_load_is_made_behind_the_scenes_and_the_next_answer_is_the_big_model_s(self) -> None:
+        model = self.stalled()
+        self.ollama.release.set()
+        self.assertTrue(self.loaded_behind(model))
+        self.assertEqual(sorted(self.ollama.names()), sorted([BIG, SMALL]))
+        self.assertEqual(self.ask(model), BIG)
+        self.assertTrue(wait_for(lambda: self.ollama.names() == [BIG]))              # the small one is let go
+        model.close()
+        self.assertTrue(wait_for(lambda: self.ollama.names() == []))
+
+    def test_a_question_meanwhile_is_the_small_one_s_at_once_and_starts_no_other_load(self) -> None:
+        model = self.stalled()
+        model.stall_s = 5.0
+        began = time.monotonic()
+        self.assertEqual([self.ask(model), self.ask(model)], [SMALL, SMALL])
+        self.assertLess(time.monotonic() - began, 4.5)
+        first = model._behind
+        model._load_behind()
+        self.assertIs(model._behind, first)                                          # not a second one
+        self.assertEqual((self.loads(), self.ollama.gone.is_set()), (2, False))
+        self.ollama.release.set()
+        self.assertTrue(self.loaded_behind(model))
+        self.assertIn(BIG, model._ours)                                              # unloaded when the app closes
+        self.assertEqual(self.ask(model), BIG)
+
+    def test_with_the_small_one_dropped_to_make_room_a_question_waits_for_that_load(self) -> None:
+        self.ollama.evicts = True
+        model = self.stalled()
+        self.assertTrue(wait_for(lambda: self.ollama.names() == []))
+        model.stall_s = 5.0
+        threading.Timer(0.3, self.ollama.release.set).start()
+        self.assertEqual(self.ask(model), BIG)
+
+    def test_and_not_for_longer_than_a_stall(self) -> None:
+        self.ollama.evicts = True
+        model = self.stalled()
+        self.assertTrue(wait_for(lambda: self.ollama.names() == []))
+        first = model._behind
+        began = time.monotonic()
+        self.assertEqual(self.ask(model), SMALL)
+        self.assertLess(time.monotonic() - began, 4.0)
+        self.assertTrue(first.done.is_set() and not first.loaded)
+        self.assertTrue(wait_for(lambda: model._behind is not first))                # made again after that answer
+        self.ollama.release.set()
+        self.assertTrue(self.loaded_behind(model))
+        self.assertEqual(self.ask(model), BIG)
+
+    def test_a_small_one_dropped_under_a_question_still_answers_it(self) -> None:
+        model = self.stalled()
+        real = self.ollama.chat
+
+        def chat(handler: Any, body: dict) -> Any:       # listed as loaded when it was picked, gone when it was asked
+            if body["model"] == SMALL and self.ollama.turn.locked() and SMALL in self.ollama.names():
+                self.ollama.ps = []
+                return self.ollama.post(handler, body)
+            return real(handler, body)
+
+        self.ollama.chat = chat
+        self.assertEqual(self.ask(model), SMALL)
+
+    def test_a_game_ends_the_load_and_keeps_the_card(self) -> None:
+        model = self.stalled(free=5996)
+        self.gaming = True
+        self.assertTrue(model._behind.done.wait(3))
+        self.assertFalse(model._behind.loaded)
+        self.assertTrue(self.ollama.gone.wait(3))
+        self.assertEqual(self.ask(model), SMALL)
+        self.assertEqual(self.loads(), 2)                                            # none while it runs
+        self.gaming = False
+        self.ollama.release.set()
+        self.assertEqual(self.ask(model), BIG)                                       # and the game over, as ever
+
+    def test_a_question_in_a_game_just_started_does_not_ask_for_the_big_one(self) -> None:
+        self.ollama.evicts = True
+        with mock.patch.object(local_llm, "GAME_CHECK_S", 1.0):
+            model = self.stalled(free=5996)
+            self.assertTrue(wait_for(lambda: self.ollama.names() == []))
+            self.gaming, model.stall_s = True, 5.0       # not seen yet by the load
+            self.assertEqual(self.ask(model), SMALL)
+        self.assertEqual(self.ollama.sent()[-1]["options"]["num_gpu"], 0)            # and not on the card
+        self.assertEqual(self.loads(), 2)
+
+    def test_a_load_a_question_took_over_is_still_unloaded_at_the_end(self) -> None:
+        self.ollama.evicts = True
+        for warmed in (True, False):
+            with self.subTest(warmed=warmed):
+                self.ollama.release.clear()
+                self.ollama.ps, self.gaming = [], False
+                model = self.stalled_again()
+                self.assertTrue(wait_for(lambda: self.ollama.names() == []))
+                model.stall_s = 5.0
+                asked = len(self.ollama.requests)
+                answers: list[str] = []
+                question = threading.Thread(target=lambda: answers.append(
+                    self.ask(model) if warmed else model.answer(Prompts(GENERAL)).model))
+                question.start()
+                self.assertTrue(wait_for(lambda: any(path == "/api/chat" for path, _ in self.ollama.requests[asked:])))
+                self.gaming = True                       # ends the load behind; the question's own then goes ahead
+                self.assertTrue(model._behind.done.wait(3))
+                self.ollama.release.set()
+                question.join(5)
+                self.assertEqual(answers, [BIG])
+                model.close()
+                self.assertTrue(wait_for(lambda: self.ollama.names() == []))
+
+    def test_no_load_is_started_with_a_game_running(self) -> None:
+        model = self.model()                             # 12 GB free: the big one is picked with a game too, as before
+        self.gaming = True
+        self.assertEqual(self.ask(model), SMALL)
+        self.assertTrue(model._behind.done.wait(3))
+        self.assertEqual(self.loads(), 1)
+
+    def test_cancel_is_for_the_answer_only(self) -> None:
+        cancel = threading.Event()
+        self.ollama.behave = {SMALL: "words_then_hang"}
+        model = self.model()
+        threading.Timer(1.5, cancel.set).start()
+        model.warm(cancel)
+        self.assertEqual(self.code(model, cancel=cancel), local_llm.ERR_CANCELLED)   # while the small one answered
+        self.ollama.behave = {}
+        self.assertTrue(wait_for(lambda: self.loads() == 2))
+        self.ollama.evicts, self.ollama.ps = True, []
+        model.stall_s = 5.0
+        again = threading.Event()
+        threading.Timer(0.3, again.set).start()
+        model.warm(again)
+        self.assertEqual(self.code(model, cancel=again), local_llm.ERR_CANCELLED)    # while it waited for the load
+        self.assertFalse(model._behind.done.is_set())
+        self.ollama.release.set()
+        self.assertTrue(self.loaded_behind(model))
+
+    def test_closing_ends_the_load(self) -> None:
+        model = self.stalled()
+        began = time.monotonic()
+        model.close()
+        self.assertLess(time.monotonic() - began, 2.0)
+        self.assertTrue(self.ollama.gone.wait(3))
+        self.assertTrue(model._behind.done.wait(3))
+        self.assertFalse(model._behind.loaded)
+        model._load_behind()
+        self.assertEqual(self.loads(), 2)
+
+    def test_a_load_that_never_finishes_is_left_alone_for_a_while(self) -> None:
+        model = self.stalled(load_limit_s=1.5)
+        self.assertTrue(model._behind.done.wait(5))
+        self.assertTrue(self.ollama.gone.wait(3))
+        self.assertNotIn(BIG, model._ours)               # one that comes later would be another program's
+        model.stall_s = 5.0
+        began = time.monotonic()
+        self.assertEqual([self.ask(model) for _ in range(3)], [SMALL] * 3)           # at once: no stall, no new load
+        self.assertLess(time.monotonic() - began, 4.5)
+        self.assertEqual(self.loads(), 2)
+        model._rest_until = 0.0                                                      # the rest is over
+        self.ollama.release.set()
+        self.assertEqual(self.ask(model), BIG)
+
+    def test_questions_that_keep_breaking_the_load_off_end_in_a_rest_too(self) -> None:
+        self.ollama.evicts = True
+        model = self.model()
+        for left in reversed(range(local_llm.BIG_TRIES)):
+            self.assertEqual(self.ask(model), SMALL)
+            if left:                                                                 # the load behind is under way
+                self.assertTrue(wait_for(lambda: self.ollama.names() == [] and self.ollama.turn.locked()))
+        tried = self.loads()
+        model.stall_s = 5.0
+        began = time.monotonic()
+        self.assertEqual([self.ask(model), self.ask(model)], [SMALL, SMALL])
+        self.assertLess(time.monotonic() - began, 4.5)
+        self.assertEqual(self.loads(), tried)
+        self.assertFalse(model._loading_behind())
+
+    def test_loads_that_do_finish_never_add_up_to_a_rest(self) -> None:
+        self.ollama.release.set()
+        model = self.model()
+        model._stalls = local_llm.BIG_TRIES - 1
+        model._load_behind()
+        self.assertTrue(self.loaded_behind(model))
+        self.assertEqual(model._stalls, 0)
+
+    def test_a_refusal_is_not_loaded_again_behind_the_scenes(self) -> None:
+        self.ollama.loads = self.ollama.behave = {BIG: "500"}
+        model = self.model()
+        self.assertEqual(self.ask(model), SMALL)
+        self.assertIsNone(model._behind)
+        self.ollama.loads, self.ollama.ps = {}, []                                   # loaded, and then refused
+        self.ollama.requests.clear()
+        self.assertEqual(self.ask(model), SMALL)
+        self.assertTrue(wait_for(lambda: BIG in self.ollama.unloaded()))
+
+    def test_ollama_closed_meanwhile_is_no_reason_to_rest(self) -> None:
+        model = self.model()
+        model._port = closed_port()
+        model._load_behind()
+        self.assertTrue(model._behind.done.wait(3))
+        self.assertEqual(model._rest_until, 0.0)
+
+    def test_one_that_came_in_too_late_to_answer_stays_for_the_next_question(self) -> None:
+        self.ollama.behave = {BIG: "hang"}
+        model = self.model(stall_s=1.5)
+        threading.Timer(0.7, self.ollama.release.set).start()
+        self.assertEqual(self.ask(model), SMALL)
+        self.assertIn(BIG, self.ollama.names())
+        self.assertNotIn(BIG, self.ollama.unloaded())
+        self.assertIsNone(model._behind)
+        self.ollama.behave = {}
+        self.assertEqual(self.ask(model), BIG)
+        self.assertEqual(self.loads(), 1 + 1)                                        # the second found it loaded
+
+    def test_logs_say_what_happened_in_counts_and_times_only(self) -> None:
+        with self.assertLogs("briefing_reader", level="DEBUG") as logs:
+            model = self.stalled()
+            self.ollama.release.set()
+            self.assertTrue(self.loaded_behind(model))
+        text = "\n".join(logs.output)
+        self.assertIn("is ready, loaded behind the scenes", text)
+        for secret in (GENERAL, TITLE, ANSWER, "Prefers tea"):
             self.assertNotIn(secret, text)
 
 

@@ -14,6 +14,8 @@ The models are Qwen3.5 in Ollama: ``MODEL_BIG`` (9b) and ``MODEL_SMALL`` (2b), p
 ``ollama pull`` (Jarvis never downloads one and never starts Ollama). Which one answers is picked just before loading
 from what is installed, what Ollama already has loaded and the graphics card's free memory (``pick_model``), so a game
 is never pushed off the card: with no game running the big one is picked at less free memory (``BIG_FREE_CLEAR_MB``).
+A slow load of the big one (Ollama or the driver was just updated) gives way to the small one's answer and is then made
+again behind the scenes, so the next question has it. Ollama loads one model at a time, so never both at once.
 The smaller model gets calendar questions wrong about half the time, so it is never given the calendar; only
 the big one is asked to check its facts before answering (``CHECK_FIRST``).
 
@@ -80,6 +82,10 @@ DEFAULT_IDLE_S = 300.0
 CONNECT_TIMEOUT_S = 0.5                  # a closed port on this PC can hang instead of refusing
 QUERY_TIMEOUT_S = 5.0                    # asking Ollama what is installed or loaded (3.2 s just after a game closed)
 STALL_S = 20.0                           # no first word in this long from the big model or the card: the small one
+LOAD_LIMIT_S = 180.0                     # the big model's load behind the scenes (over 80 s seen after an Ollama update)
+GAME_CHECK_S = 2.0                       # ... which a game that starts ends within this
+BIG_TRIES = 3                            # stalled this often with no answer between: the big one is left alone ...
+BIG_REST_S = 600.0                       # ... this long, as after a load that never finished
 POLL_S = 0.25                            # a Cancel is seen at least this often
 CLOSE_WAIT_S = 1.0
 MAX_REPLY_BYTES = 2_000_000              # no reply of Ollama's is read past this
@@ -369,17 +375,19 @@ def pick_model(installed: Sequence[str], loaded: Mapping[str, int], free_mb: int
                gaming: bool | None = None) -> tuple[str, bool | None]:
     """(the model to answer with, on the card?). ``loaded``: what Ollama has loaded now, {name: its bytes on the card};
     ``free_mb``: the card's free memory, None when unknown; ``gaming``: game_running's answer (None, can't tell, is
-    taken as a game). On the card: True; on the processor: False; Ollama decides: None. ("", None) when neither model
-    is installed."""
+    taken as a game). A loaded model is kept, but not the small one on the processor when the big one fits the card.
+    On the card: True; on the processor: False; Ollama decides: None. ("", None) when neither model is installed."""
     ours = [name for name in MODELS if name in installed and not is_cloud(name)]
     if not ours:
         return "", None
-    for name in ours:            # first: a loaded model lowers the free memory reading
-        if name in loaded:
+    fits = MODEL_BIG in ours and free_mb is not None and free_mb >= (
+        BIG_FREE_CLEAR_MB if gaming is False else BIG_FREE_MB)
+    for name in ours:            # first: a loaded model on the card lowers the free memory reading
+        if name in loaded and not (fits and name == MODEL_SMALL and not loaded[name]):
             return name, loaded[name] > 0
     if free_mb is None:
         return (MODEL_SMALL if MODEL_SMALL in ours else ours[0]), None
-    if MODEL_BIG in ours and free_mb >= (BIG_FREE_CLEAR_MB if gaming is False else BIG_FREE_MB):
+    if fits:
         return MODEL_BIG, True
     if MODEL_SMALL in ours:
         return MODEL_SMALL, free_mb >= SMALL_FREE_MB
@@ -814,28 +822,32 @@ class _Call:
 @dataclass(frozen=True)
 class _Pick:
     """The model picked for one answer: its name, on the card (True / False / None: Ollama decides), whether it is
-    loaded already, whether the small one is there to fall back to and which were loaded by someone else (never this
-    app's to unload)."""
+    loaded already, whether the small one is there to fall back to, which were loaded by someone else (never this
+    app's to unload) and whether the big one was loading behind the scenes (Ollama may drop another to make room)."""
 
     name: str
     on_card: bool | None
     loaded: bool
     small: bool
     theirs: frozenset[str] = frozenset()
+    beside: bool = False
 
     @property
     def stallable(self) -> bool:
-        return self.small and (self.name == MODEL_BIG or self.on_card is True)
+        return self.small and (self.name == MODEL_BIG or self.on_card is True or self.beside)
 
 
 class _Stalled(Exception):
-    def __init__(self, pick: _Pick) -> None:
+    """No first word in time, or (``refused``) Ollama said no at once."""
+
+    def __init__(self, pick: _Pick, refused: bool = False) -> None:
         super().__init__("stalled")
         self.pick = pick
+        self.refused = refused
 
 
 class _Warm:
-    """One load ahead of the answer."""
+    """One load ahead of the answer, or behind it (LocalModel._load_behind)."""
 
     def __init__(self) -> None:
         self.done = threading.Event()
@@ -855,22 +867,26 @@ class LocalModel:
     def __init__(self, models: Path, *, max_tokens: int = DEFAULT_MAX_TOKENS, timeout_s: float = DEFAULT_TIMEOUT_S,
                  idle_s: float = DEFAULT_IDLE_S, fallback: bool = True, port: int | None = None,
                  free_mb: Callable[[], int | None] = free_card_mb, stall_s: float = STALL_S,
-                 gaming: Callable[[], bool | None] = game_running) -> None:
+                 load_limit_s: float = LOAD_LIMIT_S, gaming: Callable[[], bool | None] = game_running) -> None:
         self.models = Path(models)
         self.max_tokens = max(16, int(max_tokens))
         self.timeout_s = max(1.0, float(timeout_s))
         self.idle_s = max(1.0, float(idle_s))
         self.stall_s = float(stall_s)
+        self.load_limit_s = float(load_limit_s)
         self.fallback = bool(fallback)
         self._port = port
         self._free_mb = free_mb
         self._gaming = gaming
         self._closing = threading.Event()
         self._lock = threading.Lock()           # one answer at a time
-        self._state = threading.Lock()          # _ours, _calls, _warm
+        self._state = threading.Lock()          # _ours, _calls, _warm, _behind
         self._ours: dict[str, tuple[bool | None, float]] = {}    # what this app loaded: (on the card, last used)
         self._calls: set[_Call] = set()
         self._warm: _Warm | None = None
+        self._behind: _Warm | None = None       # the big model's load behind the scenes, the last one
+        self._stalls = 0                        # the big model's, since its last answer
+        self._rest_until = 0.0                  # not tried before this, unless it is loaded
 
     @classmethod
     def from_config(cls, config: Any) -> LocalModel | None:
@@ -959,7 +975,11 @@ class LocalModel:
             raise LocalModelError(ERR_MODEL)
         return usable
 
-    def _pick(self, until: float, stops: Sequence[threading.Event | None]) -> _Pick:
+    def _loading_behind(self) -> bool:
+        return self._behind is not None and not self._behind.done.is_set()
+
+    def _pick(self, until: float, stops: Sequence[threading.Event | None], *, behind: bool = False) -> _Pick:
+        """The model for the next answer, or for the load ``behind`` the scenes."""
         usable = self._usable(until, stops)
         loaded: dict[str, int] = {}
         for entry in self._listed("/api/ps", until, stops):
@@ -970,18 +990,28 @@ class LocalModel:
             self._ours = {name: kept for name, kept in self._ours.items()
                           if name in loaded and now - kept[1] < self.idle_s}
             ours = dict(self._ours)
-        free = None if any(name in loaded for name in usable) else self._free_mb()
+        waiting = not behind and self._loading_behind()
+        kept = MODEL_BIG in loaded or loaded.get(MODEL_SMALL, 0) > 0
+        free = None if waiting or kept else self._free_mb()
         gaming = None                    # asked only when it decides
         if free is not None and BIG_FREE_CLEAR_MB <= free < BIG_FREE_MB:
             gaming = self._gaming()
         name, on_card = pick_model(usable, loaded, free, gaming)
+        if waiting and not loaded.keys() & set(MODELS):      # the small one would wait for that load too
+            name, on_card = MODEL_BIG, True
+            if MODEL_SMALL in usable and self._gaming() is True:      # which a game ends in a moment
+                name, on_card = MODEL_SMALL, False
+        rests = name == MODEL_BIG and name not in loaded and MODEL_SMALL in usable and now < self._rest_until
+        if rests:
+            name, on_card = MODEL_SMALL, False
         if free is not None:
-            logger.info("Local model: %s picked, %d MB free on the card%s", name, free,
+            logger.info("Local model: %s picked, %d MB free on the card%s%s", name, free,
+                        ", the larger one was too slow to load" if rests else "",
                         "" if not BIG_FREE_CLEAR_MB <= free < BIG_FREE_MB else
                         ", a game is running" if gaming else ", no game" if gaming is False else ", game unknown")
         if name in ours:
             on_card = ours[name][0]      # the options it was loaded with: others would reload it
-        return _Pick(name, on_card, name in loaded, MODEL_SMALL in usable, frozenset(loaded) - frozenset(ours))
+        return _Pick(name, on_card, name in loaded, MODEL_SMALL in usable, frozenset(loaded) - frozenset(ours), waiting)
 
     def _load_options(self, pick: _Pick) -> dict[str, Any]:
         """The same for every call with one model, or Ollama reloads it."""
@@ -1003,6 +1033,88 @@ class LocalModel:
                                read_s=CLOSE_WAIT_S)
         except LocalModelError:
             return None
+
+    # ---- the big model's load behind the scenes ---------------------------------------------------------------------
+
+    def _load_behind(self) -> None:
+        """Load the big model now that the small one has answered in its place: its load was too slow to wait for, and
+        given up it would start from nothing at the next question. One at a time, on a thread of its own; it ends by
+        itself after load_limit_s, when a game starts and when the app closes. A Cancel is for the answer, not this."""
+        warm = _Warm()
+        with self._state:
+            if self._closing.is_set() or self._loading_behind() or time.monotonic() < self._rest_until:
+                return
+            self._behind = warm
+        threading.Thread(target=self._run_behind, args=(warm,), name="local-model-load-behind", daemon=True).start()
+
+    def _run_behind(self, warm: _Warm) -> None:
+        began = time.monotonic()
+        limit = began + self.load_limit_s
+        call: _Call | None = None
+        end = ""
+        try:
+            pick = self._pick(limit, (warm.stop,), behind=True)
+            if pick.name != MODEL_BIG or pick.loaded or pick.on_card is not True or self._gaming() is True:
+                return                                       # a game or too little memory by now, or it is in
+            self._used(pick.name, pick.on_card, loading=True)
+            call = self._start("POST", "/api/chat", {"model": pick.name, "messages": [], "stream": False,
+                                                     **self._keep_alive(pick), "options": self._load_options(pick)},
+                               read_s=self.load_limit_s)
+            while (item := self._next(call, min(limit, time.monotonic() + GAME_CHECK_S), (warm.stop,))) is _LATE:
+                if self._gaming() is True:
+                    end = "a game started"
+                    return
+                if time.monotonic() >= limit:
+                    raise LocalModelError(ERR_TIMEOUT)
+            if item is None or item[0] == "error":
+                raise LocalModelError(item[1] if item else ERR_FAILED)
+            self._used(pick.name, pick.on_card, loading=True)
+            warm.loaded, self._stalls = True, 0
+            logger.info("Local model: %s is ready, loaded behind the scenes in %.0f s", pick.name,
+                        time.monotonic() - began)
+        except LocalModelError as exc:
+            end = exc.code
+            if exc.code in (ERR_TIMEOUT, ERR_FAILED):
+                self._rest()
+        except Exception as exc:  # noqa: BLE001 - the small one goes on answering
+            end = type(exc).__name__
+            self._rest()
+        finally:
+            if call is not None:
+                call.close()
+            if end:
+                logger.info("Local model: %s not loaded behind the scenes (%s) after %.0f s", MODEL_BIG, end,
+                            time.monotonic() - began)
+                if call is not None and not self._closing.is_set():
+                    self._unload(MODEL_BIG)                  # it may have come in just then
+                    with self._state:
+                        self._ours.pop(MODEL_BIG, None)      # from here on it would be another program's
+            warm.done.set()
+
+    def _rest(self) -> None:
+        """Leave the big model alone for a while: the small one answers at once instead of after another stall."""
+        self._stalls, self._rest_until = 0, time.monotonic() + BIG_REST_S
+
+    def _gave_way(self, stalled: _Stalled, came_in: bool) -> bool:
+        """Clear the way for the small model after a stall: Ollama loads nothing while another load runs. True when the
+        big one's load is to be made again after the answer. ``came_in``: it was loaded during this very question, so
+        it stays for the next one."""
+        slow = stalled.pick
+        waited = self._loading_behind()
+        if waited:
+            self._behind.stop.set()
+            self._behind.done.wait(CLOSE_WAIT_S)
+        if slow.name == MODEL_BIG or waited:
+            self._stalls += 1
+            if self._stalls >= BIG_TRIES:
+                self._rest()
+                came_in = False
+        if slow.name == MODEL_BIG and (stalled.refused or not came_in):
+            with self._state:
+                ours = slow.name in self._ours
+            if ours:
+                self._unload(slow.name)                      # never leave it filling the card
+        return waited or (slow.name == MODEL_BIG and not slow.loaded and not stalled.refused)
 
     # ---- what the app asks ----------------------------------------------------------------------------------------
 
@@ -1043,6 +1155,7 @@ class LocalModel:
                                              **self._keep_alive(pick), "options": self._load_options(pick)},
                        until, stops)
             warm.load_ms = 0 if pick.loaded else int((time.monotonic() - began) * 1000)
+            self._used(pick.name, pick.on_card, loading=not pick.loaded)     # again: a load behind may have ended since
             warm.loaded = True
         except LocalModelError as exc:
             logger.info("Local model: not loaded ahead (%s)", exc.code)
@@ -1081,28 +1194,42 @@ class LocalModel:
             with self._state:
                 warm, self._warm = self._warm, None
             try:
+                came_in = False
                 pick = self._join(warm, until, stall, cancel) if warm is not None else None
                 load_ms = warm.load_ms if pick is not None else 0
                 if pick is None:
                     pick = self._pick(until, (cancel,))
                 else:
+                    came_in = not pick.loaded
                     pick = replace(pick, loaded=True)
                 try:
-                    return self._chat(pick, build, until, stall if pick.stallable else None, cancel, load_ms)
+                    answer = self._chat(pick, build, until, stall if pick.stallable else None, cancel, load_ms)
                 except LocalModelError as exc:       # refused outright (no room left on the card): the same way out
                     if exc.code != ERR_FAILED or not pick.stallable:
                         raise
-                    raise _Stalled(pick) from None
+                    raise _Stalled(pick, refused=True) from None
+                if pick.name == MODEL_BIG:
+                    self._stalls = 0
+                    self._let_small_go()
+                return answer
             except _Stalled as stalled:
                 slow = stalled.pick
                 logger.info("Local model: nothing from %s after %.0f s; %s on the processor instead", slow.name,
                             time.monotonic() - began, MODEL_SMALL)
-                if slow.name != MODEL_SMALL:
-                    with self._state:
-                        ours = slow.name in self._ours
-                    if ours:
-                        self._unload(slow.name)           # never leave it filling the card
-                return self._chat(_Pick(MODEL_SMALL, False, False, True, slow.theirs), build, until, None, cancel, 0)
+                again = self._gave_way(stalled, came_in)
+                try:
+                    return self._chat(_Pick(MODEL_SMALL, False, False, True, slow.theirs), build, until, None, cancel,
+                                      0)
+                finally:
+                    if again:
+                        self._load_behind()
+
+    def _let_small_go(self) -> None:
+        """The big model answers again: the small one this app loaded is not needed."""
+        with self._state:
+            ours = self._ours.pop(MODEL_SMALL, None) is not None
+        if ours:
+            self._unload(MODEL_SMALL)
 
     def _chat(self, pick: _Pick, build: Callable[[str], tuple[str, str]], until: float, stall: float | None,
               cancel: threading.Event | None, load_ms: int) -> LocalAnswer:
@@ -1156,7 +1283,7 @@ class LocalModel:
         if not pick.loaded:                      # this request loaded it
             load_ms = count("load_duration") // 1_000_000
             ms = max(0, ms - load_ms)
-        self._used(pick.name, pick.on_card, loading=False)
+        self._used(pick.name, pick.on_card, loading=not pick.loaded and pick.name not in pick.theirs)
         cut = last.get("done_reason") == "length"
         text = reply_text("".join(words), check_first=check, cut=cut)
         if not text:
