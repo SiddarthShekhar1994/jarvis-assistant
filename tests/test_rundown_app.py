@@ -20,10 +20,11 @@ from PySide6.QtWidgets import QApplication
 
 from briefing_reader import persona, rundown_ui, states_view, ui
 from briefing_reader.ask import cli
+from briefing_reader.ask.planner import AskOutcome, LocalReport
 from briefing_reader.ask.usage import UsageLog
 from briefing_reader.briefing_prefs import VERDICT_DONE, VERDICT_IMPORTANT
-from briefing_reader.rundown import (ORIGIN_CLAUDE, ORIGIN_FALLBACK, DeadlineRow, Newsletter, Opportunity, Question,
-                                     Rundown, RundownCache, RundownItem, apply_prefs)
+from briefing_reader.rundown import (OFFLINE_REASON, ORIGIN_CLAUDE, ORIGIN_FALLBACK, DeadlineRow, Newsletter, Opportunity, Question,
+                                     Rundown, RundownCache, RundownItem, apply_prefs, fallback_rundown)
 from tests import board_fakes
 from tests import test_rundown as page_fixture
 from tests.ui_fakes import AppHarness, fonts, settle, wait_for
@@ -476,6 +477,74 @@ class RundownApp(unittest.TestCase):
         settle(2)
         self.assertIn("Northwind starts Tuesday", " ".join(item.spoken for item in c._script.sections[0].items))
         self.assertEqual(c.player.starts, [])
+
+    def offline_page(self) -> Any:
+        """A page whose rundown was made with Claude unreachable; from now on Claude makes it."""
+        harness = self.make()
+        c, claude = self.c, self.maker
+        c.ask.start()
+        c.rundown.maker = lambda request, _cancel: fallback_rundown(request, reason=OFFLINE_REASON)
+        harness.reading(autoplay=False)
+        self.ready()
+        self.assertEqual(c.rundown.current(c._briefing).reason, OFFLINE_REASON)
+        c.rundown.maker = claude
+        return c
+
+    def by_claude(self) -> bool:
+        return wait_for(lambda: self.c.rundown.current(self.c._briefing).origin == ORIGIN_CLAUDE, 10)
+
+    def test_an_offline_rundown_is_made_again_once_claude_answers(self) -> None:
+        c = self.offline_page()
+        here = LocalReport(model="m", reason="offline")
+        c._on_ask_outcome(AskOutcome(False, "offline", "x", runs=1))
+        c._on_ask_outcome(AskOutcome(True, "ok", "x", say="Hi.", runs=1, local=here))      # answered on this PC
+        c._on_ask_outcome(AskOutcome(True, "ok", "x", say="Hi."))                          # Jarvis's own words, no run
+        c._on_ask_outcome(AskOutcome(True, "ok", "x", question="Which one?", runs=1))      # its reply comes next
+        settle(2)
+        self.assertEqual((c.rundown._running, self.maker.threads), ("", []))
+        with mock.patch.object(type(c.ask), "busy", True):                                 # another request already runs
+            c._on_ask_outcome(AskOutcome(True, "ok", "x", say="Hi.", runs=1))
+            settle(2)
+        self.assertEqual((c.rundown._running, self.maker.threads), ("", []))
+        c._on_ask_outcome(AskOutcome(True, "ok", "x", say="Hi.", runs=1))
+        self.assertEqual(c.rundown._running, "")                                           # what the answer starts goes first
+        self.assertTrue(self.by_claude())
+        c._on_ask_outcome(AskOutcome(True, "ok", "x", say="Hi.", runs=1))                  # once is enough
+        settle(2)
+        self.assertEqual((c.rundown._running, len(self.maker.threads)), ("", 1))
+
+    def test_a_calendar_read_is_only_a_hint_that_claude_is_back(self) -> None:
+        c = self.offline_page()
+        now = [c.rundown.clock()]
+        c.rundown.clock = lambda: now[0]
+        self.assertFalse(c.rundown.remake_offline(sure=False))                              # too soon after it failed
+        still = lambda request, _cancel: fallback_rundown(request, reason=OFFLINE_REASON)   # noqa: E731
+        c.rundown.maker = still
+        for tried in (True, True, False):                                                   # twice at most for a page
+            now[0] += rundown_ui.OFFLINE_GAP_S + 1
+            self.assertEqual(c.rundown.remake_offline(sure=False), tried)
+            self.assertTrue(wait_for(lambda: not c.rundown._running, 10))
+            self.assertFalse(c.rundown.remake_offline(sure=False))
+        for tried in (True, True, False):                                                   # Claude's own answer: twice more
+            self.assertEqual(c.rundown.remake_offline(sure=True), tried)
+            self.assertTrue(wait_for(lambda: not c.rundown._running, 10))
+
+    def test_the_app_tells_it_only_about_a_calendar_that_was_read(self) -> None:
+        self.make().reading()
+        c, day = self.c, datetime(2026, 10, 5).astimezone()
+        with mock.patch.object(c.rundown, "remake_offline") as told:
+            for number, problem in ((901, "error"), (902, "")):
+                c._agenda_job = ui._AgendaJob(number, day, day, ())
+                c._on_agenda_result(number, [], problem, "")
+        told.assert_called_once_with(sure=False)
+
+    def test_the_run_goes_through_the_planner_which_stops_it_early(self) -> None:
+        self.make()
+        self.c.rundown.maker = None
+        self.c.ask.planner = SimpleNamespace(engine=object(), usage=None, run_text=object())
+        with mock.patch.object(rundown_ui, "run_rundown") as run:
+            self.c.rundown._job(1, "k", page_fixture.request(), claude=True)()
+        self.assertIs(run.call_args.kwargs["run_text"], self.c.ask.planner.run_text)
 
     def test_logs_carry_no_item_text(self) -> None:
         with self.assertLogs("briefing_reader", level="DEBUG") as logs:
