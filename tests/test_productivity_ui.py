@@ -1454,39 +1454,41 @@ class FollowupControllerTests(ControllerCase):
         self.assertEqual([item.row_id for item in c.followups(windowed=True).waiting], [row.row_id])
         self.assertEqual((c.followups().rows, c.checking(row.row_id)), ((), False))
 
-    def test_the_copy_with_the_newest_message_is_the_row(self) -> None:
-        """Today's list and the wider list each hold a copy, made by scans at different times: the menu, Hide and the
-        drafter act on the copy with the newest deciding message, whichever list it is in."""
+    def test_the_shown_list_s_copy_is_the_row_and_the_drafter_gets_today_s(self) -> None:
+        """Today's list and the wider list each hold a copy, made by scans at different times: the board's menu acts on
+        the copy of the list shown now; the background drafter (today's list) on today's; once the window ends,
+        today's again."""
         c, row = self.old_waiting()
-        older = dataclasses.replace(row, key=row.key + "-older", since=row.since - timedelta(days=1))
-        c._items.setdefault(row.alias, []).append(older)
-        self.assertIs(c.item(row.row_id), row)                 # the wider list's is newer
-        newer = dataclasses.replace(row, key=row.key + "-newer", since=row.since + timedelta(days=1))
-        c._items[row.alias] = [newer]
-        self.assertIs(c.item(row.row_id), newer)               # today's is newer, though the wider list shows
-        same = dataclasses.replace(row, reason=row.reason + " (an hour later)")
-        c._items[row.alias] = [same]
-        self.assertIs(c.item(row.row_id), row)                 # equals: the copy of the list shown now
+        newer = dataclasses.replace(row, key=row.key[::-1], since=row.since + timedelta(days=1))
+        c._items.setdefault(row.alias, []).append(newer)
+        self.assertIs(c.item(row.row_id), row)
+        self.assertIs(c.item(row.row_id, today=True), newer)
         c.set_window(None)
-        self.assertIs(c.item(row.row_id), same)
+        self.assertIs(c.item(row.row_id), newer)
 
-    def test_hide_and_unhide_move_every_copy_of_the_row(self) -> None:
-        """The copies differ in their age words or key: Hide still takes today's copy out of today's list and hides
-        every key; Unhide puts it back and shows them all again."""
-        c, row = self.old_waiting()
+    def test_hide_moves_every_no_newer_copy_and_keeps_a_newer_message(self) -> None:
+        """Hide covers the copy shown and any copy no newer (whatever its age words say); a newer message the owner
+        hasn't seen stays in today's list. Unhide puts back all of them."""
         from briefing_reader.followups import hide_key
 
-        today = dataclasses.replace(row, key=hide_key(row.alias, row.thread_id, "msg0000001"),   # an older message's
+        c, row = self.old_waiting()
+        older = dataclasses.replace(row, key=hide_key(row.alias, row.thread_id, "msg0000001"),
                                     since=row.since - timedelta(hours=2), reason=row.reason + " (22 hours ago)")
-        c._items.setdefault(row.alias, []).append(today)
+        c._items.setdefault(row.alias, []).append(older)
         self.assertTrue(c.hide(row.row_id, days=None))
-        self.assertTrue(c._is_hidden(row.key) and c._is_hidden(today.key))
-        self.assertEqual((c._items[row.alias], c._hidden_items[row.alias]), ([], [today]))
+        self.assertTrue(c._is_hidden(row.key) and c._is_hidden(older.key))
+        self.assertEqual((c._items[row.alias], c._hidden_items[row.alias]), ([], [older]))
         self.assertEqual((c.followups(windowed=True).rows, c.followups().rows), ((), ()))
         self.assertTrue(c.unhide(row.row_id))
-        self.assertFalse(c._is_hidden(row.key) or c._is_hidden(today.key))
-        self.assertEqual((c._items[row.alias], c._hidden_items[row.alias]), ([today], []))
-        self.assertEqual([item.row_id for item in c.followups(windowed=True).rows], [row.row_id])
+        self.assertFalse(c._is_hidden(row.key) or c._is_hidden(older.key))
+        self.assertEqual((c._items[row.alias], c._hidden_items[row.alias]), ([older], []))
+
+        newer = dataclasses.replace(row, key=hide_key(row.alias, row.thread_id, "msg0000077"),
+                                    since=row.since + timedelta(days=1))
+        c._items[row.alias] = [newer]
+        self.assertTrue(c.hide(row.row_id, days=None))         # the board's (older) row
+        self.assertEqual((c._is_hidden(row.key), c._is_hidden(newer.key)), (True, False))
+        self.assertEqual([item.key for item in c._items[row.alias]], [newer.key])   # still in today's list
 
     def test_a_window_read_after_its_end_is_still_told_once(self) -> None:
         """The PC slept: whatever reads the list first, the change is still said, and only once."""

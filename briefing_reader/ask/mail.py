@@ -816,7 +816,7 @@ _ME_PAST = (r"(?:(?:e-?mailed|mailed|messaged|sent)\s+me|"
             r"(?:wrote|written|replied|responded|got(?:ten)?\s+back)(?:\s+to)?\s+me)")
 _ME_PLAIN = r"(?:(?:e-?mail|mail|message|send)\s+me|(?:write|reply|respond|get\s+back)(?:\s+to)?\s+me)"
 _SUBJECT = r"(?!i\b)(?:[\w'.-]+\s+){0,2}(?!i\b)[\w'.-]+"
-_WHO_ME_RE = re.compile(rf"\b(?:{_WHO}\s+(?:{_ME_PAST}|(?:email|mail|message)\s+me)|did\s+{_SUBJECT}\s+{_ME_PLAIN}|"
+_WHO_ME_RE = re.compile(rf"\b(?:{_WHO}\s+(?:{_ME_PAST}|(?:e-?mails?|mails?|messages?)\s+me)|did\s+{_SUBJECT}\s+{_ME_PLAIN}|"
                         rf"(?:has|have)\s+{_SUBJECT}\s+{_ME_PAST})\b")
 _WHO_LINK_RE = re.compile(r"\b(?:(?:in|over|during|within)\s+(?:the\s+)?|(?:for|from)\s+the\s+)$")
 _BARE_PERIODS = frozenset({"today", "yesterday", "this week", "last week"})

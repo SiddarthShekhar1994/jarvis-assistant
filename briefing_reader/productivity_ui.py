@@ -1150,21 +1150,18 @@ class ProductivityController(QObject):
                 merged.setdefault(key, []).extend(refs)
         return {key: tuple(sorted(refs, key=lambda ref: ref.last_at, reverse=True)) for key, refs in merged.items()}
 
-    def item(self, row_id: str) -> FollowupItem | None:
+    def item(self, row_id: str, *, today: bool = False) -> FollowupItem | None:
         """The row behind an opaque row id (None: rescanned away, 8.5). Today's list and a typed window's wider list
-        can each hold a copy of the thread, made by scans at different times: the one with the newest deciding message,
-        and between equals the copy of the list shown now."""
-        copies = self._copies(row_id)
-        if not copies:
-            return None
-        oldest = datetime.min.replace(tzinfo=timezone.utc)
-        return max(copies, key=lambda item: item.since or oldest)       # max keeps the first of equals
+        can each hold a copy of the thread, made by scans at different times: the copy of the list shown now (the board's
+        row, its menu), or with ``today`` today's copy (the background drafter works from today's list)."""
+        copies = self._copies(row_id, today=today)
+        return copies[0] if copies else None
 
-    def _copies(self, row_id: str) -> list[FollowupItem]:
-        """Every copy of the row, those of the list shown now first."""
-        today = (*self._items.values(), *self._hidden_items.values())
+    def _copies(self, row_id: str, *, today: bool = False) -> list[FollowupItem]:
+        """Every copy of the row: those of the list shown now first (with ``today``: today's first)."""
+        own = (*self._items.values(), *self._hidden_items.values())
         wide = tuple(self._wide_items.values())
-        return [item for rows in ((*wide, *today) if self._wide_shown() else (*today, *wide))
+        return [item for rows in ((*wide, *own) if self._wide_shown() and not today else (*own, *wide))
                 for item in rows if item.row_id == row_id]
 
     def _wide_shown(self) -> bool:
@@ -1180,23 +1177,26 @@ class ProductivityController(QObject):
         """The row's headers are being read again (its menu is off meanwhile)."""
         return row_id in self._checking
 
-    def hide(self, row_id: str, *, days: int | None) -> bool:
-        """Hide a row for ``days`` days, or (None) until something new arrives (5.6)."""
-        item = self.item(row_id)
+    def hide(self, row_id: str, *, days: int | None, today: bool = False) -> bool:
+        """Hide a row for ``days`` days, or (None) until something new arrives (5.6): the copy shown now (``today``:
+        today's), and any other copy of the thread that is no newer; a newer message the owner hasn't seen stays."""
+        item = self.item(row_id, today=today)
         store = self._hidden
         if item is None or store is None or self._is_hidden(item.key):
             if item is None:
                 logger.info("Follow-ups: that row is gone")
             return False
         until = self._now() + timedelta(days=days) if days is not None else None
-        keys = [item.key, *(copy.key for copy in self._copies(row_id) if copy.key != item.key)]   # every copy's
-        for key in dict.fromkeys(keys):
+        oldest = datetime.min.replace(tzinfo=timezone.utc)
+        keys = list(dict.fromkeys([item.key, *(copy.key for copy in self._copies(row_id)
+                                               if (copy.since or oldest) <= (item.since or oldest))]))
+        for key in keys:
             try:
                 store.hide(key, until=until)
             except Exception as exc:  # noqa: BLE001 - hidden for this run only
                 logger.warning("Follow-ups: could not save the hidden row (%s)", type(exc).__name__)
         rows = self._items.get(item.alias, [])
-        for copy in [row for row in rows if row.row_id == row_id]:   # today's copy, whatever its age words say
+        for copy in [row for row in rows if row.row_id == row_id and row.key in keys]:   # whatever its age words say
             rows.remove(copy)
             self._hidden_items.setdefault(item.alias, []).append(copy)
         logger.info("Follow-ups: a row hidden (%s)", "3_days" if days is not None else "until_new")

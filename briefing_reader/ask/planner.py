@@ -3759,7 +3759,7 @@ class AskPlanner:
                 notes.append(f"Jarvis couldn't search your {alias} mail ({exc})")
                 continue
             ran = True
-            cut = cut or sum(1 for thread_id in ids if (alias, thread_id) not in seen) > RECENT_MAX_IDS
+            cut = cut or any((alias, thread_id) not in seen for thread_id in ids[RECENT_MAX_IDS:])   # never read
             for thread_id in ids[:RECENT_MAX_IDS]:
                 if cancel is not None and cancel.is_set():
                     step.done(STATUS_CANCELLED, summary="Cancel clicked - the rest was not read")

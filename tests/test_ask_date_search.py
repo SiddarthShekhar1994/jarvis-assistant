@@ -576,6 +576,8 @@ FORCED = {
     "did anyone reply to me in the last week?": "after:2026/09/30",
     "has my professor written to me since Monday?": "after:2026/10/05",
     "did anyone email me yesterday?": "after:2026/10/06 before:2026/10/07",
+    "who messages me this week": "after:2026/10/05",
+    "who e-mailed me today": "after:2026/10/07",
 }
 # ... and every other one is left to the planner: it asks to write, is about what he did or what the mail says, or is no
 # listed shape.
