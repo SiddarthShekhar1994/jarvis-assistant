@@ -586,6 +586,8 @@ NOT_FORCED = (
     "did the recruiter email me about the interview yesterday?",
     "did I email Ana in the last week?",
     "have Ana email me the slides today",
+    "did Ana promise to get back to me this week?",
+    "did Ana say she'd email me today?",
     "have him send me the notes this week",
     "did Ana email me if she's free today?",
     "did Ana email me whether she can make it today?",

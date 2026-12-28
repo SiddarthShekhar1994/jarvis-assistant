@@ -231,7 +231,7 @@ class FollowupDrafts:
     def hide(self, row_id: str) -> bool:
         """The Hide button: the row for 3 days at once, no question, and an Undo line on the screen."""
         controller = self._controller
-        if controller.item(row_id, today=True) is None or not controller.hide(row_id, days=HIDE_DAYS, today=True):
+        if controller.item(row_id) is None or not controller.hide(row_id, days=HIDE_DAYS):   # the row on screen
             return False
         self._undo_row = row_id
         self._app.window.reading.followups_stage.set_undo(HIDDEN_TEXT, UNDO_TEXT)

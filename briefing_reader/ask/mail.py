@@ -815,7 +815,13 @@ _WHO = r"who(?:'s| has| have)?"
 _ME_PAST = (r"(?:(?:e-?mailed|mailed|messaged|sent)\s+me|"
             r"(?:wrote|written|replied|responded|got(?:ten)?\s+back)(?:\s+to)?\s+me)")
 _ME_PLAIN = r"(?:(?:e-?mail|mail|message|send)\s+me|(?:write|reply|respond|get\s+back)(?:\s+to)?\s+me)"
-_SUBJECT = r"(?!i\b)(?:[\w'.-]+\s+){0,2}(?!i\b)[\w'.-]+"
+# A subject's words are never "I", a linking word, a verb of saying or meaning, or a contraction ("did Ana promise to get
+# back to me this week?", "did Ana say she'd email me today?": the period belongs to the promise).
+_NOT_SUBJECT = (r"(?:i|to|that|if|whether|ever|already|say|says|said|tell|told|promise[sd]?|ask(?:ed)?|want(?:ed)?|"
+                r"plan(?:ned)?|agree[sd]?|try|tried|forg[eo]t|offer(?:ed)?|mean|meant|need(?:ed)?|expect(?:ed)?|"
+                r"[\w.-]+'(?:d|ll|re|ve))\b")
+_SUBJECT_WORD = rf"(?!{_NOT_SUBJECT})[\w'.-]+"
+_SUBJECT = rf"(?:{_SUBJECT_WORD}\s+){{0,2}}{_SUBJECT_WORD}"
 _WHO_ME_RE = re.compile(rf"\b(?:{_WHO}\s+(?:{_ME_PAST}|(?:e-?mails?|mails?|messages?)\s+me)|did\s+{_SUBJECT}\s+{_ME_PLAIN}|"
                         rf"(?:has|have)\s+{_SUBJECT}\s+{_ME_PAST})\b")
 _WHO_LINK_RE = re.compile(r"\b(?:(?:in|over|during|within)\s+(?:the\s+)?|(?:for|from)\s+the\s+)$")

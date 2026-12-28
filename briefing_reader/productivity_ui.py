@@ -1177,10 +1177,10 @@ class ProductivityController(QObject):
         """The row's headers are being read again (its menu is off meanwhile)."""
         return row_id in self._checking
 
-    def hide(self, row_id: str, *, days: int | None, today: bool = False) -> bool:
-        """Hide a row for ``days`` days, or (None) until something new arrives (5.6): the copy shown now (``today``:
-        today's), and any other copy of the thread that is no newer; a newer message the owner hasn't seen stays."""
-        item = self.item(row_id, today=today)
+    def hide(self, row_id: str, *, days: int | None) -> bool:
+        """Hide a row for ``days`` days, or (None) until something new arrives (5.6): the copy shown now, and any other
+        copy of the thread that is no newer; a newer message the owner hasn't seen stays."""
+        item = self.item(row_id)
         store = self._hidden
         if item is None or store is None or self._is_hidden(item.key):
             if item is None:
