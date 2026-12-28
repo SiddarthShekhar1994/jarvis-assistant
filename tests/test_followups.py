@@ -7,10 +7,12 @@ followups.json (hide keys and times only). Invented data only; no Google."""
 
 from __future__ import annotations
 
+import itertools
 import json
 import tempfile
 import threading
 import unittest
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -36,7 +38,7 @@ from briefing_reader.followups import (
 )
 from briefing_reader.gmail import SCAN_BATCH_MAX, MailNoAnswer, MailReadError
 from briefing_reader.google_auth import PROBLEM_EXPIRED, PROBLEM_FAILED
-from tests.ask_fakes import FakeScanReader, gmail_meta_message, gmail_meta_thread
+from tests.ask_fakes import FakeScanReader, QuotaScanReader, gmail_meta_message, gmail_meta_thread
 
 UTC = timezone.utc
 NOW = datetime(2026, 10, 10, 9, 30, tzinfo=UTC)
@@ -819,8 +821,14 @@ class ReadOnTests(unittest.TestCase):
     scan = ScannerTests.scan
     threads = ScannerTests.threads
 
+    @staticmethod
+    def minute_free() -> "Callable[[], float]":
+        """A monotonic clock a minute later at every look: these tests are of reading on, so the minute's header
+        reads (HeaderQuotaTests) never hold it back."""
+        return itertools.count(0.0, 61.0).__next__
+
     def scanner(self, sleeps: list | None = None) -> MailScanner:
-        return MailScanner(sleep=(sleeps if sleeps is not None else []).append)
+        return MailScanner(sleep=(sleeps if sleeps is not None else []).append, monotonic=self.minute_free())
 
     def reader(self, inbox: int, sent: int = 0, **kwargs) -> BatchScanReader:
         threads = {**self.threads(inbox), **self.threads(sent, start=5000, label="SENT")}
@@ -831,7 +839,7 @@ class ReadOnTests(unittest.TestCase):
 
     def step_scan(self, reader, *, settings=SETTINGS) -> tuple:
         step = mock.Mock()
-        result = MailScanner(sleep=lambda _s: None).scan(
+        result = self.scanner().scan(
             "work", reader, now=NOW, settings=settings, known=lambda _a: False, hidden=lambda _k: False,
             cancel=threading.Event(), step=step)
         return result, dict(call.args for call in step.field.call_args_list), step
@@ -1110,6 +1118,122 @@ class ReadOnTests(unittest.TestCase):
                               hidden=lambda _k: False, cancel=threading.Event(), days=21).report
         self.assertEqual(reader.lists, [("SENT", 21, 75), ("INBOX", 21, 225), ("INBOX", 21, 75)])
         self.assertEqual((report.listed, report.fetched, report.cut), (280, 280, False))
+
+
+class HeaderQuotaTests(unittest.TestCase):
+    """2026-12-28, live: threads.get costs 40 of 6,000 units a minute, so about 150 header reads a minute; reading on
+    past that was refused and the list stayed partial for 30 minutes."""
+
+    threads = ScannerTests.threads
+
+    def setUp(self) -> None:
+        self.time = 1000.0
+        self.sleeps: list[float] = []
+        self.scanner = MailScanner(sleep=self.sleep, monotonic=lambda: self.time)
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.time += seconds
+
+    def reader(self, inbox: int, sent: int = 0) -> QuotaScanReader:
+        threads = {**self.threads(inbox), **self.threads(sent, start=5000, label="SENT")}
+        return QuotaScanReader("work", meta=threads, clock=lambda: self.time)
+
+    def scan(self, reader, *, days: int | None = None, cancel=None):
+        return self.scanner.scan("work", reader, now=NOW, settings=SETTINGS, known=lambda _a: False,
+                                 hidden=lambda _k: False, cancel=cancel or threading.Event(), days=days)
+
+    def test_the_read_on_waits_for_a_later_scan_when_the_minute_is_used_up(self) -> None:
+        for inbox, sent in ((150, 50), (210, 90)):
+            with self.subTest(total=inbox + sent):
+                self.setUp()
+                reader = self.reader(inbox, sent)
+                first = self.scan(reader).report
+                self.assertEqual((first.listed, first.fetched, first.cut, first.more), (150, 150, True, True))
+                self.assertEqual((first.partial, first.problem), (False, ""))     # Gmail refused nothing
+                self.assertEqual(make_view((), reports=(first,)).cut_read, 150)
+                self.assertFalse(make_view((), reports=(first,)).incomplete)
+                self.assertEqual(self.sleeps, [followups.BATCH_PAUSE_S] * 7)      # as quickly as before
+                self.time += 65
+                rest = self.scan(reader).report
+                self.assertEqual((rest.listed, rest.fetched, rest.cached, rest.cut, rest.more),
+                                 (inbox + sent, inbox + sent - 150, 150, False, False))
+                self.assertEqual(reader.refused, 0)
+                self.assertEqual((len(reader.read), len(set(reader.read))), (inbox + sent,) * 2)
+
+    def test_a_read_on_that_fits_the_minute_is_read_in_the_same_scan(self) -> None:
+        reader = self.reader(130, 10)                       # 110 first: 100 of the inbox and the 10 sent
+        report = self.scan(reader).report
+        self.assertEqual((report.listed, report.fetched, report.cut, report.more), (140, 140, False, False))
+
+    def test_a_held_read_on_keeps_what_was_read_before(self) -> None:
+        reader = self.reader(250)
+        self.scan(reader)
+        self.time += 65
+        self.assertEqual(self.scan(reader).report.fetched, 100)
+        for thread_id, data in self.threads(160, start=7000).items():     # 160 newer ones arrive
+            data["messages"][0]["internalDate"] = str(int(NOW.timestamp() * 1000))
+            reader.meta[thread_id] = data
+        self.time += 1800
+        held = self.scan(reader).report
+        self.assertEqual((held.fetched, held.more), (150, True))
+        self.time += 65
+        rest = self.scan(reader).report
+        self.assertEqual((rest.fetched, rest.more), (10, False))          # nothing of the old ones again
+        self.assertEqual((reader.refused, len(set(reader.read))), (0, len(reader.read)))
+
+    def test_a_refetch_counts_as_a_header_read(self) -> None:
+        reader = self.reader(250)
+        self.scan(reader)
+        self.time += 65
+        self.scan(reader)
+        self.time += 65
+        for n in range(51):
+            self.scanner.refetch("work", f"thr{n:07d}", reader, now=NOW, settings=SETTINGS, known=lambda _a: False,
+                                 hidden=lambda _k: False)
+        order = [thread_id for thread_id, _h in reader.scan_ids(label="INBOX", days=14, max_threads=250)]
+        for thread_id in order[150:]:                        # the read-on's hundred have changed
+            reader.meta[thread_id] = {**reader.meta[thread_id], "historyId": "999999"}
+        report = self.scan(reader).report                    # 51 + 100 would be 151
+        self.assertEqual((report.fetched, report.more, reader.refused), (0, True, 0))
+
+    def test_a_wide_scan_waits_inside_for_the_minute(self) -> None:
+        for inbox, sent in ((150, 50), (210, 90)):
+            with self.subTest(total=inbox + sent):
+                self.setUp()
+                reader = self.reader(inbox, sent)
+                report = self.scan(reader, days=21).report
+                self.assertEqual((report.listed, report.fetched, report.cut, report.partial, report.more),
+                                 (inbox + sent, inbox + sent, False, False, False))
+                self.assertEqual(reader.refused, 0)
+                self.assertEqual((len(reader.read), len(set(reader.read))), (inbox + sent,) * 2)
+                self.assertLessEqual(max(self.sleeps), 1.0)          # short steps: a cancel is seen soon
+                self.assertLess(sum(self.sleeps), 2 * followups.QUOTA_WAIT_MAX_S)
+
+    def test_cancel_during_a_wide_scan_s_wait(self) -> None:
+        reader = self.reader(200)
+        cancel = threading.Event()
+        waited: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            self.sleep(seconds)
+            if len(reader.asked) == 140:                     # the next 20 do not fit: the pause, then the wait
+                waited.append(seconds)
+                if len(waited) == 6:
+                    cancel.set()
+
+        self.scanner._sleep = sleep
+        report = self.scan(reader, days=21, cancel=cancel).report
+        self.assertEqual((report.partial, report.problem), (True, followups.PROBLEM_CANCELLED))
+        self.assertEqual((len(reader.asked), len(waited), reader.refused), (140, 6, 0))
+        self.assertEqual(report.fetched, 140)
+
+    def test_a_wait_ends_even_if_the_clock_does_not_move(self) -> None:
+        reader = self.reader(200)
+        self.scanner._sleep = self.sleeps.append
+        report = self.scan(reader, days=21).report
+        self.assertEqual((report.partial, report.problem), (True, followups.PROBLEM_RATE_LIMIT))
+        self.assertLess(len(self.sleeps), 4 * int(followups.QUOTA_WAIT_MAX_S))
 
 
 class HiddenStoreTests(unittest.TestCase):

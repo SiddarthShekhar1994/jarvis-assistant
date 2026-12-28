@@ -30,7 +30,9 @@ The follow-up list (B5, spec 3.4, 5.3): while the reading screen is visible, 20 
 then every scan_every_minutes, a _ScanJob on the prod thread reads each confirmed account's mail
 headers (followups.MailScanner: metadata only, the last 14 days, SENT first); a Google sign-in that
 opens cancels a running scan between two reads (R19) and bumps nothing until it completes
-(on_signed_in bumps the account's sign-in counter, the scanner's stop key). refetch(row_id) reads one
+(on_signed_in bumps the account's sign-in counter, the scanner's stop key). A scan the minute's header
+reads cut short (followups.HEADERS_PER_MINUTE) or Gmail slowed down is followed by a catch-up scan
+(_catch_up, CATCH_UP_MAX in a row at most). refetch(row_id) reads one
 listed thread's headers again (_RefetchJob, R47). request_scan / hide / unhide / set_off / followups()
 / participants() / followup_counts() are what the app asks; nothing here reads a body or calls Claude.
 
@@ -76,8 +78,9 @@ from .ask.planner import _day_bounds as day_bounds
 from .ask.prep import find_event, other_guests
 from .config import DEFAULT_ACCOUNT
 from .followup_window import MAX_WINDOW_DAYS
-from .followups import (NOT_SCANNED, PROBLEM_IDENTITY, PROBLEM_REFUSED, PROBLEM_STOPPED, PROBLEM_UNCONFIRMED,
-                        PROBLEM_UNREADABLE, FollowupItem, FollowupView, MailScanner, ScanReport, make_view)
+from .followups import (NOT_SCANNED, PROBLEM_IDENTITY, PROBLEM_RATE_LIMIT, PROBLEM_REFUSED, PROBLEM_STOPPED,
+                        PROBLEM_UNCONFIRMED, PROBLEM_UNREADABLE, FollowupItem, FollowupView, MailScanner, ScanReport,
+                        make_view)
 from .gcal import EventBrief, wall_in_zone
 from .google_auth import logged_alias
 
@@ -94,9 +97,12 @@ HELD, QUEUED, SPOKEN, TEXT_ONLY = "held", "queued", "spoken", "text_only"
 RETIRE_EXPIRED, RETIRE_PLANNED, RETIRE_ENDED, RETIRE_USED = "expired", "planned", "ended", "used"
 READ_SHOWN, READ_TICK, READ_PLAN, READ_MINIMIZED, READ_SIGN_IN = (
     "shown", "tick", "plan_offer", "minimized_check", "sign_in")
+READ_CATCH_UP = "catch_up"
 JOB_DAY, JOB_SCAN, JOB_REFETCH = "day", "scan", "refetch"
 FIRST_SCAN_AFTER = timedelta(seconds=20)    # the first header scan waits this long after the screen came up
 FIRST_SCAN_MS = 20_500
+CATCH_UP_MS = 65_000                        # a scan cut short by the minute's header reads is caught up this long after
+CATCH_UP_MAX = 2                            # ... at most this many times in a row
 READ_OFF_NOTE = "read_off"                  # FollowupView.notes: [ask] read_mail is off
 WINDOW_KEEP = timedelta(minutes=30)         # a typed question's time window ("last 3 weeks") holds this long
 WIDE_FRESH = timedelta(minutes=10)          # a wider scan's rows are used again for this long
@@ -510,6 +516,11 @@ class ProductivityController(QObject):
         self._scan_job: _ScanJob | None = None
         self._scan_requested_at: datetime | None = None
         self._scanned_at: datetime | None = None
+        self._catch_up_timer = QTimer(self)      # reads the rest of a scan the minute's header reads cut short
+        self._catch_up_timer.setSingleShot(True)
+        self._catch_up_timer.setInterval(CATCH_UP_MS)
+        self._catch_up_timer.timeout.connect(self._catch_up)
+        self._catch_ups = 0                      # in a row, since the last scan that was not one
         self._visible_since: datetime | None = None
         self._signins: dict[str, int] = {}
         self._items: dict[str, list[FollowupItem]] = {}
@@ -577,6 +588,7 @@ class ProductivityController(QObject):
         self._stop.set()
         self._timer.stop()
         self._first_scan_timer.stop()
+        self._catch_up_timer.stop()
         self._window_timer.stop()
         if self._scan_job is not None:
             self._scan_job.cancel.set()
@@ -944,8 +956,9 @@ class ProductivityController(QObject):
             return False
         aliases = self.scan_aliases()
         self._scan_seq += 1
-        if days is None:
+        if days is None and reason != READ_CATCH_UP:      # (a catch-up leaves the timer's rhythm as it was)
             self._scan_requested_at = self._now()
+            self._catch_up_timer.stop()                   # this scan plans its own
         steps = {alias: self._live_scan_step(alias) for alias in aliases}
         job = _ScanJob(self._scan_seq, aliases, threading.Event(), dict(self._signins), steps, reason, days)
         self._scan_job = job
@@ -992,8 +1005,32 @@ class ProductivityController(QObject):
             if report.problem == "cancelled":
                 self._scan_requested_at = None   # stopped for a sign-in: due again once it is over
         self._scanned_at = self._now()
+        self._plan_catch_up(job, results)
         self._changed()
         self._run_pending_wide()
+
+    def _plan_catch_up(self, job: _ScanJob, results: Any) -> None:
+        """Today's scan landed: when the minute's header reads cut it short (held back, or refused by Gmail), one more
+        scan follows in CATCH_UP_MS and reads the rest (the cache holds what was read), CATCH_UP_MAX in a row at
+        most."""
+        if job.reason != READ_CATCH_UP:
+            self._catch_ups = 0
+        reports = [getattr(result, "report", None) for result in dict(results or {}).values()]
+        short = any(report is not None and (report.more or (report.partial and report.problem == PROBLEM_RATE_LIMIT))
+                    for report in reports)
+        if short and self._catch_ups < CATCH_UP_MAX:
+            self._catch_up_timer.start()
+        else:
+            self._catch_up_timer.stop()
+
+    def _catch_up(self) -> None:
+        if self._closed or not self.scan_on() or self._safe_activity() == ACT_OFF:
+            return                                       # the ordinary timer's next scan reads it then
+        if self._scan_job is not None or self._safe_signing_in():
+            self._catch_up_timer.start()                 # once that is out of the way
+            return
+        self._catch_ups += 1
+        self.request_scan(READ_CATCH_UP)
 
     def _on_wide_scanned(self, job: _ScanJob, results: Any) -> None:
         """A typed question's wider scan landed: its rows are kept apart (``_wide_items``), never in today's list."""
@@ -1244,6 +1281,7 @@ class ProductivityController(QObject):
         logger.info("Follow-ups: turned %s on this PC", "off" if off else "on")
         if off:
             self.cancel_scan()
+            self._catch_up_timer.stop()
             # Nothing listed is kept (no refetch, no prep index from it); the reports stay for the notes.
             for table in (self._items, self._hidden_items, self._participants, self._checking, self._refetches,
                           self._wide_items, self._wide_reports):

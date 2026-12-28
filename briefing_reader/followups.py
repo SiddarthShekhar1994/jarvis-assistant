@@ -16,7 +16,8 @@ someone else's, from Gmail headers only (spec 3.4, 5.3-5.6).
     participants_index(facts, own)   mailbox -> the newest 3 threads with that person (prep's shortcut;
                                      never a permission: prep.guest_allowed comes first)
     MailScanner                      the scan of one account (SENT first, then INBOX; a list cut at
-                                     scan_max_threads is read on, up to 300 threads; the cache by
+                                     scan_max_threads is read on, up to 300 threads, while the minute has
+                                     room for its headers (HEADERS_PER_MINUTE an account); the cache by
                                      historyId and account identity; partial on a rate limit or any
                                      other read error; a refusal stops the account until its next
                                      sign-in, R19) and the re-fetch of one thread (R47)
@@ -39,6 +40,7 @@ import re
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -110,8 +112,16 @@ SHOWN_MAX = 40               # rows per kind the list holds ("+N more" expands u
 INDEX_PER_PERSON = 3
 GET_PAUSE_S = 0.1            # between two header reads (the reader's lock is free for an Ask meanwhile)
 BATCH_SIZE = 20              # header reads per Gmail batch request (a reader with thread_metadata_many)
-BATCH_PAUSE_S = 1.0          # between two batches (20 x 10 units a second is under Gmail's 250 units/s per user)
-RATE_RETRY_WAITS = (2.0, 5.0)   # a rate-limited batch waits this long, then tries again, before the scan stops partial
+BATCH_PAUSE_S = 1.0          # between two batches (the reader is free meanwhile; it does not keep the minute's quota)
+RATE_RETRY_WAITS = (2.0, 5.0)   # a busy batch (429, 5xx, no answer) waits this long and tries again; a minute's quota
+                                # that is used up does not clear this fast: the scan then stops partial
+# Gmail's quota: 6,000 units a minute a user, threads.get 40 (threads.list 10), refused requests counted too. So about
+# this many header reads an account can make in any QUOTA_WINDOW_S.
+HEADERS_PER_MINUTE = 150
+QUOTA_WINDOW_S = 60.0
+QUOTA_WAIT_STEP_S = 1.0      # a wide scan waiting for room sleeps in steps of this (cancel is checked after each) ...
+QUOTA_WAIT_MAX_S = 65.0      # ... and at most this long at one place
+_HELD_BACK = "held_back"     # _read_listed: nothing was asked, the minute has no room for these threads
 HIDE_DAYS = 3
 PRUNE_DAYS = 30
 MAX_HIDDEN = 1000
@@ -216,6 +226,9 @@ class ScanReport:
     # Not all that matched was listed and read: a list came back cut at the limit and either still is, or the read-on
     # stopped before its threads' headers were read. Not an error in itself; the counts are minimums.
     cut: bool = False
+    # Cut only because the minute's header reads ran out (HEADERS_PER_MINUTE): a scan a minute later reads the rest.
+    # ``listed`` then counts the threads whose headers are in hand, not all that were listed.
+    more: bool = False
 
     def __repr__(self) -> str:
         return (f"ScanReport({self.alias}, listed {self.listed}, fetched {self.fetched}, cached {self.cached}, "
@@ -727,6 +740,7 @@ class MailScanner:
         # facts were cut to, so the 14-day cache is never reused for it (it holds nothing older) nor fed by it.
         self._wide_cache: dict[str, dict[str, tuple[str, ThreadFacts]]] = {}
         self._wide_days: dict[str, int] = {}
+        self._reads: dict[str, deque[float]] = {}     # each account's header reads of the last QUOTA_WINDOW_S
         self.gets = 0                       # header reads since start (tests, the quota probe)
 
     def stopped(self, alias: str) -> bool:
@@ -757,7 +771,9 @@ class MailScanner:
         only when it is longer than scan_days (at most MAX_WINDOW): a wide scan, with its own cache.
 
         scan_max_threads is the normal limit. When a list comes back cut at it, the cut label is listed on from
-        where it stopped, up to SCAN_THREADS_MAX threads in all, after the first ones' headers are read."""
+        where it stopped, up to SCAN_THREADS_MAX threads in all, after the first ones' headers are read. Those are read
+        only if the minute has room for all of them (HEADERS_PER_MINUTE), else the report is cut with ``more`` set; a
+        wide scan waits for the room instead."""
         from .gmail import SCAN_LABELS, SCAN_THREADS_MAX, GmailError
 
         started = self._monotonic()
@@ -822,12 +838,14 @@ class MailScanner:
         except GmailError as exc:
             partial, stop = True, _read_error(exc)
         cut = bool(more)
+        held = False                     # the read-on's headers are left for a later scan (the minute is used up)
         fetched = reused = 0
         got: dict[str, ThreadFacts] = {}
         asked = False
         if not stop:
             fetched, reused, asked, word = self._read_listed(reader, listed, alias=alias, now=now, days=days,
-                                                             cache=cache, base=base, got=got, cancel=cancel)
+                                                             cache=cache, base=base, got=got, cancel=cancel,
+                                                             wait=wide)
             if word:
                 partial, stop = True, word
         # More matched: on from where each cut list stopped, only now that the first threads are read, so that a
@@ -851,17 +869,18 @@ class MailScanner:
             if not stop:
                 extra, unchanged, _asked, word = self._read_listed(
                     reader, listed[first:], alias=alias, now=now, days=days, cache=cache, base=base, got=got,
-                    cancel=cancel, pause_first=asked)
+                    cancel=cancel, pause_first=asked, wait=wide, all_or_none=not wide)
                 fetched, reused = fetched + extra, reused + unchanged
-                if word:
+                held = word == _HELD_BACK
+                if word and not held:
                     partial, stop = True, word
-            cut = bool(more) or partial     # stopped on the way: still cut
+            cut = bool(more) or partial or held     # stopped on the way: still cut
         per_label = {label: len(ids) for label, ids in by_label.items()}
         # In the listed order, whatever read first (the cache or Gmail).
         facts: dict[str, ThreadFacts] = {thread_id: got[thread_id] for thread_id, _history in listed
                                          if thread_id in got}
         listed_ids = [thread_id for thread_id, _history in listed]
-        if partial:
+        if partial or held:
             # Stopped early: the earlier facts stay with this partial set (threads not reached or not
             # listed this time keep their last known headers; nothing is dropped from the cache).
             for thread_id, entry in cache.items():
@@ -885,11 +904,12 @@ class MailScanner:
         items, hidden_items, skipped = self._classify_all(facts.values(), own, now, settings, known_fn, hidden,
                                                           days=days)
         participants = participants_index(facts.values(), own, known_fn)
-        report = ScanReport(alias, listed=len(listed), fetched=fetched, cached=reused,
+        report = ScanReport(alias, listed=sum(1 for one in listed_ids if one in got) if held else len(listed),
+                            fetched=fetched, cached=reused,
                             waiting=sum(1 for item in items if item.kind == WAITING),
                             owed=sum(1 for item in items if item.kind == OWED), skipped=skipped, partial=partial,
                             problem=stop, duration_ms=int((self._monotonic() - started) * 1000),
-                            hidden=len(hidden_items), cut=cut)
+                            hidden=len(hidden_items), cut=cut, more=held)
         self._log(reader, report, per_label)
         _step_done(step, report, per_label, unlisted=bool(more))
         return ScanResult(items, hidden_items, report, participants)
@@ -906,10 +926,13 @@ class MailScanner:
     def _read_listed(self, reader: Any, threads: Sequence[tuple[str, str]], *, alias: str, now: datetime,
                      days: int, cache: dict[str, tuple[str, ThreadFacts]], base: dict[str, tuple[str, ThreadFacts]],
                      got: dict[str, ThreadFacts], cancel: threading.Event,
-                     pause_first: bool = False) -> tuple[int, int, bool, str]:
+                     pause_first: bool = False, wait: bool = False,
+                     all_or_none: bool = False) -> tuple[int, int, bool, str]:
         """(headers read, threads not read again, whether Gmail was asked, "" or the PROBLEM_*) for ``threads``:
         an unchanged thread from the cache, the others' headers from Gmail. ``pause_first``: headers were just
-        asked for, so the usual pause comes before the first request too."""
+        asked for, so the usual pause comes before the first request too. ``wait``: before each request, until the
+        minute has room for it (a wide scan). ``all_or_none``: nothing is asked (_HELD_BACK) unless the minute has room
+        for every thread that must be read."""
         if threads and cancel.is_set():
             return 0, 0, False, PROBLEM_CANCELLED
         fetched = reused = 0
@@ -927,16 +950,43 @@ class MailScanner:
                 cache[thread_id] = entry
             got[thread_id] = entry[1]
             reused += 1
+        if all_or_none and todo and len(todo) > self._room(alias):
+            return 0, reused, False, _HELD_BACK
         if todo:
             many = getattr(reader, "thread_metadata_many", None)
             read = self._read_batched if callable(many) else self._read_single
             fetched, word = read(many if callable(many) else reader, todo, alias=alias, now=now, days=days,
-                                 cache=cache, got=got, cancel=cancel, pause_first=pause_first)
+                                 cache=cache, got=got, cancel=cancel, pause_first=pause_first, wait=wait)
         return fetched, reused, bool(todo), word
+
+    def _room(self, alias: str) -> int:
+        """The header reads ``alias`` can still make now (HEADERS_PER_MINUTE less the last QUOTA_WINDOW_S's)."""
+        with self._lock:
+            reads = self._reads.setdefault(alias, deque())
+            since = self._monotonic() - QUOTA_WINDOW_S
+            while reads and reads[0] <= since:
+                reads.popleft()
+            return HEADERS_PER_MINUTE - len(reads)
+
+    def _count_reads(self, alias: str, count: int = 1) -> None:
+        """``count`` header reads are being asked for (a refused one costs quota too)."""
+        with self._lock:
+            self._room(alias)                   # (old ones leave)
+            self._reads[alias].extend([self._monotonic()] * count)
+
+    def _wait_for_room(self, alias: str, need: int, cancel: threading.Event) -> bool:
+        """Sleep until the minute has room for ``need`` reads (at most QUOTA_WAIT_MAX_S). False: cancelled."""
+        for _step in range(int(QUOTA_WAIT_MAX_S / QUOTA_WAIT_STEP_S)):
+            if self._room(alias) >= need:
+                break
+            self._sleep(QUOTA_WAIT_STEP_S)
+            if cancel.is_set():
+                return False
+        return True
 
     def _read_single(self, reader: Any, todo: Sequence[tuple[str, str]], *, alias: str, now: datetime, days: int,
                      cache: dict[str, tuple[str, ThreadFacts]], got: dict[str, ThreadFacts],
-                     cancel: threading.Event, pause_first: bool = False) -> tuple[int, str]:
+                     cancel: threading.Event, pause_first: bool = False, wait: bool = False) -> tuple[int, str]:
         """(headers read, "" or the PROBLEM_* the reads stopped for): one request per thread, a pause between
         two (a reader without thread_metadata_many)."""
         from .gmail import GmailError
@@ -949,6 +999,9 @@ class MailScanner:
                 self._sleep(self._pause)
                 if cancel.is_set():          # a sign-in opened meanwhile: no further read (R19)
                     return fetched, PROBLEM_CANCELLED
+            if wait and not self._wait_for_room(alias, 1, cancel):
+                return fetched, PROBLEM_CANCELLED
+            self._count_reads(alias)
             try:
                 data = reader.thread_metadata(thread_id)
             except GmailError as exc:
@@ -963,7 +1016,7 @@ class MailScanner:
     def _read_batched(self, many: Callable[[list[str]], Sequence[Any]], todo: Sequence[tuple[str, str]], *,
                       alias: str, now: datetime, days: int, cache: dict[str, tuple[str, ThreadFacts]],
                       got: dict[str, ThreadFacts], cancel: threading.Event,
-                      pause_first: bool = False) -> tuple[int, str]:
+                      pause_first: bool = False, wait: bool = False) -> tuple[int, str]:
         """(headers read, "" or the PROBLEM_*): BATCH_SIZE threads per request with BATCH_PAUSE_S between two
         requests. A rate-limited thread, a 5xx or a dropped answer waits (RATE_RETRY_WAITS) and is asked again, then
         stops partial as the error it still is; a refusal or a 401 stops at once. Cancel is checked before each request and after each wait."""
@@ -979,6 +1032,9 @@ class MailScanner:
             tries = 0
             while True:
                 ids = [thread_id for thread_id, _history in batch]
+                if wait and not self._wait_for_room(alias, len(ids), cancel):
+                    return fetched, PROBLEM_CANCELLED
+                self._count_reads(alias, len(ids))
                 try:
                     answers = list(many(ids))
                 except GmailError as exc:
@@ -1016,12 +1072,13 @@ class MailScanner:
                 days: int | None = None) -> FollowupItem | str | None:
         """One listed thread's headers read again (after a nudge guard stop or a sent reply, R47): its
         row, the reason it is not listed any more ("gone" when Gmail has no such thread), or None when
-        it could not be read (the row stays as it was). 10 quota units. ``days``: the window of the wider list the
+        it could not be read (the row stays as it was). 40 quota units. ``days``: the window of the wider list the
         row is from (1..90; it is then kept out of today's cache), else the scan_days setting."""
         from .gmail import GmailError
 
         wide = days is not None
         days = max(1, min(90, int(days))) if wide else _setting(settings, "scan_days", 14, 3, 14)
+        self._count_reads(alias)
         try:
             data = reader.thread_metadata(thread_id)
         except GmailError as exc:
