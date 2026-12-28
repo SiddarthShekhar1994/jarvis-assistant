@@ -29,10 +29,12 @@ from briefing_reader.agent.workspace import TaskFolder
 from briefing_reader.ask import cli
 from briefing_reader.ask.stream import GuardTrip
 from briefing_reader.config import AgentConfig
+from tests import agent_fakes
 from tests.agent_fakes import (FAST, FIXTURES, FakeEngine, FakeEngineRunner, agent_engine, base_engine, init_event,
                                rate_limit_event, result_event)
 from tests.ask_fakes import FakeProcess
 
+setUpModule = agent_fakes.take_done_at_its_word
 GOAL = "compare Sam's three invented laptops and write me a table"
 WHEN = datetime(2026, 11, 4, 18, 30, tzinfo=timezone.utc)
 SAMPLE_TOOLS = ("ask_owner", "finish", "read_page", "slow_step", "update_plan", "web_search")

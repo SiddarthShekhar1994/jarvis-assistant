@@ -27,6 +27,7 @@ from briefing_reader.agent import browser as agent_browser
 from briefing_reader.agent import policy, tools, web
 from briefing_reader.agent.tools import Registry, RunContext
 from briefing_reader.agent.workspace import TaskFolder, WorkspaceRefused
+from briefing_reader.desktop import guard
 from tests.agent_fakes import FakeBrowser, FakePage
 from tests.ui_fakes import settle, wait_for
 
@@ -155,6 +156,31 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(read.links, (("Good one", "https://www.example.org/b"),))
         self.assertNotIn("One", repr(read))
         self.assertNotIn("example", repr(read))
+
+    def test_codes_and_cards_never_in_a_page_s_words(self) -> None:
+        secrets = ("482913", "4111 1111", "ghp_FAKEfakeFAKEfake1234")
+        raw = json.dumps({"title": "482913 is your Example code", "url": "https://www.example.org/a", "length": 900,
+                          "text": "Enter this code to sign in:\n\n482913\n\nCard 4111 1111 1111 1111\n"
+                                  "API key: ghp_FAKEfakeFAKEfake1234\nOrder number 7731",
+                          "links": [["Use 482913 to sign in", "https://www.example.org/b?code=482913"]]})
+        read = web.read_page(raw)
+        for secret in secrets:
+            for words in (read.title, read.text, read.links[0][0]):
+                self.assertNotIn(secret, words)
+        self.assertIn("Order number 7731", read.text)
+        self.assertEqual(read.links[0][1], "https://www.example.org/b?code=482913")   # an address stays as it is
+        found = web.read_results(json.dumps({"title": "Results", "url": "https://www.example.org/s", "text": "",
+                                             "results": [["Your code is 482913", "https://www.example.org/r",
+                                                          "Card 4111 1111 1111 1111 was charged"]]}))
+        (title, _address, snippet), = found.results
+        self.assertEqual((title, snippet), (f"Your code is {guard.SECRET_MARK}",
+                                            f"Card {guard.SECRET_MARK} was charged"))
+
+    def test_a_cap_never_leaves_half_a_value(self) -> None:
+        words = "x" * (web.LINK_TEXT_CAP - 20) + " card 4111 1111 1111 1111"
+        read = web.read_page(json.dumps({"title": "t", "url": "https://www.example.org/a", "text": "words",
+                                         "links": [[words, "https://www.example.org/b"]]}))
+        self.assertNotIn("4111", read.links[0][0])
 
     def test_not_an_answer(self) -> None:
         for raw in (None, 5, "", "not json", "[1]", json.dumps({"title": "x"})):
@@ -506,6 +532,16 @@ class ReadMoreTests(WebCase):
         self.assertEqual(joined, text)                      # every line once, in order, no line cut
         self.assertEqual(self.browser.scrolls, sorted(self.browser.scrolls))
         self.assertEqual(self.call("read_more").text, "That was all of this page's text.")
+
+    def test_parts_page_through_a_page_with_codes_taken_out(self) -> None:
+        text = "\n".join(f"Line number {n}. Your code is 482913." for n in range(900))
+        self.page(self.URL, text=text)
+        parts = [self.call("open_page", url=self.URL)]
+        while "call read_more" in parts[-1].text:
+            parts.append(self.call("read_more"))
+        self.assertGreater(len(parts), 1)
+        joined = "\n".join("\n".join(block(part).split("\n")[3:]) for part in parts)
+        self.assertEqual(joined, text.replace("482913", guard.SECRET_MARK))   # every line once, in order
 
     def test_a_page_that_grew_as_it_scrolled_gives_what_it_added(self) -> None:
         self.page(self.URL, text="Short at first.", reads=["Short at first.", "Short at first.\nAnd then it grew."])

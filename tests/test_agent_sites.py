@@ -28,6 +28,7 @@ from briefing_reader.agent import runner as ar
 from briefing_reader.agent.drive import DEFAULT_MAX_ACTIONS, DEFAULT_MAX_PAGES, DEFAULT_MAX_SENDS
 from briefing_reader.agent.firewall import WebFirewall
 from briefing_reader.agent.sites import SiteAllowances, site_of, sites_on
+from tests import agent_fakes
 from tests import test_agent_feed, test_agent_firewall
 from tests.agent_fakes import FakeBrowser, FakeEngine, FakePage
 from tests.test_agent_app import SUMMARY, WEB_TIMING
@@ -42,6 +43,7 @@ SITE = "example.org"
 
 
 def setUpModule() -> None:
+    agent_fakes.take_done_at_its_word()
     global _app
     _app = QApplication.instance() or QApplication(["test_agent_sites", "-platform", "offscreen"])
     fonts()

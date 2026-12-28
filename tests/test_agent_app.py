@@ -30,6 +30,7 @@ from briefing_reader.agent import policy, web, workspace
 from briefing_reader.agent import runner as ar
 from briefing_reader.ask import cli
 from briefing_reader.config import load_config
+from tests import agent_fakes
 from tests.agent_fakes import FAST, FakeBrowser, FakeEngine, FakePage
 from tests.ask_fakes import FakeProcess, plan_stream
 from tests.test_desktop_hud import HudApp
@@ -45,6 +46,7 @@ _app: QApplication | None = None
 
 
 def setUpModule() -> None:
+    agent_fakes.take_done_at_its_word()
     global _app
     _app = QApplication.instance() or QApplication(["test_agent_app", "-platform", "offscreen"])
     fonts()

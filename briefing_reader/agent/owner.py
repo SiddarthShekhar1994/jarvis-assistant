@@ -180,10 +180,11 @@ MAIL_NOT_RUN_TEXT = ("That search was not run: {reason}. Mail is searched only w
 UNKNOWN_THREAD_TEXT = ("Jarvis reads only a thread a mail_search of this task found. Search first, with the owner's "
                        "words.")
 MAIL_FAILED_TEXT = "Jarvis couldn't read that mail right now. Try once more later, or say so in your report."
-SECRET_NOTE = "{count} left out: what looks like a key or a password"     # Live's: never a word of it
-SECRET_TOLD = ("(Jarvis took out {count} here, marked {mark}: what looks like a key or a password, never read. The "
-               "rest is as written. It is not missing, and the owner need not give it to you: carry on, and if it "
-               "matters say in your report that it was left out.)")
+# Live's: never a word of what was taken out.
+SECRET_NOTE = "{count} left out: what looks like a code, a card number, a key or a password"
+SECRET_TOLD = ("(Jarvis took out {count} here, marked {mark}: what looks like a code, a card number, a key or a "
+               "password, never read. The rest is as written. It is not missing, and the owner need not give it to "
+               "you: carry on, and if it matters say in your report that it was left out.)")
 NO_MAIL_TEXT = "No mail is connected for reading. Say so in your report."
 NOTHING_FOUND_TEXT = "Nothing matched."
 BAD_DAY_TEXT = '"from" and "to" must be days written YYYY-MM-DD, "from" first, at most {days} days apart.'
@@ -334,6 +335,14 @@ def card_message(state: Any, ending: str) -> str:
     if outcome is None or getattr(outcome, "code", ""):
         return CARD_REFUSED_TEXT
     return CARD_DONE_TEXT.format(what=_card_counts(state, outcome))
+
+
+def card_done(state: Any, ending: str) -> int:
+    """How many rows of a file card's batch were really carried out: 0 at any other end."""
+    outcome = getattr(state, "outcome", None)
+    if ending != CARD_CARRIED or outcome is None or getattr(outcome, "code", ""):
+        return 0
+    return len(state.done_numbers())
 
 
 def _card_counts(state: Any, outcome: Any) -> str:
@@ -1747,7 +1756,8 @@ class OwnerAccess:
             return error(CARD_NOT_SHOWN_TEXT, DESK_GONE)
         logger.info("Agent %s: %d card(s) wait in Approvals (%d refused)", self.run_id or "-", len(valid), len(reasons))
         text = ACTION_WAIT_TEXT.format(count=_count_of(len(valid), "line is", "lines are"))
-        return ToolResult(" ".join([text, *reasons]), code=WAITING, note=f"{_count_of(len(valid), 'card')} waiting")
+        return ToolResult(" ".join([text, *reasons]), code=WAITING, note=f"{_count_of(len(valid), 'card')} waiting",
+                          made=tuple(card.kind for card in valid))
 
 
 ERROR_CODES.update({OFF: "the owner turned this off", CAP: "that was the most for one task",

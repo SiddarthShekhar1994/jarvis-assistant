@@ -10,19 +10,21 @@ import json
 import logging
 import tempfile
 import threading
+import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from briefing_reader import live, pictures
+from briefing_reader import live, local_llm, pictures, rundown
 from briefing_reader.actions import MOVE, REPLY, SOURCE_ASK, parse_action_line
 from briefing_reader.ask import commands, planner, research_live
 from briefing_reader.ask.context import AccountInfo, BriefingContext
 from briefing_reader.ask.planner import AskPlanner, ClaudeEngine
 from briefing_reader.ask.usage import UsageLog
 from briefing_reader.config import load_config
+from tests import test_rundown
 from tests.ask_fakes import (
     NOW,
     FakeClock,
@@ -1687,15 +1689,18 @@ class RefusalTests(PlannerTestCase):
         self.assertNotIn("Ask limit", text)
         self.assertNotIn("no (Ask limit", text)
 
-    def test_a_configured_limit_still_says_the_limit_words_and_never_loads_the_local_model(self) -> None:
+    def test_a_configured_limit_is_answered_on_this_pc_and_names_the_limit(self) -> None:
         ask = self.make()
-        ask.local = mock.Mock()                                    # must never be asked
+        ask.local = mock.Mock(fallback=True)
+        ask.local.reason.return_value = ""
+        ask.local.answer.return_value = local_llm.LocalAnswer("Nothing until noon.", model=local_llm.MODEL_BIG)
         for _ in range(20):
             self.usage.start(NOW - timedelta(minutes=10))
         outcome = ask.plan(COMMAND)
-        self.assertEqual(outcome.kind, planner.CAPS)
-        self.assertIn("Ask limit reached", outcome.message)
-        self.assertEqual(ask.local.mock_calls, [])
+        self.assertEqual((outcome.ok, outcome.local.reason), (True, planner.CAPS))
+        self.assertEqual(outcome.message, "Answered on this PC by a simpler model (this hour's 20 Ask runs are used "
+                                          "up; Claude is back at 10:20 AM)")
+        self.assertEqual(self.runner.started, [])                  # no planner run
 
     def test_not_a_subscription(self) -> None:
         for auth, kind in (('{"loggedIn": true, "authMethod": "api_key", "apiProvider": "firstParty"}', "not_subscription"),
@@ -3363,6 +3368,276 @@ class PrepModeTests(PlannerTestCase):
                       text)
         self.assertIn("(mode prep)", text)
         self.assertNotIn("Zq7", repr(outcome))
+
+
+def api_retry(attempt: int, status: int | None = None) -> str:
+    """What Claude Code says when it tries its server again."""
+    return json.dumps({"type": "system", "subtype": "api_retry", "attempt": attempt, "max_retries": 10,
+                       "retry_delay_ms": 500, "error_status": status, "error": "unknown"})
+
+
+class Backup:
+    """local_llm.LocalModel's stand-in for the tests of when Claude is skipped."""
+
+    fallback = True
+
+    def __init__(self, why: str = "", error: str = "") -> None:
+        self.why = why
+        self.error = error
+        self.asked = 0
+
+    def reason(self) -> str:
+        return self.why
+
+    def warm(self, cancel: threading.Event | None = None) -> None:
+        pass
+
+    def answer(self, build: Any, *, cancel: threading.Event | None = None) -> local_llm.LocalAnswer:
+        self.asked += 1
+        build(local_llm.MODEL_BIG)
+        if self.error:
+            raise local_llm.LocalModelError(self.error)
+        return local_llm.LocalAnswer("Here.", model=local_llm.MODEL_BIG)
+
+    def close(self) -> None:
+        pass
+
+
+class ClaudeDownTests(PlannerTestCase):
+    def failing(self) -> FakeProcess:
+        return FakeProcess([], clock=self.clock, exit_code=1, stderr="connect ENOTFOUND api.example")
+
+    def good(self) -> list[str]:
+        return plan_stream({"say": "Done.", "lines": []})
+
+    def ask_at(self, ask: AskPlanner, seconds: int) -> Any:
+        ask.clock = lambda: NOW + timedelta(seconds=seconds)
+        with self.assertLogs("briefing_reader", level="INFO"):
+            return ask.plan(COMMAND)
+
+    def test_after_claude_fails_the_next_ask_starts_no_process_for_30_s(self) -> None:
+        ask = self.make(self.failing(), self.good())
+        ask.local = Backup()
+        first = self.ask_at(ask, 0)
+        self.assertEqual((first.ok, first.local.reason, first.runs), (True, "error", 1))
+        second = self.ask_at(ask, 29)
+        self.assertEqual((second.ok, second.local.reason, second.runs), (True, "error", 0))
+        self.assertEqual((len(self.runner.started), ask.local.asked, self.usage.counts(NOW)[0]), (1, 2, 1))
+        third = self.ask_at(ask, 31)                                    # Claude is tried again
+        self.assertEqual((third.ok, third.say, third.local), (True, "Done.", None))
+        self.assertEqual(len(self.runner.started), 2)
+
+    def test_a_backup_that_cant_answer_never_skips_claude(self) -> None:
+        for backup_ in (Backup(why=local_llm.ERR_MODEL), Backup(why=local_llm.ERR_NOT_RUNNING)):
+            with self.subTest(why=backup_.why):
+                self.setUp()
+                ask = self.make(self.failing(), self.failing())
+                ask.local = backup_
+                self.ask_at(ask, 0)
+                outcome = self.ask_at(ask, 1)
+                self.assertEqual((len(self.runner.started), outcome.kind, backup_.asked), (2, "error", 0))
+                self.assertEqual("needs Ollama open" in outcome.message, backup_.why == local_llm.ERR_NOT_RUNNING)
+
+    def test_when_the_backup_fails_too_claude_is_tried_next_time(self) -> None:
+        ask = self.make(self.failing(), self.failing())
+        ask.local = Backup(error=local_llm.ERR_TIMEOUT)
+        self.assertEqual(self.ask_at(ask, 0).kind, "error")
+        self.assertEqual(self.ask_at(ask, 1).kind, "error")
+        self.assertEqual(len(self.runner.started), 2)
+
+    def test_without_a_backup_nothing_is_skipped_and_nothing_stops_early(self) -> None:
+        stuck = [stream("success")[0], api_retry(1), api_retry(2), api_retry(3)]
+        ask = self.make(FakeProcess(stuck, clock=self.clock, hang=True), self.failing())
+        self.assertEqual(self.ask_at(ask, 0).kind, "timeout")           # Claude Code's own retries, as before
+        self.assertEqual(self.ask_at(ask, 1).kind, "error")
+        self.assertEqual(len(self.runner.started), 2)
+        for why in (local_llm.ERR_MODEL, local_llm.ERR_NOT_RUNNING):     # there, but it can't answer: the same
+            with self.subTest(why=why):
+                ask = self.make(FakeProcess(stuck + [api_retry(4)], clock=self.clock, hang=True))
+                ask.local = Backup(why=why)
+                self.assertEqual(self.ask_at(ask, 0).kind, "timeout")
+
+    def test_offline_stops_early_and_is_answered_on_this_pc(self) -> None:
+        stuck = [stream("success")[0], api_retry(1), api_retry(2), api_retry(3)]
+        ask = self.make(FakeProcess(stuck, clock=self.clock, hang=True))
+        ask.local = Backup()
+        began = self.clock()
+        outcome = self.ask_at(ask, 0)
+        self.assertEqual((outcome.ok, outcome.local.reason), (True, "offline"))
+        self.assertEqual(outcome.message, "Answered on this PC by a simpler model (Claude can't be reached)")
+        self.assertTrue(self.runner.processes[0].killed)
+        self.assertLess(self.clock() - began, 5)
+
+    def rundown(self, ask: AskPlanner) -> tuple[Any, float]:
+        """The briefing rundown as the window makes it, and how long it took (the fake clock)."""
+        began = self.clock()
+        with self.assertLogs("briefing_reader", level="INFO"):
+            made = rundown.make_rundown(test_rundown.request(), engine=ask.engine, run_text=ask.run_text)
+        return made, self.clock() - began
+
+    def test_an_offline_rundown_stops_early_and_the_next_question_is_answered_at_once(self) -> None:
+        silent = [stream("success")[0]]
+        for lines, down in ((silent + [api_retry(1), api_retry(2), api_retry(3)], False), (silent, True)):
+            with self.subTest(retries=len(lines) - 1):
+                self.setUp()
+                ask = self.make(FakeProcess(lines, clock=self.clock, hang=True))
+                ask.local = Backup()
+                if down:                                                # nothing said at all: the reach check decides
+                    ask._reach = mock.Mock(return_value=True, may_stop=lambda: True)
+                    ask._reach.begin.return_value = ask._reach
+                made, took = self.rundown(ask)
+                self.assertEqual((made.origin, made.reason), (rundown.ORIGIN_FALLBACK, rundown.OFFLINE_REASON))
+                self.assertTrue(made.items)
+                self.assertLess(took, 7)                                # not its 90 s
+                self.assertTrue(self.runner.processes[0].killed)
+                began = self.clock()
+                outcome = self.ask_at(ask, 1)
+                self.assertEqual((outcome.ok, outcome.local.reason, outcome.runs), (True, "offline", 0))
+                self.assertLess(self.clock() - began, 1)
+                self.assertEqual(len(self.runner.started), 1)           # Claude was not tried again for it
+
+    def test_a_slow_or_busy_claude_never_loses_its_rundown(self) -> None:
+        class Slow(FakeProcess):                                        # silent for 60 s after its start, then it answers
+            def read_line(self, timeout: float) -> str | None:
+                if self.reads == quiet_from and self.clock.t < until:
+                    self.clock.t += max(timeout, 0.01)
+                    return ""
+                return super().read_line(timeout)
+
+        good = plan_stream(test_rundown.good_answer())
+        for busy in ((), (529,) * 7, (529, 529, None, None)):            # the last: a dropped try among busy ones
+            with self.subTest(busy=busy):
+                self.setUp()
+                quiet_from, until = 1 + len(busy), self.clock.t + 60
+                ask = self.make(Slow([good[0], *(api_retry(n, status) for n, status in enumerate(busy, 1)), *good[1:]],
+                                     clock=self.clock))
+                ask.local = Backup()
+                ask._reach._connect = lambda address, timeout: mock.Mock()      # Claude's server can be reached
+                made, took = self.rundown(ask)
+                self.assertEqual(made.origin, rundown.ORIGIN_CLAUDE)
+                self.assertGreater(took, 55)
+                self.assertIsNone(ask._down.active())
+
+    def test_a_rundown_s_other_failures_say_nothing_about_claude(self) -> None:
+        ask = self.make(self.failing(), self.good())
+        ask.local = Backup()
+        self.assertEqual(self.rundown(ask)[0].origin, rundown.ORIGIN_FALLBACK)
+        self.assertEqual(self.ask_at(ask, 1).say, "Done.")               # the next Ask still goes to Claude
+
+    def test_without_a_ready_backup_the_rundown_waits_as_before(self) -> None:
+        stuck = [stream("success")[0], api_retry(1), api_retry(2), api_retry(3)]
+        for local in (None, Backup(why=local_llm.ERR_NOT_RUNNING)):
+            with self.subTest(local=local is not None):
+                self.setUp()
+                ask = self.make(FakeProcess(stuck, clock=self.clock, hang=True))
+                ask.local = local
+                made, took = self.rundown(ask)
+                self.assertEqual(made.reason, "timeout")
+                self.assertGreaterEqual(took, 90)
+
+    def hang_the_calendar(self, ask: AskPlanner, *, up: bool) -> list[str]:
+        """Every calendar read hangs until the test ends (or, with Claude reachable, for a moment)."""
+        release, reads = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def event_briefs(alias: str, *_args: Any) -> tuple[list[Any], str]:
+            reads.append(alias)
+            release.wait(0.5 if up else 20)
+            return [], "yes"
+
+        def connect(address: Any, timeout: float) -> Any:
+            if not up:
+                raise OSError("no route")
+            return mock.Mock()
+
+        self.sources.event_briefs = event_briefs
+        ask._reach = planner.backup.Reach(lambda: {}, ready=lambda: not ask._backup_reason(), connect=connect)
+        patch = mock.patch.multiple(planner.backup, READ_FROM_S=0.1, READ_STOP_S=0.3)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return reads
+
+    def test_a_hung_calendar_with_claude_unreachable_is_answered_on_this_pc(self) -> None:
+        ask = self.make(self.good())
+        ask.local = Backup()
+        reads = self.hang_the_calendar(ask, up=False)
+        began = time.monotonic()
+        outcome = self.ask_at(ask, 0)
+        self.assertLess(time.monotonic() - began, 5.0)
+        self.assertEqual((outcome.ok, outcome.local.reason, outcome.local.agenda, outcome.runs), (True, "offline", -1, 0))
+        self.assertEqual((len(self.runner.started), reads), (0, ["personal"]))     # no run, no second read
+        self.assertEqual(ask._down.active()[0], "offline")
+
+    def test_a_slow_calendar_is_waited_for_when_claude_can_be_reached_or_this_pc_cant_answer(self) -> None:
+        ask = self.make(self.good())
+        ask.local = Backup()
+        self.hang_the_calendar(ask, up=True)
+        self.assertEqual((self.ask_at(ask, 0).say, ask.local.asked), ("Done.", 0))
+        self.setUp()
+        ask = self.make(self.good())
+        ask.local = Backup(why=local_llm.ERR_NOT_RUNNING)
+        self.hang_the_calendar(ask, up=True)
+        ask._reach._connect = mock.Mock(side_effect=OSError("no route"))
+        self.assertEqual((self.ask_at(ask, 0).say, ask.local.asked), ("Done.", 0))
+
+    def test_a_hung_read_after_the_calendar_keeps_the_calendar(self) -> None:
+        for hung in ("mail thread", "time zone"):
+            with self.subTest(hung):
+                self.setUp()
+                ask = self.make(self.good())
+                ask.local = Backup()
+                kept = self.sources.event_briefs
+                self.hang_the_calendar(ask, up=False)
+                self.sources.event_briefs = kept                       # the calendar answers, then the network goes
+                release = threading.Event()
+                self.addCleanup(release.set)
+                briefing = None
+                if hung == "time zone":
+                    self.sources.time_zone = lambda: release.wait(20) or "UTC"
+                else:
+                    self.reader.thread = lambda _id: release.wait(20)
+                    briefing = mock.Mock(pending=())
+                    refs = mock.patch.object(planner, "briefing_threads",
+                                             return_value=[mock.Mock(account="work", thread_id="thr0000777")])
+                    refs.start()
+                    self.addCleanup(refs.stop)
+                with self.assertLogs("briefing_reader", level="INFO"):
+                    outcome = ask.plan(COMMAND, briefing=briefing)
+                self.assertEqual((outcome.ok, outcome.local.reason, outcome.runs), (True, "offline", 0))
+                self.assertGreaterEqual(outcome.local.agenda, 0)
+                self.assertEqual(self.runner.started, [])
+
+    def test_hung_accounts_are_given_up_on_too(self) -> None:
+        ask = self.make(self.good())
+        ask.local = Backup()
+        self.hang_the_calendar(ask, up=False)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.sources.accounts = lambda: release.wait(20) or []
+        outcome = self.ask_at(ask, 0)
+        self.assertEqual((outcome.ok, outcome.local.agenda, outcome.runs), (True, -1, 0))
+
+    def test_cancel_during_a_hung_calendar_read(self) -> None:
+        ask = self.make(self.good())
+        ask.local = Backup()
+        self.hang_the_calendar(ask, up=False)
+        cancel = threading.Event()
+        threading.Timer(0.05, cancel.set).start()
+        outcome = ask.plan(COMMAND, cancel=cancel)
+        self.assertEqual((outcome.kind, ask.local.asked, ask._down.active()), (planner.CANCELLED, 0, None))
+
+    def test_a_planner_modes_failure_never_marks_claude_down_and_a_good_run_clears_it(self) -> None:
+        ask = self.make(self.failing(), self.failing(), self.good())
+        ask.local = Backup()
+        with self.assertLogs("briefing_reader", level="INFO"):
+            ask._run("p", allow_search=False, cancel=None, mode=planner.MODE_PLAN)
+        self.assertIsNone(ask._down.active())
+        with self.assertLogs("briefing_reader", level="INFO"):
+            ask._run("p", allow_search=False, cancel=None)
+        self.assertEqual(ask._down.active()[0], "error")
+        with self.assertLogs("briefing_reader", level="INFO"):
+            ask._run("p", allow_search=False, cancel=None, mode=planner.MODE_PLAN)
+        self.assertIsNone(ask._down.active())
 
 
 if __name__ == "__main__":

@@ -67,6 +67,7 @@ from .mail import MAX_DIGEST_BLOCK_CHARS as MAIL_DIGEST_BLOCK_CHARS
 from .mail import MAX_THREADS as MAX_FULL_THREADS
 from .mail import (MailMessage, MailPerson, MailThread, SearchGrounding, address_words, is_security_sender,
                    search_words, sensitive_thread)
+from .mail_secrets import LEFT_OUT_NOTE, holds_mark
 
 MAX_PROMPT_CHARS = 40_000          # everything but <mail>
 MAX_MAIL_BLOCK_CHARS = 24_000      # the whole <mail> block: the text (16 KB) and the headers
@@ -571,7 +572,8 @@ def conversation_block(exchanges: Sequence[Sequence[Any]], *, zone: Any = None, 
 
 
 def _mail_block(threads: Sequence[MailThread], *, redact: bool, note: str = "") -> str:
-    return "\n".join([MAIL_NOTE] + ([data(note, MAX_MAIL_NOTE_CHARS)] if note else [])
+    left_out = [LEFT_OUT_NOTE] if holds_mark(threads) else []
+    return "\n".join([MAIL_NOTE] + left_out + ([data(note, MAX_MAIL_NOTE_CHARS)] if note else [])
                      + [thread_text(thread, redact=redact) for thread in threads])
 
 

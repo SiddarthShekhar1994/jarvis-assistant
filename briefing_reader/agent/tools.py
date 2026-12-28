@@ -20,6 +20,9 @@ of words a page, a mail or a file just gave (RunContext.read_words: agent.firewa
 a line asks for a password, a code or a card number (guard.asks_for_secret, guard.line_asks_for_secret); nor does a plan's
 step, which the owner reads as well. The voice has its own gate after that (agent_ui).
 
+A page's controls go to the model without the codes, card numbers, keys and passwords their names, values and options
+hold (guard.SECRET_MARK; a page's read text is agent.web's to scrub); typing and clicking by ref use them as read.
+
 Jarvis's own words go back to the model; a bad input gets a clear error result (isError), never an exception. A handler
 that raises gives an error result that names only the exception's type. Live may show what ToolResult.fields holds, in
 memory only; the logs never do: nothing here logs anything, and ToolResult's repr holds its code and whether it is an
@@ -111,6 +114,7 @@ DOING_HOST_CAP = 60
 # Result codes (the logs' and Live's: fixed words).
 BAD_INPUT, RAISED, RATE, REFUSED, UNKNOWN_TOOL = "bad_input", "raised", "rate", "refused", "unknown_tool"
 NO_OWNER, WORDS_READ, ASKS_SECRET = "no_owner", "words_read", "asks_secret"
+UNPROVEN, REPEATED = "unproven", "repeated"      # finish sent back (agent.proof), a call over and over (agent.repeats)
 NO_OWNER_TEXT = "That isn't connected for this task; say so in your report."
 WORDS_READ_TEXT = "Not said: those are a page's words. Say it in your own, or put it in your report."
 FOUND_READ_TEXT = "Your line was not said: those are a page's words."
@@ -119,7 +123,9 @@ ASKS_SECRET_TEXT = ("Not asked: Jarvis never asks the owner for a password, a co
 # What Live says of a result's code when its tool's module has words for it (agent.owner adds its own).
 ERROR_CODES: dict[str, str] = {NO_OWNER: "it is not connected", WORDS_READ: "not said: those are a page's words",
                                ASKS_SECRET: "not asked: Jarvis never asks for a password or a code",
-                               TOO_LONG_ADDRESS: "not opened: that address is too long to be a page"}
+                               TOO_LONG_ADDRESS: "not opened: that address is too long to be a page",
+                               UNPROVEN: "sent back: Jarvis's records don't show all of that",
+                               REPEATED: "not made: it was the same step over and over"}
 PRIVATE_SEARCH_WORDS = 200
 LINE_TEXT_CAP = 4000
 MAX_PROPOSED_STEPS = 12
@@ -142,6 +148,7 @@ class ToolResult:
     fields: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     warn: bool = False                # its step in Live is flagged, though it did what was asked
     live_picture: Any = field(default=None, repr=False)   # (address, ShotResult): for its step in Live, never the model
+    made: tuple[str, ...] = ()        # propose_action: the kinds of the cards that really were made (agent.proof)
 
     def content(self) -> list[dict[str, str]]:
         """The MCP content blocks."""
@@ -172,7 +179,8 @@ class RunContext:
     on_plan: Callable[[tuple[PlanStep, ...]], None] = lambda _steps: None
     on_say: Callable[[str], None] = lambda _text: None
     on_question: Callable[[str, tuple[str, ...]], bool] = lambda _question, _choices: True
-    on_finish: Callable[[str, str, tuple[str, ...]], None] = lambda _outcome, _summary, _outputs: None
+    on_finish: Callable[[str, str, tuple[str, ...]], str | None] = lambda _outcome, _summary, _outputs: None
+                                      # words back: not taken, and what the model hears instead
     cancelled: Callable[[], bool] = lambda: False
     last_say: list[float] = field(default_factory=list)   # when the last say went, shared by this run's calls
     say_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -374,7 +382,9 @@ def _finish(args: Mapping[str, Any], ctx: RunContext) -> ToolResult:
     if missing:
         return error(f"{len(missing)} of those outputs is not a file in the task folder. Check with list_files, then "
                      "call finish again with what really exists.", REFUSED)
-    ctx.on_finish(args["outcome"], summary, outputs)
+    back = ctx.on_finish(args["outcome"], summary, outputs)
+    if back:
+        return error(back, UNPROVEN)
     # No field holds the report: this step stays in Live, and a Turn off in the seconds after must leave nothing of the
     # report. It is on its card, and Live's "How it ended" opens with it at a natural end or a Stop.
     return ToolResult("Recorded. End your turn now with one short sentence.", note=args["outcome"])
@@ -970,6 +980,26 @@ def _no_drive() -> ToolResult:
     return error(drive.NO_DRIVE_TEXT, drive.D_NO_DRIVE)
 
 
+def _secretless(controls: drive.Controls) -> drive.Controls:
+    """``controls`` as the model is given them: what guard.scrub_secrets takes out of a title, a name or an option goes,
+    before the caps, and so does a whole value that is a secret, alone or under its control's name ("API key"). The tab
+    keeps them as read."""
+    def held(control: drive.Control) -> str:
+        value = control.whole_value or control.value
+        name = f"{(control.whole_name or control.name).rstrip(' :*')}: "
+        if not guard.scrub_secrets(value)[1] \
+                and guard.scrub_secrets(name + value)[1] <= guard.scrub_secrets(name)[1]:
+            return control.value
+        return guard.SECRET_MARK
+
+    return replace(controls, title=drive.masked(controls.whole_title or controls.title, web.TITLE_CAP), controls=tuple(
+        replace(control, name=drive.masked(control.whole_name or control.name, drive.NAME_CAP),
+                value=held(control) if control.value else "",
+                options=tuple(drive.masked(option, drive.OPTION_CAP)
+                              for option in control.whole_options or control.options))
+        for control in controls.controls))
+
+
 def _list_controls(args: Mapping[str, Any], ctx: RunContext) -> ToolResult:
     session = _drive_session(ctx)
     if session is None:
@@ -979,6 +1009,7 @@ def _list_controls(args: Mapping[str, Any], ctx: RunContext) -> ToolResult:
         number, found = session.list_controls(_web_call(ctx), args.get("tab"))
     except web.WebRefused as refused:
         return _drive_refusal(refused, said)
+    found = _secretless(found)          # the model's copy only
     rows = drive.listing(found)
     _reading(ctx, found.title, rows)
     flag, flagged, warn = _page_flags(found.title, rows)
@@ -1042,7 +1073,8 @@ def _choose(args: Mapping[str, Any], ctx: RunContext) -> ToolResult:
                                taint_hits=ctx.taint_hits)
     except web.WebRefused as refused:
         return _drive_refusal(refused, said)
-    now = f'it now reads "{data(typed.value, drive.VALUE_CAP)}"' if typed.value else "it is now empty or unticked"
+    value = guard.scrub_secrets(typed.value)[0]          # a page's words
+    now = f'it now reads "{data(value, drive.VALUE_CAP)}"' if typed.value else "it is now empty or unticked"
     return ToolResult(f"Done in {args['ref']}: {now}. The window is sealed until the owner's Send card is clicked.",
                       note="chosen", fields=(*said, ("Field", typed.label)))
 
