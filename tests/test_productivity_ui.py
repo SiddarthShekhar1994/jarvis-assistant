@@ -1564,6 +1564,7 @@ class FollowupControllerTests(ControllerCase):
     def cut_setup(self) -> ProductivityController:
         """A list of one row from 35 threads, more than a scan of 20 (a wide one: 30) may list."""
         c = self.scan_setup(*[("Zq7 Ana <zq7ana@example.edu>", "me@example.edu", ("INBOX",), 3)] * 35)
+        self.reader.listing_ends = True     # reading on finds no further: the list stays cut
         c._worker.settings = dataclasses.replace(c.settings, scan_max_threads=20)
         return c
 
@@ -1592,6 +1593,33 @@ class FollowupControllerTests(ControllerCase):
         c.on_signed_in("work")
         c.request_scan("test")                                 # it completes: whole now
         self.assertEqual(state(), (False, True, False))
+
+    def test_a_refusal_while_reading_on_keeps_the_rows_there_were(self) -> None:
+        """As a refusal of the first list does: the account stops, and its rows are not replaced."""
+        from briefing_reader.gmail import MailReadError
+        from tests.ask_fakes import gmail_meta_message, gmail_meta_thread
+
+        c = self.cut_setup()
+        self.reader.listing_ends = False
+        c.request_scan("test")
+        rows = c.followups().rows           # (one row: the 35 threads are the same person and subject)
+        report, = c.followups().reports
+        self.assertEqual((len(rows), report.listed, report.cut), (1, 35, False))
+        listing = self.reader.scan_ids
+
+        def scan_ids(**kwargs):  # type: ignore[no-untyped-def]
+            if kwargs.get("page_token"):
+                raise MailReadError("no", status=403, problem="failed")
+            return listing(**kwargs)
+
+        self.reader.scan_ids = scan_ids
+        self.reader.meta = {f"thrnew{number:04d}": gmail_meta_thread(f"thrnew{number:04d}", [gmail_meta_message(
+            f"msgnew{number:04d}", sender="Zq7 Ben <zq7ben@example.edu>", to="me@example.edu", subject="Zq7subj other",
+            labels=("INBOX",), at=self.clock.now() - timedelta(days=2))]) for number in range(35)}
+        for problem in ("refused", "stopped"):
+            c.request_scan("test")
+            self.assertEqual(c.followups().reports[0].problem, problem)
+            self.assertEqual(c.followups().rows, rows)
 
     def test_a_wider_cut_list_stays_cut_over_a_partial_scan(self) -> None:
         from briefing_reader.gmail import MailReadError

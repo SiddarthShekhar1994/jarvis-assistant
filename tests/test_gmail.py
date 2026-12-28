@@ -1247,6 +1247,31 @@ class ScanReaderTests(SenderTestCase):
                     found = reader.scan_ids(label="INBOX", days=14, max_threads=10)
                 self.assertEqual((len(found), found.cut), (listed, cut))
 
+    def test_scan_ids_go_on_from_their_token(self) -> None:
+        reader = self.ready()
+
+        def page(start: int, count: int, *, token: str = "") -> dict:
+            found = {"threads": [{"id": f"18c0ffee{n:08d}", "historyId": str(n)} for n in range(start, start + count)]}
+            return dict(found, nextPageToken=token) if token else found
+
+        self.read_service.outcomes = [page(0, 10, token="zq7page"), page(10, 5)]
+        with self.assertLogs(GMAIL_LOGGER, level="INFO") as logs:
+            first = reader.scan_ids(label="INBOX", days=14, max_threads=10)
+            rest = reader.scan_ids(label="INBOX", days=14, max_threads=20, page_token=first.next_page)
+        self.assertEqual((first.cut, first.next_page), (True, "zq7page"))
+        self.assertEqual((rest.cut, rest.next_page), (False, ""))
+        self.assertEqual([thread_id for thread_id, _history in rest], [f"18c0ffee{n:08d}" for n in range(10, 15)])
+        (_n1, one, _r1), (_n2, two, _r2) = self.read_service.calls
+        self.assertNotIn("pageToken", one)
+        self.assertEqual(two, dict(one, pageToken="zq7page", maxResults=20))   # the same request but for these two
+        self.assertNotIn("zq7page", repr(first) + "\n".join(logs.output))
+
+        # Items left on the page: the next page's token would pass over them, so none is given.
+        self.read_service.outcomes = [page(0, 11, token="zq7page")]
+        with self.assertLogs(GMAIL_LOGGER, level="INFO"):
+            over = reader.scan_ids(label="INBOX", days=14, max_threads=10)
+        self.assertEqual((over.cut, over.next_page), (True, ""))
+
     def test_thread_metadata_never_asks_for_a_body_or_a_snippet(self) -> None:
         reader = self.ready()
         self.read_service.outcomes = [{"id": "18c0ffee00000001", "historyId": "9", "messages": []}]

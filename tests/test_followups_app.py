@@ -770,12 +770,12 @@ def noise_threads(count: int, *, days: float = 4.0, start: int = 0) -> dict:
 class DatedScanReader(FakeScanReader):
     """FakeScanReader that lists only the threads inside the asked days, as Gmail's newer_than does."""
 
-    def scan_ids(self, *, label: str, days: int, max_threads: int):
+    def scan_ids(self, *, label: str, days: int, max_threads: int, page_token: str = ""):
         every = self.meta
         self.meta = {key: data for key, data in every.items()
                      if max(int(message["internalDate"]) for message in data["messages"]) >= at_ms(days)}
         try:
-            return super().scan_ids(label=label, days=days, max_threads=max_threads)
+            return super().scan_ids(label=label, days=days, max_threads=max_threads, page_token=page_token)
         finally:
             self.meta = every
 
@@ -788,7 +788,9 @@ class CutListTests(FollowupsAppCase):
     READ = "in the newest 20 threads I read"
 
     def reader_of(self, threads: dict, alias: str = "work") -> FakeScanReader:
-        return DatedScanReader(alias, threads, meta=dict(threads), own=(OWN,), confirmed=OWN)
+        reader = DatedScanReader(alias, threads, meta=dict(threads), own=(OWN,), confirmed=OWN)
+        reader.listing_ends = True      # reading on finds no further: a list cut at the limit stays cut
+        return reader
 
     def answer(self, question: str) -> str:
         self.c._on_followups_route(question)
@@ -907,11 +909,11 @@ class CutListTests(FollowupsAppCase):
         threads = {f"thrmany{n:03d}": gmail_thread(f"thrmany{n:03d}", [gmail_message(
             f"msgmany{n:03d}", sender=f"Person {n} <person{n}@example.org>", to=OWN, subject=f"Zq7subj Question {n}",
             body="Can you confirm?", msgid=f"<CAM{n}@mail.example.org>", at_ms=at_ms(3 + n / 1000))])
-            for n in range(22)}
+            for n in range(42)}
         self.make(reader=self.reader_of(threads))
         self.scan()
         answer = self.answer("any follow-ups?")
-        self.assertTrue(answer.startswith("At least 20 threads wait on your answer and 0 on someone else's (checked "),
+        self.assertTrue(answer.startswith("At least 40 threads wait on your answer and 0 on someone else's (checked "),
                         answer)
 
     def test_the_board_frame_of_a_cut_list(self) -> None:

@@ -211,6 +211,19 @@ class RequestTests(unittest.TestCase):
         self.assertTrue(all(not line.startswith("<<<") for line in data_lines if "won" in line))
         self.assertEqual(made.prompt.count("<<<"), 16)      # 7 blocks, two markers each, and the two the intro names
 
+    def test_a_full_follow_up_list_of_both_kinds_fits(self) -> None:
+        from types import SimpleNamespace
+
+        from briefing_reader.followups import SHOWN_MAX
+
+        # The longest a row's name (60) and subject (120) get: followups cuts them there.
+        rows = tuple(SimpleNamespace(kind=kind, who=f"Person Example {n:02d} ".ljust(60, "x"), hours=2160,
+                                     subject=f"Re: the {kind} numbers {n:02d} ".ljust(120, "y"))
+                     for kind in ("waiting", "owed") for n in range(SHOWN_MAX))
+        prompt = rundown.build_request(page()[0], followups=rows, now=NOW).prompt
+        for row in rows:
+            self.assertIn(row.subject, prompt)
+
     def test_links_and_ids_known(self) -> None:
         self.assertIn("https://jobs.example.com/postings/1234", self.request.links)
         self.assertIn("https://docs.google.com/document/d/EXAMPLE0001/edit", self.request.links)

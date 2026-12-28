@@ -1432,7 +1432,7 @@ def followups_i_owe_text(names: Sequence[str], at: datetime | None, address: str
     10:41 AM)." ``names``: one per waiting thread, as the list shows it, oldest first. ``partial``: Gmail asked to
     slow down; ``unread``: any other mail not read - with no thread found, that is never "nothing waits".
     ``too_new_hours``: see _too_new. ``capped``: the list holds no more rows than these (followups.SHOWN_MAX), so
-    more may wait ("At least 20 threads ..."). ``cut_read``: as in followups_text."""
+    more may wait ("At least 40 threads ..."). ``cut_read``: as in followups_text."""
     checked = clock_text(at, hour24) if at is not None else "just now"
     if names:
         shown = list(dict.fromkeys(" ".join(str(name or "").split())[:FOLLOWUPS_NAME_CAP].strip() for name in names))

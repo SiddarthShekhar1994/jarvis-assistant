@@ -976,7 +976,7 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
         _fence("DEADLINES", deadline_rows, nonce, cap=8000),
         _fence("ACTIONS", action_rows, nonce, cap=8000),
         _fence("CALENDAR", event_rows, nonce, cap=4000),
-        _fence("FOLLOWUPS", followup_rows, nonce, cap=4000),
+        _fence("FOLLOWUPS", followup_rows, nonce, cap=18_000),   # both kinds' followups.SHOWN_MAX longest rows fit
         _fence("NOTES", note_rows, nonce, cap=8000),
         _fence("SAVED_ANSWERS", _pref_lines(entries), nonce, cap=6000),
     ]

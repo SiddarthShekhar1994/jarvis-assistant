@@ -2514,7 +2514,9 @@ is the consent.
 and then every 30 minutes (`scan_every_minutes`), Jarvis reads the mail
 **headers** of each account whose Google account you confirmed: first your SENT
 threads of the last 14 days (up to a third of `scan_max_threads`, 150), then the
-inbox (promotions, social and forums left out). Each request names the headers
+inbox (promotions, social and forums left out). That is the normal limit: when an
+account has more, the same scan reads those first threads and then reads on, up
+to 300 threads in all (SENT up to 100 of them). Each request names the headers
 it wants (From, To, Cc, Reply-To, Subject, List-Id, List-Unsubscribe,
 Precedence, Auto-Submitted) and a field mask without a snippet or a body; a
 message older than 14 days is dropped before anything is kept. A thread whose
@@ -2595,8 +2597,8 @@ you an answer in "Budget numbers" (Oct 8)." with **Draft a nudge**.
 wait on your answer, 2 owed to you"); nothing else of the list, ever, and
 never for web research. **Cost**: the list, the scans and hiding cost nothing;
 a draft is one planner run (a bundle run, `max_runs_per_day`). Gmail's free
-quota: a first scan of 150 threads is about 1,600 units, an unchanged rescan
-under 50.
+quota: a first scan of 150 threads is about 1,600 units (of 300, about 3,100),
+an unchanged rescan under 100.
 
 ### Memory (the MEMORY tab)
 
@@ -6366,7 +6368,7 @@ file to go back to `config.toml` for all of them.
 | `[productivity] minimized_check` | `true` | While minimized: one read of a meeting's hour of your calendar before its offer; `false`: nothing is read while minimized and such an offer is text only. |
 | `[productivity] quiet_from`, `quiet_until` | `"22:00"`, `"08:00"` | No spoken offers between these times (the offers still appear as text). |
 | `[productivity] followups` | `true` | The [follow-up list](#follow-ups-and-nudges) (headers only; also needs `[ask] read_mail` and `"gmail_read"`). |
-| `[productivity] scan_days`, `scan_every_minutes`, `scan_max_threads` | `14`, `30`, `150` | How far back (3-14 days), how often while visible (15-240 minutes) and how many threads per account (20-300) the header scan reads. |
+| `[productivity] scan_days`, `scan_every_minutes`, `scan_max_threads` | `14`, `30`, `150` | How far back (3-14 days), how often while visible (15-240 minutes) and how many threads per account (20-300) the header scan normally reads (when there are more, it reads on up to 300). |
 | `[productivity] waiting_after_hours`, `owed_after_days` | `20`, `3` | When a thread is listed as waiting on you (1-72 hours) or owed to you (1-13 days). |
 | `[productivity] followups_shown` | `6` | Rows per kind before "+N more" (1-20). |
 | `[desktop] enabled` | `false` | [Jarvis on your desktop](#jarvis-on-your-desktop-the-hud): the Dock's Desktop, the HUD key and desktop requests. Turn it on for this PC with `JARVIS_DESKTOP_ENABLED=true` in `.env` (it overrides this key both ways); nothing works until you click **Turn on** on its first-run card. |
