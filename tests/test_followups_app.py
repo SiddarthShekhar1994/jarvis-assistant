@@ -852,6 +852,46 @@ class CutListTests(FollowupsAppCase):
         self.assertTrue(answer.startswith("I saw nothing waiting on your answer in the newest 22 threads I read, sir;"),
                         answer)
 
+    def two_accounts(self, work: dict, school: dict, **more) -> FakeScanReader:
+        """Both accounts, not scanned yet; the school's reader (self.reader is the work one)."""
+        self.reader = self.reader_of(work)
+        other = self.reader_of(school, "school")
+        app = AppHarness(self, readers={"work": self.reader, "school": other}, productivity=True, prod_extra=self.CAP,
+                         **more)
+        app.reading(autoplay=False)
+        app.c.ask.start()
+        self.assertTrue(wait_for(lambda: app.c.ask.ready is not None), "readiness checked")
+        self.app, self.c, self.reading = app, app.c, app.c.window.reading
+        self.panel = self.reading.followups_stage
+        return other
+
+    def test_a_cut_scan_that_was_also_partial_never_says_how_many_were_read(self) -> None:
+        school = self.two_accounts(noise_threads(25), noise_threads(2, start=100))
+        school.errors["list:SENT"] = MailReadError("Gmail could not be read just now (503)", status=503)
+        self.scan()
+        self.assertEqual(self.panel.followups_empty.text(), "partial - a read failed; the next scan tries again")
+        activity = [row[2] for row in self.reading.activity.entries()]
+        self.assertIn("Follow-ups: 0 waiting, 0 owed (partial)", activity)
+        self.assertNotIn("newest", " ".join((self.panel.followups_meta.text(), *activity)))
+
+    def test_the_board_frame_of_a_cut_and_partial_list_never_says_how_many_were_read(self) -> None:
+        self.boards: list = []
+        school = self.two_accounts({"thrwait001": waiting_thread(), **noise_threads(25)}, noise_threads(2, start=100),
+                                   board_factory=board_fakes.stand_in_factory(self.boards))
+        school.errors["list:SENT"] = MailReadError("Gmail could not be read just now (503)", status=503)
+        self.reading.set_tab(ui.SCREEN_HOME)
+        self.scan()
+        self.typed("any follow-ups?")
+        (frame,) = self.lists()
+        self.assertEqual(frame["meta"], "1 waiting \u00b7 0 owed \u00b7 partial")
+
+    def test_a_partial_scan_of_a_whole_list_never_says_nothing_waits_on_the_screen(self) -> None:
+        reader = self.reader_of(noise_threads(2))
+        reader.errors["list:SENT"] = MailReadError("Gmail could not be read just now (503)", status=503)
+        self.make(reader=reader, extra=self.CAP)
+        self.scan()
+        self.assertEqual(self.panel.followups_empty.text(), "partial - a read failed; the next scan tries again")
+
     def test_a_wider_window_that_was_cut(self) -> None:
         threads = {**noise_threads(15), **noise_threads(20, days=17, start=100)}
         self.make(reader=self.reader_of(threads), extra=self.CAP)

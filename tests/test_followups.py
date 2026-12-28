@@ -13,6 +13,7 @@ import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from briefing_reader import followups
 from briefing_reader.config import ProductivityConfig
@@ -509,6 +510,18 @@ class ScannerTests(unittest.TestCase):
                 view = make_view(result.items, reports=(report,))
                 self.assertEqual((view.cut_read, view.partial), (listed if cut else 0, False))
 
+    def test_the_live_step_of_a_cut_scan_says_what_its_counts_cover(self) -> None:
+        settings = ProductivityConfig(enabled=True, scan_max_threads=20)
+        for count, scope in ((25, " in the newest 20 threads listed"), (20, "")):
+            with self.subTest(count=count):
+                step = mock.Mock()
+                MailScanner(sleep=lambda _s: None).scan(
+                    "work", scan_reader(self.threads(count)), now=NOW, settings=settings, known=lambda _a: False,
+                    hidden=lambda _k: False, cancel=threading.Event(), step=step)
+                fields = dict(call.args for call in step.field.call_args_list)
+                self.assertEqual(fields["Kept"], f"20 waiting on you, 0 owed to you{scope}")
+                self.assertEqual(step.done.call_args.kwargs["summary"], f"20 waiting, 0 owed{scope}; headers only")
+
     def test_one_cut_account_cuts_the_view_and_a_plain_list_counts_as_whole(self) -> None:
         cut = followups.ScanReport("work", listed=20, cut=True)
         whole = followups.ScanReport("school", listed=3)
@@ -835,6 +848,26 @@ class HiddenStoreTests(unittest.TestCase):
 
 
 class FollowupsCheckTests(unittest.TestCase):
+    def test_the_command_line_check_of_a_cut_list_says_what_its_counts_cover(self) -> None:
+        import io
+        from types import SimpleNamespace
+
+        from briefing_reader.ask import commands
+        from briefing_reader.config import load_config
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "config.toml").write_text("[ask]\nenabled = true\n[productivity]\nscan_max_threads = 20\n",
+                                              encoding="utf-8")
+            config = load_config(root, environ={"NOTION_TOKEN": "", "LOCALAPPDATA": str(root / "local")})
+            threads = {f"thr{n:07d}": gmail_meta_thread(f"thr{n:07d}", [
+                msg(f"m{n:07d}", THEM, ME, ago(days=3, hours=n % 20), subject=f"Budget numbers {n}")])
+                for n in range(25)}
+            out = io.StringIO()
+            commands.followups_check(config, out, sources=SimpleNamespace(
+                readers={"work": FakeScanReader("work", meta=threads, confirmed=ME)}), now=NOW)
+        self.assertIn("20 waiting on you, 0 owed to you in the newest 20 threads listed; skipped: ", out.getvalue())
+
     def test_the_command_line_check_prints_counts_only(self) -> None:
         """--followups-check: one scan per account, counts only (never a subject, a name or an id)."""
         import io

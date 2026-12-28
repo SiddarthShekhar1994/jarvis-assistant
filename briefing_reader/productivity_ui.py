@@ -311,6 +311,14 @@ class _ProdWorker:
             pass   # the bridge was deleted during shutdown
 
 
+def _still_cut(report: ScanReport, last: ScanReport | None) -> ScanReport:
+    """``report``, still cut when ``last`` (the same account's) was and this scan did not complete: rows of the cut
+    list can still be showing, until a scan completes again."""
+    if last is not None and last.cut and (report.partial or not report.scanned):
+        return replace(report, cut=True)
+    return report
+
+
 def _identity(reader: Any) -> str:
     getter = getattr(reader, "identity_key", None)
     try:
@@ -972,8 +980,9 @@ class ProductivityController(QObject):
             report = getattr(result, "report", None)
             if report is None:
                 continue
-            self._reports[alias] = report
-            if report.problem in (PROBLEM_UNCONFIRMED, PROBLEM_IDENTITY, PROBLEM_UNREADABLE):
+            dropped = report.problem in (PROBLEM_UNCONFIRMED, PROBLEM_IDENTITY, PROBLEM_UNREADABLE)
+            self._reports[alias] = report if dropped else _still_cut(report, self._reports.get(alias))
+            if dropped:
                 self._drop_alias(alias, keep_report=True)   # not this account's rows until it is fixed
             elif report.problem not in NOT_SCANNED:
                 self._items[alias] = list(result.items)
@@ -989,14 +998,14 @@ class ProductivityController(QObject):
     def _on_wide_scanned(self, job: _ScanJob, results: Any) -> None:
         """A typed question's wider scan landed: its rows are kept apart (``_wide_items``), never in today's list."""
         days = int(job.days or 0)
-        self._wide_reports = {}
+        last, self._wide_reports = self._wide_reports, {}
         for alias, result in dict(results or {}).items():
             report = getattr(result, "report", None)
             if report is None:
                 continue
-            self._wide_reports[alias] = report
-            if report.problem in NOT_SCANNED:
-                self._reports[alias] = report         # the fix line shows; nothing of this account is wide-listed
+            self._wide_reports[alias] = _still_cut(report, last.get(alias))
+            if report.problem in NOT_SCANNED:        # the fix line shows; nothing of this account is wide-listed
+                self._reports[alias] = _still_cut(report, self._reports.get(alias))     # today's rows stay
                 self._wide_items.pop(alias, None)
             else:
                 self._wide_items[alias] = list(result.items)

@@ -884,7 +884,7 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
     window's first calendar read / follow-up scan has not landed yet (request.blind; the cache key then has no
     follow-up part, and cached_rundown may take a rundown of the same page made with the follow-ups read).
     ``followups_cut``: more mail matched than the follow-up scan read, so the run is told that nobody listed is not
-    nobody waiting."""
+    nobody waiting (and the cache key says so: a rundown made of a whole list is not taken for it, or the reverse)."""
     aware_now = now
     wall = _wall(now)
     today = wall.date()
@@ -1002,7 +1002,7 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
     # What changes the answer is in the key: the calendar's next two days and who waits on a reply (bug hunt T-B2:
     # a rundown made blind before the reads landed was "kept" all slot). No follow-up part while the scan is out.
     key_parts = f"|cal:{_short_hash(event_rows)}" + (f"|fu:{_short_hash(sorted(followup_ids))}"
-                                                     if followups_read else "")
+                                                     + ("|cut" if followups_cut else "") if followups_read else "")
     request = RundownRequest(prompt=prompt, nonce=nonce, page_stamp=stamp_of(header), run=run, now=wall,
                              sections=sections, deadlines=tuple(deadlines),
                              actions=usable_actions, events=soon, prefs=entries, links=frozenset(links),

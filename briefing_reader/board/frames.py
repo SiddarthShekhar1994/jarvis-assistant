@@ -1434,12 +1434,13 @@ def from_capture(summary: Any, *, frame_id: str) -> Built:
 
 
 def from_followups(items: Iterable[Any], *, frame_id: str, now: datetime | None = None, first: str = "",
-                   empty: str = "", cut_read: int = 0) -> Built:
+                   empty: str = "", cut_read: int = 0, incomplete: bool = False) -> Built:
     """Follow-ups as a mail list (see the module doc): the ``first`` kind's rows ahead (the waiting ones by default),
     each kind in the order given. More than the frame holds: its rows are split so both kinds stay in sight.
     ``empty``: why there is no row, in place of "Nothing waits on you" (a list not known to be empty).
     ``cut_read``: not 0 when more mail matched than was read (FollowupView.cut_read): neither the meta nor the empty
-    words may sound complete."""
+    words may sound complete. ``incomplete``: part of the mail was not read (FollowupView.incomplete): the meta then
+    never says how many were."""
     frame_id = _check_id(frame_id)
     kinds: dict[str, list[dict[str, Any]]] = {WAITING: [], OWED: []}
     for item in items or ():
@@ -1472,7 +1473,7 @@ def from_followups(items: Iterable[Any], *, frame_id: str, now: datetime | None 
         slots = protocol.ROWS_CAP - 1                       # the last row says "+N MORE"
         take = min(len(ahead), max((slots + 1) // 2, slots - len(behind)))
         shown = ahead[:take] + behind[:slots - take]
-    meta = persona.followups_meta(len(kinds[WAITING]), len(kinds[OWED]), cut_read)
+    meta = persona.followups_meta(len(kinds[WAITING]), len(kinds[OWED]), cut_read, incomplete=incomplete)
     return Built((_frame(frame_id, "mail_list", FOLLOWUPS_TITLE, meta=meta,
                          body={"rows": _capped(shown, _mail_more, len(rows) - len(shown))}),))
 

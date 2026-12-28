@@ -823,6 +823,17 @@ class BriefingConfigTests(unittest.TestCase):
 
 
 class CutFollowupTests(unittest.TestCase):
+    def test_a_cut_follow_up_list_is_another_key(self) -> None:
+        rows = (SimpleNamespace(who="Ana Fu", subject="Budget", kind="waiting", hours=30),)
+        for followups in ((), rows):
+            with self.subTest(rows=len(followups)):
+                whole = request(followups=followups).cache_key
+                cut = request(followups=followups, followups_cut=True).cache_key
+                self.assertNotEqual(cut, whole)
+                self.assertTrue(cut.startswith(whole))              # (the kept-rundown prefix match still holds)
+        blind = request(followups_read=False, followups_cut=True).cache_key
+        self.assertEqual(blind, request(followups_read=False).cache_key)
+
     def test_a_cut_follow_up_list_tells_the_run_never_to_say_nobody_waits(self) -> None:
         note = "never say that nobody is waiting on a reply or that he owes none."
         for rows in ((), (SimpleNamespace(who="Ana Fu", subject="Budget", kind="waiting", hours=30),)):
@@ -831,7 +842,7 @@ class CutFollowupTests(unittest.TestCase):
                 self.assertIn(note, cut.prompt)
                 self.assertEqual(cut.prompt.count(note), 1)
                 self.assertNotIn(note, request(followups=rows).prompt)
-                self.assertEqual(cut.cache_key, request(followups=rows).cache_key)   # a kept rundown still counts
+                self.assertNotEqual(cut.cache_key, request(followups=rows).cache_key)   # not a whole list's
 
 
 if __name__ == "__main__":

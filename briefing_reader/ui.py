@@ -16001,11 +16001,17 @@ class AppController(QObject):
         elif view.partial:
             meta, color = FOLLOWUPS_PARTIAL_META, hud.TEXT_BODY    # not amber: no decision waits on it
         elif waiting or owed:   # the header readout: "2 waiting . 1 owed . updated 10:41 AM" (spec 16.6)
-            counted = followups_meta(len(waiting), len(owed), view.cut_read)
+            counted = followups_meta(len(waiting), len(owed), view.cut_read, incomplete=view.incomplete)
             meta = f" {DOT} ".join(part for part in (counted, updated) if part)
         else:
             meta = updated
-        nobody = followups_cut_empty(view.cut_read) if view.cut_read else FOLLOWUPS_EMPTY    # a cut list: not known
+        unread = next((report for report in view.reports if report.partial or not report.scanned), None)
+        if unread is not None:       # part of the mail was not read: why, as the board says it
+            from .followups import problem_words
+
+            nobody = problem_words(unread.problem or "error")
+        else:                        # a cut list: nobody waiting is not known either
+            nobody = followups_cut_empty(view.cut_read) if view.cut_read else FOLLOWUPS_EMPTY
         empty = nobody if view.scanned_at is not None and not view.scanning and not notes else ""
         panel.set_followups(hud.FollowupsInfo(meta=meta, meta_color=color, waiting=waiting, owed=owed,
                                               shown=int(settings.followups_shown), notes=tuple(notes),
@@ -16036,7 +16042,8 @@ class AppController(QObject):
         counts = (len(view.waiting), len(view.owed))
         if counts != self._followups_shown:
             self._followups_shown = counts
-            self._activity(hud.TAG_DONE, followups_activity(*counts, view.cut_read), "headers only")
+            said = followups_activity(*counts, view.cut_read, incomplete=view.incomplete)
+            self._activity(hud.TAG_DONE, said, "headers only")
 
     def _on_followup_activated(self, row_id: str) -> None:
         """A row's menu (click or Enter): Draft a reply / nudge (or Show the draft while one waits),

@@ -1561,6 +1561,56 @@ class FollowupControllerTests(ControllerCase):
         self.assertGreater(len(self.reader.lists), lists)
         self.assertEqual(c.followups().notes, ())
 
+    def cut_setup(self) -> ProductivityController:
+        """A list of one row from 35 threads, more than a scan of 20 (a wide one: 30) may list."""
+        c = self.scan_setup(*[("Zq7 Ana <zq7ana@example.edu>", "me@example.edu", ("INBOX",), 3)] * 35)
+        c._worker.settings = dataclasses.replace(c.settings, scan_max_threads=20)
+        return c
+
+    def test_a_cut_list_stays_cut_until_a_scan_completes_again(self) -> None:
+        """A scan that is partial, refused or stopped keeps the cut scan's rows: they never read as the whole list."""
+        from briefing_reader.gmail import MailReadError
+
+        c = self.cut_setup()
+
+        def state() -> tuple:
+            view = c.followups()
+            return bool(view.cut_read), bool(view.rows), view.incomplete
+
+        c.request_scan("test")
+        self.assertEqual(state(), (True, True, False))
+        self.reader.meta = dict(list(self.reader.meta.items())[:2])
+        for errors, problem in (({"list:SENT": MailReadError("no", status=503)}, "error"),
+                                ({"list:SENT": MailReadError("no", status=401, problem="expired")}, "refused"),
+                                ({}, "stopped")):
+            self.reader.errors = errors
+            c.request_scan("test")
+            self.assertEqual(c.followups().reports[0].problem, problem)
+            self.assertEqual(state(), (True, True, True), problem)
+        c.request_scan("test", 21)                             # a typed window's scan that is not run either
+        self.assertEqual(state(), (True, True, True))
+        c.on_signed_in("work")
+        c.request_scan("test")                                 # it completes: whole now
+        self.assertEqual(state(), (False, True, False))
+
+    def test_a_wider_cut_list_stays_cut_over_a_partial_scan(self) -> None:
+        from briefing_reader.gmail import MailReadError
+
+        c = self.cut_setup()
+        c.set_window(21)                                       # no scan yet: this asks for the wide one
+
+        def state() -> tuple:
+            view = c.followups(windowed=True)
+            return bool(view.cut_read), bool(view.rows), view.incomplete
+
+        self.assertEqual(state(), (True, True, False))
+        self.reader.meta = dict(list(self.reader.meta.items())[:2])
+        self.reader.errors = {"list:SENT": MailReadError("no", status=503)}
+        c.request_scan("test", 21)
+        self.assertEqual((state()[0], state()[2]), (True, True))
+        c.request_scan("test", 21)
+        self.assertEqual((state()[0], state()[2]), (False, False))
+
     def test_the_tick_sees_a_sign_in_cancels_the_scan_and_it_is_due_again_after(self) -> None:
         c = self.scan_setup()
         signing = [False]

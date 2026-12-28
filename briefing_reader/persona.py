@@ -1476,10 +1476,13 @@ def followups_not_started_text(address: str = "sir") -> str:
     return with_address(FOLLOWUPS_NOT_STARTED_TEXT, address)
 
 
-def followups_meta(waiting: int, owed: int, cut_read: int = 0) -> str:
+def followups_meta(waiting: int, owed: int, cut_read: int = 0, *, incomplete: bool = False) -> str:
     """"3 waiting . 1 owed" (the section's meta; counts only). ``cut_read``: as in followups_text - the counts are of
-    the newest threads only ("3 waiting . 1 owed . newest 147 read")."""
+    the newest threads only ("3 waiting . 1 owed . newest 147 read"). ``incomplete``: part of the mail was not read
+    (FollowupView.incomplete), so a cut list says "partial" and never how many were read."""
     text = f"{waiting} waiting {DOT} {owed} owed"
+    if cut_read and incomplete:
+        return f"{text} {DOT} partial"
     return f"{text} {DOT} newest {cut_read} read" if cut_read else text
 
 
@@ -1488,8 +1491,10 @@ def followups_cut_empty(cut_read: int) -> str:
     return FOLLOWUPS_CUT_EMPTY.replace("{threads}", _threads(cut_read))
 
 
-def followups_activity(waiting: int, owed: int, cut_read: int = 0) -> str:
+def followups_activity(waiting: int, owed: int, cut_read: int = 0, *, incomplete: bool = False) -> str:
     """ACTIVITY's row after a scan: "Follow-ups: 3 waiting, 1 owed" (counts only; ``cut_read``: of the newest
-    threads only)."""
+    threads only; ``incomplete``: as in followups_meta)."""
     text = f"Follow-ups: {waiting} waiting, {owed} owed"
+    if cut_read and incomplete:
+        return f"{text} (partial)"
     return f"{text} in the newest {_threads(cut_read)}" if cut_read else text

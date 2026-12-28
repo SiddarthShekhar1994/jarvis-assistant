@@ -449,6 +449,11 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(shown(2, 2, OWED)[0], ["O0", "O1", "W0", "W1"])                # all of them: no "+N MORE"
 
     def test_an_empty_follow_ups_list_can_say_why(self) -> None:
+        cut = frame_of(frames.from_followups([self.item(WAITING, "Ana Fu", "Budget", 2)], frame_id="f5", cut_read=147))
+        self.assertEqual(cut["meta"], "1 waiting \u00b7 0 owed \u00b7 newest 147 read")
+        cut = frame_of(frames.from_followups([self.item(WAITING, "Ana Fu", "Budget", 2)], frame_id="f6", cut_read=147,
+                                             incomplete=True))
+        self.assertEqual(cut["meta"], "1 waiting \u00b7 0 owed \u00b7 partial")
         frame = frame_of(frames.from_followups([], frame_id="f3", empty=persona.FOLLOWUPS_OFF_LINE))
         self.assertEqual((frame["status"], frame["status_text"]), ("empty", persona.FOLLOWUPS_OFF_LINE))
 

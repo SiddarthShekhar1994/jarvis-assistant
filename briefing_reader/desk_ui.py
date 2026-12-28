@@ -1749,7 +1749,7 @@ class DeskController(QObject):
         view, rows, state = listed
         if not rows and (state or not self.feed.holds("followups")):
             return []
-        return [("followups", self._followups_build(rows, getattr(view, "cut_read", 0)), "", "", "followups")]
+        return [("followups", self._followups_build(view, rows), "", "", "followups")]
 
     def on_followups(self, put: bool = False, first: str = "") -> None:
         """The follow-up list changed, or (``put``) a typed request asked for it, about the ``first`` side. A FOLLOW-UPS
@@ -1772,16 +1772,15 @@ class DeskController(QObject):
         if listed is None:
             return
         view, rows, state = listed
-        cut_read = getattr(view, "cut_read", 0)         # not 0: the list was cut, so no words may sound complete
-        self._followups_redraw(frames, rows, state, cut_read)
+        self._followups_redraw(frames, view, rows, state)
         if self._followups_wanted is None:
             return
         if rows and not self.feed.holds("followups"):
-            self.on_doc("followups", self._followups_build(rows, cut_read), topic=board_frames.FOLLOWUPS_TITLE)
+            self.on_doc("followups", self._followups_build(view, rows), topic=board_frames.FOLLOWUPS_TITLE)
         if rows or not state or view.off or (not view.scanning and (put or view.scanned_at is not None)):
             self._followups_wanted = None            # it is up, or there is nothing to wait for
 
-    def _followups_redraw(self, frames: list[str], rows: list[Any], state: str, cut_read: int) -> None:
+    def _followups_redraw(self, frames: list[str], view: Any, rows: list[Any], state: str) -> None:
         """Each of ``frames`` built again where it is - a closed or cleared one too, so Bring back never brings old rows
         back. A state in place of rows lights no CHANGED."""
         messages: list[dict[str, Any]] = []
@@ -1789,7 +1788,7 @@ class DeskController(QObject):
         for frame_id in frames:
             try:
                 built = board_frames.from_followups(rows, frame_id=frame_id, now=now, first=self._followups_first,
-                                                    empty=state, cut_read=cut_read)
+                                                    empty=state, **self._followups_scope(view))
             except Exception as exc:  # noqa: BLE001 - the board never stops the app
                 logger.debug("Board: the follow-ups frame was not built (%s)", type(exc).__name__)
                 continue
@@ -1831,14 +1830,19 @@ class DeskController(QObject):
                 return problem_words(report.problem or "error")
         return ""
 
-    def _followups_build(self, rows: list[Any], cut_read: int) -> Any:
+    @staticmethod
+    def _followups_scope(view: Any) -> dict[str, Any]:
+        """from_followups' words about how much of the mail ``view``'s list covers: a cut or incomplete list."""
+        return {"cut_read": getattr(view, "cut_read", 0), "incomplete": getattr(view, "incomplete", False)}
+
+    def _followups_build(self, view: Any, rows: list[Any]) -> Any:
         now = self._now()
 
         def build(frame_id: str) -> Any:
             if not rows and not self.feed.holds("followups"):
                 return board_frames.Built()      # its frame left for this answer's room: no new empty one
             return board_frames.from_followups(rows, frame_id=frame_id, now=now, first=self._followups_first,
-                                               cut_read=cut_read)
+                                               **self._followups_scope(view))
 
         return build
 

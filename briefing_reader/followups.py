@@ -251,6 +251,11 @@ class FollowupView:
         return any(report.partial for report in self.reports)
 
     @property
+    def incomplete(self) -> bool:
+        """Part of the mail was not read (a partial or not-scanned account): no words may say how much was."""
+        return any(report.partial or not report.scanned for report in self.reports)
+
+    @property
     def cut_read(self) -> int:
         """The threads read, when an account had more than were listed (ScanReport.cut); 0 when every list is whole.
         Not 0: the rows are not all there may be, so nothing may say that nobody waits."""
@@ -1060,6 +1065,11 @@ def problem_words(problem: str) -> str:
     return _PROBLEM_WORDS.get(problem, problem.replace("_", " "))
 
 
+def cut_scope(report: ScanReport) -> str:
+    """What a report's counts are said to cover when its list was cut; "" for a whole list."""
+    return f" in the newest {report.listed} threads listed" if report.cut else ""
+
+
 def _step_fields(step: Any, days: int, budget: int) -> None:
     if step is None:
         return
@@ -1084,11 +1094,11 @@ def _step_done(step: Any, report: ScanReport, per_label: Mapping[str, int]) -> N
         listed = ", ".join(f"{label} {count}" for label, count in per_label.items()) or "nothing"
         step.field("Listed", listed + (" (more matched than were listed)" if report.cut else ""))
         step.field("Read", f"{report.fetched} header set(s); {report.cached} unchanged (not read again)")
-        step.field("Kept", f"{report.waiting} waiting on you, {report.owed} owed to you"
+        step.field("Kept", f"{report.waiting} waiting on you, {report.owed} owed to you{cut_scope(report)}"
                            + (f", {report.hidden} hidden" if report.hidden else ""))
         skipped = ", ".join(f"{word.replace('_', ' ')} {count}" for word, count in sorted(report.skipped.items()))
         step.field("Skipped", skipped or "none")
-        summary = f"{report.waiting} waiting, {report.owed} owed"
+        summary = f"{report.waiting} waiting, {report.owed} owed{cut_scope(report)}"
         if report.partial:
             step.field("Stopped", problem_words(report.problem or PROBLEM_ERROR))
             step.done(live.STATUS_WARN, summary=f"{summary} (partial)")
