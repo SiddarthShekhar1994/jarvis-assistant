@@ -583,6 +583,10 @@ NOT_FORCED = (
     "did Ana email me about the meeting today?",
     "did the recruiter email me about the interview yesterday?",
     "did I email Ana in the last week?",
+    "have Ana email me the slides today",
+    "have him send me the notes this week",
+    "did Ana email me if she's free today?",
+    "did Ana email me whether she can make it today?",
     "reply to Ana and tell her I can't make it today",
     "tell him I was sick last week",
     "today, email Ana that I'm running late",
@@ -825,6 +829,13 @@ class StatedRangeSearchTests(PlannerTestCase):
         self.searched("past 3 days, what is my latest email asking me", (ALL_ACCOUNTS, RECENT_QUERY))
         self.assertIn(f"read only the newest {RECENT_MAX_IDS} of 8 emails in that period", self.outcome.message)
         self.assertNotIn("found no email", self.outcome.message)
+
+    def test_the_latest_mail_search_whose_reads_all_failed_says_why(self) -> None:
+        self.reader.threads.clear()
+        self.reader.found = ["thr10000", "thr10001", "thr10002"]        # Gmail has none of them: every read fails
+        self.searched("past 3 days, what is my latest email asking me", (ALL_ACCOUNTS, RECENT_QUERY))
+        self.assertIn("couldn't read", self.outcome.message)
+        self.assertNotIn("read only the newest", self.outcome.message)
 
     def test_words_for_someone_else_leave_the_planners_search_alone(self) -> None:
         self.assertEqual(self.searched("reply to Ana and tell her I can't make it today", ("work", "from:ana")),

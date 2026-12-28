@@ -62,7 +62,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -1151,15 +1151,21 @@ class ProductivityController(QObject):
         return {key: tuple(sorted(refs, key=lambda ref: ref.last_at, reverse=True)) for key, refs in merged.items()}
 
     def item(self, row_id: str) -> FollowupItem | None:
-        """The row behind an opaque row id (None: rescanned away, 8.5). While the wider list is shown its copy of a
-        thread comes first: it can be newer than today's (a message came after today's scan)."""
+        """The row behind an opaque row id (None: rescanned away, 8.5). Today's list and a typed window's wider list
+        can each hold a copy of the thread, made by scans at different times: the one with the newest deciding message,
+        and between equals the copy of the list shown now."""
+        copies = self._copies(row_id)
+        if not copies:
+            return None
+        oldest = datetime.min.replace(tzinfo=timezone.utc)
+        return max(copies, key=lambda item: item.since or oldest)       # max keeps the first of equals
+
+    def _copies(self, row_id: str) -> list[FollowupItem]:
+        """Every copy of the row, those of the list shown now first."""
         today = (*self._items.values(), *self._hidden_items.values())
         wide = tuple(self._wide_items.values())
-        for rows in ((*wide, *today) if self._wide_shown() else (*today, *wide)):
-            for item in rows:
-                if item.row_id == row_id:
-                    return item
-        return None
+        return [item for rows in ((*wide, *today) if self._wide_shown() else (*today, *wide))
+                for item in rows if item.row_id == row_id]
 
     def _wide_shown(self) -> bool:
         """The list shown now is the wider scan's (a typed window longer than scan_days, and that scan has run)."""
@@ -1183,14 +1189,16 @@ class ProductivityController(QObject):
                 logger.info("Follow-ups: that row is gone")
             return False
         until = self._now() + timedelta(days=days) if days is not None else None
-        try:
-            store.hide(item.key, until=until)
-        except Exception as exc:  # noqa: BLE001 - hidden for this run only
-            logger.warning("Follow-ups: could not save the hidden row (%s)", type(exc).__name__)
+        keys = [item.key, *(copy.key for copy in self._copies(row_id) if copy.key != item.key)]   # every copy's
+        for key in dict.fromkeys(keys):
+            try:
+                store.hide(key, until=until)
+            except Exception as exc:  # noqa: BLE001 - hidden for this run only
+                logger.warning("Follow-ups: could not save the hidden row (%s)", type(exc).__name__)
         rows = self._items.get(item.alias, [])
-        if item in rows:
-            rows.remove(item)
-            self._hidden_items.setdefault(item.alias, []).append(item)
+        for copy in [row for row in rows if row.row_id == row_id]:   # today's copy, whatever its age words say
+            rows.remove(copy)
+            self._hidden_items.setdefault(item.alias, []).append(copy)
         logger.info("Follow-ups: a row hidden (%s)", "3_days" if days is not None else "until_new")
         self._changed()
         return True
@@ -1202,14 +1210,15 @@ class ProductivityController(QObject):
             logger.info("Follow-ups: that row is gone")
             return False
         if store is not None:
-            try:
-                store.unhide(item.key)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Follow-ups: could not save the shown row (%s)", type(exc).__name__)
+            for key in dict.fromkeys(copy.key for copy in self._copies(row_id)):
+                try:
+                    store.unhide(key)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Follow-ups: could not save the shown row (%s)", type(exc).__name__)
         rows = self._hidden_items.get(item.alias, [])
-        if item in rows:
-            rows.remove(item)
-            self._items.setdefault(item.alias, []).append(item)
+        for copy in [row for row in rows if row.row_id == row_id]:
+            rows.remove(copy)
+            self._items.setdefault(item.alias, []).append(copy)
         logger.info("Follow-ups: a row shown again")
         self._changed()
         return True

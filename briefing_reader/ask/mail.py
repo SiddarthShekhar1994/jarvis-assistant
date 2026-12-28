@@ -810,10 +810,14 @@ _ASKS_NEXT_RE = re.compile(
 # Shape 3: "who emailed me ... <period>", the period ending the clause.
 _WHO = r"who(?:'s| has| have)?"
 # ... or asked yes / no: "did Ana email me ...", "has anyone emailed me ...", "did anyone reply to me ..." (a subject of
-# one to three words, never "I").
-_ME_VERB = (r"(?:(?:e-?mail(?:ed)?|mail(?:ed)?|message[ds]?|sen[dt])\s+me|"
-            r"(?:wr(?:ite|ote|itten)|repl(?:y|ied)|respond(?:ed)?|g[eo]t(?:ten)?\s+back)(?:\s+to)?\s+me)")
-_WHO_ME_RE = re.compile(rf"\b(?:{_WHO}|(?:did|has|have)\s+(?!i\b)(?:[\w'.-]+\s+){{0,2}}(?!i\b)[\w'.-]+)\s+{_ME_VERB}\b")
+# one to three words, never "I"). "did" takes the plain verb and "has / have" the past one, so "have Ana email me the
+# slides today" (an instruction) is no question.
+_ME_PAST = (r"(?:(?:e-?mailed|mailed|messaged|sent)\s+me|"
+            r"(?:wrote|written|replied|responded|got(?:ten)?\s+back)(?:\s+to)?\s+me)")
+_ME_PLAIN = r"(?:(?:e-?mail|mail|message|send)\s+me|(?:write|reply|respond|get\s+back)(?:\s+to)?\s+me)"
+_SUBJECT = r"(?!i\b)(?:[\w'.-]+\s+){0,2}(?!i\b)[\w'.-]+"
+_WHO_ME_RE = re.compile(rf"\b(?:{_WHO}\s+(?:{_ME_PAST}|(?:email|mail|message)\s+me)|did\s+{_SUBJECT}\s+{_ME_PLAIN}|"
+                        rf"(?:has|have)\s+{_SUBJECT}\s+{_ME_PAST})\b")
 _WHO_LINK_RE = re.compile(r"\b(?:(?:in|over|during|within)\s+(?:the\s+)?|(?:for|from)\s+the\s+)$")
 _BARE_PERIODS = frozenset({"today", "yesterday", "this week", "last week"})
 _CLAUSE_END_RE = re.compile(r"\s*(?:(?:please|sir|jarvis)\b\s*)*(?:[,;.?!]|$)")
@@ -841,7 +845,8 @@ _STARTS_WITH_MAIL_RE = re.compile(
     r"received))\s+(?:an?\s+)?)*(?:(?!about\b)[\w-]+\s+)?"
     r"(?:e-?mails?|mails?|messages?|inbox|threads?)\b")
 # ... and goes on about a topic, not with a statement ("emails saying the office was closed yesterday").
-_STATEMENT_RE = re.compile(r"\b(?:is|are|was|were|be|been|will|that|what|when|said|says|saying|mentions?|mentioning|"
+_STATEMENT_RE = re.compile(r"\b(?:is|are|was|were|be|been|will|that|what|when|if|whether|said|says|saying|mentions?|"
+                           r"mentioning|"
                            r"happen(?:s|ed|ing)?|ends?|ended|starts?|started|closes?|closed|opens?|opened|moved|"
                            r"cancell?ed)\b")
 # ... unless the period belongs to what the mail says: a thing that happens or is due right before it or anywhere in

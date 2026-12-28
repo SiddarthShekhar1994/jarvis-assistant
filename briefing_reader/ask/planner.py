@@ -3742,7 +3742,7 @@ class AskPlanner:
         notes: list[str] = []
         candidates: list[MailThread] = []
         listed = guarded = matched = read = 0
-        ran = more = False
+        ran = more = cut = False          # cut: an account had more new matches than RECENT_MAX_IDS (not all read)
         for alias in aliases:
             reader = self.sources.reader(alias)
             if reader is None:
@@ -3759,6 +3759,7 @@ class AskPlanner:
                 notes.append(f"Jarvis couldn't search your {alias} mail ({exc})")
                 continue
             ran = True
+            cut = cut or sum(1 for thread_id in ids if (alias, thread_id) not in seen) > RECENT_MAX_IDS
             for thread_id in ids[:RECENT_MAX_IDS]:
                 if cancel is not None and cancel.is_set():
                     step.done(STATUS_CANCELLED, summary="Cancel clicked - the rest was not read")
@@ -3785,9 +3786,9 @@ class AskPlanner:
         if len(candidates) > len(found):
             step.note(f"{RECENT_KEEP}-thread limit reached")
         if not found:
-            if notes and not ran:
+            if notes and (not ran or not read):    # nothing searched, or nothing could be read: the reason
                 note = notes[0]
-            elif span is not None and (more or matched > read):   # only the newest few of that period were read
+            elif span is not None and (more or cut):   # only the newest few of that period were read
                 note = (f"Jarvis read only the newest {read} of {matched}{'+' if more else ''} emails in that period "
                         "and none of them was from a person; the older ones were not read")
             else:
