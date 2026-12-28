@@ -144,6 +144,26 @@ class BlockTests(unittest.TestCase):
         self.assertIn("none:", text)
         self.assertNotIn(INCOMPLETE_NOTE, text)
 
+    def test_a_cut_list_never_says_nobody(self) -> None:
+        now = datetime.now(timezone.utc)
+        cut = ScanReport("work", listed=147, cut=True)
+        row = item(WAITING, "Ana Fu", "ana@partner.example", "Budget", 3)
+        for name, reports, read in (("one account", (cut,), 147),
+                                    ("one cut, one whole", (cut, ScanReport("personal", listed=2)), 149)):
+            for rows in ((), (row,)):
+                with self.subTest(name=name, rows=len(rows)):
+                    context = followups_context(make_view(list(rows), reports=reports, scanned_at=now), 14)
+                    text = followups_text(context)
+                    self.assertEqual(context.cut_read, read)
+                    self.assertIn(f"This list is incomplete: only the newest {read} thread(s)", text)
+                    self.assertIn('give any count as "at least"', text)
+                    self.assertNotIn(INCOMPLETE_NOTE, text)     # not a failed read
+                    self.assertNotIn("none:", text)
+        failed = ScanReport("work", listed=147, cut=True, partial=True, problem="error")
+        text = followups_text(followups_context(make_view([], reports=(failed,), scanned_at=now), 14))
+        self.assertIn(INCOMPLETE_NOTE, text)
+        self.assertEqual(text.count("This list is incomplete"), 1)
+
     def test_leaving_an_accounts_rows_out_keeps_the_list_incomplete(self) -> None:
         context = FollowupsContext((FollowupRow("waiting", "Ben Fu", "ben@example.org", "Room", 5, "personal"),), 14,
                                    incomplete=True)

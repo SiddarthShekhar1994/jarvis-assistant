@@ -1225,6 +1225,28 @@ class ScanReaderTests(SenderTestCase):
             self.assertEqual(len(reader.scan_ids(label="INBOX", days=14, max_threads=20)), 20)
         self.assertEqual(len(self.read_service.calls), 1)
 
+    def test_scan_ids_say_when_more_threads_matched_than_were_listed(self) -> None:
+        reader = self.ready()
+
+        def page(count: int, *, token: str = "", start: int = 0) -> dict:
+            found = {"threads": [{"id": f"18c0ffee{n:08d}", "historyId": str(n)} for n in range(start, start + count)]}
+            return dict(found, nextPageToken=token) if token else found
+
+        repeat = {"threads": page(10)["threads"] + [{"id": "18c0ffee00000000"}, {"id": "bad id!"}]}
+        for name, pages, listed, cut in (
+                ("fewer than the cap", [page(4)], 4, False),
+                ("exactly the cap, nothing more", [page(10)], 10, False),
+                ("the cap with a next page", [page(10, token="page2")], 10, True),
+                ("the cap with items left on the page", [page(11)], 10, True),
+                ("only a repeat and a bad id left", [repeat], 10, False),
+                ("the page limit with a next page", [page(3, token="page2"), page(3, start=3, token="page3")], 6, True),
+                ("the page limit, then nothing more", [page(3, token="page2"), page(3, start=3)], 6, False)):
+            with self.subTest(name=name):
+                self.read_service.outcomes = list(pages)
+                with self.assertLogs(GMAIL_LOGGER, level="INFO"):
+                    found = reader.scan_ids(label="INBOX", days=14, max_threads=10)
+                self.assertEqual((len(found), found.cut), (listed, cut))
+
     def test_thread_metadata_never_asks_for_a_body_or_a_snippet(self) -> None:
         reader = self.ready()
         self.read_service.outcomes = [{"id": "18c0ffee00000001", "historyId": "9", "messages": []}]

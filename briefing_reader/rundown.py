@@ -876,13 +876,15 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
                   max_items: int = MAX_ITEMS, max_questions: int = MAX_QUESTIONS,
                   ignore_names: Sequence[str] = DEFAULT_IGNORE, inbox: Any = None,
                   todos: Sequence[Any] = (), calendar_read: bool = True,
-                  followups_read: bool = True) -> RundownRequest:
+                  followups_read: bool = True, followups_cut: bool = False) -> RundownRequest:
     """Everything one rundown needs, and the run's stdin with every piece of data fenced (see the module docs).
     ``inbox``: today's morning inbox run's InboxCounts (standing.inbox.latest_inbox_counts), None when it did not run.
     ``todos``: the Notion To-do's rows (todo_notion.NotionTodo; the store's, not only the frame's): its career actions
     are fenced as CAREER and kept on the request (ensure_career). ``calendar_read`` / ``followups_read`` False: the
     window's first calendar read / follow-up scan has not landed yet (request.blind; the cache key then has no
-    follow-up part, and cached_rundown may take a rundown of the same page made with the follow-ups read)."""
+    follow-up part, and cached_rundown may take a rundown of the same page made with the follow-ups read).
+    ``followups_cut``: more mail matched than the follow-up scan read, so the run is told that nobody listed is not
+    nobody waiting."""
     aware_now = now
     wall = _wall(now)
     today = wall.date()
@@ -991,6 +993,8 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
                     if career_lines else "")
                  + (" INBOX what the morning inbox run did overnight (Jarvis adds that sentence to the say himself)."
                     if inbox is not None else "")
+                 + (" FOLLOWUPS comes from the newest mail threads only, not all of them: never say that nobody is "
+                    "waiting on a reply or that he owes none." if followups_cut else "")
                  + " Answer with the JSON only."]
     prompt = "\n".join(intro) + "\n" + "\n\n".join(blocks) + "\n" + "\n".join(outro) + "\n"
     blind = frozenset(name for name, read in ((BLIND_CALENDAR, calendar_read), (BLIND_FOLLOWUPS, followups_read))

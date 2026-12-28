@@ -14,7 +14,7 @@ from typing import Any
 from briefing_reader.ask import cli
 from briefing_reader.ask.context import AccountInfo
 from briefing_reader.gcal import EventBrief, Guest
-from briefing_reader.gmail import MailReadError
+from briefing_reader.gmail import MailReadError, ScanIds
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "ask"
 HELP_TEXT = (FIXTURES / "help_2.1.293.txt").read_text(encoding="ascii")
@@ -414,7 +414,7 @@ class FakeScanReader(FakeReader):
         self.own_calls = 0
         self.log_name = f"Gmail reading ({alias})"
 
-    def scan_ids(self, *, label: str, days: int, max_threads: int) -> list[tuple[str, str]]:
+    def scan_ids(self, *, label: str, days: int, max_threads: int) -> ScanIds:
         self.lists.append((label, days, max_threads))
         error = self.errors.pop(f"list:{label}", None)
         if error is not None:
@@ -426,7 +426,8 @@ class FakeScanReader(FakeReader):
                 newest = max(int(message.get("internalDate") or 0) for message in messages)
                 found.append((newest, thread_id, str(data.get("historyId", ""))))
         found.sort(reverse=True)
-        return [(thread_id, history) for _newest, thread_id, history in found[:max_threads]]
+        return ScanIds([(thread_id, history) for _newest, thread_id, history in found[:max_threads]],
+                       cut=len(found) > max_threads)
 
     def thread_metadata(self, thread_id: str) -> dict:
         self.gets.append(thread_id)

@@ -493,6 +493,35 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(result.report.owed, 10)                 # R14
         self.assertEqual(result.report.listed, 150)
 
+    def test_the_report_says_when_a_list_was_cut_and_it_is_no_error(self) -> None:
+        settings = ProductivityConfig(enabled=True, scan_max_threads=20)
+        for name, threads, listed, cut in (
+                ("the inbox past its share", self.threads(25), 20, True),
+                ("exactly the limit", self.threads(20), 20, False),
+                ("fewer", self.threads(5), 5, False),
+                ("sent alone past its third", self.threads(8, label="SENT"), 6, True),
+                ("sent at its third exactly", self.threads(6, label="SENT"), 6, False)):
+            with self.subTest(name=name):
+                result = self.scan(MailScanner(sleep=lambda _s: None), scan_reader(threads), settings=settings)
+                report = result.report
+                self.assertEqual((report.listed, report.fetched, report.cut), (listed, listed, cut))
+                self.assertEqual((report.partial, report.problem, report.scanned), (False, "", True))
+                view = make_view(result.items, reports=(report,))
+                self.assertEqual((view.cut_read, view.partial), (listed if cut else 0, False))
+
+    def test_one_cut_account_cuts_the_view_and_a_plain_list_counts_as_whole(self) -> None:
+        cut = followups.ScanReport("work", listed=20, cut=True)
+        whole = followups.ScanReport("school", listed=3)
+        self.assertEqual(make_view([], reports=(whole, cut)).cut_read, 23)
+        self.assertEqual(make_view([], reports=(whole,)).cut_read, 0)
+
+        class PlainReader(FakeScanReader):
+            def scan_ids(self, **kwargs):
+                return list(super().scan_ids(**kwargs))
+
+        result = self.scan(MailScanner(sleep=lambda _s: None), PlainReader("work", meta=self.threads(200)))
+        self.assertEqual((result.report.listed, result.report.cut), (150, False))
+
     def test_identity_change_clears_but_a_token_refresh_does_not(self) -> None:
         reader = scan_reader(self.threads(2))
         scanner = MailScanner(sleep=lambda _s: None)

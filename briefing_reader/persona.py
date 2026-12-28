@@ -1296,6 +1296,13 @@ FOLLOWUPS_I_OWE_UNSURE_TEXT = ("I saw nothing waiting on your answer, {sir}, but
 FOLLOWUPS_UNREAD = " (partial - not all your mail could be read)"
 FOLLOWUPS_UNSURE_TEXT = ("I saw nothing waiting on you or on anyone else, {sir}, but I couldn't read all your mail "
                          "(checked {at})")
+# A list cut at the newest threads (followups.FollowupView.cut_read): more mail matched than was read.
+FOLLOWUPS_CUT_IN = " in the newest {threads} I read"
+FOLLOWUPS_CUT_NONE_TEXT = ("I saw nothing waiting on you or on anyone else in the newest {threads} I read, {sir}; "
+                           "older mail wasn't read (checked {at})")
+FOLLOWUPS_I_OWE_CUT_NONE_TEXT = ("I saw nothing waiting on your answer in the newest {threads} I read, {sir}; "
+                                 "older mail wasn't read (checked {at})")
+FOLLOWUPS_CUT_EMPTY = "Nothing seen waiting in the newest {threads}; older mail wasn't read"
 FOLLOWUPS_TOO_NEW = " Mail from the last {hours} isn't counted yet."   # too new to be listed (waiting_after_hours)
 FOLLOWUPS_NAMED = 3           # people named in that answer; the rest are "and others"
 FOLLOWUPS_NAME_CAP = 40       # a sender's display name is their own text: one line, cut short
@@ -1385,19 +1392,34 @@ def _too_new(hours: int, nothing: bool, window_days: int | None) -> str:
 
 def followups_text(waiting: int, owed: int, at: datetime | None, address: str = "sir", *, partial: bool = False,
                    unread: bool = False, hour24: bool = False, window_days: int | None = None,
-                   too_new_hours: int = 0) -> str:
+                   too_new_hours: int = 0, capped_waiting: bool = False, capped_owed: bool = False,
+                   cut_read: int = 0) -> str:
     """A typed "follow-ups" with a list (R45): "3 threads wait on your answer and 1 on someone else's
     (checked 10:41 AM)." / "Nothing waits on you or on anyone else, sir (checked 10:41 AM)."; a
     partial scan adds "(partial - Gmail asked me to slow down)". ``window_days``: the question's own time
     window ("last 3 weeks"), said as "(last 21 days)". ``unread``: any other mail not read - with no thread found,
-    that (or ``partial``) is never "nothing waits". ``too_new_hours``: see _too_new."""
+    that (or ``partial``) is never "nothing waits". ``too_new_hours``: see _too_new. ``capped_waiting`` /
+    ``capped_owed``: the list holds no more rows of that kind (followups.SHOWN_MAX): "at least". ``cut_read``: not 0
+    when more mail matched than was read (the threads read): "at least", and never "nothing waits"."""
     checked = clock_text(at, hour24) if at is not None else "just now"
+    newest = _threads(cut_read)
     if waiting or owed:
         verb = "waits" if waiting == 1 else "wait"
-        text = f"{_threads(waiting)} {verb} on your answer and {owed} on someone else's (checked {checked})"
+        mine = f"{'At least ' if capped_waiting or cut_read else ''}{_threads(waiting)} {verb} on your answer"
+        least = "at least " if capped_owed or cut_read else ""
+        if cut_read and not waiting:       # of a cut list a 0 is not known
+            text = f"I saw nothing waiting on your answer and {least}{_threads(owed)} waiting on someone else's"
+        elif cut_read and not owed:
+            text = f"{mine} and I saw nothing waiting on someone else's"
+        else:
+            text = f"{mine} and {least}{owed} on someone else's"
+        if cut_read and not (partial or unread):       # (a failed read is said in its own words, below)
+            text += FOLLOWUPS_CUT_IN.replace("{threads}", newest)
+        text += f" (checked {checked})"
     else:
-        template = FOLLOWUPS_UNSURE_TEXT if partial or unread else FOLLOWUPS_NONE_TEXT
-        text = with_address(template.replace("{at}", checked), address)
+        template = (FOLLOWUPS_UNSURE_TEXT if partial or unread
+                    else FOLLOWUPS_CUT_NONE_TEXT if cut_read else FOLLOWUPS_NONE_TEXT)
+        text = with_address(template.replace("{threads}", newest).replace("{at}", checked), address)
     window = f" (last {window_days} day{'' if window_days == 1 else 's'})" if window_days else ""
     note = FOLLOWUPS_PARTIAL if partial else FOLLOWUPS_UNREAD if unread and (waiting or owed) else ""
     return text + window + note + "." + _too_new(too_new_hours, not (waiting or owed), window_days)
@@ -1405,12 +1427,12 @@ def followups_text(waiting: int, owed: int, at: datetime | None, address: str = 
 
 def followups_i_owe_text(names: Sequence[str], at: datetime | None, address: str = "sir", *, partial: bool = False,
                          unread: bool = False, hour24: bool = False, window_days: int | None = None,
-                         too_new_hours: int = 0, capped: bool = False) -> str:
+                         too_new_hours: int = 0, capped: bool = False, cut_read: int = 0) -> str:
     """A typed "do I owe anyone an email?": "2 threads wait on your answer: Ana Lima and Ben Fu (checked
     10:41 AM)." ``names``: one per waiting thread, as the list shows it, oldest first. ``partial``: Gmail asked to
     slow down; ``unread``: any other mail not read - with no thread found, that is never "nothing waits".
     ``too_new_hours``: see _too_new. ``capped``: the list holds no more rows than these (followups.SHOWN_MAX), so
-    more may wait ("At least 20 threads ...")."""
+    more may wait ("At least 20 threads ..."). ``cut_read``: as in followups_text."""
     checked = clock_text(at, hour24) if at is not None else "just now"
     if names:
         shown = list(dict.fromkeys(" ".join(str(name or "").split())[:FOLLOWUPS_NAME_CAP].strip() for name in names))
@@ -1419,11 +1441,14 @@ def followups_i_owe_text(names: Sequence[str], at: datetime | None, address: str
             shown = shown[:FOLLOWUPS_NAMED] + ["others"]
         people = ", ".join(shown[:-1]) + " and " + shown[-1] if len(shown) > 1 else "".join(shown)
         verb = "waits" if len(names) == 1 and not capped else "wait"
-        text = (f"{'At least ' if capped else ''}{_threads(len(names))} {verb} on your answer"
+        read = (FOLLOWUPS_CUT_IN.replace("{threads}", _threads(cut_read))
+                if cut_read and not (partial or unread) else "")
+        text = (f"{'At least ' if capped or cut_read else ''}{_threads(len(names))} {verb} on your answer{read}"
                 f"{': ' if people else ''}{people} (checked {checked})")
     else:
-        template = FOLLOWUPS_I_OWE_UNSURE_TEXT if partial or unread else FOLLOWUPS_I_OWE_NONE_TEXT
-        text = with_address(template.replace("{at}", checked), address)
+        template = (FOLLOWUPS_I_OWE_UNSURE_TEXT if partial or unread
+                    else FOLLOWUPS_I_OWE_CUT_NONE_TEXT if cut_read else FOLLOWUPS_I_OWE_NONE_TEXT)
+        text = with_address(template.replace("{threads}", _threads(cut_read)).replace("{at}", checked), address)
     window = f" (last {window_days} day{'' if window_days == 1 else 's'})" if window_days else ""
     note = FOLLOWUPS_PARTIAL if partial else FOLLOWUPS_UNREAD if unread and names else ""
     return text + window + note + "." + _too_new(too_new_hours, not names, window_days)
@@ -1451,11 +1476,20 @@ def followups_not_started_text(address: str = "sir") -> str:
     return with_address(FOLLOWUPS_NOT_STARTED_TEXT, address)
 
 
-def followups_meta(waiting: int, owed: int) -> str:
-    """"3 waiting . 1 owed" (the section's meta; counts only)."""
-    return f"{waiting} waiting {DOT} {owed} owed"
+def followups_meta(waiting: int, owed: int, cut_read: int = 0) -> str:
+    """"3 waiting . 1 owed" (the section's meta; counts only). ``cut_read``: as in followups_text - the counts are of
+    the newest threads only ("3 waiting . 1 owed . newest 147 read")."""
+    text = f"{waiting} waiting {DOT} {owed} owed"
+    return f"{text} {DOT} newest {cut_read} read" if cut_read else text
 
 
-def followups_activity(waiting: int, owed: int) -> str:
-    """ACTIVITY's row after a scan: "Follow-ups: 3 waiting, 1 owed" (counts only)."""
-    return f"Follow-ups: {waiting} waiting, {owed} owed"
+def followups_cut_empty(cut_read: int) -> str:
+    """In place of "Nothing waits on you" while more mail matched than was read."""
+    return FOLLOWUPS_CUT_EMPTY.replace("{threads}", _threads(cut_read))
+
+
+def followups_activity(waiting: int, owed: int, cut_read: int = 0) -> str:
+    """ACTIVITY's row after a scan: "Follow-ups: 3 waiting, 1 owed" (counts only; ``cut_read``: of the newest
+    threads only)."""
+    text = f"Follow-ups: {waiting} waiting, {owed} owed"
+    return f"{text} in the newest {_threads(cut_read)}" if cut_read else text

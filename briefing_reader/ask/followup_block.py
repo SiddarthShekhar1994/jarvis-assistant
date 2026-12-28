@@ -51,6 +51,9 @@ FOLLOWUPS_NOTE = ("Jarvis's follow-up list: the same rows the board shows, heade
                   "follow-ups, who is waiting and who owes a reply, and do not contradict it.")
 INCOMPLETE_NOTE = ("This list is incomplete: not all of the mail could be read (the scan was partial or failed). Say so. "
                    "Never say that nobody is waiting or that the owner owes nobody a reply.")
+CUT_NOTE = ("This list is incomplete: only the newest {count} thread(s) of the mail were read, not the older ones. "
+            "Say so, and give any count as \"at least\". Never say that nobody is waiting or that the owner "
+            "owes nobody a reply.")
 
 
 def about_followups(command: str) -> bool:
@@ -79,6 +82,7 @@ class FollowupsContext:
     left_out: int = 0         # rows past MAX_ROWS
     note: str = ""            # why there are no rows / a limit ("" when none)
     incomplete: bool = False  # part of the mail was not read (a partial or failed scan): never "nobody"
+    cut_read: int = 0         # not 0: more mail matched than was read (the threads read): never "nobody"
 
     def __repr__(self) -> str:
         return f"FollowupsContext({len(self.rows)} row(s), {self.days} d, {self.left_out} left out)"
@@ -113,7 +117,8 @@ def followups_context(view: Any, days: int, *, note: str = "", now: datetime | N
     with more rows gives up the rest, each keeps up to half), oldest first as the board has them. ``days``: the
     window the rows cover. ``note``: a line to say first (a window wider than the rows ...). ``now``: the app's
     clock (the days since each row's deciding message, as the board counts them). A list that is off or has
-    no scan yet has no rows and says so; one whose scan reports say partial or not scanned is ``incomplete``."""
+    no scan yet has no rows and says so; one whose scan reports say partial or not scanned is ``incomplete``, and
+    one whose lists were cut carries how many threads were read (``cut_read``)."""
     if view is None or getattr(view, "off", False):
         return FollowupsContext(days=days, note=NOT_AVAILABLE)
     waiting, owed = tuple(getattr(view, "waiting", ())), tuple(getattr(view, "owed", ()))
@@ -125,7 +130,7 @@ def followups_context(view: Any, days: int, *, note: str = "", now: datetime | N
         note = note or NOT_AVAILABLE
     incomplete = any(getattr(report, "partial", False) or not getattr(report, "scanned", True)
                      for report in getattr(view, "reports", ()))
-    return FollowupsContext(rows, days, left_out, note, incomplete)
+    return FollowupsContext(rows, days, left_out, note, incomplete, int(getattr(view, "cut_read", 0) or 0))
 
 
 def readable_followups(context: FollowupsContext | None, accounts: Any) -> FollowupsContext | None:
@@ -153,12 +158,14 @@ def followups_text(context: FollowupsContext) -> str:
         lines.append(_text(context.note, 300))
     if context.incomplete:
         lines.append(INCOMPLETE_NOTE)
+    elif context.cut_read:
+        lines.append(CUT_NOTE.replace("{count}", str(int(context.cut_read))))
     for row in context.rows:
         row = replace(row, subject=guard.scrub_secrets(row.subject)[0])
         who = _text(row.who, NAME_CAP)
         lines.append(" | ".join((f"kind={row.kind}", f"who={who}" + (f" ({row.address})" if row.address else ""),
                                  f"subject={_text(row.subject, SUBJECT_CAP) or '(no subject)'}", f"days={row.days}")))
-    if not context.rows and not context.note and not context.incomplete:
+    if not context.rows and not context.note and not context.incomplete and not context.cut_read:
         lines.append("none: nobody is waiting and the owner owes nobody a reply in that time.")
     if context.left_out > 0:
         lines.append(f"[{context.left_out} more row(s) left out]")

@@ -760,5 +760,137 @@ class TypedAndMenuTests(FollowupsAppCase):
         self.assertFalse(app.c.window.reading.followups_available())
 
 
+def noise_threads(count: int, *, days: float = 4.0, start: int = 0) -> dict:
+    """``count`` inbox threads from a no-reply sender (read, never listed), ``days`` old."""
+    return {f"thrnoise{n:03d}": gmail_thread(f"thrnoise{n:03d}", [gmail_message(
+        f"msgnoise{n:03d}", sender="no-reply@example.org", to=OWN, subject=f"Zq7subj Notice {n}", body="Automatic.",
+        msgid=f"<CAN{n}@mail.example.org>", at_ms=at_ms(days + n / 1000))]) for n in range(start, start + count)}
+
+
+class DatedScanReader(FakeScanReader):
+    """FakeScanReader that lists only the threads inside the asked days, as Gmail's newer_than does."""
+
+    def scan_ids(self, *, label: str, days: int, max_threads: int):
+        every = self.meta
+        self.meta = {key: data for key, data in every.items()
+                     if max(int(message["internalDate"]) for message in data["messages"]) >= at_ms(days)}
+        try:
+            return super().scan_ids(label=label, days=days, max_threads=max_threads)
+        finally:
+            self.meta = every
+
+
+class CutListTests(FollowupsAppCase):
+    """2026-12-27: a list cut at its cap never says that nobody waits, and its counts never sound complete."""
+
+    CAP = "scan_max_threads = 20"
+    typed, lists, last = BoardFollowupTests.typed, BoardFollowupTests.lists, BoardFollowupTests.last
+    READ = "in the newest 20 threads I read"
+
+    def reader_of(self, threads: dict, alias: str = "work") -> FakeScanReader:
+        return DatedScanReader(alias, threads, meta=dict(threads), own=(OWN,), confirmed=OWN)
+
+    def answer(self, question: str) -> str:
+        self.c._on_followups_route(question)
+        settle()
+        return self.entries()[-1].entry[2]
+
+    def test_cut_with_rows(self) -> None:
+        self.make(reader=self.reader_of({"thrwait001": waiting_thread(), **noise_threads(25)}), extra=self.CAP)
+        self.scan()
+        answer = self.answer("do I owe anyone an email?")
+        self.assertTrue(answer.startswith(f"At least 1 thread waits on your answer {self.READ}: Ana Fu (checked "),
+                        answer)
+        answer = self.answer("any follow-ups?")
+        self.assertTrue(answer.startswith("At least 1 thread waits on your answer and I saw nothing waiting on someone "
+                                          f"else's {self.READ} (checked "), answer)
+        self.assertNotIn("partial", answer)
+        self.assertNotIn("couldn't read", answer)
+        self.assertIn("1 waiting \u00b7 0 owed \u00b7 newest 20 read \u00b7 updated ", self.panel.followups_meta.text())
+        self.assertEqual(self.c._context_facts().replies_more, True)
+        self.assertEqual(self.c._mode_inputs().followup_cut, True)
+
+    def test_cut_with_none(self) -> None:
+        self.make(reader=self.reader_of(noise_threads(25)), extra=self.CAP)
+        self.scan()
+        for question, start in (
+                ("do I owe anyone an email?", f"I saw nothing waiting on your answer {self.READ}, sir;"),
+                ("any follow-ups?", f"I saw nothing waiting on you or on anyone else {self.READ}, sir;")):
+            with self.subTest(question=question):
+                answer = self.answer(question)
+                self.assertTrue(answer.startswith(start), answer)
+                self.assertNotIn("Nothing waits", answer)
+        self.assertEqual(self.panel.followups_empty.text(),
+                         "Nothing seen waiting in the newest 20 threads; older mail wasn't read")
+        activity = [row[2] for row in self.reading.activity.entries()]
+        self.assertIn("Follow-ups: 0 waiting, 0 owed in the newest 20 threads", activity)
+        # What the planner, the day plan and the morning rundown are handed says so too.
+        self.assertEqual(self.c._ask_followups("who is waiting on me?").cut_read, 20)
+        self.assertEqual(self.c._mode_inputs().followup_cut, True)
+        self.assertIn("never say that nobody is waiting", self.c.rundown._request(self.c._briefing).prompt)
+
+    def test_exactly_at_the_limit_is_not_cut(self) -> None:
+        self.make(reader=self.reader_of(noise_threads(20)), extra=self.CAP)
+        self.scan()
+        answer = self.answer("do I owe anyone an email?")
+        self.assertTrue(answer.startswith("Nothing waits on your answer, sir (checked "), answer)
+        self.assertEqual(self.panel.followups_empty.text(), "Nothing waits on you")
+        self.assertEqual(self.c._mode_inputs().followup_cut, False)
+
+    def test_one_account_cut_and_one_not(self) -> None:
+        self.reader = self.reader_of(noise_threads(25))
+        school = self.reader_of(noise_threads(2, start=100), "school")
+        app = AppHarness(self, readers={"work": self.reader, "school": school}, productivity=True, prod_extra=self.CAP)
+        app.reading(autoplay=False)
+        app.c.ask.start()
+        self.assertTrue(wait_for(lambda: app.c.ask.ready is not None), "readiness checked")
+        self.app, self.c, self.reading = app, app.c, app.c.window.reading
+        self.panel = self.reading.followups_stage
+        self.scan()
+        self.assertEqual([report.cut for report in self.c.productivity.followups().reports], [False, True])
+        answer = self.answer("do I owe anyone an email?")
+        self.assertTrue(answer.startswith("I saw nothing waiting on your answer in the newest 22 threads I read, sir;"),
+                        answer)
+
+    def test_a_wider_window_that_was_cut(self) -> None:
+        threads = {**noise_threads(15), **noise_threads(20, days=17, start=100)}
+        self.make(reader=self.reader_of(threads), extra=self.CAP)
+        self.scan()
+        answer = self.answer("do I owe anyone an email from the last 3 weeks?")       # 21 days list up to 30
+        self.assertTrue(answer.startswith("I saw nothing waiting on your answer in the newest 30 threads I read, sir;"),
+                        answer)
+        self.assertIn("(last 21 days)", answer)
+        answer = self.answer("do I owe anyone an email?")                              # today's list is whole
+        self.assertTrue(answer.startswith("Nothing waits on your answer, sir (checked "), answer)
+
+    def test_a_typed_count_stops_at_the_rows_shown_and_says_at_least(self) -> None:
+        threads = {f"thrmany{n:03d}": gmail_thread(f"thrmany{n:03d}", [gmail_message(
+            f"msgmany{n:03d}", sender=f"Person {n} <person{n}@example.org>", to=OWN, subject=f"Zq7subj Question {n}",
+            body="Can you confirm?", msgid=f"<CAM{n}@mail.example.org>", at_ms=at_ms(3 + n / 1000))])
+            for n in range(22)}
+        self.make(reader=self.reader_of(threads))
+        self.scan()
+        answer = self.answer("any follow-ups?")
+        self.assertTrue(answer.startswith("At least 20 threads wait on your answer and 0 on someone else's (checked "),
+                        answer)
+
+    def test_the_board_frame_of_a_cut_list(self) -> None:
+        self.boards: list = []
+        threads = {"thrwait001": waiting_thread(), **noise_threads(25)}
+        self.make(reader=self.reader_of(threads), extra=self.CAP,
+                  board_factory=board_fakes.stand_in_factory(self.boards))
+        self.reading.set_tab(ui.SCREEN_HOME)
+        self.scan()
+        self.typed("any follow-ups?")
+        (frame,) = self.lists()
+        frame_id, ref = frame["id"], frame["body"]["rows"][0]["ref"]
+        self.assertEqual(frame["meta"], "1 waiting \u00b7 0 owed \u00b7 newest 20 read")
+        self.assertTrue(self.c.productivity.hide(ref, days=None))
+        settle()
+        frame = self.last(frame_id)
+        self.assertEqual((frame["status_text"], frame["body"]["rows"]),
+                         ("Nothing seen waiting in the newest 20 threads; older mail wasn't read", []))
+
+
 if __name__ == "__main__":
     unittest.main()

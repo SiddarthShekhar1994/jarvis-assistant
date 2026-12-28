@@ -1030,6 +1030,54 @@ class FollowupSentenceTests(unittest.TestCase):
                 "I saw nothing waiting on your answer, sir, but I couldn't read all your mail (checked 10:41 AM)"))
         self.assertEqual(persona.followups_confirm_text("work"), 'Confirm which Google account "work" is first.')
 
+    def test_a_cut_list_never_sounds_complete(self) -> None:
+        at = datetime(2026, 10, 10, 10, 41)
+        read = "in the newest 147 threads I read"
+        self.assertEqual(persona.followups_text(0, 0, at, "sir", cut_read=147),
+                         f"I saw nothing waiting on you or on anyone else {read}, sir; older mail wasn't read "
+                         "(checked 10:41 AM).")
+        self.assertEqual(persona.followups_text(3, 1, at, "sir", cut_read=147),
+                         f"At least 3 threads wait on your answer and at least 1 on someone else's {read} "
+                         "(checked 10:41 AM).")
+        self.assertEqual(persona.followups_text(1, 0, at, "sir", cut_read=147),
+                         f"At least 1 thread waits on your answer and I saw nothing waiting on someone else's {read} "
+                         "(checked 10:41 AM).")
+        self.assertEqual(persona.followups_text(0, 2, at, "sir", cut_read=147, window_days=21),
+                         "I saw nothing waiting on your answer and at least 2 threads waiting on someone else's "
+                         f"{read} (checked 10:41 AM) (last 21 days).")
+        self.assertEqual(persona.followups_i_owe_text([], at, "sir", cut_read=147),
+                         f"I saw nothing waiting on your answer {read}, sir; older mail wasn't read "
+                         "(checked 10:41 AM).")
+        self.assertEqual(persona.followups_i_owe_text(["Ana Lima"], at, "sir", cut_read=147),
+                         f"At least 1 thread waits on your answer {read}: Ana Lima (checked 10:41 AM).")
+        self.assertEqual(persona.followups_i_owe_text(["Ana", "Ben"], at, "sir", cut_read=147),
+                         f"At least 2 threads wait on your answer {read}: Ana and Ben (checked 10:41 AM).")
+        # A failed read keeps its own words; the counts still don't sound complete.
+        self.assertEqual(persona.followups_text(0, 0, at, "sir", unread=True, cut_read=147),
+                         persona.followups_text(0, 0, at, "sir", unread=True))
+        self.assertEqual(persona.followups_i_owe_text([], at, "sir", partial=True, cut_read=147),
+                         persona.followups_i_owe_text([], at, "sir", partial=True))
+        self.assertEqual(persona.followups_text(2, 0, at, "sir", unread=True, cut_read=147),
+                         "At least 2 threads wait on your answer and I saw nothing waiting on someone else's "
+                         "(checked 10:41 AM) (partial - not all your mail could be read).")
+
+    def test_a_count_that_stops_at_the_rows_shown_says_at_least(self) -> None:
+        at = datetime(2026, 10, 10, 10, 41)
+        self.assertEqual(persona.followups_text(20, 3, at, "sir", capped_waiting=True),
+                         "At least 20 threads wait on your answer and 3 on someone else's (checked 10:41 AM).")
+        self.assertEqual(persona.followups_text(0, 20, at, "sir", capped_owed=True),
+                         "0 threads wait on your answer and at least 20 on someone else's (checked 10:41 AM).")
+
+    def test_the_short_followups_words_of_a_cut_list(self) -> None:
+        self.assertEqual(persona.followups_cut_empty(147),
+                         "Nothing seen waiting in the newest 147 threads; older mail wasn't read")
+        self.assertEqual(persona.followups_meta(2, 1, 147), f"2 waiting {persona.DOT} 1 owed {persona.DOT} "
+                                                            "newest 147 read")
+        self.assertLessEqual(len(persona.followups_meta(20, 20, 600)), 40)     # board.protocol.META_CAP
+        self.assertEqual(persona.followups_activity(0, 1, 147),
+                         "Follow-ups: 0 waiting, 1 owed in the newest 147 threads")
+        self.assertEqual(persona.followups_activity(0, 1), "Follow-ups: 0 waiting, 1 owed")
+
 
 if __name__ == "__main__":
     unittest.main()

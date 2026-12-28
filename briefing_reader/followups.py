@@ -212,11 +212,12 @@ class ScanReport:
     problem: str = ""
     duration_ms: int = 0
     hidden: int = 0
+    cut: bool = False       # Gmail had more threads than were listed (not an error: the newest ones were read)
 
     def __repr__(self) -> str:
         return (f"ScanReport({self.alias}, listed {self.listed}, fetched {self.fetched}, cached {self.cached}, "
                 f"{self.waiting} waiting, {self.owed} owed, {'partial' if self.partial else 'whole'}"
-                f"{', ' + self.problem if self.problem else ''})")
+                f"{', cut' if self.cut else ''}{', ' + self.problem if self.problem else ''})")
 
     @property
     def scanned(self) -> bool:
@@ -248,6 +249,14 @@ class FollowupView:
     @property
     def partial(self) -> bool:
         return any(report.partial for report in self.reports)
+
+    @property
+    def cut_read(self) -> int:
+        """The threads read, when an account had more than were listed (ScanReport.cut); 0 when every list is whole.
+        Not 0: the rows are not all there may be, so nothing may say that nobody waits."""
+        if not any(report.cut for report in self.reports):
+            return 0
+        return max(1, sum(report.listed for report in self.reports))
 
     @property
     def rows(self) -> tuple[FollowupItem, ...]:
@@ -777,7 +786,7 @@ class MailScanner:
         _step_fields(step, days, budget)
         listed: list[tuple[str, str]] = []
         per_label: dict[str, int] = {}
-        partial, stop = False, ""
+        partial, stop, cut = False, "", False
         try:
             # A refusal of the own-address read stops the account like any other refused read (R19).
             own = own | {address.casefold() for address in reader.own_addresses()}
@@ -789,6 +798,7 @@ class MailScanner:
                 left = max(1, budget // 3) if label == "SENT" else max(1, budget - per_label.get("SENT", 0))
                 ids = reader.scan_ids(label=label, days=days, max_threads=left)
                 per_label[label] = len(ids)
+                cut = cut or bool(getattr(ids, "cut", False))     # (a plain list counts as whole)
                 seen = {thread_id for thread_id, _history in listed}
                 listed += [(thread_id, history) for thread_id, history in ids if thread_id not in seen]
         except GmailError as exc:
@@ -849,7 +859,7 @@ class MailScanner:
                             waiting=sum(1 for item in items if item.kind == WAITING),
                             owed=sum(1 for item in items if item.kind == OWED), skipped=skipped, partial=partial,
                             problem=stop, duration_ms=int((self._monotonic() - started) * 1000),
-                            hidden=len(hidden_items))
+                            hidden=len(hidden_items), cut=cut)
         self._log(reader, report, per_label)
         _step_done(step, report, per_label)
         return ScanResult(items, hidden_items, report, participants)
@@ -1072,7 +1082,7 @@ def _step_done(step: Any, report: ScanReport, per_label: Mapping[str, int]) -> N
                       summary=problem_words(report.problem))
             return
         listed = ", ".join(f"{label} {count}" for label, count in per_label.items()) or "nothing"
-        step.field("Listed", listed)
+        step.field("Listed", listed + (" (more matched than were listed)" if report.cut else ""))
         step.field("Read", f"{report.fetched} header set(s); {report.cached} unchanged (not read again)")
         step.field("Kept", f"{report.waiting} waiting on you, {report.owed} owed to you"
                            + (f", {report.hidden} hidden" if report.hidden else ""))

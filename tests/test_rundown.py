@@ -822,5 +822,17 @@ class BriefingConfigTests(unittest.TestCase):
         self.assertTrue(any("briefing.speed" in line for line in logs.output))
 
 
+class CutFollowupTests(unittest.TestCase):
+    def test_a_cut_follow_up_list_tells_the_run_never_to_say_nobody_waits(self) -> None:
+        note = "never say that nobody is waiting on a reply or that he owes none."
+        for rows in ((), (SimpleNamespace(who="Ana Fu", subject="Budget", kind="waiting", hours=30),)):
+            with self.subTest(rows=len(rows)):
+                cut = request(followups=rows, followups_cut=True)
+                self.assertIn(note, cut.prompt)
+                self.assertEqual(cut.prompt.count(note), 1)
+                self.assertNotIn(note, request(followups=rows).prompt)
+                self.assertEqual(cut.cache_key, request(followups=rows).cache_key)   # a kept rundown still counts
+
+
 if __name__ == "__main__":
     unittest.main()

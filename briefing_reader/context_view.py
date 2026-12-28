@@ -20,7 +20,8 @@ Data
     ``meeting``: (start, title) of the next timed meeting today; ``thread``: (who, subject) of the oldest thread
     waiting on the owner; ``deadline``: (due label, title) of the nearest deadline ("TODAY 5:00 PM" as
     agenda.due_label gives it) and its spoken ``deadline_at`` (a time today, or None); ``approvals``: cards
-    waiting for his OK; ``replies``: threads waiting on him. ``repr`` carries counts only.
+    waiting for his OK; ``replies``: threads waiting on him (``replies_more``: more may wait, said "at least").
+    ``repr`` carries counts only.
 ``context_tiles(facts) -> list[TileInfo]``
     The tiles in the order Jarvis mentions them (meeting, thread, deadline, approvals).
 ``spoken_context(facts, address="") -> str``
@@ -107,6 +108,7 @@ class ContextFacts:
     approvals: int = 0
     replies: int = 0
     record: bool = False                 # meeting recording is on (and nothing records): the meeting tile's Record
+    replies_more: bool = False           # more mail matched than was read: ``replies`` is a minimum
 
     def __repr__(self) -> str:
         return (f"ContextFacts(meeting={self.meeting is not None}, thread={self.thread is not None}, "
@@ -185,7 +187,8 @@ def spoken_context(facts: ContextFacts, address: str = "") -> str:
     if facts.meeting is not None:
         parts.append(f"your next meeting is at {spoken_clock(facts.meeting[0])}")
     if facts.replies > 0:
-        parts.append(_count_phrase(facts.replies, "reply is", "replies are") + " waiting")
+        least = "at least " if facts.replies_more else ""
+        parts.append(least + _count_phrase(facts.replies, "reply is", "replies are") + " waiting")
     if facts.deadline_at is not None and len(parts) < 2:
         parts.append(f"a deadline is due at {spoken_clock(facts.deadline_at)}")
     approvals = ""
