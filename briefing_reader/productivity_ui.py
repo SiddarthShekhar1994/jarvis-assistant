@@ -169,6 +169,7 @@ class _RefetchJob:
     row_id: str = field(default="", repr=False)
     reason: str = ""
     step: Any = field(default=None, repr=False, compare=False)
+    days: int | None = None      # a row of the wider list alone: read with that list's window, not scan_days
 
     def __repr__(self) -> str:
         return f"_RefetchJob({self.seq}, {self.reason})"
@@ -270,7 +271,7 @@ class _ProdWorker:
         result = None
         if scanner is not None and reader is not None:
             result = scanner.refetch(job.alias, job.thread_id, reader, now=self._now(), settings=self.settings,
-                                     known=self.known, hidden=self.hidden, step=job.step)
+                                     known=self.known, hidden=self.hidden, step=job.step, days=job.days)
         self._emit("refetched", job.seq, result)
 
     def _reader(self, alias: str) -> Any:
@@ -1150,12 +1151,20 @@ class ProductivityController(QObject):
         return {key: tuple(sorted(refs, key=lambda ref: ref.last_at, reverse=True)) for key, refs in merged.items()}
 
     def item(self, row_id: str) -> FollowupItem | None:
-        """The row behind an opaque row id (None: rescanned away, 8.5)."""
-        for rows in (*self._items.values(), *self._hidden_items.values(), *self._wide_items.values()):
+        """The row behind an opaque row id (None: rescanned away, 8.5). While the wider list is shown its copy of a
+        thread comes first: it can be newer than today's (a message came after today's scan)."""
+        today = (*self._items.values(), *self._hidden_items.values())
+        wide = tuple(self._wide_items.values())
+        for rows in ((*wide, *today) if self._wide_shown() else (*today, *wide)):
             for item in rows:
                 if item.row_id == row_id:
                     return item
         return None
+
+    def _wide_shown(self) -> bool:
+        """The list shown now is the wider scan's (a typed window longer than scan_days, and that scan has run)."""
+        days = self._window_days()
+        return days is not None and days > self._base_days() and self._wide_covers >= days
 
     def listed(self, row_id: str) -> bool:
         """The row is in the list shown now (a typed question's window included): not hidden, not aged out, not gone."""
@@ -1240,8 +1249,11 @@ class ProductivityController(QObject):
         if not self.scan_on() or scanner.stopped(item.alias) or self._safe_signing_in():
             return False      # off, refused until the next sign-in, or a sign-in is open: no read (R19)
         self._scan_seq += 1
+        today = any(row.row_id == row_id for row in self._items.get(item.alias, ()))
+        wide_only = not today and any(row.row_id == row_id for row in self._wide_items.get(item.alias, ()))
+        days = self._wide_covers if wide_only and self._wide_covers > self._base_days() else None
         job = _RefetchJob(self._scan_seq, item.alias, item.thread_id, row_id, reason,
-                          self._live_refetch_step(item.alias, reason))
+                          self._live_refetch_step(item.alias, reason), days=days)
         self._refetches[job.seq] = job
         self._checking.add(row_id)
         logger.info("Follow-ups: a thread checked again (%s)", reason)

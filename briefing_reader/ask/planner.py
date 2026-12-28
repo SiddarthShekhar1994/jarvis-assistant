@@ -3741,7 +3741,7 @@ class AskPlanner:
         step.note("Sent to Gmail (read only)")
         notes: list[str] = []
         candidates: list[MailThread] = []
-        listed = guarded = matched = 0
+        listed = guarded = matched = read = 0
         ran = more = False
         for alias in aliases:
             reader = self.sources.reader(alias)
@@ -3768,6 +3768,7 @@ class AskPlanner:
                 thread = self._read_thread(alias, thread_id, notes, live, WHY_SEARCH, threads_shown)
                 if thread is None:
                     continue
+                read += 1
                 if _bulk_thread(thread):
                     listed += 1
                     continue
@@ -3784,9 +3785,14 @@ class AskPlanner:
         if len(candidates) > len(found):
             step.note(f"{RECENT_KEEP}-thread limit reached")
         if not found:
-            note = (notes[0] if notes and not ran
-                    else "Jarvis found no email from a person in your inbox in "
-                         + ("the last 7 days" if span is None else "that period"))
+            if notes and not ran:
+                note = notes[0]
+            elif span is not None and (more or matched > read):   # only the newest few of that period were read
+                note = (f"Jarvis read only the newest {read} of {matched}{'+' if more else ''} emails in that period "
+                        "and none of them was from a person; the older ones were not read")
+            else:
+                note = ("Jarvis found no email from a person in your inbox in "
+                        + ("the last 7 days" if span is None else "that period"))
             step.done(STATUS_WARN, status_text="NOTHING FOUND" if ran else "", summary=note)
             return note, [], query if ran else "", None
         step.done(STATUS_OK, summary=f"{_count_words(len(found), 'thread')} kept")

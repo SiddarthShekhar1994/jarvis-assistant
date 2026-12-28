@@ -569,10 +569,20 @@ FORCED = {
     "who has emailed me about jobs this week": "after:2026/10/05",
     "who's emailed me about jobs in the last month": "after:2026/09/07",
     "who\u2019s emailed me today": "after:2026/10/07",
+    # asked yes / no (the fourth review): the subject emailed, wrote or replied to him
+    "did anyone email me about jobs in the last month?": "after:2026/09/07",
+    "did Ana email me in the last 2 weeks?": "after:2026/09/23",
+    "has anyone emailed me in the last 2 weeks?": "after:2026/09/23",
+    "did anyone reply to me in the last week?": "after:2026/09/30",
+    "has my professor written to me since Monday?": "after:2026/10/05",
+    "did anyone email me yesterday?": "after:2026/10/06 before:2026/10/07",
 }
 # ... and every other one is left to the planner: it asks to write, is about what he did or what the mail says, or is no
 # listed shape.
 NOT_FORCED = (
+    "did Ana email me about the meeting today?",
+    "did the recruiter email me about the interview yesterday?",
+    "did I email Ana in the last week?",
     "reply to Ana and tell her I can't make it today",
     "tell him I was sick last week",
     "today, email Ana that I'm running late",
@@ -804,6 +814,17 @@ class StatedRangeSearchTests(PlannerTestCase):
         self.assertIn("in that period", self.outcome.message)
         self.assertNotIn("7 days", self.outcome.say + self.outcome.message)
         self.assertEqual(self.outcome.runs, 1)
+
+    def test_the_latest_mail_search_that_read_only_the_newest_few_of_the_period_says_so(self) -> None:
+        self.reader.threads.clear()
+        for number in range(8):            # all automatic: none of the newest five is from a person
+            data = mail_thread(number)
+            data["messages"][0]["payload"]["headers"].append({"name": "Auto-Submitted", "value": "auto-generated"})
+            self.reader.threads[data["id"]] = data
+        self.reader.found = sorted(self.reader.threads)
+        self.searched("past 3 days, what is my latest email asking me", (ALL_ACCOUNTS, RECENT_QUERY))
+        self.assertIn(f"read only the newest {RECENT_MAX_IDS} of 8 emails in that period", self.outcome.message)
+        self.assertNotIn("found no email", self.outcome.message)
 
     def test_words_for_someone_else_leave_the_planners_search_alone(self) -> None:
         self.assertEqual(self.searched("reply to Ana and tell her I can't make it today", ("work", "from:ana")),

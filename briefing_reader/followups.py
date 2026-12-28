@@ -940,14 +940,16 @@ class MailScanner:
         return fetched, ""
 
     def refetch(self, alias: str, thread_id: str, reader: Any, *, now: datetime, settings: Any,
-                known: Callable[[str], bool], hidden: Callable[[str], bool], step: Any = None
-                ) -> FollowupItem | str | None:
+                known: Callable[[str], bool], hidden: Callable[[str], bool], step: Any = None,
+                days: int | None = None) -> FollowupItem | str | None:
         """One listed thread's headers read again (after a nudge guard stop or a sent reply, R47): its
         row, the reason it is not listed any more ("gone" when Gmail has no such thread), or None when
-        it could not be read (the row stays as it was). 10 quota units."""
+        it could not be read (the row stays as it was). 10 quota units. ``days``: the window of the wider list the
+        row is from (1..90; it is then kept out of today's cache), else the scan_days setting."""
         from .gmail import GmailError
 
-        days = _setting(settings, "scan_days", 14, 3, 14)
+        wide = days is not None
+        days = max(1, min(90, int(days))) if wide else _setting(settings, "scan_days", 14, 3, 14)
         try:
             data = reader.thread_metadata(thread_id)
         except GmailError as exc:
@@ -964,7 +966,8 @@ class MailScanner:
             _step_refetch(step, "failed")
             return None
         with self._lock:
-            self._cache.setdefault(alias, {})[thread_id] = (found.history_id, found)
+            if not wide:                 # today's cache holds scan_days' facts only (the 14-day reuse)
+                self._cache.setdefault(alias, {})[thread_id] = (found.history_id, found)
             own = self._own.get(alias) or frozenset()
             sent = self._sent_to.get(alias, frozenset())
         if not own:
@@ -972,7 +975,7 @@ class MailScanner:
             own = frozenset({confirmed.casefold()}) if confirmed else frozenset()
         known_fn = _known_with(known, sent)
         result = classify(found, own=own, own_domains=domains_of(own), now=now, settings=settings, known=known_fn,
-                          hidden=hidden)
+                          hidden=hidden, days=days if wide else None)
         _step_refetch(step, result.kind if isinstance(result, FollowupItem) else result)
         return result
 

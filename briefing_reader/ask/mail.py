@@ -809,7 +809,11 @@ _ASKS_NEXT_RE = re.compile(
     r"(?:has|have) (?:anyone|anybody|i)|(?:do|does) (?:i|anyone))\b)")
 # Shape 3: "who emailed me ... <period>", the period ending the clause.
 _WHO = r"who(?:'s| has| have)?"
-_WHO_ME_RE = re.compile(rf"\b{_WHO}\s+(?:(?:emailed|mailed|messaged|sent)\s+me|wrote(?:\s+to)?\s+me)\b")
+# ... or asked yes / no: "did Ana email me ...", "has anyone emailed me ...", "did anyone reply to me ..." (a subject of
+# one to three words, never "I").
+_ME_VERB = (r"(?:(?:e-?mail(?:ed)?|mail(?:ed)?|message[ds]?|sen[dt])\s+me|"
+            r"(?:wr(?:ite|ote|itten)|repl(?:y|ied)|respond(?:ed)?|g[eo]t(?:ten)?\s+back)(?:\s+to)?\s+me)")
+_WHO_ME_RE = re.compile(rf"\b(?:{_WHO}|(?:did|has|have)\s+(?!i\b)(?:[\w'.-]+\s+){{0,2}}(?!i\b)[\w'.-]+)\s+{_ME_VERB}\b")
 _WHO_LINK_RE = re.compile(r"\b(?:(?:in|over|during|within)\s+(?:the\s+)?|(?:for|from)\s+the\s+)$")
 _BARE_PERIODS = frozenset({"today", "yesterday", "this week", "last week"})
 _CLAUSE_END_RE = re.compile(r"\s*(?:(?:please|sir|jarvis)\b\s*)*(?:[,;.?!]|$)")

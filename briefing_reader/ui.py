@@ -16568,6 +16568,7 @@ class AppController(QObject):
             return
         from .ask.routes import asks_what_i_owe
         from .followup_window import window_days
+        from .followups import SHOWN_MAX
 
         days = window_days(text, self._now())       # "last 3 weeks", "since Monday": in code, never the model
         controller.set_window(days)                 # None: today's default; longer than scan_days starts a wider scan
@@ -16600,7 +16601,7 @@ class AppController(QObject):
                 answer = followups_i_owe_text([item.who or item.who_address for item in view.waiting],
                                               self._offer_wall(view.scanned_at), address, partial=partial,
                                               unread=unread, hour24=self.config.display.hour24, window_days=days,
-                                              too_new_hours=new_hours)
+                                              too_new_hours=new_hours, capped=len(view.waiting) >= SHOWN_MAX)
                 listed = view.waiting
             else:
                 answer = followups_text(len(view.waiting), len(view.owed), self._offer_wall(view.scanned_at), address,

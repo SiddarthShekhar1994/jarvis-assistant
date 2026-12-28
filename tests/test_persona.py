@@ -1001,6 +1001,8 @@ class FollowupSentenceTests(unittest.TestCase):
                          "I'm checking your mail headers now, sir - FOLLOW-UPS fills in shortly.")
         self.assertEqual(persona.followups_i_owe_text(["Ana Lima"], at, "sir"),
                          "1 thread waits on your answer: Ana Lima (checked 10:41 AM).")
+        self.assertTrue(persona.followups_i_owe_text(["Ana Lima"] * 20, at, "sir", capped=True)
+                        .startswith("At least 20 threads wait on your answer: Ana Lima"))
         self.assertEqual(persona.followups_i_owe_text(["Ana Lima", "Ana Lima", "Ben\n Fu"], at, "sir", window_days=14),
                          "3 threads wait on your answer: Ana Lima and Ben Fu (checked 10:41 AM) (last 14 days).")
         self.assertEqual(persona.followups_i_owe_text(["A", "B", "C", "D", "E"], at, "sir", partial=True, unread=True),

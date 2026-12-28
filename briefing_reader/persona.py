@@ -1405,11 +1405,12 @@ def followups_text(waiting: int, owed: int, at: datetime | None, address: str = 
 
 def followups_i_owe_text(names: Sequence[str], at: datetime | None, address: str = "sir", *, partial: bool = False,
                          unread: bool = False, hour24: bool = False, window_days: int | None = None,
-                         too_new_hours: int = 0) -> str:
+                         too_new_hours: int = 0, capped: bool = False) -> str:
     """A typed "do I owe anyone an email?": "2 threads wait on your answer: Ana Lima and Ben Fu (checked
     10:41 AM)." ``names``: one per waiting thread, as the list shows it, oldest first. ``partial``: Gmail asked to
     slow down; ``unread``: any other mail not read - with no thread found, that is never "nothing waits".
-    ``too_new_hours``: see _too_new."""
+    ``too_new_hours``: see _too_new. ``capped``: the list holds no more rows than these (followups.SHOWN_MAX), so
+    more may wait ("At least 20 threads ...")."""
     checked = clock_text(at, hour24) if at is not None else "just now"
     if names:
         shown = list(dict.fromkeys(" ".join(str(name or "").split())[:FOLLOWUPS_NAME_CAP].strip() for name in names))
@@ -1417,8 +1418,9 @@ def followups_i_owe_text(names: Sequence[str], at: datetime | None, address: str
         if len(shown) > FOLLOWUPS_NAMED:
             shown = shown[:FOLLOWUPS_NAMED] + ["others"]
         people = ", ".join(shown[:-1]) + " and " + shown[-1] if len(shown) > 1 else "".join(shown)
-        verb = "waits" if len(names) == 1 else "wait"
-        text = f"{_threads(len(names))} {verb} on your answer{': ' if people else ''}{people} (checked {checked})"
+        verb = "waits" if len(names) == 1 and not capped else "wait"
+        text = (f"{'At least ' if capped else ''}{_threads(len(names))} {verb} on your answer"
+                f"{': ' if people else ''}{people} (checked {checked})")
     else:
         template = FOLLOWUPS_I_OWE_UNSURE_TEXT if partial or unread else FOLLOWUPS_I_OWE_NONE_TEXT
         text = with_address(template.replace("{at}", checked), address)

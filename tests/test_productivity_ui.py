@@ -1446,6 +1446,26 @@ class FollowupControllerTests(ControllerCase):
         self.assertEqual([item.subject for item in c.followups(windowed=True).rows], ["Zq7subj again"])
         self.assertEqual((c.followups().rows, c.followup_counts()), ((), (0, 0)))      # today's list took nothing
 
+    def test_a_row_of_the_wider_list_checked_again_is_read_with_that_window(self) -> None:
+        """A nudge guard stop on an 18-day-old row: read with the 21-day window, it still waits (with scan_days it
+        always came back too old and left the list)."""
+        c, row = self.old_waiting()
+        self.assertTrue(c.refetch(row.row_id, "guard"))
+        self.assertEqual([item.row_id for item in c.followups(windowed=True).waiting], [row.row_id])
+        self.assertEqual((c.followups().rows, c.checking(row.row_id)), ((), False))
+
+    def test_while_the_wider_list_shows_its_copy_of_a_thread_comes_first(self) -> None:
+        """Today's list holds an older copy of the thread (a message came after today's scan): Hide and the menu act
+        on the copy the board shows."""
+        c, row = self.old_waiting()
+        stale = dataclasses.replace(row, key=row.key + "-older")
+        c._items.setdefault(row.alias, []).append(stale)
+        self.assertIs(c.item(row.row_id), row)
+        self.assertTrue(c.hide(row.row_id, days=None))
+        self.assertTrue(c._is_hidden(row.key))
+        c.set_window(None)
+        self.assertIs(c.item(row.row_id), stale)               # today's list again: today's copy
+
     def test_a_window_read_after_its_end_is_still_told_once(self) -> None:
         """The PC slept: whatever reads the list first, the change is still said, and only once."""
         c = self.scan_setup()
