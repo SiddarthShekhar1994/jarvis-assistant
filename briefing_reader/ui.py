@@ -5522,6 +5522,7 @@ FOLLOWUPS_ON = "followups:on"
 FU_CONFIRM_LINK = "fu-confirm:"         # + an opaque counter: confirm that account's Google account
 FU_SIGN_IN_LINK = "fu-signin:"          # + an opaque counter: sign that account in again
 _FU_SIGN_IN_PROBLEMS = frozenset({"identity", "unreadable", "refused", "stopped"})   # their fix: Sign in
+FOLLOWUPS_ANSWER_WITHIN = timedelta(minutes=3)   # "I'm checking your mail headers now" is followed up no later
 NUDGE_LINK = "nudge:"                   # + an opaque counter: Draft a nudge (a brief's "owes you an answer")
 NUDGE_WORDS_LINK = "nudge-words:"       # + an opaque counter: Tell Jarvis what to say (a draft's question)
 FOLLOWUP_MENU_DRAFT = {"waiting": "Draft a reply", "owed": "Draft a nudge"}
@@ -6737,6 +6738,20 @@ def _live_exec_finished(task: Any, action: ProposedAction, outcome: Any) -> None
                     summary="it may have happened - check Sent mail / the calendar before retrying")
     else:
         task.finish(_live.STATUS_FAILED, summary=str(outcome.error or "") or "it did not happen")
+
+
+@dataclasses.dataclass
+class _FollowupsAwaited:
+    """A typed follow-up question answered "I'm checking your mail headers now": answered for real once its scan lands
+    (memory only, never logged)."""
+
+    text: str = dataclasses.field(repr=False)
+    days: int | None                         # its time window, as asked
+    window: tuple[int, datetime] | None      # the controller's window then (ProductivityController.typed_window)
+    asked_at: datetime
+    requests: int                            # AskController.requests then
+    moved_on: bool = False                   # an Ask's run started since
+    restarted: bool = False                  # the scan that landed was not the one for it: one more was started
 
 
 @dataclasses.dataclass
@@ -13302,6 +13317,8 @@ class AppController(QObject):
             # entry, no tab change, no sound.
             self._ask_task_id = self.ask.task_id if self.ask is not None else 0
             return
+        if getattr(self, "_fu_awaited", None) is not None:
+            self._fu_awaited.moved_on = True    # its answer, when it comes, leaves the bar and the board to this run
         self._ask_t0 = None
         self._look_call("on_ask_started")       # the soft "thinking" if nothing is said within 400 ms
         if self.ask is None or self.ask.running_mode != MODE_MEETING:
@@ -15497,6 +15514,7 @@ class AppController(QObject):
         self._followup_menu: QMenu | None = None
         self._nudge_dialog: Any = None
         self._followups_shown: tuple[int, int] | None = None
+        self._fu_awaited: _FollowupsAwaited | None = None   # the newest follow-up question still being checked for
         self._fu_drafts: Any = None        # followup_drafts.FollowupDrafts: background drafts, Hide for 3 days (C3)
         self._prep_ahead: Any = None       # prep_ahead.PrepAhead: the meeting brief made 2 hours ahead (E6)
         self._prod_hint_checked = False    # assistant.json's prod_hint_shown was looked at (R34)
@@ -16035,7 +16053,12 @@ class AppController(QObject):
         if self.state == STATE_QUITTING:
             return
         self._render_followups()
+        if self._fu_awaited is not None and self._moved_on(self._fu_awaited):
+            desk = getattr(getattr(self, "look", None), "desk", None)
+            if desk is not None:
+                desk.drop_followups_wanted()      # no new frame over what the owner asked since
         self._board_followups()
+        self._answer_followups_awaited()
         if view is None or view.scanning or view.scanned_at is None or view.off:
             return
         self.rundown.inputs_landed()     # a rundown made before the first scan landed is made again with it (once)
@@ -16573,18 +16596,67 @@ class AppController(QObject):
         if self.state == STATE_QUITTING:
             return
         self._you(text)
+        self._fu_awaited = None                     # only the newest follow-up question is answered
         controller = self.productivity
-        address = self.config.assistant.address
-        link = ("", "")
         if controller is None:
             return
-        from .ask.routes import asks_what_i_owe
         from .followup_window import window_days
-        from .followups import SHOWN_MAX
 
         days = window_days(text, self._now())       # "last 3 weeks", "since Monday": in code, never the model
         controller.set_window(days)                 # None: today's default; longer than scan_days starts a wider scan
         view = controller.followups(windowed=True)
+        answer, link, checking = self._followups_answer(text, days, view)
+        self._jarvis(answer, tone=hud.TONE_DONE, link=link)
+        if self.ask is not None:
+            self.ask.show_note(answer)
+        if checking:
+            self._fu_awaited = _FollowupsAwaited(text, days, controller.typed_window(), self._now(),
+                                                 getattr(self.ask, "requests", 0))
+        from .ask.routes import followups_asked
+
+        self._board_followups(put=True, first=followups_asked(text))
+        logger.info("Follow-ups: answered a typed request (no run)")
+
+    def _moved_on(self, awaited: _FollowupsAwaited) -> bool:
+        """The owner has asked something else since that follow-up question."""
+        return awaited.moved_on or getattr(self.ask, "requests", 0) != awaited.requests
+
+    def _answer_followups_awaited(self) -> None:
+        """The list changed while a follow-up question waits for its scan: once nothing is being read for it, its real
+        answer, once. Never after its window ended, FOLLOWUPS_ANSWER_WITHIN or with follow-ups turned off; after another
+        request only in the conversation."""
+        awaited = self._fu_awaited
+        controller = self.productivity
+        if awaited is None or controller is None:
+            return
+        if (controller.followups_off() or controller.typed_window() != awaited.window
+                or self._now() - awaited.asked_at > FOLLOWUPS_ANSWER_WITHIN):
+            self._fu_awaited = None
+            return
+        view = controller.followups(windowed=True)
+        if view.scanning:
+            return
+        self._fu_awaited = None                     # (a scan started below tells of itself at once)
+        answer, link, checking = self._followups_answer(awaited.text, awaited.days, view, start=not awaited.restarted)
+        if checking:            # today's first scan is still to come (a wider one landed before it)
+            self._fu_awaited = dataclasses.replace(awaited, restarted=True)
+            return
+        self._jarvis(answer, tone=hud.TONE_DONE, link=link)
+        if self.ask is not None and not self._moved_on(awaited):
+            self.ask.show_note(answer)
+        logger.info("Follow-ups: a typed request answered once its scan landed")
+
+    def _followups_answer(self, text: str, days: int | None, view: Any, *,
+                          start: bool = True) -> tuple[str, tuple[str, str], bool]:
+        """(the answer to a typed follow-up question from ``view``, its link, whether it only says the mail is being
+        checked). ``start``: a list no scan has filled may start one."""
+        from .ask.routes import asks_what_i_owe
+        from .followups import SHOWN_MAX
+
+        controller = self.productivity
+        address = self.config.assistant.address
+        link = ("", "")
+        checking = False
         unconfirmed = [alias for alias, problem in view.notes if problem == "unconfirmed"]
         unreadable = [alias for alias, problem in view.notes if alias and problem in _FU_SIGN_IN_PROBLEMS]
         scanned = any(report.scanned for report in view.reports)
@@ -16599,8 +16671,8 @@ class AppController(QObject):
             answer = followups_sign_in_text(unreadable[0])
             link = ("Sign in", self._followup_alias_link(FU_SIGN_IN_LINK, unreadable[0]))
         elif view.scanning or view.scanned_at is None:
-            if view.scanning or self._prod_call("request_scan", "typed") is True:
-                answer = followups_scanning_text(address)
+            if view.scanning or (start and self._prod_call("request_scan", "typed") is True):
+                answer, checking = followups_scanning_text(address), True
             elif self._signing_in():
                 answer = ASK_SIGN_IN_FIRST + "."         # the scan waits for the sign-in (R19)
             else:
@@ -16625,13 +16697,7 @@ class AppController(QObject):
                 listed = view.waiting or view.owed
             if listed:
                 link = (FOLLOWUPS_SHOW_LINK, FOLLOWUPS_SHOW)
-        self._jarvis(answer, tone=hud.TONE_DONE, link=link)
-        if self.ask is not None:
-            self.ask.show_note(answer)
-        from .ask.routes import followups_asked
-
-        self._board_followups(put=True, first=followups_asked(text))
-        logger.info("Follow-ups: answered a typed request (no run)")
+        return answer, link, checking
 
     # ---- Memory (the productivity bundle) -------------------------------------------------------
 

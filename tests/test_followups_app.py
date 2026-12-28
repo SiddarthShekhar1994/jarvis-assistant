@@ -430,6 +430,172 @@ class CatchUpTests(FollowupsAppCase):
                 self.assertEqual(len(self.reader.lists), lists)
 
 
+class LateAnswerTests(FollowupsAppCase):
+    """2026-12-28, live: a typed question with a longer period got "I'm checking your mail headers now" and never its
+    answer: the scan runs on another thread, and only the board changed when it landed. Here each scan is held until the
+    test lands it."""
+
+    QUESTION = BoardFollowupTests.QUESTION
+    CHECKING = persona.followups_scanning_text("sir")
+    FULL = "2 threads wait on your answer and 1 on someone else's (checked "
+
+    def held_app(self, *runs, scanned: bool = True) -> None:
+        self.boards: list = []
+        threads = window_threads()
+        self.make(*runs, reader=FakeScanReader("work", threads, meta=dict(threads), own=(OWN,), confirmed=OWN),
+                  board_factory=board_fakes.stand_in_factory(self.boards))
+        self.reading.set_tab(ui.SCREEN_HOME)
+        if scanned:
+            self.scan()
+        self.held: list = []
+        self.worker = self.c.productivity._worker
+        self.real_put = self.worker.put
+        patcher = mock.patch.object(self.worker, "put", side_effect=self.held.append)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def land(self) -> None:
+        """The oldest held job runs and lands."""
+        self.real_put(self.held.pop(0))
+        settle()
+
+    def typed(self, text: str) -> None:
+        bar = self.reading.command_bar
+        bar.set_text(text)
+        bar.input.returnPressed.emit()
+        settle()
+
+    def said(self) -> list[str]:
+        """The real answers from the list so far (each says when it was checked)."""
+        return [entry.entry[2] for entry in self.entries() if "(checked " in entry.entry[2]]
+
+    def bar_note(self) -> str:
+        return self.c.ask._shown[1]
+
+    def board_lists(self) -> list:
+        frames = self.boards[0].frames_sent().values() if self.boards else ()
+        return [frame for frame in frames if frame["kind"] == "mail_list"]
+
+    def test_the_answer_follows_the_wider_scan_once(self) -> None:
+        self.held_app()
+        before = len(self.entries())
+        self.typed(self.QUESTION)
+        self.assertEqual(self.entries()[-1].entry[2], self.CHECKING)
+        self.assertEqual(len(self.entries()), before + 2)                  # YOU and JARVIS
+        self.land()
+        self.assertEqual(len(self.entries()), before + 3)
+        answer = self.entries()[-1].entry[2]
+        self.assertTrue(answer.startswith(self.FULL), answer)
+        self.assertIn("(last 21 days)", answer)
+        self.assertEqual(self.entries()[-1].link(), (persona.FOLLOWUPS_SHOW_LINK, ui.FOLLOWUPS_SHOW))
+        self.assertEqual(self.bar_note(), answer)
+        self.assertEqual(len(self.board_lists()), 1)
+        self.c.productivity.hide(row_id_of("work", "throld0001"), days=None)      # a later change of the list
+        self.c.productivity._changed()
+        settle()
+        self.assertEqual(len(self.entries()), before + 3)
+        self.typed(self.QUESTION)                                            # asked again: answered at once, as before
+        self.assertIn("(last 21 days)", self.entries()[-1].entry[2])
+        self.assertEqual(self.held, [])
+
+    def test_do_i_owe_anyone_is_answered_with_names(self) -> None:
+        self.held_app()
+        self.typed("do I owe anyone an email from the last 3 weeks?")
+        self.assertEqual(self.entries()[-1].entry[2], self.CHECKING)
+        self.land()
+        answer = self.entries()[-1].entry[2]
+        self.assertTrue(answer.startswith("2 threads wait on your answer: Cleo Fu and Ana Fu"), answer)
+        self.assertIn("(last 21 days)", answer)
+
+    def test_today_s_first_scan_still_running(self) -> None:
+        self.held_app(scanned=False)
+        self.scan()                                                        # the first scan, held
+        self.assertEqual(len(self.held), 1)
+        self.typed(self.QUESTION)
+        self.land()                                                        # today's: the wider one follows it
+        self.assertEqual(self.said(), [])
+        self.land()
+        answer, = self.said()
+        self.assertIn("(last 21 days)", answer)
+
+    def test_a_question_with_no_period_before_the_first_scan(self) -> None:
+        self.held_app(scanned=False)
+        self.typed("any follow-ups?")
+        self.assertEqual(self.entries()[-1].entry[2], self.CHECKING)
+        self.land()
+        answer, = self.said()
+        self.assertTrue(answer.startswith("1 thread waits on your answer and 1 on someone else's (checked "), answer)
+
+    def test_the_wider_scan_lands_before_today_s_first(self) -> None:
+        self.held_app(scanned=False)
+        self.typed(self.QUESTION)
+        self.typed("any follow-ups?")                                     # today's list: no scan has filled it
+        self.land()                                                        # the wider one: today's is started
+        self.assertEqual(self.said(), [])
+        self.land()
+        answer, = self.said()
+        self.assertNotIn("last 21 days", answer)
+
+    def test_a_scan_that_could_not_be_read_whole_says_so(self) -> None:
+        self.held_app()
+        self.reader.errors["throld0001"] = MailReadError("Gmail could not be read just now (503)", status=500)
+        self.typed(self.QUESTION)
+        self.land()
+        self.assertIn(persona.FOLLOWUPS_UNREAD, self.entries()[-1].entry[2])
+
+    def test_only_the_newest_question_is_answered(self) -> None:
+        self.held_app()
+        self.typed(self.QUESTION)
+        self.typed("do I owe anyone an email from the last 3 weeks?")
+        while self.held:
+            self.land()
+        answer, = self.said()
+        self.assertTrue(answer.startswith("2 threads wait on your answer: Cleo Fu"), answer)
+
+    def test_no_answer_once_it_is_too_late_turned_off_or_quitting(self) -> None:
+        for name in ("three minutes", "window ended", "turned off", "quitting"):
+            with self.subTest(name=name):
+                self.held_app()
+                self.typed(self.QUESTION)
+                count = len(self.entries())
+                if name == "three minutes":
+                    self.app.clock.advance(seconds=181)
+                elif name == "window ended":
+                    self.app.clock.advance(31)
+                    self.c.productivity._window_timer.timeout.emit()
+                elif name == "turned off":
+                    self.c.productivity.set_off(True)
+                    self.c.productivity.set_off(False)
+                else:
+                    self.c.state = ui.STATE_QUITTING
+                while self.held:
+                    self.land()
+                self.assertEqual(len(self.entries()), count)
+                if name == "quitting":
+                    self.c.state = ui.STATE_READING
+
+    def test_after_another_ask_only_the_conversation_gets_it(self) -> None:
+        self.held_app(draft())
+        self.typed(self.QUESTION)
+        self.typed("what should I cook tonight?")
+        self.wait_run()
+        note, count = self.bar_note(), len(self.entries())
+        self.land()
+        self.assertEqual(len(self.entries()), count + 1)
+        self.assertIn("(last 21 days)", self.entries()[-1].entry[2])
+        self.assertEqual(self.bar_note(), note)                            # the bar still says what that run said
+        self.assertEqual(self.board_lists(), [])                           # and no list goes up over its answer
+
+    def test_a_catch_up_scan_does_not_answer_again(self) -> None:
+        self.held_app(scanned=False)
+        self.typed("any follow-ups?")
+        self.land()
+        count = len(self.entries())
+        self.assertTrue(self.c.productivity.request_scan("catch_up"))
+        self.land()
+        self.assertEqual(len(self.entries()), count)
+
+
 class ScanAndDraftTests(FollowupsAppCase):
     def test_the_list_a_draft_and_a_sent_reply(self) -> None:
         app = self.make(draft(), extra="", )

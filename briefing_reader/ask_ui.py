@@ -521,6 +521,7 @@ class AskController(QObject):
         self._coder_gate: Callable[[str], bool] | None = None     # words said while a coding job runs (stop / backtrack only)
         self._next_up_gate: Callable[[str, bool], bool] | None = None   # "do the survey tonight at 8": a NEXT UP row's Later / Schedule
         self._typed_lines = ("", "")          # the last words submitted and their line breaks (agent on: _lines_of)
+        self.requests = 0                     # the owner's own words submitted (a late answer looks: anything since?)
         self.last_task_id = 0                  # the LIVE view task of the last finished Ask (0: none)
         # While outcomeReady is handled: the LIVE task of that answer (still open; NO_TASK otherwise).
         self.finishing_task: LiveTask = NO_TASK
@@ -793,6 +794,8 @@ class AskController(QObject):
         text = " ".join((text or "").split())
         if self._stop.is_set():
             return
+        if text:
+            self.requests += 1
         lines = self._lines_of(text)
         self._typed_lines = (text, lines) if lines != text else ("", "")
         if (text and getattr(self, "_spoken_now", False) and self._coder_gate is not None
