@@ -495,7 +495,7 @@ def followups_check(config: Config, out: TextIO, *, sources: Any = None, now: da
     import threading
 
     from ..executor import recipient_history
-    from ..followups import FOLLOWUPS_FILE, HiddenStore, MailScanner, problem_words
+    from ..followups import FOLLOWUPS_FILE, HiddenStore, MailScanner, cut_scope, problem_words
 
     if not config.ask.read_mail:
         out.write("Reading mail is off ([ask] read_mail = false); nothing was scanned.\n")
@@ -520,7 +520,7 @@ def followups_check(config: Config, out: TextIO, *, sources: Any = None, now: da
             continue
         skipped = ", ".join(f"{word.replace('_', ' ')} {count}" for word, count in sorted(report.skipped.items()))
         out.write(f"  {alias}: listed {report.listed}, read {report.fetched} header set(s); {report.waiting} waiting "
-                  f"on you, {report.owed} owed to you; skipped: {skipped or 'none'}"
+                  f"on you, {report.owed} owed to you{cut_scope(report)}; skipped: {skipped or 'none'}"
                   + (f" ({problem_words(report.problem)})" if report.partial else "") + "\n")
     return 0
 

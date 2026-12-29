@@ -382,6 +382,8 @@ from .persona import (
     nudge_waiting_text,
     followups_activity,
     followups_confirm_text,
+    followups_cut_empty,
+    followups_i_owe_text,
     followups_not_started_text,
     followups_read_off_text,
     followups_meta,
@@ -13721,16 +13723,18 @@ class AppController(QObject):
         pending = [action for action in self._pending_actions() if action.kind == TODO]
         from .ask.planner import deadline_lines
 
-        counts, participants = None, {}
+        counts, participants, cut = None, {}, False
         controller = getattr(self, "productivity", None)
         if controller is not None:
             try:   # the follow-up list: two counts for a plan, the participants index for prep (memory)
                 counts, participants = controller.followup_counts(), controller.participants()
+                cut = bool(controller.followups().cut_read)
             except Exception as exc:  # noqa: BLE001 - the run goes on without them
                 logger.warning("Follow-ups: the counts could not be read (%s)", type(exc).__name__)
         return ModeInputs(todos=todo_facts(pending, planned=self._planned_todos),
                           deadlines=tuple(deadline_lines(self._merged_deadlines)), followup_counts=counts,
-                          participants=participants, evening_from_hour=int(self.config.agenda.evening_from_hour))
+                          participants=participants, evening_from_hour=int(self.config.agenda.evening_from_hour),
+                          followup_cut=cut)
 
     def _on_plan_outcome(self, outcome: Any) -> None:
         """A finished day plan: the entry (the blocks, the planner's say, or why there was no run),
@@ -15997,14 +16001,33 @@ class AppController(QObject):
         elif view.partial:
             meta, color = FOLLOWUPS_PARTIAL_META, hud.TEXT_BODY    # not amber: no decision waits on it
         elif waiting or owed:   # the header readout: "2 waiting . 1 owed . updated 10:41 AM" (spec 16.6)
-            meta = f" {DOT} ".join(part for part in (followups_meta(len(waiting), len(owed)), updated) if part)
+            counted = followups_meta(len(waiting), len(owed), view.cut_read, incomplete=view.incomplete)
+            meta = f" {DOT} ".join(part for part in (counted, updated) if part)
         else:
             meta = updated
-        empty = FOLLOWUPS_EMPTY if view.scanned_at is not None and not view.scanning and not notes else ""
+        unread = next((report for report in view.reports if report.partial or not report.scanned), None)
+        if unread is not None:       # part of the mail was not read: why, as the board says it
+            from .followups import problem_words
+
+            nobody = problem_words(unread.problem or "error")
+        else:                        # a cut list: nobody waiting is not known either
+            nobody = followups_cut_empty(view.cut_read) if view.cut_read else FOLLOWUPS_EMPTY
+        empty = nobody if view.scanned_at is not None and not view.scanning and not notes else ""
         panel.set_followups(hud.FollowupsInfo(meta=meta, meta_color=color, waiting=waiting, owed=owed,
                                               shown=int(settings.followups_shown), notes=tuple(notes),
                                               empty_text=empty, waiting_label=FOLLOWUPS_WAITING_LABEL,
                                               owed_label=FOLLOWUPS_OWED_LABEL))
+
+    def _board_followups(self, put: bool = False, first: str = "") -> None:
+        """The board's FOLLOW-UPS frame (desk_ui.on_followups), while the new look's board is there."""
+        desk = getattr(getattr(self, "look", None), "desk", None)
+        if desk is not None:
+            desk.on_followups(put, first)
+
+    def on_board_followup(self, row_id: str) -> None:
+        """A row of the board's FOLLOW-UPS frame was pressed (desk_ui, after the page's "followup" request and its
+        check): the same menu as the FOLLOW-UPS section's row."""
+        self._on_followup_activated(row_id)
 
     def _on_followups_changed(self, view: Any) -> None:
         """A scan or a re-fetch landed, a row was hidden: the section follows; after a scan ACTIVITY gets
@@ -16012,21 +16035,23 @@ class AppController(QObject):
         if self.state == STATE_QUITTING:
             return
         self._render_followups()
+        self._board_followups()
         if view is None or view.scanning or view.scanned_at is None or view.off:
             return
         self.rundown.inputs_landed()     # a rundown made before the first scan landed is made again with it (once)
         counts = (len(view.waiting), len(view.owed))
         if counts != self._followups_shown:
             self._followups_shown = counts
-            self._activity(hud.TAG_DONE, followups_activity(*counts), "headers only")
+            said = followups_activity(*counts, view.cut_read, incomplete=view.incomplete)
+            self._activity(hud.TAG_DONE, said, "headers only")
 
     def _on_followup_activated(self, row_id: str) -> None:
         """A row's menu (click or Enter): Draft a reply / nudge (or Show the draft while one waits),
         Tell Jarvis what to say..., Open in Gmail, Hide. Off while the row is being checked."""
         controller = self.productivity
         item = controller.item(row_id) if controller is not None else None
-        if item is None or self.state == STATE_QUITTING:
-            logger.info("Follow-ups: that row is gone")
+        if item is None or self.state == STATE_QUITTING or not controller.listed(row_id):
+            logger.info("Follow-ups: that row is gone")     # (hidden or aged out too: a stale press does nothing)
             return
         if controller.checking(row_id):
             return
@@ -16047,7 +16072,7 @@ class AppController(QObject):
             lambda _checked=False: self._prod_call("hide", row_id, days=3))
         menu.addAction(FOLLOWUP_MENU_HIDE_NEW).triggered.connect(
             lambda _checked=False: self._prod_call("hide", row_id, days=None))
-        self._popup(menu, widget)
+        self._popup(menu, widget if widget is not None and widget.isVisible() else None)    # None: at the cursor
 
     def _popup(self, menu: QMenu, anchor: QWidget | None) -> None:
         old, self._followup_menu = self._followup_menu, menu
@@ -16553,7 +16578,9 @@ class AppController(QObject):
         link = ("", "")
         if controller is None:
             return
+        from .ask.routes import asks_what_i_owe
         from .followup_window import window_days
+        from .followups import SHOWN_MAX
 
         days = window_days(text, self._now())       # "last 3 weeks", "since Monday": in code, never the model
         controller.set_window(days)                 # None: today's default; longer than scan_days starts a wider scan
@@ -16580,13 +16607,30 @@ class AppController(QObject):
                 answer = followups_not_started_text(address)
         else:
             partial = any(report.partial and report.problem == "rate_limit" for report in view.reports)
-            answer = followups_text(len(view.waiting), len(view.owed), self._offer_wall(view.scanned_at), address,
-                                    partial=partial, hour24=self.config.display.hour24, window_days=days)
-            if view.waiting or view.owed:
+            unread = not view.reports or any(report.partial or not report.scanned for report in view.reports)
+            new_hours = self.config.productivity.waiting_after_hours    # newer mail is not listed yet
+            if asks_what_i_owe(text):              # "do I owe anyone an email?": WAITING ON YOU, with names
+                answer = followups_i_owe_text([item.who or item.who_address for item in view.waiting],
+                                              self._offer_wall(view.scanned_at), address, partial=partial,
+                                              unread=unread, hour24=self.config.display.hour24, window_days=days,
+                                              too_new_hours=new_hours, capped=len(view.waiting) >= SHOWN_MAX,
+                                              cut_read=view.cut_read)
+                listed = view.waiting
+            else:
+                answer = followups_text(len(view.waiting), len(view.owed), self._offer_wall(view.scanned_at), address,
+                                        partial=partial, unread=unread, hour24=self.config.display.hour24,
+                                        window_days=days, too_new_hours=new_hours,
+                                        capped_waiting=len(view.waiting) >= SHOWN_MAX,
+                                        capped_owed=len(view.owed) >= SHOWN_MAX, cut_read=view.cut_read)
+                listed = view.waiting or view.owed
+            if listed:
                 link = (FOLLOWUPS_SHOW_LINK, FOLLOWUPS_SHOW)
         self._jarvis(answer, tone=hud.TONE_DONE, link=link)
         if self.ask is not None:
             self.ask.show_note(answer)
+        from .ask.routes import followups_asked
+
+        self._board_followups(put=True, first=followups_asked(text))
         logger.info("Follow-ups: answered a typed request (no run)")
 
     # ---- Memory (the productivity bundle) -------------------------------------------------------
@@ -17984,13 +18028,14 @@ class AppController(QObject):
                 _key, start, title, event = min(today, key=lambda item: item[0])
                 meeting = (start, title)
                 self._next_meeting_event = event        # Record on the tile opens this meeting's start card
-        thread, replies = None, 0
+        thread, replies, replies_more = None, 0, False
         controller = getattr(self, "productivity", None)
         if controller is not None and self._followups_section_on():
             view = controller.followups()
             if not view.off and view.waiting:
                 oldest = view.waiting[0]                  # oldest first
                 thread, replies = (oldest.who, oldest.subject), len(view.waiting)
+                replies_more = bool(getattr(view, "cut_read", 0))     # more mail matched than was read
         deadline, deadline_at = None, None
         agenda = self.config.agenda
         from_calendar = deadlines_from_events(self._agenda_events or (), now, agenda.deadline_days,
@@ -18011,7 +18056,7 @@ class AppController(QObject):
         waiting = sum(1 for action in self._pending_actions() if not spoken or action.id not in self._al_quiet)
         return context_view.ContextFacts(meeting=meeting, thread=thread, deadline=deadline,
                                          deadline_at=deadline_at, approvals=waiting,
-                                         replies=replies, record=record)
+                                         replies=replies, record=record, replies_more=replies_more)
 
     def _queue_context_tiles(self, spoken: bool) -> None:
         """The greeting or the announcement was said: Home's context tiles fly out as the line starts (at once

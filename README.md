@@ -2514,7 +2514,9 @@ is the consent.
 and then every 30 minutes (`scan_every_minutes`), Jarvis reads the mail
 **headers** of each account whose Google account you confirmed: first your SENT
 threads of the last 14 days (up to a third of `scan_max_threads`, 150), then the
-inbox (promotions, social and forums left out). Each request names the headers
+inbox (promotions, social and forums left out). That is the normal limit: when an
+account has more, the same scan reads those first threads and then reads on, up
+to 300 threads in all (SENT up to 100 of them). Each request names the headers
 it wants (From, To, Cc, Reply-To, Subject, List-Id, List-Unsubscribe,
 Precedence, Auto-Submitted) and a field mask without a snippet or a body; a
 message older than 14 days is dropped before anything is kept. A thread whose
@@ -2577,7 +2579,12 @@ Typed: "follow-ups", "any follow-ups?", "what's waiting on me?", "what am I
 waiting on?", "who owes me a reply?" answer from the list (no run): "3 threads
 wait on your answer and 1 on someone else's (checked 10:41 AM)." with **Show
 follow-ups**, "Nothing waits on you or on anyone else, sir (checked 10:41
-AM).", or why there is no list yet.
+AM).", or why there is no list yet. "Do I owe anyone an email?", "who do I need
+to reply to?" and their like name who waits on you: "2 threads wait on your
+answer: Ana Lima and Ben Fu (checked 10:41 AM)." When some mail could not be
+read, neither answer says that nothing waits; with nothing found, or a window of
+a day, they add that mail from the last 20 hours (`waiting_after_hours`) isn't
+counted yet.
 
 A [meeting brief](#meeting-prep) uses the list too: a guest's newest thread on
 the meeting's account comes from it without a search (still only after the
@@ -2590,8 +2597,8 @@ you an answer in "Budget numbers" (Oct 8)." with **Draft a nudge**.
 wait on your answer, 2 owed to you"); nothing else of the list, ever, and
 never for web research. **Cost**: the list, the scans and hiding cost nothing;
 a draft is one planner run (a bundle run, `max_runs_per_day`). Gmail's free
-quota: a first scan of 150 threads is about 1,600 units, an unchanged rescan
-under 50.
+quota: a first scan of 150 threads is about 1,600 units (of 300, about 3,100),
+an unchanged rescan under 100.
 
 ### Memory (the MEMORY tab)
 
@@ -5541,9 +5548,19 @@ the newest 5 threads of each account, leaves out mailing lists (a
 List-Unsubscribe header), automatic mail and anything from a sign-in, security
 or payment sender or about codes, passwords or banking, and gives the planner
 the newest 5 of the rest. The planner then picks the newest one in which a
-person asks you to do something and skips sales and marketing. The same search
-answers "list my 5 newest emails" (sender and subject, newest first). Any other
+person asks you to do something and skips sales and marketing. Any other
 search without your words is still refused as too broad.
+
+**Your newest emails.** "List my 5 newest emails", "show my latest ten emails" or
+"what are my 3 most recent emails from work" is Jarvis's own list, with no planner
+run: the newest emails in the inbox of every account it may read (or the one you
+name), newsletters and automatic mail included, with sender, subject and time,
+newest first. Each email is a row (two replies in one conversation are two), and
+your own sent replies move nothing. You may name one period ("from last week",
+"since Monday", "yesterday"). It lists at most 10 and says so when you ask for
+more; it uses up none of the Ask limit. The subject of sign-in, security and
+payment mail is hidden. Name a sender or a subject, or say "read me my last two
+emails", and it is an ordinary Ask instead.
 
 **What can be proposed.** Calendar, Todo, RSVP, Move, Cancel, Email, Reply and
 Open cards, labelled ASK. Every event id must be one Jarvis supplied (Move and
@@ -6351,7 +6368,7 @@ file to go back to `config.toml` for all of them.
 | `[productivity] minimized_check` | `true` | While minimized: one read of a meeting's hour of your calendar before its offer; `false`: nothing is read while minimized and such an offer is text only. |
 | `[productivity] quiet_from`, `quiet_until` | `"22:00"`, `"08:00"` | No spoken offers between these times (the offers still appear as text). |
 | `[productivity] followups` | `true` | The [follow-up list](#follow-ups-and-nudges) (headers only; also needs `[ask] read_mail` and `"gmail_read"`). |
-| `[productivity] scan_days`, `scan_every_minutes`, `scan_max_threads` | `14`, `30`, `150` | How far back (3-14 days), how often while visible (15-240 minutes) and how many threads per account (20-300) the header scan reads. |
+| `[productivity] scan_days`, `scan_every_minutes`, `scan_max_threads` | `14`, `30`, `150` | How far back (3-14 days), how often while visible (15-240 minutes) and how many threads per account (20-300) the header scan normally reads (when there are more, it reads on up to 300). |
 | `[productivity] waiting_after_hours`, `owed_after_days` | `20`, `3` | When a thread is listed as waiting on you (1-72 hours) or owed to you (1-13 days). |
 | `[productivity] followups_shown` | `6` | Rows per kind before "+N more" (1-20). |
 | `[desktop] enabled` | `false` | [Jarvis on your desktop](#jarvis-on-your-desktop-the-hud): the Dock's Desktop, the HUD key and desktop requests. Turn it on for this PC with `JARVIS_DESKTOP_ENABLED=true` in `.env` (it overrides this key both ways); nothing works until you click **Turn on** on its first-run card. |

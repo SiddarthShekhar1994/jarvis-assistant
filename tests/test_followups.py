@@ -13,6 +13,7 @@ import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from briefing_reader import followups
 from briefing_reader.config import ProductivityConfig
@@ -451,8 +452,10 @@ class ParticipantsTests(unittest.TestCase):
         self.assertEqual(repr(refs[0]), "ThreadRef(work)")
 
 
-def scan_reader(threads: dict, **kwargs) -> FakeScanReader:
-    return FakeScanReader("work", meta=threads, **kwargs)
+def scan_reader(threads: dict, *, listing_ends: bool = False, **kwargs) -> FakeScanReader:
+    reader = FakeScanReader("work", meta=threads, **kwargs)
+    reader.listing_ends = listing_ends
+    return reader
 
 
 class ScannerTests(unittest.TestCase):
@@ -488,10 +491,53 @@ class ScannerTests(unittest.TestCase):
 
     def test_a_full_inbox_never_pushes_out_the_owed_threads(self) -> None:
         threads = {**self.threads(200), **self.threads(10, start=500, label="SENT")}
-        reader = scan_reader(threads)
+        reader = scan_reader(threads, listing_ends=True)          # (read on: no further comes)
         result = self.scan(MailScanner(sleep=lambda _s: None), reader)
         self.assertEqual(result.report.owed, 10)                 # R14
         self.assertEqual(result.report.listed, 150)
+
+    def test_the_report_says_when_a_list_was_cut_and_it_is_no_error(self) -> None:
+        settings = ProductivityConfig(enabled=True, scan_max_threads=20)
+        for name, threads, listed, cut in (
+                ("the inbox past its share", self.threads(25), 20, True),
+                ("exactly the limit", self.threads(20), 20, False),
+                ("fewer", self.threads(5), 5, False),
+                ("sent alone past its third", self.threads(8, label="SENT"), 6, True),
+                ("sent at its third exactly", self.threads(6, label="SENT"), 6, False)):
+            with self.subTest(name=name):
+                result = self.scan(MailScanner(sleep=lambda _s: None), scan_reader(threads, listing_ends=True),
+                                   settings=settings)
+                report = result.report
+                self.assertEqual((report.listed, report.fetched, report.cut), (listed, listed, cut))
+                self.assertEqual((report.partial, report.problem, report.scanned), (False, "", True))
+                view = make_view(result.items, reports=(report,))
+                self.assertEqual((view.cut_read, view.partial), (listed if cut else 0, False))
+
+    def test_the_live_step_of_a_cut_scan_says_what_its_counts_cover(self) -> None:
+        settings = ProductivityConfig(enabled=True, scan_max_threads=20)
+        for count, scope in ((25, " in the newest 20 threads listed"), (20, "")):
+            with self.subTest(count=count):
+                step = mock.Mock()
+                MailScanner(sleep=lambda _s: None).scan(
+                    "work", scan_reader(self.threads(count), listing_ends=True), now=NOW, settings=settings,
+                    known=lambda _a: False,
+                    hidden=lambda _k: False, cancel=threading.Event(), step=step)
+                fields = dict(call.args for call in step.field.call_args_list)
+                self.assertEqual(fields["Kept"], f"20 waiting on you, 0 owed to you{scope}")
+                self.assertEqual(step.done.call_args.kwargs["summary"], f"20 waiting, 0 owed{scope}; headers only")
+
+    def test_one_cut_account_cuts_the_view_and_a_plain_list_counts_as_whole(self) -> None:
+        cut = followups.ScanReport("work", listed=20, cut=True)
+        whole = followups.ScanReport("school", listed=3)
+        self.assertEqual(make_view([], reports=(whole, cut)).cut_read, 23)
+        self.assertEqual(make_view([], reports=(whole,)).cut_read, 0)
+
+        class PlainReader(FakeScanReader):
+            def scan_ids(self, **kwargs):
+                return list(super().scan_ids(**kwargs))
+
+        result = self.scan(MailScanner(sleep=lambda _s: None), PlainReader("work", meta=self.threads(200)))
+        self.assertEqual((result.report.listed, result.report.cut), (150, False))
 
     def test_identity_change_clears_but_a_token_refresh_does_not(self) -> None:
         reader = scan_reader(self.threads(2))
@@ -585,10 +631,10 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(scanner.refetch("work", "thr9999999", reader, now=NOW, settings=SETTINGS,
                                          known=lambda _a: False, hidden=lambda _k: False), "gone")
 
-    def test_the_cache_holds_at_most_600_threads(self) -> None:
+    def test_the_cache_holds_at_most_1200_threads(self) -> None:
         scanner = MailScanner(sleep=lambda _s: None)
         settings = ProductivityConfig(enabled=True, scan_max_threads=300)
-        for alias in ("work", "personal", "lab"):
+        for alias in ("work", "personal", "lab", "school", "volunteer"):   # 1,500 threads
             reader = FakeScanReader(alias, meta=self.threads(300, start=1000 * len(alias)))
             scanner.scan(alias, reader, now=NOW, settings=settings, known=lambda _a: False, hidden=lambda _k: False,
                          cancel=threading.Event())
@@ -767,6 +813,305 @@ class BatchedScanTests(ScannerTests):
         self.assertNotIn("Budget", repr(cut))
 
 
+class ReadOnTests(unittest.TestCase):
+    """2026-12-27: a list cut at scan_max_threads is read on in the same scan, up to 300 threads in all."""
+
+    scan = ScannerTests.scan
+    threads = ScannerTests.threads
+
+    def scanner(self, sleeps: list | None = None) -> MailScanner:
+        return MailScanner(sleep=(sleeps if sleeps is not None else []).append)
+
+    def reader(self, inbox: int, sent: int = 0, **kwargs) -> BatchScanReader:
+        threads = {**self.threads(inbox), **self.threads(sent, start=5000, label="SENT")}
+        return BatchScanReader("work", meta=threads, **kwargs)
+
+    def reads(self, reader: BatchScanReader) -> list[str]:
+        return [thread_id for batch in reader.batches for thread_id in batch]
+
+    def step_scan(self, reader, *, settings=SETTINGS) -> tuple:
+        step = mock.Mock()
+        result = MailScanner(sleep=lambda _s: None).scan(
+            "work", reader, now=NOW, settings=settings, known=lambda _a: False, hidden=lambda _k: False,
+            cancel=threading.Event(), step=step)
+        return result, dict(call.args for call in step.field.call_args_list), step
+
+    def test_a_whole_list_makes_the_same_calls_as_before(self) -> None:
+        sleeps: list[float] = []
+        reader = self.reader(100, 50)                             # exactly at the limit: nothing more matched
+        result = self.scan(self.scanner(sleeps), reader)
+        self.assertEqual(reader.lists, [("SENT", 14, 50), ("INBOX", 14, 100)])
+        self.assertEqual(reader.tokens, ["", ""])
+        self.assertEqual([len(batch) for batch in reader.batches], [20] * 7 + [10])
+        self.assertEqual(sleeps, [followups.BATCH_PAUSE_S] * 7)
+        self.assertEqual((result.report.listed, result.report.cut, result.report.partial), (150, False, False))
+
+    def test_a_cut_list_is_read_on_until_it_is_whole(self) -> None:
+        sleeps: list[float] = []
+        reader = self.reader(180, 70)
+        result = self.scan(self.scanner(sleeps), reader)
+        self.assertEqual(reader.lists, [("SENT", 14, 50), ("INBOX", 14, 100), ("SENT", 14, 50), ("INBOX", 14, 130)])
+        self.assertEqual(reader.tokens, ["", "", "50", "100"])
+        self.assertEqual([len(batch) for batch in reader.batches], [20] * 7 + [10] + [20] * 5)
+        self.assertEqual(sleeps, [followups.BATCH_PAUSE_S] * 12)  # one between the two passes' batches too
+        self.assertEqual(len(set(self.reads(reader))), 250)       # no thread read twice
+        report = result.report
+        self.assertEqual((report.listed, report.fetched, report.cut, report.partial), (250, 250, False, False))
+        self.assertEqual((report.waiting, report.owed), (180, 70))
+        self.assertEqual(make_view(result.items, reports=(report,)).cut_read, 0)
+
+    def test_still_cut_at_300(self) -> None:
+        reader = self.reader(400, 150)
+        with self.assertLogs("briefing_reader.followups", level="INFO") as logs:
+            result, fields, step = self.step_scan(reader)
+        self.assertEqual(reader.lists, [("SENT", 14, 50), ("INBOX", 14, 100), ("SENT", 14, 50), ("INBOX", 14, 100)])
+        report = result.report
+        self.assertEqual((report.listed, report.fetched, report.cut, report.partial), (300, 300, True, False))
+        self.assertEqual((report.waiting, report.owed), (200, 100))
+        self.assertEqual(make_view(result.items, reports=(report,)).cut_read, 300)
+        self.assertIn("listed 300, fetched 300, cached 0", "\n".join(logs.output))
+        self.assertEqual(fields["Listed"], "SENT 100, INBOX 200 (more matched than were listed)")
+        self.assertEqual(fields["Kept"], "200 waiting on you, 100 owed to you in the newest 300 threads listed")
+        self.assertTrue(fields["Lists"].endswith(
+            "(the rest of 150); if more matched, reads on, up to 300 in all (SENT up to 100)"), fields["Lists"])
+        self.assertEqual(step.done.call_args.kwargs["summary"],
+                         "200 waiting, 100 owed in the newest 300 threads listed; headers only")
+
+    def test_older_rows_from_reading_on_never_push_out_the_newer_ones(self) -> None:
+        def mail(number: int, sender: str, days: float) -> dict:
+            return gmail_meta_thread(f"thr{number:07d}", [msg(f"m{number:07d}", sender, ME, ago(days=days),
+                                                              subject=f"Budget numbers {number}")])
+
+        threads = {}
+        for n in range(300):                              # newest first: 150 threads, then 150 older ones
+            waits = n < 15 or 150 <= n < 160
+            sender = f"Person {n} <person{n}@example.org>" if waits else "no-reply@example.org"
+            threads[f"thr{n:07d}"] = mail(n, sender, (3 if n < 150 else 10) + n / 1000)
+        result = self.scan(self.scanner(), BatchScanReader("work", meta=threads))
+        self.assertEqual((result.report.listed, result.report.waiting, result.report.cut), (300, 25, False))
+        view = make_view(result.items, reports=(result.report,))
+        self.assertEqual(sorted(item.thread_id for item in view.waiting),
+                         [f"thr{n:07d}" for n in (*range(15), *range(150, 160))])
+
+    def test_a_thread_in_both_passes_is_listed_once_and_read_once(self) -> None:
+        threads = self.threads(200)
+        threads["thr0009000"] = gmail_meta_thread("thr0009000", [   # in SENT's first list; old for the inbox's
+            msg("m9000000", ME, "ana@example.org", ago(days=9), labels=("SENT",)),
+            msg("m9000001", THEM, ME, ago(days=8))])
+        reader = BatchScanReader("work", meta=threads)
+        listing = reader.scan_ids
+        answers: list = []
+
+        def scan_ids(**kwargs):
+            found = listing(**kwargs)
+            if kwargs["label"] == "INBOX" and kwargs.get("page_token"):
+                found.append(answers[1][0])                 # the second page gives a first-page thread again
+            answers.append(found)
+            return found
+
+        reader.scan_ids = scan_ids
+        result, fields, _step = self.step_scan(reader)
+        self.assertIn("thr0009000", [thread_id for thread_id, _history in answers[0]])      # SENT, first pass
+        self.assertNotIn("thr0009000", [thread_id for thread_id, _history in answers[1]])
+        self.assertIn("thr0009000", [thread_id for thread_id, _history in answers[2]])      # INBOX, second pass
+        read = self.reads(reader)
+        self.assertEqual((len(read), len(set(read))), (201, 201))
+        self.assertEqual((result.report.listed, result.report.fetched), (201, 201))
+        self.assertEqual(fields["Listed"], "SENT 1, INBOX 201")
+
+    def test_the_live_words_say_whether_the_rest_was_not_listed_or_not_read(self) -> None:
+        lost = MailReadError("Could not start the Gmail client (OSError)")
+        for name, inbox, batch_at, words in (
+                ("listed to the end, a read failed", 180, 150, " (more matched than were read)"),
+                ("still more to list, a read failed", 400, 150, " (more matched than were listed)"),
+                ("listed and read to the end", 180, None, ""),
+                ("more than 300", 400, None, " (more matched than were listed)")):
+            with self.subTest(name=name):
+                order = [thread_id for thread_id, _h in self.reader(inbox).scan_ids(label="INBOX", days=14,
+                                                                                    max_threads=inbox)]
+                reader = self.reader(inbox, batch_errors={order[batch_at]: [lost]} if batch_at else {})
+                result, fields, _step = self.step_scan(reader)
+                self.assertEqual(result.report.cut, bool(words))
+                self.assertEqual(fields["Listed"], f"SENT 0, INBOX {result.report.listed}{words}")
+
+    def test_a_refusal_in_the_second_pass_stops_the_account(self) -> None:
+        for status, problem in ((401, PROBLEM_EXPIRED), (403, PROBLEM_FAILED)):
+            for where in ("listing", "headers"):
+                with self.subTest(status=status, where=where):
+                    refusal = MailReadError("no", status=status, problem=problem)
+                    newest = self.reader(180)
+                    order = [thread_id for thread_id, _h in newest.scan_ids(label="INBOX", days=14, max_threads=180)]
+                    reader = self.reader(180, batch_errors={order[150]: [refusal]} if where == "headers" else {})
+                    listing = reader.scan_ids
+
+                    def scan_ids(**kwargs):
+                        if where == "listing" and kwargs.get("page_token"):
+                            raise refusal
+                        return listing(**kwargs)
+
+                    reader.scan_ids = scan_ids
+                    scanner = self.scanner()
+                    with self.assertLogs("briefing_reader.followups", level="INFO"):
+                        first = self.scan(scanner, reader, stop_key="sub|0")
+                    self.assertEqual((first.report.problem, first.report.partial, first.report.scanned),
+                                     (followups.PROBLEM_REFUSED, True, False))
+                    self.assertTrue(scanner.stopped("work"))
+                    asked = (len(reader.lists), len(reader.batches))
+                    again = self.scan(scanner, reader, stop_key="sub|0")
+                    self.assertEqual(again.report.problem, followups.PROBLEM_STOPPED)
+                    self.assertEqual((len(reader.lists), len(reader.batches)), asked)
+
+    def test_only_the_cut_label_is_listed_further(self) -> None:
+        for name, inbox, sent, onward, counts in (
+                ("the inbox", 200, 10, ("INBOX", 14, 150), "SENT 10, INBOX 200"),
+                ("sent", 20, 80, ("SENT", 14, 50), "SENT 80, INBOX 20")):
+            with self.subTest(name=name):
+                reader = self.reader(inbox, sent)
+                result, fields, _step = self.step_scan(reader)
+                self.assertEqual(reader.lists[2:], [onward])
+                self.assertEqual(fields["Listed"], counts)
+                self.assertEqual((result.report.listed, result.report.fetched, result.report.cut),
+                                 (inbox + sent, inbox + sent, False))
+
+    def test_a_full_inbox_still_leaves_the_owed_threads(self) -> None:
+        result = self.scan(self.scanner(), self.reader(400, 10))
+        self.assertEqual((result.report.listed, result.report.owed, result.report.cut), (300, 10, True))
+
+    def test_150_in_config_and_any_value_under_300_read_on_and_300_has_no_second_pass(self) -> None:
+        for budget, inbox, lists, listed, cut in ((150, 180, 4, 250, False), (100, 180, 4, 250, False),
+                                                  (299, 250, 3, 300, True), (300, 180, 2, 250, False)):
+            with self.subTest(budget=budget):
+                reader = self.reader(inbox, 70)
+                result = self.scan(self.scanner(), reader,
+                                   settings=ProductivityConfig(enabled=True, scan_max_threads=budget))
+                self.assertEqual((len(reader.lists), result.report.listed, result.report.cut), (lists, listed, cut))
+        reader = self.reader(400, 150)
+        result, fields, _step = self.step_scan(reader, settings=ProductivityConfig(enabled=True, scan_max_threads=300))
+        self.assertEqual(reader.lists, [("SENT", 14, 100), ("INBOX", 14, 200)])
+        self.assertEqual((result.report.listed, result.report.cut), (300, True))
+        self.assertTrue(fields["Lists"].endswith("(the rest of 300)"), fields["Lists"])
+
+    def test_150_written_in_the_config_file_reads_on(self) -> None:
+        from briefing_reader.config import load_config
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "config.toml").write_text("[productivity]\nscan_max_threads = 150\n", encoding="utf-8")
+            config = load_config(root, environ={"NOTION_TOKEN": "", "LOCALAPPDATA": str(root / "local")})
+        result = self.scan(self.scanner(), self.reader(180, 70), settings=config.productivity)
+        self.assertEqual((result.report.listed, result.report.cut), (250, False))
+
+    def test_a_slowed_or_failed_second_listing_keeps_the_first_rows(self) -> None:
+        for error, word in ((MailReadError("slow", status=429), followups.PROBLEM_RATE_LIMIT),
+                            (MailReadError("down", status=500), followups.PROBLEM_ERROR)):
+            for label in ("SENT", "INBOX"):
+                with self.subTest(word=word, label=label):
+                    reader = self.reader(180, 70)
+                    listing = reader.scan_ids
+
+                    def scan_ids(**kwargs):
+                        if kwargs.get("page_token") and kwargs["label"] == label:
+                            raise error
+                        return listing(**kwargs)
+
+                    reader.scan_ids = scan_ids
+                    with self.assertLogs("briefing_reader.followups", level="INFO"):
+                        result = self.scan(self.scanner(), reader)
+                    report = result.report
+                    self.assertEqual((report.partial, report.problem, report.cut), (True, word, True))
+                    self.assertEqual((report.fetched, report.waiting, report.owed), (150, 100, 50))
+                    self.assertEqual(len(reader.batches), 8)      # nothing asked after the failure
+
+    def test_a_slowed_or_failed_second_header_read_keeps_the_first_rows(self) -> None:
+        for errors, word in (([LIMITED] * 3, followups.PROBLEM_RATE_LIMIT),
+                             ([MailReadError("Could not start the Gmail client (OSError)")], followups.PROBLEM_ERROR)):
+            with self.subTest(word=word):
+                newest = self.reader(180)                         # the first thread of the second pass
+                order = [thread_id for thread_id, _history in newest.scan_ids(label="INBOX", days=14, max_threads=180)]
+                reader = self.reader(180, batch_errors={order[150]: errors})
+                with self.assertLogs("briefing_reader.followups", level="INFO"):
+                    result = self.scan(self.scanner(), reader)
+                report = result.report
+                self.assertEqual((report.partial, report.problem, report.cut), (True, word, True))
+                self.assertEqual(report.listed, 180)
+                self.assertGreaterEqual(report.fetched, 150)
+                self.assertTrue(set(order[:150]) <= {item.thread_id for item in result.items})
+                self.assertNotIn(order[150], {item.thread_id for item in result.items})
+
+    def test_cancel_between_the_passes(self) -> None:
+        cancel = threading.Event()
+        reader = self.reader(180)                                  # 150 first: 8 batches
+        many = reader.thread_metadata_many
+
+        def read(ids):
+            answers = many(ids)
+            if len(reader.batches) == 8:
+                cancel.set()
+            return answers
+
+        reader.thread_metadata_many = read
+        result = self.scan(self.scanner(), reader, cancel=cancel)
+        self.assertEqual((len(reader.lists), len(reader.batches)), (2, 8))
+        report = result.report
+        self.assertEqual((report.partial, report.problem, report.cut, report.waiting),
+                         (True, followups.PROBLEM_CANCELLED, True, 150))
+
+    def test_cancel_during_the_second_pass(self) -> None:
+        for after, lists, batches in ((("SENT",), 3, 8), (("INBOX",), 4, 8), ((), 4, 9)):
+            with self.subTest(after=after):
+                cancel = threading.Event()
+                reader = self.reader(180, 70)
+                listing, many = reader.scan_ids, reader.thread_metadata_many
+
+                def scan_ids(**kwargs):
+                    found = listing(**kwargs)
+                    if kwargs.get("page_token") and kwargs["label"] in after:
+                        cancel.set()
+                    return found
+
+                def read(ids):
+                    answers = many(ids)
+                    if not after and len(reader.batches) == 9:
+                        cancel.set()
+                    return answers
+
+                reader.scan_ids, reader.thread_metadata_many = scan_ids, read
+                result = self.scan(self.scanner(), reader, cancel=cancel)
+                self.assertEqual((len(reader.lists), len(reader.batches)), (lists, batches))
+                self.assertEqual((result.report.partial, result.report.problem, result.report.cut),
+                                 (True, followups.PROBLEM_CANCELLED, True))
+
+    def test_a_second_unchanged_scan_reads_no_headers(self) -> None:
+        reader = self.reader(180, 70)
+        sleeps: list[float] = []
+        scanner = self.scanner(sleeps)
+        self.scan(scanner, reader)
+        sleeps.clear()
+        reader.batches.clear()
+        again = self.scan(scanner, reader)
+        self.assertEqual((again.report.fetched, again.report.cached, again.report.cut), (0, 250, False))
+        self.assertEqual((reader.batches, sleeps), ([], []))
+
+    def test_four_accounts_of_300_stay_cached(self) -> None:
+        scanner = self.scanner()
+        readers = {alias: self.reader(400, 150) for alias in ("work", "school", "lab", "personal")}
+        for fetched in (300, 0):                                   # the second round: nothing changed
+            for alias, reader in readers.items():
+                report = scanner.scan(alias, reader, now=NOW, settings=SETTINGS, known=lambda _a: False,
+                                      hidden=lambda _k: False, cancel=threading.Event()).report
+                self.assertEqual((report.listed, report.fetched, report.cached), (300, fetched, 300 - fetched))
+        self.assertEqual([scanner.cached(alias) for alias in readers], [300] * 4)
+        self.assertEqual(scanner.cached(), followups.CACHE_MAX)
+
+    def test_a_wider_window_reads_on_too_while_its_limit_is_under_300(self) -> None:
+        reader = self.reader(280)
+        scanner = self.scanner()
+        report = scanner.scan("work", reader, now=NOW, settings=SETTINGS, known=lambda _a: False,
+                              hidden=lambda _k: False, cancel=threading.Event(), days=21).report
+        self.assertEqual(reader.lists, [("SENT", 21, 75), ("INBOX", 21, 225), ("INBOX", 21, 75)])
+        self.assertEqual((report.listed, report.fetched, report.cut), (280, 280, False))
+
+
 class HiddenStoreTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -806,6 +1151,27 @@ class HiddenStoreTests(unittest.TestCase):
 
 
 class FollowupsCheckTests(unittest.TestCase):
+    def test_the_command_line_check_of_a_cut_list_says_what_its_counts_cover(self) -> None:
+        import io
+        from types import SimpleNamespace
+
+        from briefing_reader.ask import commands
+        from briefing_reader.config import load_config
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "config.toml").write_text("[ask]\nenabled = true\n[productivity]\nscan_max_threads = 20\n",
+                                              encoding="utf-8")
+            config = load_config(root, environ={"NOTION_TOKEN": "", "LOCALAPPDATA": str(root / "local")})
+            threads = {f"thr{n:07d}": gmail_meta_thread(f"thr{n:07d}", [
+                msg(f"m{n:07d}", THEM, ME, ago(days=3, hours=n % 20), subject=f"Budget numbers {n}")])
+                for n in range(25)}
+            out = io.StringIO()
+            reader = FakeScanReader("work", meta=threads, confirmed=ME)
+            reader.listing_ends = True          # reading on finds no further: the list stays cut
+            commands.followups_check(config, out, sources=SimpleNamespace(readers={"work": reader}), now=NOW)
+        self.assertIn("20 waiting on you, 0 owed to you in the newest 20 threads listed; skipped: ", out.getvalue())
+
     def test_the_command_line_check_prints_counts_only(self) -> None:
         """--followups-check: one scan per account, counts only (never a subject, a name or an id)."""
         import io

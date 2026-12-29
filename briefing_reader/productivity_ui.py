@@ -62,7 +62,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -169,6 +169,7 @@ class _RefetchJob:
     row_id: str = field(default="", repr=False)
     reason: str = ""
     step: Any = field(default=None, repr=False, compare=False)
+    days: int | None = None      # a row of the wider list alone: read with that list's window, not scan_days
 
     def __repr__(self) -> str:
         return f"_RefetchJob({self.seq}, {self.reason})"
@@ -270,7 +271,7 @@ class _ProdWorker:
         result = None
         if scanner is not None and reader is not None:
             result = scanner.refetch(job.alias, job.thread_id, reader, now=self._now(), settings=self.settings,
-                                     known=self.known, hidden=self.hidden, step=job.step)
+                                     known=self.known, hidden=self.hidden, step=job.step, days=job.days)
         self._emit("refetched", job.seq, result)
 
     def _reader(self, alias: str) -> Any:
@@ -308,6 +309,14 @@ class _ProdWorker:
             getattr(self._bridge, name).emit(*args)
         except RuntimeError:
             pass   # the bridge was deleted during shutdown
+
+
+def _still_cut(report: ScanReport, last: ScanReport | None) -> ScanReport:
+    """``report``, still cut when ``last`` (the same account's) was and this scan did not complete: rows of the cut
+    list can still be showing, until a scan completes again."""
+    if last is not None and last.cut and (report.partial or not report.scanned):
+        return replace(report, cut=True)
+    return report
 
 
 def _identity(reader: Any) -> str:
@@ -512,10 +521,14 @@ class ProductivityController(QObject):
         # A typed question's window ("last 3 weeks"): (days, valid until); its wider scan's rows are kept apart so
         # today's list (scan_days, 14 at most) is never changed by it.
         self._window: tuple[int, datetime] | None = None
+        self._window_timer = QTimer(self)        # the window ends on its own: the list goes back to today's
+        self._window_timer.setSingleShot(True)
+        self._window_timer.timeout.connect(self._end_window)
         self._pending_wide: int | None = None
         self._wide_items: dict[str, list[FollowupItem]] = {}
         self._wide_covers = 0
         self._wide_at: datetime | None = None
+        self._wide_reports: dict[str, ScanReport] = {}   # how that wider scan went: partial, a problem
         logger.info("Productivity: on (plan offer %s, prep offers %s, follow-ups %s)",
                     "on" if self._plan_on else "off", "on" if self._prep_on else "off",
                     "on" if getattr(settings, "followups", False) else "off")
@@ -564,6 +577,7 @@ class ProductivityController(QObject):
         self._stop.set()
         self._timer.stop()
         self._first_scan_timer.stop()
+        self._window_timer.stop()
         if self._scan_job is not None:
             self._scan_job.cancel.set()
         self._worker.stop()
@@ -587,6 +601,8 @@ class ProductivityController(QObject):
             return
         self.ticks += 1
         now = self._now()
+        if self._window is not None and now >= self._window[1]:
+            self._end_window()           # (a timer that slept with the PC is late)
         locked = self._safe_facts().locked
         if self._locked_last and not locked:
             self._locked_last = False
@@ -964,8 +980,9 @@ class ProductivityController(QObject):
             report = getattr(result, "report", None)
             if report is None:
                 continue
-            self._reports[alias] = report
-            if report.problem in (PROBLEM_UNCONFIRMED, PROBLEM_IDENTITY, PROBLEM_UNREADABLE):
+            dropped = report.problem in (PROBLEM_UNCONFIRMED, PROBLEM_IDENTITY, PROBLEM_UNREADABLE)
+            self._reports[alias] = report if dropped else _still_cut(report, self._reports.get(alias))
+            if dropped:
                 self._drop_alias(alias, keep_report=True)   # not this account's rows until it is fixed
             elif report.problem not in NOT_SCANNED:
                 self._items[alias] = list(result.items)
@@ -981,12 +998,14 @@ class ProductivityController(QObject):
     def _on_wide_scanned(self, job: _ScanJob, results: Any) -> None:
         """A typed question's wider scan landed: its rows are kept apart (``_wide_items``), never in today's list."""
         days = int(job.days or 0)
+        last, self._wide_reports = self._wide_reports, {}
         for alias, result in dict(results or {}).items():
             report = getattr(result, "report", None)
             if report is None:
                 continue
-            if report.problem in NOT_SCANNED:
-                self._reports[alias] = report         # the fix line shows; nothing of this account is wide-listed
+            self._wide_reports[alias] = _still_cut(report, last.get(alias))
+            if report.problem in NOT_SCANNED:        # the fix line shows; nothing of this account is wide-listed
+                self._reports[alias] = _still_cut(report, self._reports.get(alias))     # today's rows stay
                 self._wide_items.pop(alias, None)
             else:
                 self._wide_items[alias] = list(result.items)
@@ -1000,7 +1019,8 @@ class ProductivityController(QObject):
     def _run_pending_wide(self) -> None:
         days, self._pending_wide = self._pending_wide, None
         if days is not None and self._window_days() == days and not self._wide_covered(days):
-            self.request_scan("typed_window", days)
+            if not self.request_scan("typed_window", days):
+                self._changed()                  # it can't start: the list no longer says one is coming
 
     def _drop_alias(self, alias: str, *, keep_report: bool = False) -> None:
         self._items.pop(alias, None)
@@ -1009,6 +1029,7 @@ class ProductivityController(QObject):
         self._wide_items.pop(alias, None)
         if not keep_report:
             self._reports.pop(alias, None)
+            self._wide_reports.pop(alias, None)
 
     def _base_days(self) -> int:
         """Today's default window: the scan_days setting (3..14)."""
@@ -1018,14 +1039,31 @@ class ProductivityController(QObject):
             return 14
 
     def _window_days(self) -> int | None:
-        """The typed question's window while it is still valid (WINDOW_KEEP after the question), else None."""
+        """The typed question's window while it is still valid (WINDOW_KEEP after the question), else None. A read
+        only: _end_window takes a window away, so its end is always told."""
         window = self._window
-        if window is None:
-            return None
-        if self._now() >= window[1]:
-            self._window = None
+        if window is None or self._now() >= window[1]:
             return None
         return window[0]
+
+    def typed_window(self) -> tuple[int, datetime] | None:
+        """The typed question's window while it holds, as (days, valid until): one question's own; None without one."""
+        return self._window if self._window_days() is not None else None
+
+    def _end_window(self) -> None:
+        """WINDOW_KEEP after the question: the window goes and whoever shows the list hears of it."""
+        window = self._window
+        if self._closed or window is None:
+            return                                       # no window, or its end was told already
+        if self._now() < window[1]:
+            self._start_window_timer(window[1])          # early: the rest of the time
+            return
+        self._window = self._pending_wide = None
+        self._window_timer.stop()
+        self._changed()
+
+    def _start_window_timer(self, until: datetime) -> None:
+        self._window_timer.start(max(0, (until - self._now()) // timedelta(milliseconds=1)) + 1)
 
     def _wide_covered(self, days: int) -> bool:
         at = self._wide_at
@@ -1039,11 +1077,13 @@ class ProductivityController(QObject):
             had = self._window is not None
             self._window = None
             self._pending_wide = None
+            self._window_timer.stop()
             if had:
                 self._changed()                 # the section goes back to today's list
             return
         days = max(1, min(MAX_WINDOW_DAYS, int(days)))
         self._window = (days, self._now() + WINDOW_KEEP)
+        self._start_window_timer(self._window[1])
         if days > self._base_days() and self.scan_on() and not self._wide_covered(days):
             if not self.request_scan("typed_window", days) and self._scan_job is not None:
                 self._pending_wide = days       # a scan is running: this one follows it
@@ -1070,14 +1110,20 @@ class ProductivityController(QObject):
         now = self._now()
         if days is None:
             days = self._window_days() if windowed else None
+        reports = self._reports
         wide = days is not None and days > self._base_days()
         limit = days if days is not None else self._base_days()
+        scanning = self._scan_job is not None
         if wide:
             covered = self._wide_covers >= days
+            scanning = scanning or (not covered and self._pending_wide == days)   # its scan follows the one that runs
             items = [item for alias in sorted(self._wide_items) for item in self._wide_items[alias]
                      if covered and not self._is_hidden(item.key)]
             hidden: list[FollowupItem] = []
             scanned_at = self._wide_at if covered else None
+            if covered:   # the wider rows go with the wider scan's own reports (an account dropped since: not read)
+                reports = {**self._wide_reports, **{alias: report for alias, report in self._reports.items()
+                                                    if report.problem in NOT_SCANNED}}
         else:
             items = [item for alias in sorted(self._items) for item in self._items[alias]]
             hidden = [item for alias in sorted(self._hidden_items) for item in self._hidden_items[alias]]
@@ -1090,8 +1136,8 @@ class ProductivityController(QObject):
             if problem in (PROBLEM_UNCONFIRMED, PROBLEM_IDENTITY, PROBLEM_UNREADABLE, PROBLEM_REFUSED,
                            PROBLEM_STOPPED):
                 notes.append((alias, problem))
-        return make_view(items, hidden, reports=tuple(self._reports[alias] for alias in sorted(self._reports)),
-                         notes=notes, scanned_at=scanned_at, scanning=self._scan_job is not None,
+        return make_view(items, hidden, reports=tuple(reports[alias] for alias in sorted(reports)),
+                         notes=notes, scanned_at=scanned_at, scanning=scanning,
                          off=self.followups_off(), not_before=now - timedelta(days=limit))
 
     def followup_counts(self) -> tuple[int, int] | None:
@@ -1113,20 +1159,36 @@ class ProductivityController(QObject):
                 merged.setdefault(key, []).extend(refs)
         return {key: tuple(sorted(refs, key=lambda ref: ref.last_at, reverse=True)) for key, refs in merged.items()}
 
-    def item(self, row_id: str) -> FollowupItem | None:
-        """The row behind an opaque row id (None: rescanned away, 8.5)."""
-        for rows in (*self._items.values(), *self._hidden_items.values(), *self._wide_items.values()):
-            for item in rows:
-                if item.row_id == row_id:
-                    return item
-        return None
+    def item(self, row_id: str, *, today: bool = False) -> FollowupItem | None:
+        """The row behind an opaque row id (None: rescanned away, 8.5). Today's list and a typed window's wider list
+        can each hold a copy of the thread, made by scans at different times: the copy of the list shown now (the board's
+        row, its menu), or with ``today`` today's copy (the background drafter works from today's list)."""
+        copies = self._copies(row_id, today=today)
+        return copies[0] if copies else None
+
+    def _copies(self, row_id: str, *, today: bool = False) -> list[FollowupItem]:
+        """Every copy of the row: those of the list shown now first (with ``today``: today's first)."""
+        own = (*self._items.values(), *self._hidden_items.values())
+        wide = tuple(self._wide_items.values())
+        return [item for rows in ((*wide, *own) if self._wide_shown() and not today else (*own, *wide))
+                for item in rows if item.row_id == row_id]
+
+    def _wide_shown(self) -> bool:
+        """The list shown now is the wider scan's (a typed window longer than scan_days, and that scan has run)."""
+        days = self._window_days()
+        return days is not None and days > self._base_days() and self._wide_covers >= days
+
+    def listed(self, row_id: str) -> bool:
+        """The row is in the list shown now (a typed question's window included): not hidden, not aged out, not gone."""
+        return any(item.row_id == row_id for item in self.followups(windowed=True).rows)
 
     def checking(self, row_id: str) -> bool:
         """The row's headers are being read again (its menu is off meanwhile)."""
         return row_id in self._checking
 
     def hide(self, row_id: str, *, days: int | None) -> bool:
-        """Hide a row for ``days`` days, or (None) until something new arrives (5.6)."""
+        """Hide a row for ``days`` days, or (None) until something new arrives (5.6): the copy shown now, and any other
+        copy of the thread that is no newer; a newer message the owner hasn't seen stays."""
         item = self.item(row_id)
         store = self._hidden
         if item is None or store is None or self._is_hidden(item.key):
@@ -1134,14 +1196,18 @@ class ProductivityController(QObject):
                 logger.info("Follow-ups: that row is gone")
             return False
         until = self._now() + timedelta(days=days) if days is not None else None
-        try:
-            store.hide(item.key, until=until)
-        except Exception as exc:  # noqa: BLE001 - hidden for this run only
-            logger.warning("Follow-ups: could not save the hidden row (%s)", type(exc).__name__)
+        oldest = datetime.min.replace(tzinfo=timezone.utc)
+        keys = list(dict.fromkeys([item.key, *(copy.key for copy in self._copies(row_id)
+                                               if (copy.since or oldest) <= (item.since or oldest))]))
+        for key in keys:
+            try:
+                store.hide(key, until=until)
+            except Exception as exc:  # noqa: BLE001 - hidden for this run only
+                logger.warning("Follow-ups: could not save the hidden row (%s)", type(exc).__name__)
         rows = self._items.get(item.alias, [])
-        if item in rows:
-            rows.remove(item)
-            self._hidden_items.setdefault(item.alias, []).append(item)
+        for copy in [row for row in rows if row.row_id == row_id and row.key in keys]:   # whatever its age words say
+            rows.remove(copy)
+            self._hidden_items.setdefault(item.alias, []).append(copy)
         logger.info("Follow-ups: a row hidden (%s)", "3_days" if days is not None else "until_new")
         self._changed()
         return True
@@ -1153,14 +1219,15 @@ class ProductivityController(QObject):
             logger.info("Follow-ups: that row is gone")
             return False
         if store is not None:
-            try:
-                store.unhide(item.key)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Follow-ups: could not save the shown row (%s)", type(exc).__name__)
+            for key in dict.fromkeys(copy.key for copy in self._copies(row_id)):
+                try:
+                    store.unhide(key)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Follow-ups: could not save the shown row (%s)", type(exc).__name__)
         rows = self._hidden_items.get(item.alias, [])
-        if item in rows:
-            rows.remove(item)
-            self._items.setdefault(item.alias, []).append(item)
+        for copy in [row for row in rows if row.row_id == row_id]:
+            rows.remove(copy)
+            self._items.setdefault(item.alias, []).append(copy)
         logger.info("Follow-ups: a row shown again")
         self._changed()
         return True
@@ -1179,7 +1246,7 @@ class ProductivityController(QObject):
             self.cancel_scan()
             # Nothing listed is kept (no refetch, no prep index from it); the reports stay for the notes.
             for table in (self._items, self._hidden_items, self._participants, self._checking, self._refetches,
-                          self._wide_items):
+                          self._wide_items, self._wide_reports):
                 table.clear()
             self._window = self._pending_wide = self._wide_at = None
             self._wide_covers = 0
@@ -1200,8 +1267,11 @@ class ProductivityController(QObject):
         if not self.scan_on() or scanner.stopped(item.alias) or self._safe_signing_in():
             return False      # off, refused until the next sign-in, or a sign-in is open: no read (R19)
         self._scan_seq += 1
+        today = any(row.row_id == row_id for row in self._items.get(item.alias, ()))
+        wide_only = not today and any(row.row_id == row_id for row in self._wide_items.get(item.alias, ()))
+        days = self._wide_covers if wide_only and self._wide_covers > self._base_days() else None
         job = _RefetchJob(self._scan_seq, item.alias, item.thread_id, row_id, reason,
-                          self._live_refetch_step(item.alias, reason))
+                          self._live_refetch_step(item.alias, reason), days=days)
         self._refetches[job.seq] = job
         self._checking.add(row_id)
         logger.info("Follow-ups: a thread checked again (%s)", reason)
@@ -1212,7 +1282,7 @@ class ProductivityController(QObject):
     def refetch_thread(self, alias: str, thread_id: str, reason: str) -> bool:
         """refetch() for the listed row of that thread (a reply sent there); nothing for a thread that is
         not listed (no read)."""
-        for rows in self._items.values():
+        for rows in (*self._items.values(), *self._wide_items.values()):
             for item in rows:
                 if item.alias == alias and item.thread_id == thread_id:
                     return self.refetch(item.row_id, reason)
@@ -1232,14 +1302,21 @@ class ProductivityController(QObject):
         self._checking.discard(job.row_id)
         rows = self._items.get(job.alias, [])
         old = next((item for item in rows if item.row_id == job.row_id), None)
+        wide = self._wide_items.get(job.alias, [])          # a typed window's list holds its own rows
+        old_wide = next((item for item in wide if item.row_id == job.row_id), None)
         if isinstance(result, FollowupItem):
+            if old_wide is not None:
+                wide[wide.index(old_wide)] = result
             if old is not None:
                 rows[rows.index(old)] = result
-            else:
+            elif old_wide is None:                          # (a row of the wider list alone stays there)
                 rows.append(result)
-            self._items[job.alias] = rows
-        elif isinstance(result, str) and old is not None:   # not listed any more (answered, hidden, gone ...)
-            rows.remove(old)
+                self._items[job.alias] = rows
+        elif isinstance(result, str):                       # not listed any more (answered, hidden, gone ...)
+            if old is not None:
+                rows.remove(old)
+            if old_wide is not None:
+                wide.remove(old_wide)
         self._changed()
 
     def _changed(self) -> None:
@@ -1365,6 +1442,7 @@ class ProductivityController(QObject):
                 for step in job.steps.values():
                     self._live_step_failed(step)
                 self._changed()
+                self._run_pending_wide()         # a typed question's wider scan still follows
             return
         if kind == JOB_REFETCH:
             refetch = self._refetches.pop(seq, None)

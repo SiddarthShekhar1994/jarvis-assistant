@@ -13,7 +13,7 @@ the threads an Ask is about (gmail.readonly only; GmailReader, a separate client
                                  nextPageToken, ids only), thread(id);
                                  never signs in, never sends, never changes or deletes mail. The
                                  productivity bundle's follow-up list reads headers only through
-                                 scan_ids(label=, days=, max_threads=), thread_metadata(id) and
+                                 scan_ids(label=, days=, max_threads=, page_token=), thread_metadata(id) and
                                  own_addresses() (field masks without a snippet or a body), and asks
                                  confirmed_address() / scan_problem() / identity_key() (files only)
 
@@ -66,7 +66,7 @@ import socket
 import ssl
 import threading
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from email.message import EmailMessage
@@ -752,6 +752,17 @@ def is_rate_limited(error: BaseException) -> bool:
     return error.status == 429 or (error.status == 403 and not error.problem)
 
 
+class ScanIds(list):
+    """GmailReader.scan_ids' answer: the (thread id, historyId) pairs, and ``cut`` - True when Gmail had more
+    matching threads than were listed; ``next_page`` - Gmail's own token to list on from here ("" when there is
+    none; not in any repr, never logged)."""
+
+    def __init__(self, pairs: Iterable[tuple[str, str]] = (), *, cut: bool = False, next_page: str = "") -> None:
+        super().__init__(pairs)
+        self.cut = cut
+        self.next_page = next_page
+
+
 class MailReadError(GmailError):
     """Reading for Ask failed; nothing was changed (the message names no address or text)."""
 
@@ -889,11 +900,13 @@ class GmailReader:
 
     # ---- the follow-up list's header scan (metadata only) ----------------------------------
 
-    def scan_ids(self, *, label: str, days: int, max_threads: int) -> list[tuple[str, str]]:
+    def scan_ids(self, *, label: str, days: int, max_threads: int, page_token: str = "") -> ScanIds:
         """(thread id, historyId) of the threads with ``label`` (SCAN_LABELS) in the last ``days``
         days (1..90), newest first, at most ``max_threads`` (1..300) and SCAN_MAX_PAGES pages; the
         inbox leaves out promotions, social and forums. Ids and historyIds only (the field mask);
-        never spam or trash. No free text reaches this request."""
+        never spam or trash. No free text reaches this request. ``cut`` (ScanIds) says that Gmail had more
+        threads than these: the cap or the page limit stopped the list. ``page_token``: the ``next_page`` of an
+        earlier answer for the same label and days, to list on from where it stopped."""
         if label not in SCAN_LABELS:
             raise ValueError("not a label the scan lists")
         days = max(1, min(SCAN_DAYS_MAX, int(days)))
@@ -901,7 +914,8 @@ class GmailReader:
         query = f"newer_than:{days}d" + (f" {SCAN_INBOX_EXCLUDE}" if label == "INBOX" else "")
         found: list[tuple[str, str]] = []
         seen: set[str] = set()
-        token = ""
+        token = page_token
+        cut = False
         with self._lock:
             service = self._get_service()
             for _page in range(SCAN_MAX_PAGES):
@@ -916,17 +930,20 @@ class GmailReader:
                     thread_id = item.get("id") if isinstance(item, dict) else None
                     if not isinstance(thread_id, str) or not _GMAIL_ID_RE.fullmatch(thread_id) or thread_id in seen:
                         continue
+                    if len(found) >= cap:
+                        cut = True                  # one more on this page than may be listed
+                        break
                     history = item.get("historyId")
                     history = str(history) if isinstance(history, (str, int)) and not isinstance(history, bool) else ""
                     seen.add(thread_id)
                     found.append((thread_id, history if _HISTORY_RE.fullmatch(history) else ""))
-                    if len(found) >= cap:
-                        break
                 token = answer.get("nextPageToken") if isinstance(answer.get("nextPageToken"), str) else ""
                 if not token or len(found) >= cap:
                     break
-        logger.info("%s: a scan listed %d thread(s)", self.log_name, len(found))
-        return found
+        next_page = "" if cut else token            # (the next page would pass over any left on this one)
+        cut = cut or bool(token)                    # a next page was never asked for (the cap or the page limit)
+        logger.info("%s: a scan listed %d thread(s)%s", self.log_name, len(found), " (more matched)" if cut else "")
+        return ScanIds(found, cut=cut, next_page=next_page)
 
     def thread_metadata(self, thread_id: str) -> dict[str, Any]:
         """users.threads.get(format="metadata") of one thread: its messages' ids, labels, dates and
@@ -1011,7 +1028,8 @@ class GmailReader:
 
     def list_messages(self, query: str, *, max_results: int) -> tuple[list[tuple[str, str]], int]:
         """(message id, thread id) of at most ``max_results`` (1..WATCH_PAGE_MAX) newest messages matching
-        ``query`` (built by standing.filters from a checked filter), and Gmail's estimate of how many match
+        ``query`` (built by standing.filters from a checked filter, or the newest-mail list's in:inbox and
+        Jarvis's own dates), and Gmail's estimate of how many match
         in all. Ids only (the field mask); never spam or trash."""
         with self._lock:
             service = self._get_service()

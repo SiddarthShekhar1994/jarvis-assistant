@@ -876,13 +876,15 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
                   max_items: int = MAX_ITEMS, max_questions: int = MAX_QUESTIONS,
                   ignore_names: Sequence[str] = DEFAULT_IGNORE, inbox: Any = None,
                   todos: Sequence[Any] = (), calendar_read: bool = True,
-                  followups_read: bool = True) -> RundownRequest:
+                  followups_read: bool = True, followups_cut: bool = False) -> RundownRequest:
     """Everything one rundown needs, and the run's stdin with every piece of data fenced (see the module docs).
     ``inbox``: today's morning inbox run's InboxCounts (standing.inbox.latest_inbox_counts), None when it did not run.
     ``todos``: the Notion To-do's rows (todo_notion.NotionTodo; the store's, not only the frame's): its career actions
     are fenced as CAREER and kept on the request (ensure_career). ``calendar_read`` / ``followups_read`` False: the
     window's first calendar read / follow-up scan has not landed yet (request.blind; the cache key then has no
-    follow-up part, and cached_rundown may take a rundown of the same page made with the follow-ups read)."""
+    follow-up part, and cached_rundown may take a rundown of the same page made with the follow-ups read).
+    ``followups_cut``: more mail matched than the follow-up scan read, so the run is told that nobody listed is not
+    nobody waiting (and the cache key says so: a rundown made of a whole list is not taken for it, or the reverse)."""
     aware_now = now
     wall = _wall(now)
     today = wall.date()
@@ -933,7 +935,8 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
         who = _one_line(getattr(item, "who", "") or "")
         subject = _one_line(guard.scrub_secrets(getattr(item, "subject", "") or "")[0])   # no code or card goes out
         hours = getattr(item, "hours", 0)
-        waiting = "they wait for his reply" if kind == "owed" else "he waits for their reply"
+        # followups' kinds: "owed" = owed to him (he wrote last); "waiting" = they wrote last and wait on him.
+        waiting = "he waits for their reply" if kind == "owed" else "they wait for his reply"
         followup_rows.append(f"{who or 'someone'} | {subject or '(no subject)'} | {waiting} | {hours} h")
         followup_ids.append(repr((kind, who.casefold(), subject.casefold())))
     note_rows = [_one_line(note) for note in notes if isinstance(note, str) and note.strip()]
@@ -973,7 +976,7 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
         _fence("DEADLINES", deadline_rows, nonce, cap=8000),
         _fence("ACTIONS", action_rows, nonce, cap=8000),
         _fence("CALENDAR", event_rows, nonce, cap=4000),
-        _fence("FOLLOWUPS", followup_rows, nonce, cap=4000),
+        _fence("FOLLOWUPS", followup_rows, nonce, cap=18_000),   # both kinds' followups.SHOWN_MAX longest rows fit
         _fence("NOTES", note_rows, nonce, cap=8000),
         _fence("SAVED_ANSWERS", _pref_lines(entries), nonce, cap=6000),
     ]
@@ -990,6 +993,8 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
                     if career_lines else "")
                  + (" INBOX what the morning inbox run did overnight (Jarvis adds that sentence to the say himself)."
                     if inbox is not None else "")
+                 + (" FOLLOWUPS comes from the newest mail threads only, not all of them: never say that nobody is "
+                    "waiting on a reply or that he owes none." if followups_cut else "")
                  + " Answer with the JSON only."]
     prompt = "\n".join(intro) + "\n" + "\n\n".join(blocks) + "\n" + "\n".join(outro) + "\n"
     blind = frozenset(name for name, read in ((BLIND_CALENDAR, calendar_read), (BLIND_FOLLOWUPS, followups_read))
@@ -997,7 +1002,7 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
     # What changes the answer is in the key: the calendar's next two days and who waits on a reply (bug hunt T-B2:
     # a rundown made blind before the reads landed was "kept" all slot). No follow-up part while the scan is out.
     key_parts = f"|cal:{_short_hash(event_rows)}" + (f"|fu:{_short_hash(sorted(followup_ids))}"
-                                                     if followups_read else "")
+                                                     + ("|cut" if followups_cut else "") if followups_read else "")
     request = RundownRequest(prompt=prompt, nonce=nonce, page_stamp=stamp_of(header), run=run, now=wall,
                              sections=sections, deadlines=tuple(deadlines),
                              actions=usable_actions, events=soon, prefs=entries, links=frozenset(links),

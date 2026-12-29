@@ -32,7 +32,9 @@ In (app -> page): check_message(message, known, groups=()) -> Checked
                                   - a "suggest" block is dashed, on lane 0, never over an event or another block, and its
                                   "ref" is what a keep_block press may name; a "kept" or "waits" one is a block already asked for
                     mail_thread  {"sender", "time", "text"}       (the text clamped to 3 lines by the page's style only)
-                    mail_list    {"rows": [{"sender", "time", "subject", "meta", "unread"}]}
+                    mail_list    {"rows": [{"sender", "time", "subject", "meta", "unread", "ref"?}]}
+                                  ("ref": a follow-up row's opaque id, FOLLOWUP_REF_LEN lowercase hex - a row with one
+                                  can be pressed: the "followup" request)
                     todos        {"rows": [{"text", "meta", "state" open / waits / done, "key"?, "unsaved"?, "summary"?,
                                   "go"?, "host"?, "acts"?, "act_token"?}], "note"?}
                                   ("key": the row's id for its tick - a Todo card's action id, a deadline's
@@ -346,6 +348,11 @@ Out (page -> app): check_request(kind, payload, known, retryable=(), meetings=No
                           (BRIEFING_ACTS). The app looks the row up in its own table of that frame and does nothing
                           when the token is not the row's now (a double press, or a press before the frame was drawn
                           again); nothing of the row's words comes back
+      A follow-up's row:
+        followup {"id", "ref"}  a press on a row of the FOLLOW-UPS "mail_list" frame (a click, Enter, Space or the menu
+                          key): the frame (one the app sent) and the row's ref (FOLLOWUP_REF_LEN lowercase hex). The app
+                          looks the ref up in that frame's rows and shows the menu of its own follow-up with that id;
+                          nothing of the row's words comes back
       The to-do tick:
         todo {"id", "key", "done"}  the box of a "todos" frame's row: the frame (one the app sent), the row's key as the
                           page was sent it (1 to TODO_KEY_CAP letters, digits, "-" or "_") and whether the owner
@@ -689,12 +696,14 @@ MEETING_MINUTES_MAX = 1_440
 REQUEST_KINDS = ("ready", "layout", "focus", "open", "close", "pin", "bring_back", "go_approvals",
                  "clear", "restore", "show_new", "reading", "focus_out", "landed", "big", "go", "chrome", "hold",
                  "retry", "briefing", "todo", "setting", "code", "meeting", "send_these", "go_item",
-                 "later", "schedule", "next_undo", "keep_block", "week", "hackathon", "review")
+                 "later", "schedule", "next_undo", "keep_block", "week", "hackathon", "review", "followup")
 _ID_KINDS = frozenset({"focus", "open", "close", "bring_back", "go_approvals", "send_these"})
 _BARE_KINDS = frozenset({"clear", "restore", "show_new"})     # a payload of no field at all
 _ID = re.compile(r"[A-Za-z0-9_-]{1,%d}" % ID_CAP)
 _TODO_KEY = re.compile(r"[A-Za-z0-9_-]{1,%d}" % TODO_KEY_CAP)
 _NOTION_KEY = re.compile(r"nt-[0-9a-f]{32}")      # a Notion row's key (todo_notion.KEY_PREFIX): exactly this, or not a key
+FOLLOWUP_REF_LEN = 16                             # followups.row_id_of's characters
+_FOLLOWUP_REF = re.compile(r"[0-9a-f]{%d}" % FOLLOWUP_REF_LEN)
 _BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 _JPEG = b"\xff\xd8\xff"
 # A number's words as board.ask_frames writes them ("3,400", "0.25", "−4"; a chart's value also "3.4k") and a maths name.
@@ -991,10 +1000,25 @@ def _mail_thread_body(body: Any) -> dict[str, Any]:
 
 
 def _mail_row(value: Any) -> dict[str, Any]:
-    fields = _fields(value, ("sender", "time", "subject", "meta", "unread"))
-    return {"sender": _text(fields.get("sender", ""), TITLE_CAP), "time": _text(fields.get("time", ""), META_CAP),
-            "subject": _text(fields.get("subject", ""), TITLE_CAP), "meta": _text(fields.get("meta", ""), META_CAP),
-            "unread": _flag(fields.get("unread", False))}
+    fields = _fields(value, ("sender", "time", "subject", "meta", "unread", "ref"))
+    row = {"sender": _text(fields.get("sender", ""), TITLE_CAP), "time": _text(fields.get("time", ""), META_CAP),
+           "subject": _text(fields.get("subject", ""), TITLE_CAP), "meta": _text(fields.get("meta", ""), META_CAP),
+           "unread": _flag(fields.get("unread", False))}
+    if "ref" in fields:
+        row["ref"] = _followup_ref(fields["ref"])
+    return row
+
+
+def is_followup_ref(value: Any) -> bool:
+    return type(value) is str and _FOLLOWUP_REF.fullmatch(value) is not None
+
+
+def _followup_ref(value: Any) -> str:
+    if type(value) is not str:
+        raise Refused(R_SHAPE)
+    if not is_followup_ref(value):
+        raise Refused(R_ID)
+    return value
 
 
 def _mail_list_body(body: Any) -> dict[str, Any]:
@@ -2528,6 +2552,9 @@ def check_request(kind: Any, payload: Any, known: Collection[str], retryable: Co
     if kind == "go_item":
         fields = _fields(value, ("id", "token"), ("id", "token"))
         return Request("go_item", _known_id(fields["id"], known), token=_go_token(fields["token"]))
+    if kind == "followup":
+        fields = _fields(value, ("id", "ref"), ("id", "ref"))
+        return Request("followup", _known_id(fields["id"], known), ref=_followup_ref(fields["ref"]))
     if kind == "later":
         fields = _fields(value, ("id", "ref", "when", "at"), ("id", "ref"))
         frame_id, ref, slots = _next_up_press(fields, known, next_up, hacks)

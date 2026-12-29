@@ -22,7 +22,9 @@ from PySide6.QtWidgets import QApplication
 
 from briefing_reader import hud, live, persona, ui
 from briefing_reader.ask.modes import MODE_NUDGE, ThreadTarget
+from briefing_reader.followups import ScanReport, row_id_of
 from briefing_reader.gmail import MailReadError
+from tests import board_fakes
 from tests.ask_fakes import FakeScanReader, gmail_message, gmail_thread, plan_stream
 from tests.ui_fakes import NOW, AppHarness, fonts, settle, wait_for
 
@@ -59,15 +61,23 @@ def owed_thread() -> dict:
         msgid="<CAO1@mail.example.edu>", at_ms=at_ms(5), labels=("SENT",))])
 
 
+def window_threads() -> dict:
+    """The two threads of today's list and one 18 days old (only a wider window lists it)."""
+    older = gmail_thread("throld0001", [gmail_message(
+        "msgold0001", sender="Cleo Fu <cleo.fu@example.org>", to=OWN, subject="Zq7subj Poster draft",
+        body="Any news?", msgid="<CAC1@mail.example.org>", at_ms=at_ms(18))])
+    return {"thrwait001": waiting_thread(), "throwed001": owed_thread(), "throld0001": older}
+
+
 def draft(question: str = "", line: str = REPLY) -> list[str]:
     return plan_stream({"say": SAY, "question": question, "lines": [line]})
 
 
 class FollowupsAppCase(unittest.TestCase):
-    def make(self, *runs, reader: FakeScanReader | None = None, extra: str = "", lines=None) -> AppHarness:
+    def make(self, *runs, reader: FakeScanReader | None = None, extra: str = "", lines=None, **more) -> AppHarness:
         threads = {"thrwait001": waiting_thread(), "throwed001": owed_thread()}
         self.reader = reader or FakeScanReader("work", threads, meta=dict(threads), own=(OWN,), confirmed=OWN)
-        kwargs = {"lines": lines} if lines is not None else {}
+        kwargs = dict(more, lines=lines) if lines is not None else dict(more)
         app = AppHarness(self, runs=runs, readers={"work": self.reader}, productivity=True, prod_extra=extra,
                          **kwargs)
         app.reading(autoplay=False)
@@ -112,6 +122,206 @@ class FollowupsAppCase(unittest.TestCase):
         self.assertIsNotNone(self.c._send_hold)
         self.c._send_hold.deadline = time.monotonic() - 0.001
         self.c._on_send_hold_tick()
+
+
+class BoardFollowupTests(FollowupsAppCase):
+    """2026-12-21: the board's FOLLOW-UPS frame follows a typed question's window, and its rows open the row menu."""
+
+    QUESTION = "who am I still waiting on a reply from? check my sent emails from the last 3 weeks"
+
+    def board_app(self) -> None:
+        self.boards: list = []
+        threads = window_threads()
+        self.make(reader=FakeScanReader("work", threads, meta=dict(threads), own=(OWN,), confirmed=OWN),
+                  board_factory=board_fakes.stand_in_factory(self.boards))
+        self.reading.set_tab(ui.SCREEN_HOME)
+        self.scan()
+
+    def typed(self, text: str) -> None:
+        bar = self.reading.command_bar
+        bar.set_text(text)
+        bar.input.returnPressed.emit()
+        settle()
+
+    def lists(self) -> list:
+        frames = self.boards[0].frames_sent().values() if self.boards else ()
+        return [frame for frame in frames if frame["kind"] == "mail_list"]
+
+    def who(self) -> list:
+        (frame,) = self.lists()
+        return [row["sender"] for row in frame["body"]["rows"]]
+
+    def end_window(self) -> None:
+        self.app.clock.advance(31)
+        self.c.productivity._window_timer.timeout.emit()
+        settle()
+
+    def last(self, frame_id: str) -> dict:
+        return self.boards[0].frames_sent()[frame_id]
+
+    def assert_refused(self, frame_id: str, ref: str) -> None:
+        """A press that is late: nothing opens, from the board (the frame has no such ref) or from the menu itself."""
+        with mock.patch.object(self.c, "_popup") as popup:
+            self.boards[0].request("followup", id=frame_id, ref=ref)
+            self.c._on_followup_activated(ref)
+        popup.assert_not_called()
+
+    def assert_no_rows(self, frame_id: str, words: str, refs: list) -> None:
+        frame = self.last(frame_id)
+        self.assertEqual((frame["status"], frame["status_text"], frame["body"]["rows"], frame["meta"], frame["changed"]),
+                         ("empty", words, [], "", False))
+        for ref in refs:
+            self.assert_refused(frame_id, ref)
+
+    def up(self, question: str = "any follow-ups?") -> tuple:
+        """The frame up: (its id, its rows' refs)."""
+        self.typed(question)
+        (frame,) = self.lists()
+        return frame["id"], [row["ref"] for row in frame["body"]["rows"]]
+
+    def test_the_side_the_question_asks_about_goes_first(self) -> None:
+        self.board_app()
+        self.typed("who am I still waiting on a reply from?")
+        self.assertEqual(self.who(), ["Ben Fu", "Ana Fu"])
+        self.typed("who do I owe a reply?")
+        self.assertEqual(self.who(), ["Ana Fu", "Ben Fu"])
+
+    def test_the_last_row_hidden_while_an_account_needs_a_sign_in(self) -> None:
+        self.board_app()
+        frame_id, refs = self.up()
+        self.c.productivity._reports["school"] = ScanReport("school", problem="unreadable")
+        for ref in refs:
+            self.assertTrue(self.c.productivity.hide(ref, days=None))
+        settle()
+        self.assert_no_rows(frame_id, persona.FOLLOWUPS_FIX_SIGN_IN.replace("{alias}", "school"), refs)
+
+    def test_turned_off_takes_the_names_off_the_board_a_closed_frame_too(self) -> None:
+        self.board_app()
+        frame_id, refs = self.up()
+        self.assertTrue(self.boards[0].request("close", id=frame_id))
+        self.c.productivity.set_off(True)
+        settle()
+        self.assertTrue(self.boards[0].request("bring_back", id=frame_id))
+        settle()
+        self.assertFalse(self.c.look.desk.feed.flags(frame_id)["closed"])     # (the page opens it again itself)
+        self.assert_no_rows(frame_id, persona.FOLLOWUPS_OFF_LINE, refs)
+
+    def test_a_window_that_ends_on_an_empty_list_leaves_no_old_row(self) -> None:
+        self.boards = []
+        threads = {"throld0001": window_threads()["throld0001"]}
+        self.make(reader=FakeScanReader("work", threads, meta=dict(threads), own=(OWN,), confirmed=OWN),
+                  board_factory=board_fakes.stand_in_factory(self.boards))
+        self.reading.set_tab(ui.SCREEN_HOME)
+        self.scan()
+        frame_id, refs = self.up(self.QUESTION)
+        self.assertEqual(self.who(), ["Cleo Fu"])
+        self.end_window()
+        frame = self.last(frame_id)
+        self.assertEqual((frame["status_text"], frame["body"]["rows"]), (persona.FOLLOWUPS_EMPTY, []))
+        self.assert_refused(frame_id, refs[0])
+
+    def test_a_narrower_window_takes_the_older_rows_off(self) -> None:
+        self.board_app()
+        frame_id, refs = self.up()
+        self.typed("my follow-ups today")
+        self.assertEqual(self.last(frame_id)["body"]["rows"], [])
+        for ref in refs:
+            self.assert_refused(frame_id, ref)
+
+    def test_many_redraws_make_no_answer_and_no_group(self) -> None:
+        self.board_app()
+        frame_id, refs = self.up()
+        desk = self.c.look.desk
+        desk.on_answer_started(7, "an Ask on its way")
+        answers, groups = list(desk._answers), desk.feed.groups()
+        sent = len(self.boards[0].of_type("frame"))
+        for turn in range(50):
+            done = (self.c.productivity.unhide if turn % 2 else self.c.productivity.hide)
+            self.assertTrue(done(refs[0], **({} if turn % 2 else {"days": None})))
+        settle()
+        self.assertGreaterEqual(len(self.boards[0].of_type("frame")) - sent, 50)
+        self.assertEqual((list(desk._answers), desk.feed.groups()), (answers, groups))
+
+    def test_the_typed_question_puts_the_window_s_list_up_and_its_end_takes_it_back(self) -> None:
+        self.board_app()
+        self.assertEqual(self.lists(), [])                          # a scan alone never puts a frame up
+        self.typed(self.QUESTION)
+        self.assertEqual(self.who(), ["Ben Fu", "Cleo Fu", "Ana Fu"])      # asked: who owes him a reply - that side first
+        (frame,) = self.lists()
+        self.assertEqual((frame["title"], frame["meta"]), ("Follow-ups", persona.followups_meta(2, 1)))
+        self.end_window()
+        self.assertEqual(self.who(), ["Ben Fu", "Ana Fu"])          # the same frame, today's list
+        self.assertEqual(self.lists()[0]["id"], frame["id"])
+        self.assertEqual([info.who for info in self.rows()], ["Ana Fu", "Ben Fu"])
+
+    def test_a_wider_scan_that_lands_later_fills_the_frame(self) -> None:
+        self.board_app()
+        worker, held = self.c.productivity._worker, []
+        with mock.patch.object(worker, "put", side_effect=held.append):
+            self.typed(self.QUESTION)
+        self.assertEqual(self.lists(), [])                          # nothing read for 21 days yet
+        for job in held:
+            worker.put(job)
+        settle()
+        self.assertEqual(self.who(), ["Ben Fu", "Cleo Fu", "Ana Fu"])
+
+    def test_a_frame_already_up_is_drawn_again_when_the_wider_scan_lands(self) -> None:
+        self.board_app()
+        self.typed("any follow-ups?")
+        (frame,) = self.lists()
+        self.assertEqual(self.who(), ["Ana Fu", "Ben Fu"])
+        worker, held = self.c.productivity._worker, []
+        old = [row["ref"] for row in frame["body"]["rows"]]
+        with mock.patch.object(worker, "put", side_effect=held.append):
+            self.typed(self.QUESTION)
+        self.assert_no_rows(frame["id"], persona.FOLLOWUPS_SCANNING_META, old)
+        for job in held:
+            worker.put(job)
+        settle()
+        self.assertEqual(self.who(), ["Ben Fu", "Cleo Fu", "Ana Fu"])
+        self.assertEqual(self.lists()[0]["id"], frame["id"])
+        self.assertTrue(self.lists()[0]["changed"])                 # another list than the one before the scan
+
+    def test_a_question_whose_window_ended_before_the_scan_landed_puts_nothing_up(self) -> None:
+        self.board_app()
+        worker, held = self.c.productivity._worker, []
+        with mock.patch.object(worker, "put", side_effect=held.append):
+            self.typed(self.QUESTION)
+        self.end_window()
+        for job in held:
+            worker.put(job)
+        settle()
+        self.assertEqual(self.lists(), [])
+
+    def test_a_row_of_the_frame_opens_the_row_s_menu_at_the_cursor(self) -> None:
+        self.board_app()
+        self.typed(self.QUESTION)
+        (frame,) = self.lists()
+        row = frame["body"]["rows"][1]                              # the older one: only the wider list has it
+        self.assertEqual(row["sender"], "Cleo Fu")
+        board = self.boards[0]
+        with mock.patch.object(self.c, "_popup", wraps=self.c._popup) as popup:
+            self.assertTrue(board.request("followup", id=frame["id"], ref=row["ref"]))
+        menu, anchor = popup.call_args.args
+        self.assertIsNone(anchor)                                   # the FOLLOW-UPS section is not on screen
+        found = {action.text(): action for action in menu.actions() if action.text()}
+        menu.close()
+        self.assertEqual(list(found), ["Draft a reply", "Tell Jarvis what to say...", "Open in Gmail",
+                                       "Hide for 3 days", "Hide until something new arrives"])
+        found["Hide until something new arrives"].trigger()      # (the harness time is past: 3 days expire at once)
+        settle()
+        self.assertEqual(self.who(), ["Ben Fu", "Ana Fu"])          # hidden: the frame follows
+        self.assert_refused(frame["id"], row["ref"])
+
+    def test_a_ref_the_frame_was_not_sent_opens_nothing(self) -> None:
+        self.board_app()
+        self.typed("any follow-ups?")
+        (frame,) = self.lists()
+        older = row_id_of("work", "throld0001")
+        with mock.patch.object(self.c, "_popup") as popup:
+            self.assertTrue(self.boards[0].request("followup", id=frame["id"], ref=older))     # the protocol's own check passes
+        popup.assert_not_called()
+        self.assertEqual(self.c.look.desk.counts["followup:refused"], 1)
 
 
 class ScanAndDraftTests(FollowupsAppCase):
@@ -355,6 +565,79 @@ class TypedAndMenuTests(FollowupsAppCase):
         entry = self.typed("my follow-ups since Monday")
         self.assertIn("(last ", entry.entry[2])
 
+    def test_do_i_owe_anyone_an_email_names_who_waits_on_me(self) -> None:   # 2026-12-21
+        self.make()
+        entry = self.typed("do I owe anyone an email?")
+        self.assertEqual(entry.entry[2], persona.followups_scanning_text("sir"))   # no scan yet: one starts
+        entry = self.typed("do I owe anyone an email?")
+        self.assertTrue(entry.entry[2].startswith("1 thread waits on your answer: Ana Fu (checked "), entry.entry[2])
+        self.assertNotIn("Ben Fu", entry.entry[2])                     # Ben owes the owner, not the other way
+        self.assertEqual(entry.link()[0], "Show follow-ups")
+        self.assertEqual(self.app.factory.runner.started, [])          # never a planner run
+        entry = self.typed("who do I need to reply to, last 2 days?")   # Ana wrote 3 days ago
+        self.assertTrue(entry.entry[2].startswith("Nothing waits on your answer, sir (checked "), entry.entry[2])
+        self.assertIn("(last 2 days)", entry.entry[2])
+        self.assertEqual(entry.link()[0], "")
+        self.c.productivity.set_off(True)
+        settle()
+        self.assertEqual(self.typed("who haven't I replied to?").entry[2], "Follow-ups are off on this PC.")
+
+    def test_do_i_owe_never_says_nobody_when_mail_was_not_read(self) -> None:
+        reader = FakeScanReader("work", {}, meta={}, own=(OWN,), confirmed=OWN)
+        reader.errors = {"list:SENT": MailReadError("no", status=500, problem="failed"),
+                         "list:INBOX": MailReadError("no", status=500, problem="failed")}
+        self.make(reader=reader)
+        self.scan()
+        entry = self.typed("do I owe anyone a reply?")
+        self.assertTrue(entry.entry[2].startswith("I saw nothing waiting on your answer, sir, but I couldn't read all "
+                                                  "your mail (checked "), entry.entry[2])
+        for question in ("any follow-ups?", "what's waiting on me?"):   # the whole list: the same honesty
+            answer = self.typed(question).entry[2]
+            self.assertTrue(answer.startswith("I saw nothing waiting on you or on anyone else, sir, but I couldn't "
+                                              "read all your mail (checked "), answer)
+            self.assertNotIn("Nothing waits", answer)
+
+    def test_a_wider_scan_that_was_partial_never_says_nobody(self) -> None:
+        """The wider scan's own reports go with its rows: today's scan was whole, the wider one was not."""
+        for status, note in ((429, "(partial - Gmail asked me to slow down)."), (500, "")):
+            with self.subTest(status=status):
+                self.make()
+                self.scan()
+                self.reader.errors = {"list:SENT": MailReadError("no", status=status, problem="failed")}
+                answer = self.typed("do I owe anyone an email from the last 3 weeks?").entry[2]
+                self.assertEqual(max(days for _label, days, _max in self.reader.lists), 21)
+                self.assertTrue(answer.startswith("I saw nothing waiting on your answer, sir, but I couldn't read all "
+                                                  "your mail (checked "), answer)
+                self.assertIn("(last 21 days)", answer)
+                self.assertIn(note, answer)
+                self.assertEqual(self.panel.followups_meta.text(), "partial - Gmail asked Jarvis to slow down")
+                answer = self.typed("who am I waiting on, last 3 weeks?").entry[2]     # the same scan, the counts
+                self.assertTrue(answer.startswith("I saw nothing waiting on you or on anyone else, sir, but"), answer)
+                answer = self.typed("any follow-ups?").entry[2]                        # today's scan was whole
+                self.assertTrue(answer.startswith("1 thread waits on your answer and 1 on someone else's "), answer)
+                self.assertNotIn("partial", answer)
+
+    def test_wider_rows_before_any_scan_of_today_are_a_whole_read(self) -> None:
+        self.make()
+        answer = self.typed("do I owe anyone an email from the last 3 weeks?").entry[2]
+        self.assertTrue(answer.startswith("1 thread waits on your answer: Ana Fu (checked "), answer)
+        self.assertIn("(last 21 days)", answer)
+        self.assertNotIn("partial", answer)
+        self.make(reader=FakeScanReader("work", {}, meta={}, own=(OWN,), confirmed=OWN))
+        answer = self.typed("do I owe anyone an email from the last 3 weeks?").entry[2]
+        self.assertTrue(answer.startswith("Nothing waits on your answer, sir (checked "), answer)
+
+    def test_a_short_window_says_the_newest_mail_is_not_counted(self) -> None:
+        self.make()
+        self.scan()
+        for question in ("do I owe anyone an email today?", "what follow-ups do I have today?"):
+            with self.subTest(question=question):
+                answer = self.typed(question).entry[2]
+                self.assertTrue(answer.endswith("(last 1 day). Mail from the last 20 hours isn't counted yet."), answer)
+        answer = self.typed("do I owe anyone an email right now?").entry[2]     # rows, no window: no clause
+        self.assertTrue(answer.startswith("1 thread waits on your answer: Ana Fu "), answer)
+        self.assertNotIn("isn't counted", answer)
+
     def test_typed_followups_for_every_state(self) -> None:
         self.make()
         entry = self.typed()
@@ -475,6 +758,180 @@ class TypedAndMenuTests(FollowupsAppCase):
         app.reading(autoplay=False)
         self.assertFalse(app.c.window.reading.followups_stage.followups_visible())
         self.assertFalse(app.c.window.reading.followups_available())
+
+
+def noise_threads(count: int, *, days: float = 4.0, start: int = 0) -> dict:
+    """``count`` inbox threads from a no-reply sender (read, never listed), ``days`` old."""
+    return {f"thrnoise{n:03d}": gmail_thread(f"thrnoise{n:03d}", [gmail_message(
+        f"msgnoise{n:03d}", sender="no-reply@example.org", to=OWN, subject=f"Zq7subj Notice {n}", body="Automatic.",
+        msgid=f"<CAN{n}@mail.example.org>", at_ms=at_ms(days + n / 1000))]) for n in range(start, start + count)}
+
+
+class DatedScanReader(FakeScanReader):
+    """FakeScanReader that lists only the threads inside the asked days, as Gmail's newer_than does."""
+
+    def scan_ids(self, *, label: str, days: int, max_threads: int, page_token: str = ""):
+        every = self.meta
+        self.meta = {key: data for key, data in every.items()
+                     if max(int(message["internalDate"]) for message in data["messages"]) >= at_ms(days)}
+        try:
+            return super().scan_ids(label=label, days=days, max_threads=max_threads, page_token=page_token)
+        finally:
+            self.meta = every
+
+
+class CutListTests(FollowupsAppCase):
+    """2026-12-27: a list cut at its cap never says that nobody waits, and its counts never sound complete."""
+
+    CAP = "scan_max_threads = 20"
+    typed, lists, last = BoardFollowupTests.typed, BoardFollowupTests.lists, BoardFollowupTests.last
+    READ = "in the newest 20 threads I read"
+
+    def reader_of(self, threads: dict, alias: str = "work") -> FakeScanReader:
+        reader = DatedScanReader(alias, threads, meta=dict(threads), own=(OWN,), confirmed=OWN)
+        reader.listing_ends = True      # reading on finds no further: a list cut at the limit stays cut
+        return reader
+
+    def answer(self, question: str) -> str:
+        self.c._on_followups_route(question)
+        settle()
+        return self.entries()[-1].entry[2]
+
+    def test_cut_with_rows(self) -> None:
+        self.make(reader=self.reader_of({"thrwait001": waiting_thread(), **noise_threads(25)}), extra=self.CAP)
+        self.scan()
+        answer = self.answer("do I owe anyone an email?")
+        self.assertTrue(answer.startswith(f"At least 1 thread waits on your answer {self.READ}: Ana Fu (checked "),
+                        answer)
+        answer = self.answer("any follow-ups?")
+        self.assertTrue(answer.startswith("At least 1 thread waits on your answer and I saw nothing waiting on someone "
+                                          f"else's {self.READ} (checked "), answer)
+        self.assertNotIn("partial", answer)
+        self.assertNotIn("couldn't read", answer)
+        self.assertIn("1 waiting \u00b7 0 owed \u00b7 newest 20 read \u00b7 updated ", self.panel.followups_meta.text())
+        self.assertEqual(self.c._context_facts().replies_more, True)
+        self.assertEqual(self.c._mode_inputs().followup_cut, True)
+
+    def test_cut_with_none(self) -> None:
+        self.make(reader=self.reader_of(noise_threads(25)), extra=self.CAP)
+        self.scan()
+        for question, start in (
+                ("do I owe anyone an email?", f"I saw nothing waiting on your answer {self.READ}, sir;"),
+                ("any follow-ups?", f"I saw nothing waiting on you or on anyone else {self.READ}, sir;")):
+            with self.subTest(question=question):
+                answer = self.answer(question)
+                self.assertTrue(answer.startswith(start), answer)
+                self.assertNotIn("Nothing waits", answer)
+        self.assertEqual(self.panel.followups_empty.text(),
+                         "Nothing seen waiting in the newest 20 threads; older mail wasn't read")
+        activity = [row[2] for row in self.reading.activity.entries()]
+        self.assertIn("Follow-ups: 0 waiting, 0 owed in the newest 20 threads", activity)
+        # What the planner, the day plan and the morning rundown are handed says so too.
+        self.assertEqual(self.c._ask_followups("who is waiting on me?").cut_read, 20)
+        self.assertEqual(self.c._mode_inputs().followup_cut, True)
+        self.assertIn("never say that nobody is waiting", self.c.rundown._request(self.c._briefing).prompt)
+
+    def test_exactly_at_the_limit_is_not_cut(self) -> None:
+        self.make(reader=self.reader_of(noise_threads(20)), extra=self.CAP)
+        self.scan()
+        answer = self.answer("do I owe anyone an email?")
+        self.assertTrue(answer.startswith("Nothing waits on your answer, sir (checked "), answer)
+        self.assertEqual(self.panel.followups_empty.text(), "Nothing waits on you")
+        self.assertEqual(self.c._mode_inputs().followup_cut, False)
+
+    def test_one_account_cut_and_one_not(self) -> None:
+        self.reader = self.reader_of(noise_threads(25))
+        school = self.reader_of(noise_threads(2, start=100), "school")
+        app = AppHarness(self, readers={"work": self.reader, "school": school}, productivity=True, prod_extra=self.CAP)
+        app.reading(autoplay=False)
+        app.c.ask.start()
+        self.assertTrue(wait_for(lambda: app.c.ask.ready is not None), "readiness checked")
+        self.app, self.c, self.reading = app, app.c, app.c.window.reading
+        self.panel = self.reading.followups_stage
+        self.scan()
+        self.assertEqual([report.cut for report in self.c.productivity.followups().reports], [False, True])
+        answer = self.answer("do I owe anyone an email?")
+        self.assertTrue(answer.startswith("I saw nothing waiting on your answer in the newest 22 threads I read, sir;"),
+                        answer)
+
+    def two_accounts(self, work: dict, school: dict, **more) -> FakeScanReader:
+        """Both accounts, not scanned yet; the school's reader (self.reader is the work one)."""
+        self.reader = self.reader_of(work)
+        other = self.reader_of(school, "school")
+        app = AppHarness(self, readers={"work": self.reader, "school": other}, productivity=True, prod_extra=self.CAP,
+                         **more)
+        app.reading(autoplay=False)
+        app.c.ask.start()
+        self.assertTrue(wait_for(lambda: app.c.ask.ready is not None), "readiness checked")
+        self.app, self.c, self.reading = app, app.c, app.c.window.reading
+        self.panel = self.reading.followups_stage
+        return other
+
+    def test_a_cut_scan_that_was_also_partial_never_says_how_many_were_read(self) -> None:
+        school = self.two_accounts(noise_threads(25), noise_threads(2, start=100))
+        school.errors["list:SENT"] = MailReadError("Gmail could not be read just now (503)", status=503)
+        self.scan()
+        self.assertEqual(self.panel.followups_empty.text(), "partial - a read failed; the next scan tries again")
+        activity = [row[2] for row in self.reading.activity.entries()]
+        self.assertIn("Follow-ups: 0 waiting, 0 owed (partial)", activity)
+        self.assertNotIn("newest", " ".join((self.panel.followups_meta.text(), *activity)))
+
+    def test_the_board_frame_of_a_cut_and_partial_list_never_says_how_many_were_read(self) -> None:
+        self.boards: list = []
+        school = self.two_accounts({"thrwait001": waiting_thread(), **noise_threads(25)}, noise_threads(2, start=100),
+                                   board_factory=board_fakes.stand_in_factory(self.boards))
+        school.errors["list:SENT"] = MailReadError("Gmail could not be read just now (503)", status=503)
+        self.reading.set_tab(ui.SCREEN_HOME)
+        self.scan()
+        self.typed("any follow-ups?")
+        (frame,) = self.lists()
+        self.assertEqual(frame["meta"], "1 waiting \u00b7 0 owed \u00b7 partial")
+
+    def test_a_partial_scan_of_a_whole_list_never_says_nothing_waits_on_the_screen(self) -> None:
+        reader = self.reader_of(noise_threads(2))
+        reader.errors["list:SENT"] = MailReadError("Gmail could not be read just now (503)", status=503)
+        self.make(reader=reader, extra=self.CAP)
+        self.scan()
+        self.assertEqual(self.panel.followups_empty.text(), "partial - a read failed; the next scan tries again")
+
+    def test_a_wider_window_that_was_cut(self) -> None:
+        threads = {**noise_threads(15), **noise_threads(20, days=17, start=100)}
+        self.make(reader=self.reader_of(threads), extra=self.CAP)
+        self.scan()
+        answer = self.answer("do I owe anyone an email from the last 3 weeks?")       # 21 days list up to 30
+        self.assertTrue(answer.startswith("I saw nothing waiting on your answer in the newest 30 threads I read, sir;"),
+                        answer)
+        self.assertIn("(last 21 days)", answer)
+        answer = self.answer("do I owe anyone an email?")                              # today's list is whole
+        self.assertTrue(answer.startswith("Nothing waits on your answer, sir (checked "), answer)
+
+    def test_a_typed_count_stops_at_the_rows_shown_and_says_at_least(self) -> None:
+        threads = {f"thrmany{n:03d}": gmail_thread(f"thrmany{n:03d}", [gmail_message(
+            f"msgmany{n:03d}", sender=f"Person {n} <person{n}@example.org>", to=OWN, subject=f"Zq7subj Question {n}",
+            body="Can you confirm?", msgid=f"<CAM{n}@mail.example.org>", at_ms=at_ms(3 + n / 1000))])
+            for n in range(42)}
+        self.make(reader=self.reader_of(threads))
+        self.scan()
+        answer = self.answer("any follow-ups?")
+        self.assertTrue(answer.startswith("At least 40 threads wait on your answer and 0 on someone else's (checked "),
+                        answer)
+
+    def test_the_board_frame_of_a_cut_list(self) -> None:
+        self.boards: list = []
+        threads = {"thrwait001": waiting_thread(), **noise_threads(25)}
+        self.make(reader=self.reader_of(threads), extra=self.CAP,
+                  board_factory=board_fakes.stand_in_factory(self.boards))
+        self.reading.set_tab(ui.SCREEN_HOME)
+        self.scan()
+        self.typed("any follow-ups?")
+        (frame,) = self.lists()
+        frame_id, ref = frame["id"], frame["body"]["rows"][0]["ref"]
+        self.assertEqual(frame["meta"], "1 waiting \u00b7 0 owed \u00b7 newest 20 read")
+        self.assertTrue(self.c.productivity.hide(ref, days=None))
+        settle()
+        frame = self.last(frame_id)
+        self.assertEqual((frame["status_text"], frame["body"]["rows"]),
+                         ("Nothing seen waiting in the newest 20 threads; older mail wasn't read", []))
 
 
 if __name__ == "__main__":

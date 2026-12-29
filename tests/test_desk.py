@@ -1099,7 +1099,7 @@ class FeedTests(DeskApp):
         def first() -> None:
             self.make(productivity=True)
             self.scan = followups.make_view([self.waiting_row()], scanned_at=self.c._now())
-            listed = mock.patch.object(self.c.productivity, "followups", side_effect=lambda: self.scan)
+            listed = mock.patch.object(self.c.productivity, "followups", side_effect=lambda **_kwargs: self.scan)
             listed.start()
             self.addCleanup(listed.stop)
             self.answer("Who am I waiting on?", self.outcome(say="You're waiting on Ana."))

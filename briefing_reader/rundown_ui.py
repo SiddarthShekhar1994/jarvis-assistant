@@ -720,7 +720,8 @@ class RundownController(QObject):
             notes=tuple(getattr(app, "_memory_all", ()) or ()), prefs=self.prefs, now=app._now(),
             max_items=self.max_items, max_questions=self.max_questions,
             ignore_names=tuple(app.config.sections.ignore), inbox=self._inbox_counts(), todos=self._todo_rows(),
-            calendar_read=not self._calendar_out(ask=False), followups_read=self._followups_read())
+            calendar_read=not self._calendar_out(ask=False), followups_read=self._followups_read(),
+            followups_cut=bool(getattr(view, "cut_read", 0)))
 
     def _todo_rows(self) -> tuple[Any, ...]:
         """The Notion To-do's rows the store holds (todo_notion.TodoNotionStore.rows; () when the database is off or

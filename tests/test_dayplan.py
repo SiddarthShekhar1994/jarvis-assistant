@@ -225,6 +225,16 @@ class NeedsTimeTests(unittest.TestCase):
         self.assertEqual((row_title("words", targets), row_title("briefing", targets)),
                          ("your words", "a deadline in the briefing"))
 
+    def test_counts_of_a_cut_list_are_minimums_and_a_zero_is_never_said(self) -> None:
+        def emails(waiting: int, owed: int) -> list[str]:
+            inputs = ModeInputs(followup_counts=(waiting, owed), followup_cut=True)
+            return [text for row_id, text in todo_rows(inputs) if row_id == "e1"]
+
+        self.assertEqual(emails(4, 2), ["e1 | emails | at least 4 wait on your answer | at least 2 owed to you"])
+        self.assertEqual(emails(4, 0), ["e1 | emails | at least 4 wait on your answer"])
+        self.assertEqual(emails(0, 2), ["e1 | emails | at least 2 owed to you"])
+        self.assertEqual(emails(0, 0), [])
+
     def test_rows_are_sanitized(self) -> None:
         inputs = ModeInputs(todos=(TodoFact("t1", "x", "Read <ch4> | now\nplease", "", "ask"),),
                             deadlines=("Lab <report> | 2026-10-12",))

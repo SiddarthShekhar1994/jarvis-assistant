@@ -5,8 +5,8 @@
    focus, open, close, pin, bring_back, go_approvals, send_these - the "Send these N" button of the "waits for your OK"
    frame, drawn only when the app sends its number - clear, restore, show_new, reading, focus_out, landed, big,
    go, hold, retry - a failed frame's Try again, drawn only when the app sends the frame with "retry" - briefing: a
-   button of the briefing rundown's frames, its frame, row and word only - and todo: the box of a to-do row, its frame,
-   the row's key and ticked or not, only). The canvas (PLAN-canvas part 1): the same page is Home itself - the orb and the corners' controls under
+   button of the briefing rundown's frames, its frame, row and word only - todo: the box of a to-do row, its frame,
+   the row's key and ticked or not, only - and followup: a FOLLOW-UPS row's press, its frame and the row's ref only). The canvas (PLAN-canvas part 1): the same page is Home itself - the orb and the corners' controls under
    the board (makeCanvas, at the first orb or canvas message; a board beside a conversation has none of it). Part 2: on
    the canvas the frames are laid out over the whole screen on a 12-column grid (packCanvas), in the mock's glowing
    style, with the task card, the boot of an arriving frame, Tidy and Clear view's lines into the orb.
@@ -24,6 +24,7 @@
   var PICTURE_PREFIX = 'data:image/jpeg;base64,';
   var BASE64 = /^[A-Za-z0-9+\/]*={0,2}$/;
   var ID = /^[A-Za-z0-9_-]{1,40}$/;
+  var FOLLOWUP_REF = /^[0-9a-f]{16}$/;          // a follow-up row's ref (board.protocol.FOLLOWUP_REF_LEN)
   var SUMMARY_CAP = 100;                         // a to-do row's one-line summary (board.protocol.SUMMARY_CAP)
   var GO_TOKEN = /^g[0-9a-f]{20}$/;              // a to-do row's Go token (board.protocol.GO_TOKEN_RE): the app holds the link
   var CAPS = {title: 60, meta: 40, text: 400, status_text: 160, status_meta: 40, waits: 60, rows: 8, spans: 32,
@@ -511,21 +512,70 @@
     }
   };
 
+  var followupRefs = new WeakMap();            // a follow-up row's node -> its ref (never in an attribute)
+
+  function followupFocus(within) {             // where the keyboard is on a follow-up row inside this: its place, and the
+    var rows = Array.prototype.slice.call(within.querySelectorAll('.ml-row.opens'));    // refs to look for after a redraw -
+    var at = rows.indexOf(document.activeElement);                                     // its own, those after it, then before
+    if (at < 0) {
+      return null;
+    }
+    var refs = rows.map(function (row) { return followupRefs.get(row); });
+    return {at: at, refs: refs.slice(at).concat(refs.slice(0, at).reverse())};
+  }
+
+  function refocusFollowup(within, held) {     // a rebuilt body: the same row takes the keyboard back, else the next one
+    var rows = Array.prototype.slice.call(within.querySelectorAll('.ml-row.opens'));
+    var found = null;
+    held.refs.some(function (ref) {
+      found = rows.find(function (row) { return followupRefs.get(row) === ref; }) || null;
+      return !!found;
+    });
+    found = found || rows[Math.min(held.at, rows.length - 1)];
+    if (!found) {
+      return false;
+    }
+    found.focus({preventScroll: true});
+    return document.activeElement === found;
+  }
+
+  function followupRow(line, frameId, ref) {   // a follow-up's row: a click, Enter, Space or the menu key asks the app for
+    function ask(event) {                      // its menu; only the frame and the row's ref go back
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.isTrusted !== false) {         // only the owner's own click or key: a script's click is dropped
+        post('followup', {id: frameId, ref: ref});
+      }
+    }
+    followupRefs.set(line, ref);
+    line.tabIndex = 0;
+    line.setAttribute('role', 'button');
+    line.addEventListener('click', ask);
+    line.addEventListener('contextmenu', ask);
+    line.addEventListener('keydown', function (event) {                // (the menu key raises "contextmenu" by itself)
+      if (event.key === 'Enter' || event.key === ' ' || (event.key === 'F10' && event.shiftKey)) {
+        ask(event);
+      }
+    });
+    line.addEventListener('dblclick', function (event) { event.stopPropagation(); });    // never open big
+  }
+
   KINDS.mail_list = function (body, frame) {
     var data = frame.body;
     if (!onlyKeys(data, ['rows'])) {
       throw new TypeError('mail_list');
     }
-    var rows = rowsOf(data, ['sender', 'time', 'subject', 'meta', 'unread'], function (row) {
+    var rows = rowsOf(data, ['sender', 'time', 'subject', 'meta', 'unread', 'ref'], function (row) {
       return words(row.sender, CAPS.title) && words(row.time, CAPS.meta) && words(row.subject, CAPS.title)
-        && words(row.meta, CAPS.meta) && typeof row.unread === 'boolean';
-    });
+        && words(row.meta, CAPS.meta) && typeof row.unread === 'boolean'
+        && (row.ref === undefined || (typeof row.ref === 'string' && FOLLOWUP_REF.test(row.ref)));
+    }, ['ref']);
     rows.forEach(function (row) {
       if (!row.sender && !row.subject) {
         body.appendChild(more(row.meta));
         return;
       }
-      var line = make('div', 'ml-row' + (row.unread ? ' unread' : ''));
+      var line = make('div', 'ml-row' + (row.unread ? ' unread' : '') + (row.ref ? ' opens' : ''));
       var dot = make('i', 'ml-dot');
       if (row.unread) {
         dot.setAttribute('role', 'img');
@@ -542,6 +592,9 @@
         side.appendChild(make('span', 'ml-time', row.time));
       }
       line.append(dot, make('span', 'ml-sender', row.sender), side, make('span', 'ml-subject', row.subject));
+      if (row.ref) {
+        followupRow(line, frame.id, row.ref);
+      }
       body.appendChild(line);
     });
   };
@@ -3096,6 +3149,7 @@
     } else {
       var held = boxFocus(rec.body);
       var heldSetting = settingFocus(rec.body);
+      var heldRow = followupFocus(rec.body);
       rec.body.replaceWith(body);
       rec.body = body;
       if (held) {
@@ -3103,6 +3157,9 @@
       }
       if (heldSetting) {
         refocusSetting(body, heldSetting);     // ... and on a settings box or button
+      }
+      if (heldRow && !refocusFollowup(body, heldRow)) {
+        rec.el.focus({preventScroll: true});   // no follow-up row is left: the frame has it (never <body>)
       }
       if (drawn !== null) {
         joinBoot(body, drawn);                 // the new body takes the old one's place in the draw-in: never blank
@@ -5000,12 +5057,14 @@
     var inside = card.contains(document.activeElement) && document.activeElement !== card;
     var held = boxFocus(card);
     var heldSetting = settingFocus(card);
+    var heldRow = followupFocus(card);
     var oldBody = card.querySelector(':scope > .f-body');
     var scrolled = oldBody ? oldBody.scrollTop : 0;      // the frame again (the app read its list again): the list stays where it was
     card.replaceChildren.apply(card, parts);
     body.addEventListener('scroll', function () { cutCue(body); }, {passive: true});
-    if ((held && refocusBox(body, held)) || (heldSetting && refocusSetting(body, heldSetting))) {
-      inside = false;                          // a to-do or settings box had it: the same box has it again
+    if ((held && refocusBox(body, held)) || (heldSetting && refocusSetting(body, heldSetting))
+        || (heldRow && refocusFollowup(body, heldRow))) {
+      inside = false;                          // a to-do or settings box had it (or a follow-up row): it has it again
     }
     if (inside) {
       card.focus({preventScroll: true});       // a control of it had the focus: it stays in the big frame

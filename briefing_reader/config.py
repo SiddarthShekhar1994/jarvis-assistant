@@ -439,7 +439,7 @@ class ProductivityConfig:
     followups: bool = True
     scan_days: int = 14                # 3..14
     scan_every_minutes: int = 30       # 15..240
-    scan_max_threads: int = 150        # 20..300
+    scan_max_threads: int = 150        # 20..300; the normal limit: when there are more, read on up to 300
     waiting_after_hours: int = 20      # 1..72
     owed_after_days: int = 3           # 1..13
     followups_shown: int = 6           # 1..20

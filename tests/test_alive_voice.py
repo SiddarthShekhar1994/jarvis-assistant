@@ -376,6 +376,15 @@ class ContextDataTests(unittest.TestCase):
         for spoken in (context_view.spoken_context(facts, "sir"), context_view.spoken_context(FACTS)):
             self.assertFalse([name for name in NAMES + ("Hackathon entry", "Sam") if name in spoken], spoken)
 
+    def test_replies_of_a_cut_list_are_said_as_at_least(self) -> None:
+        facts = context_view.ContextFacts(replies=2, replies_more=True)
+        self.assertEqual(context_view.spoken_context(facts, "sir"), "At least two replies are waiting, sir.")
+        app = fake_controller(bundle=True)
+        waiting = app.productivity.followups().waiting
+        app.productivity.followups = lambda: SimpleNamespace(off=False, waiting=waiting, cut_read=147)
+        self.assertTrue(app._context_facts().replies_more)
+        self.assertFalse(fake_controller(bundle=True)._context_facts().replies_more)
+
     def test_the_controller_uses_only_loaded_data_and_the_bundle(self) -> None:
         on = ui.AppController._context_facts(fake_controller(bundle=True, pending=1))
         self.assertEqual(on.meeting, (NOW + timedelta(minutes=69), "Project sync"))   # the next one today

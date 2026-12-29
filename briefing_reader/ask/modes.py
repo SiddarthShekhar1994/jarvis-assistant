@@ -227,6 +227,7 @@ class ModeInputs:
     todos: tuple[TodoFact, ...] = ()
     deadlines: tuple[str, ...] = ()                          # "title | YYYY-MM-DD[ HH:MM]" (merged)
     followup_counts: tuple[int, int] | None = None           # (waiting, owed): a later build
+    followup_cut: bool = False                               # more mail matched than was read: the counts are minimums
     participants: Mapping[str, tuple[ThreadRef, ...]] = field(default_factory=dict, hash=False)
     own: frozenset[str] = frozenset()                        # the owner's own addresses known to the app
     evening_from_hour: int = 18                              # [agenda] evening_from_hour (R30)
