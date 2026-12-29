@@ -937,7 +937,8 @@ class AgentController(QObject):
         if run is not None:
             run.card_ended(state.card.run_id, agent_owner.card_message(state, ending),
                            agent_owner.card_how(state, ending),
-                           clicked=ending in (agent_owner.CARD_CARRIED, agent_owner.CARD_NOT_NOW))
+                           clicked=ending in (agent_owner.CARD_CARRIED, agent_owner.CARD_NOT_NOW),
+                           done=agent_owner.card_done(state, ending))
 
     def _on_card_at_work(self, state: Any, working: bool) -> None:
         """The owner's click started that card's batch, or it ran nothing and the card waits on: the run's clock for it

@@ -16,15 +16,17 @@ import queue
 import re
 import threading
 import time
+import unittest
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 from urllib.parse import urlsplit
 
 from briefing_reader import snapshots
-from briefing_reader.agent import web
+from briefing_reader.agent import proof, web
 from briefing_reader.agent.runner import AgentEngine, Timing
 from briefing_reader.ask import cli
 from briefing_reader.ask.planner import ClaudeEngine
@@ -803,6 +805,15 @@ def agent_engine(root: Path, runner: Any, **agent: Any) -> AgentEngine:
     return AgentEngine(replace(AgentConfig(enabled=True), **agent), base_engine(root, runner))
 
 
+def take_done_at_its_word() -> None:
+    """For a module's setUpModule. Its scripts call finish with "done" to test something else (the waits, the stream, the
+    app), with nothing done that the run's records could show: the check on that (agent.proof) is off while it runs.
+    tests/test_agent_proof.py tests the check, whole runs included."""
+    patcher = mock.patch.object(proof.Proof, "missing", return_value=())
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 __all__ = ["AUTH_OK", "FAST", "FIXTURES", "FakeBrowser", "FakeChromeExtension", "FakeControl", "FakeDriveBrowser", "FakeEngine",
            "FakeEngineRunner", "FakePage", "Killed",
-           "agent_engine", "base_engine", "init_event", "rate_limit_event", "result_event"]
+           "agent_engine", "base_engine", "init_event", "rate_limit_event", "result_event", "take_done_at_its_word"]

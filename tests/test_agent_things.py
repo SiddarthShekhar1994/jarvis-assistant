@@ -39,6 +39,7 @@ from briefing_reader.conversation import ROLE_YOU, Turn
 from briefing_reader.desktop import cardplan, fileops
 from briefing_reader.desktop import tidy as desktop_tidy
 from briefing_reader.desktop import validate as dv
+from tests import agent_fakes
 from tests.agent_fakes import FAST, FakeBrowser, FakeEngine, FakePage, rate_limit_event, result_event
 from tests.ask_fakes import FakeReader
 from tests.desktop_fakes import DOCS, DOWNLOADS, FakePc, FakeRecycleBin, FakeStopKeys, desktop_disk
@@ -55,6 +56,7 @@ CANARY = "Quetzalcoatlus"                  # invented: in fake mail, calendar, n
 
 
 def setUpModule() -> None:
+    agent_fakes.take_done_at_its_word()
     global _app
     _app = QApplication.instance() or QApplication(["test_agent_things", "-platform", "offscreen"])
     fonts()

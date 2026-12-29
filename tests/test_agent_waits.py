@@ -40,6 +40,7 @@ from briefing_reader.ask.stream import (LIMIT, NOT_SIGNED_IN, SERVER_BUSY, limit
 from briefing_reader.conversation import CONVERSATION_FILE, ROLE_JARVIS, ConversationStore, Turn
 from briefing_reader.desktop import results as card_results
 from briefing_reader.desktop import tidy as desktop_tidy
+from tests import agent_fakes
 from tests.agent_fakes import FAST, FakeBrowser, FakeEngine, FakePage, rate_limit_event, result_event
 from tests.ask_fakes import plan_stream
 from tests.desktop_fakes import DOWNLOADS
@@ -62,6 +63,7 @@ CLICK_SENT = "Passed on, sir, but only a click answers that card."
 
 
 def setUpModule() -> None:
+    agent_fakes.take_done_at_its_word()
     global _app
     _app = QApplication.instance() or QApplication(["test_agent_waits", "-platform", "offscreen"])
     fonts()
