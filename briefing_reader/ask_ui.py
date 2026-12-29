@@ -64,7 +64,7 @@ or follow-ups shortcut is taken - leaves the bar at once (bar.take_request: its 
 conversation; Up in the empty bar brings them back). One typed or said while a request runs is the next
 question: its words stay in the bar, marked (bar.hold), and are asked once that request is done and its
 answer was said (_ask_held) - never by themselves after a Cancel, a failure, a question of Jarvis's or a
-task's start (what they would answer then is not what the owner meant), and never words that only say yes;
+task's start (what they would answer then is not what the owner meant), and never a bare yes or "never mind";
 they stay in the bar for the owner's Enter. One that is not accepted (blocked, empty, Jarvis closing)
 keeps its words (said ones go into the bar), and one the planner refuses before any run (a limit, Claude
 Code not ready, web research off) gets them back while the bar is still empty (bar.give_back). An outcome never
@@ -149,6 +149,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import re
 import queue
 import threading
 import time
@@ -367,6 +368,24 @@ class _Running:
     lines: str = dataclasses.field(default="", repr=False)
 
 
+@dataclasses.dataclass(frozen=True)
+class _Waiting:
+    """Words that wait behind what the bar holds: a question to ask (``ask``), or words for the owner's Enter."""
+
+    text: str = dataclasses.field(repr=False)
+    spoken: bool = False
+    ask: bool = True
+
+
+_STOP_WORDS = re.compile(r"(?:jarvis[,:]?\s+)?(?:never\s?mind|cancel(?: (?:it|that))?|stop(?: (?:it|that))?|forget it|no)"
+                         r"(?:,?\s+(?:please|jarvis))?[.!]?", re.IGNORECASE)
+
+
+def _never_next(text: str) -> bool:
+    """Words about what is on screen now (a yes, a "never mind"): asked later they would answer something else."""
+    return is_yes(text) or bool(_STOP_WORDS.fullmatch(" ".join(text.split())))
+
+
 class _AskBridge(QObject):
     """Signals the ask thread emits; connected queued, so the slots run on the GUI thread."""
 
@@ -561,6 +580,7 @@ class AskController(QObject):
         self._tick = QTimer(self)
         self._tick.setInterval(_TICK_MS)
         self._tick.timeout.connect(self._show_stage)
+        self._line: list[_Waiting] = []        # words that wait behind what the bar holds (memory only, never logged)
         self._next_spoken = False              # the question the bar holds (bar.held) was said, not typed
         self._next_due = 0.0                   # monotonic: it is asked from then on
         self._next_wait: Callable[[], bool] = lambda: False    # the app: Jarvis still speaks, or the owner does
@@ -643,11 +663,12 @@ class AskController(QObject):
         self._bind(bar)
         held = old.held()
         if held:                               # the next question comes along; a draft there is never replaced
-            old.release()
-            if not bar.text():
-                old.clear_input()
-                bar.set_text(held)
-                bar.hold()
+            old.clear_input()
+            if bar.text():
+                self._line.insert(0, _Waiting(held, self._next_spoken))
+                self._next_timer.start()
+            else:
+                self._put_next(held, self._next_spoken)
         running = self._running
         bar.set_running(running is not None)
         if running is not None and running.cancel_requested:
@@ -659,6 +680,7 @@ class AskController(QObject):
     def _bind(self, bar: hud.CommandBar) -> None:
         bar.submitted.connect(self.submit)
         bar.nextRequested.connect(self._on_next_typed)
+        bar.heldReplaced.connect(self._on_held_replaced)
         bar.cancelRequested.connect(self.cancel)
         bar.linkClicked.connect(self._on_link)
         bar.statusDismissed.connect(self._show_idle)
@@ -666,6 +688,7 @@ class AskController(QObject):
 
     def _unbind(self, bar: hud.CommandBar) -> None:
         for signal, slot in ((bar.submitted, self.submit), (bar.nextRequested, self._on_next_typed),
+                             (bar.heldReplaced, self._on_held_replaced),
                              (bar.cancelRequested, self.cancel),
                              (bar.linkClicked, self._on_link), (bar.statusDismissed, self._show_idle),
                              (bar.typingChanged, self._on_typing)):
@@ -983,7 +1006,7 @@ class AskController(QObject):
     def _on_next_typed(self, text: str) -> None:
         """Enter while a request runs: the bar holds its words as the next question."""
         self._next_spoken = False
-        if is_yes(text):                       # a yes answers what is on screen now: never asked by itself later
+        if _never_next(text):
             self.bar.release()
             self._notice(KEPT_TEXT)
             return
@@ -992,28 +1015,50 @@ class AskController(QObject):
 
     def keep_next(self, text: str, spoken: bool = False) -> None:
         """``text`` came while a request runs (said, or a shortcut that ended up here): the next question, in the
-        bar where the owner sees it. One already waiting gets it added; a draft the owner is typing gets it added
-        too, but then waits for the owner's Enter."""
-        waiting, draft = self.bar.held(), self.bar.text()
-        if is_yes(text) and draft != text:     # said to what is on screen now: nothing to ask later
+        bar where the owner sees it. While the bar holds other words (a question already waiting, a draft) it waits
+        in line behind them (``_line``): two questions are never made one, and a draft is never sent."""
+        if _never_next(text):                  # said to what is on screen now: nothing to ask later
             self._notice(PLANNING_TEXT, hud.TONE_WARN)
             return
-        if draft != text:
-            self.bar.set_text(f"{self.bar.raw_text().rstrip()} {text}" if draft else text)
-        if (draft and draft != text and not waiting) or is_yes(text):
-            self._notice(KEPT_TEXT)
-            return
-        self._next_spoken = spoken and (self._next_spoken or not waiting)
-        self.bar.hold()
-        logger.info("Ask: words (%s) that came while a request runs are held as the next question",
+        if self.bar.text() in ("", text):
+            self._put_next(text, spoken)
+        else:
+            self._line.append(_Waiting(text, spoken))
+            self._next_timer.start()           # an empty bar shows it
+        logger.info("Ask: words (%s) that came while a request runs wait to be asked next",
                     "said" if spoken else "typed")
         self._notice(NEXT_TEXT)
 
-    def keep_in_box(self, text: str) -> None:
-        """Said words that can't be asked now go into the empty bar. Never beside what it holds: a desktop request
-        being looked up is still there, and must leave as it was typed."""
-        if text and not self.bar.text():
+    def _put_next(self, text: str, spoken: bool) -> None:
+        if self.bar.text() != text:
             self.bar.set_text(text)
+        self._next_spoken = spoken
+        self.bar.hold()
+
+    def keep_in_box(self, text: str) -> None:
+        """Words that can't be asked now go into the bar as a draft, for the owner's Enter - once it is empty: a
+        desktop request being looked up is still there, and must leave as it was typed."""
+        if not text or self.bar.text() == text:
+            return
+        if self.bar.text():
+            self._line.append(_Waiting(text, ask=False))
+            self._next_timer.start()
+        else:
+            self.bar.set_text(text)
+
+    def _on_held_replaced(self, text: str) -> None:
+        """Other words were put into the bar over the next question (New rule, Find's "Ask Jarvis"): it still comes
+        next."""
+        self._line.insert(0, _Waiting(text, self._next_spoken))
+        self._next_timer.start()
+
+    def _let_go(self) -> None:
+        """Nothing that waits is asked by itself any more: every word of it is in the bar, for the owner's Enter."""
+        self.bar.release()
+        line, self._line = self._line, []
+        words = [self.bar.raw_text().rstrip(), *(waiting.text for waiting in line)]
+        if line:
+            self.bar.set_text(" ".join(word for word in words if word))
 
     def _notice(self, text: str, tone: str = hud.TONE_DONE) -> None:
         """``text`` on the status line for NOTICE_S seconds (the running request's stage comes back then)."""
@@ -1021,31 +1066,50 @@ class AskController(QObject):
         self._notice_until = self._monotonic() + NOTICE_S
 
     @staticmethod
-    def _next_may_follow(outcome: Any) -> bool:
-        """The held question may be asked by itself after ``outcome``: a whole answer (or a Cancel: what is held then
-        was entered after it), never a failure, a question back or a task's start."""
-        if outcome.kind == CANCELLED:
+    def _next_may_follow(running: _Running, outcome: Any) -> bool:
+        """What waits may be asked by itself after this request: after a whole answer or a Cancel (what waits then came
+        after it), never after a failure, a question back or a task's start. A run the owner did not type or say (a
+        meeting's summary, a draft or brief Jarvis makes on his own, a click) has no say in it."""
+        if running.cancel_requested or outcome.kind == CANCELLED or not running.typed:
             return True
-        return bool(outcome.ok and not outcome.question and not say_asks(outcome.say)
+        no_run = bool(getattr(outcome, "note_kind", "")) and getattr(outcome, "brief", None) is None   # "Which meeting?"
+        return bool(outcome.ok and not outcome.question and not say_asks(outcome.say) and not no_run
                     and not getattr(outcome, "agent_task", "") and not getattr(outcome, "doc_job", ""))
 
     def _ask_held(self) -> None:
-        """The held question's turn: once nothing runs, the last answer has shown for a moment and was said."""
-        text = self.bar.held()
-        if not text or self._stop.is_set() or self._running is not None:
-            self._next_timer.stop()            # let go, or another run took its turn (its end starts this again)
+        """The turn of what waits: once nothing runs, the last answer has shown for a moment and was said, the bar's
+        held question is asked, then the line's, one at a time. Meanwhile an empty bar shows the line's next one."""
+        if self._stop.is_set() or not (self.bar.held() or self._line):
+            self._next_timer.stop()
             return
+        if self._line and not self.bar.text():
+            waiting = self._line.pop(0)
+            if waiting.ask:
+                self._put_next(waiting.text, waiting.spoken)
+            else:
+                self.bar.set_text(waiting.text)
+        if self._running is not None:
+            return                             # its end sets when the next one is due
         now = self._monotonic()
         if now < self._next_due or (now < self._next_due + NEXT_WAIT_MAX_S and self._next_wait()):
             return
-        self._next_timer.stop()
-        self.bar.release()
+        index = next((i for i, waiting in enumerate(self._line) if waiting.ask), -1)
+        if not self.bar.held() and index < 0:
+            return                             # only words for the owner's Enter wait for the bar
         reason = self._blocked()
         if reason:                             # a task started meanwhile (the words are not its answer), a sign-in ...
+            self._let_go()
             self._status(reason, hud.TONE_WARN)
             return
-        logger.info("Ask: the held question is asked now")
-        if self._next_spoken:
+        if self.bar.held():
+            text, spoken = self.bar.held(), self._next_spoken
+            self.bar.release()
+        else:
+            waiting = self._line.pop(index)
+            text, spoken = waiting.text, waiting.spoken
+        self._next_due = now + NEXT_PAUSE_S    # a shortcut's answer (no run) shows for a moment too
+        logger.info("Ask: a question that waited is asked now")
+        if spoken:
             self.submit_spoken(text)
         else:
             self.submit(text)
@@ -1193,7 +1257,7 @@ class AskController(QObject):
         running.cancel.set()
         logger.info("Ask %d: Cancel clicked", running.seq)
         running.task.note("Cancel clicked")
-        self.bar.release()                     # Stop means stop: what waited is not asked by itself (it stays there)
+        self._let_go()                         # Stop means stop: what waited is not asked by itself (it stays there)
         self.bar.set_cancel_enabled(False)
         self._status(CANCELLING_TEXT, hud.TONE_WORKING)
         self.askStopping.emit(running.seq)
@@ -1246,12 +1310,12 @@ class AskController(QObject):
         self._tick.stop()
         self._notice_until = 0.0
         self.bar.set_running(False)
-        if self.bar.held():
-            if self._next_may_follow(outcome) or running.cancel_requested:
+        if self.bar.held() or self._line:
+            if self._next_may_follow(running, outcome):
                 self._next_due = self._monotonic() + NEXT_PAUSE_S
                 self._next_timer.start()
             else:
-                self.bar.release()             # its words stay in the bar for the owner's Enter
+                self._let_go()                 # the words stay in the bar for the owner's Enter
         if outcome.caps is not None:
             self.caps = outcome.caps
             self.caps_at = self._monotonic()
@@ -1293,7 +1357,8 @@ class AskController(QObject):
             if running.typed and running.words and not outcome.runs:
                 # Refused before any planner run (a limit, Claude Code not ready, web research off):
                 # nothing was asked, so the words come back to the empty bar to send again later.
-                self.bar.give_back(running.words)
+                if not self.bar.give_back(running.words):
+                    self.keep_in_box(running.words)        # the next question was typed there meanwhile
         self._show_meta(outcome, web=running.kind == TASK_WEB)
         if running.busy_sent:
             self.busyChanged.emit(False)

@@ -100,18 +100,61 @@ class KeepWordsTests(unittest.TestCase):
         self.assertEqual(self.bar.held(), "")
         self.stays(NEXT + " and")
 
-    def test_two_said_questions_are_both_kept(self) -> None:
-        self.start()
+    def test_two_said_questions_are_asked_one_after_the_other(self) -> None:
+        self.start(answer(), answer(), answer())
         self.ask.submit_spoken(NEXT)
         self.ask.submit_spoken(OTHER)
-        self.assertEqual(self.bar.held(), f"{NEXT} {OTHER}")
+        self.assertEqual(self.bar.held(), NEXT)
+        self.gate.set()
+        self.assertTrue(wait_for(lambda: len(self.asked) == 3, timeout=10))
+        self.assertEqual(self.asked[1:], [NEXT, OTHER])            # never made one
+        self.assertEqual(self.bar.text(), "")
 
     def test_a_said_question_never_sends_a_half_typed_draft(self) -> None:
         self.start()
         self.type_next("my own dra", enter=False)
         self.ask.submit_spoken(NEXT)
-        self.assertEqual(self.bar.status(), ask_ui.KEPT_TEXT)
-        self.stays(f"my own dra {NEXT}")
+        self.assertEqual(self.bar.status(), ask_ui.NEXT_TEXT)
+        self.gate.set()
+        self.assertTrue(wait_for(lambda: len(self.asked) == 2, timeout=6))
+        self.assertEqual((self.asked[1], self.bar.text()), (NEXT, "my own dra"))
+
+    def test_after_a_cancel_everything_that_waited_is_in_the_bar(self) -> None:
+        self.start()
+        self.type_next()
+        self.ask.submit_spoken(OTHER)
+        self.ask.cancel()
+        self.stays(f"{NEXT} {OTHER}")
+
+    def test_new_rule_and_find_never_lose_the_waiting_question(self) -> None:
+        self.start(answer(), answer(), answer())
+        self.type_next()
+        self.bar.set_text("rule: ")                                # standing_ui's New rule
+        self.assertEqual((self.bar.text(), self.bar.held()), ("rule: ".strip(), ""))
+        self.gate.set()
+        self.assertTrue(wait_for(lambda: len(self.asked) == 2, timeout=6))
+        self.assertEqual((self.asked[1], self.bar.raw_text()), (NEXT, "rule: "))
+
+    def test_which_meeting_is_a_question_back(self) -> None:
+        self.start()
+        may = lambda running=SimpleNamespace(typed=True, cancel_requested=False), **kw: self.ask._next_may_follow(  # noqa: E731
+            running, ask_planner.AskOutcome(True, "ok", "Which meeting?", **kw))
+        self.assertFalse(may(note_kind="choices"))
+        self.assertTrue(may())
+        self.assertTrue(may(SimpleNamespace(typed=False, cancel_requested=False), note_kind="choices"))
+
+    def test_a_run_of_jarvis_s_own_that_fails_does_not_stop_it(self) -> None:
+        self.start(["not a plan"])
+        self.ask._running.typed = False
+        self.type_next()
+        self.gate.set()
+        self.assertTrue(wait_for(lambda: len(self.asked) == 2, timeout=6))
+
+    def test_never_mind_is_not_a_question(self) -> None:
+        for words in ("never mind", "Cancel that.", "stop", "Yes, please"):
+            self.assertTrue(ask_ui._never_next(words), words)
+        for words in ("stop my 2 pm sync", "cancel my sync on Friday", NEXT):
+            self.assertFalse(ask_ui._never_next(words), words)
 
     def test_after_a_question_back_it_waits_for_enter(self) -> None:
         self.start(answer(say="", question="Which sync do you mean?"))
@@ -181,6 +224,11 @@ class KeepWordsTests(unittest.TestCase):
         self.ask._blocked = lambda: ui.ASK_SIGN_IN_FIRST
         self.ask.submit_spoken(NEXT)
         self.assertEqual((self.bar.text(), self.bar.status()), (NEXT, ui.ASK_SIGN_IN_FIRST))
+        self.ask.submit_spoken(OTHER)                              # the bar holds other words: it comes after them
+        self.assertEqual(self.bar.text(), NEXT)
+        self.bar.clear_input()
+        self.assertTrue(wait_for(lambda: self.bar.text() == OTHER, timeout=3))
+        self.assertEqual((self.bar.held(), len(self.asked)), ("", 1))
 
     def test_the_question_goes_along_to_the_other_bar(self) -> None:
         self.start()

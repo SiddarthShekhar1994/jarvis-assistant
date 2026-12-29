@@ -8447,6 +8447,7 @@ class CommandBar(QWidget):
     while it is still empty. Nothing here plans or runs anything.
     """
 
+    heldReplaced = Signal(str)         # set_text put other words over the held question (its words)
     nextRequested = Signal(str)        # Enter while a request runs: the field's words are held as the next question
     submitted = Signal(str)
     cancelRequested = Signal()
@@ -8865,7 +8866,10 @@ class CommandBar(QWidget):
         return self.input.text()
 
     def set_text(self, text: str) -> None:
+        held = self._held
         self.input.setText(text[:COMMAND_MAX_LENGTH])
+        if held and not self._held:
+            self.heldReplaced.emit(held)       # the app's own words, not an edit: the question is not lost
 
     def clear_input(self) -> None:
         self.input.clear()

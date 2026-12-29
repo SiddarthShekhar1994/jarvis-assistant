@@ -13285,7 +13285,9 @@ class AppController(QObject):
         if talk is not None and talk.state != talk_ui.IDLE:
             return True
         voice = getattr(self, "voice", None)
-        return bool(getattr(self, "_utterance", "")) or bool(getattr(voice, "speaking", False))
+        waiting = getattr(voice, "pending", None)     # the answer's audio is still being made
+        return (bool(getattr(self, "_utterance", "")) or bool(getattr(voice, "speaking", False))
+                or bool(callable(waiting) and waiting()))
 
     def _on_ask_busy(self, busy: bool) -> None:
         """An Ask started (the briefing pauses; the orb shows PLANNING at once; "One moment, sir." only if
