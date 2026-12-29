@@ -1751,6 +1751,10 @@ class DeskController(QObject):
             return []
         return [("followups", self._followups_build(view, rows), "", "", "followups")]
 
+    def drop_followups_wanted(self) -> None:
+        """The owner asked something else meanwhile: a list still being read no longer goes up as a new frame."""
+        self._followups_wanted = None
+
     def on_followups(self, put: bool = False, first: str = "") -> None:
         """The follow-up list changed, or (``put``) a typed request asked for it, about the ``first`` side. A FOLLOW-UPS
         frame already on the board is always built again from the list as it is now: its rows, or why it has none. Only

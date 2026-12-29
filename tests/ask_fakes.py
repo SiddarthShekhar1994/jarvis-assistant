@@ -464,6 +464,38 @@ class FakeScanReader(FakeReader):
         return self.identity
 
 
+class QuotaScanReader(FakeScanReader):
+    """FakeScanReader with gmail.GmailReader.thread_metadata_many and Gmail's quota: a header read beyond ``limit`` in
+    any 60 s of ``clock`` (seconds) is refused (429), and a refused one counts too. ``read``: the threads whose headers
+    were given, ``refused``: how many reads were not."""
+
+    def __init__(self, *args, clock: Callable[[], float], limit: int = 150, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.clock = clock
+        self.limit = limit
+        self.asked: list[float] = []
+        self.read: list[str] = []
+        self.refused = 0
+
+    def _answer(self, thread_id: str):
+        now = self.clock()
+        self.asked.append(now)
+        if sum(1 for at in self.asked if now - at < 60) > self.limit:
+            self.refused += 1
+            return MailReadError("Gmail is limiting requests right now; try again later", status=429)
+        self.read.append(thread_id)
+        return self.meta[thread_id]
+
+    def thread_metadata(self, thread_id: str) -> dict:
+        answer = self._answer(thread_id)
+        if isinstance(answer, MailReadError):
+            raise answer
+        return answer
+
+    def thread_metadata_many(self, ids):
+        return [self._answer(thread_id) for thread_id in ids]
+
+
 Clock = Callable[[], datetime]
 
 

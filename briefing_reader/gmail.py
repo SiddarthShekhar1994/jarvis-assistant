@@ -963,7 +963,7 @@ class GmailReader:
         format, headers and field mask as thread_metadata. One answer per id, in order: the dict, or the
         MailReadError that one thread's own call would have raised (a 404 stays a 404; a 401 or 403 is handled as
         in _http_error). When the request as a whole fails, every id gets that error. The caller paces the
-        batches (10 quota units a thread); the lock is held for this one request only."""
+        batches (40 quota units a thread); the lock is held for this one request only."""
         ids = list(thread_ids)
         if len(ids) > SCAN_BATCH_MAX:
             raise ValueError("too many threads for one batch")
