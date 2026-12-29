@@ -8529,6 +8529,7 @@ class CommandBar(QWidget):
         self.input.returnPressed.connect(self._on_return)
         self.input.escapePressed.connect(self._on_escape)
         self.input.capturePasted.connect(self.capturePasted)
+        self.input.textEdited.connect(self._on_edited)
         self.input.textChanged.connect(self._sync_held)
         self.input.textChanged.connect(self._sync_typing)
         self.input.installEventFilter(self)
@@ -8940,6 +8941,14 @@ class CommandBar(QWidget):
         self._held = ""
         self.field.set_next(False)
 
+    def _on_edited(self, text: str) -> None:
+        """Keys right behind the next question start another one (" and ..." goes on with it): two are never made one."""
+        held = self._held
+        if held and text.startswith(held) and text[len(held):len(held) + 1].isalnum():
+            self.release()
+            self.input.setText(text[len(held):])
+            self.heldReplaced.emit(held)
+
     def _sync_held(self, *_args: Any) -> None:
         if self._held and self.text() != self._held:
             self.release()
@@ -8953,6 +8962,8 @@ class CommandBar(QWidget):
         if self._running:
             if self.button.isEnabled():
                 self.cancelRequested.emit()
+        elif self._held:
+            self.cancelRequested.emit()        # it is not asked by itself; its words stay (Esc again clears them)
         elif self.input.text():
             self.input.clear()
         else:

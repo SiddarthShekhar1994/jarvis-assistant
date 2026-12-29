@@ -100,6 +100,46 @@ class KeepWordsTests(unittest.TestCase):
         self.assertEqual(self.bar.held(), "")
         self.stays(NEXT + " and")
 
+    def test_a_second_typed_question_never_joins_the_first(self) -> None:
+        self.start(answer(), answer(), answer())
+        self.type_next()
+        QTest.keyClicks(self.bar.input, OTHER)                     # no click, no clearing: straight on
+        self.assertEqual((self.bar.text(), self.bar.held()), (OTHER, ""))
+        QTest.keyClick(self.bar.input, Qt.Key.Key_Return)
+        self.assertEqual((self.bar.held(), self.bar.status()), (NEXT, ask_ui.LATER_TEXT))
+        self.gate.set()
+        self.assertTrue(wait_for(lambda: len(self.asked) == 3, timeout=10))
+        self.assertEqual((self.asked[1:], self.bar.text()), ([NEXT, OTHER], ""))
+
+    def test_esc_while_he_still_says_the_answer_keeps_the_words(self) -> None:
+        self.start()
+        self.type_next()
+        self.ask.set_next_wait(lambda: True)
+        self.finish()
+        QTest.keyClick(self.bar.input, Qt.Key.Key_Escape)
+        self.assertEqual((self.bar.text(), self.bar.held()), (NEXT, ""))
+        self.ask.set_next_wait(lambda: False)
+        self.stays()
+
+    def test_it_waits_while_a_desktop_request_is_looked_up(self) -> None:
+        self.start()
+        self.c.desktop = SimpleNamespace(busy=lambda: True)
+        self.addCleanup(setattr, self.c, "desktop", None)
+        self.assertTrue(self.c._ask_next_waits())
+
+    def test_a_refused_task_s_words_wait_behind_a_draft(self) -> None:
+        self.start()
+        self.finish()
+        self.assertTrue(wait_for(lambda: not self.ask.busy))
+        self.bar.set_text("my own dra")
+        self.c.agent = SimpleNamespace(start=lambda _words: False, running=False)
+        self.addCleanup(setattr, self.c, "agent", None)
+        self.c._task_update_due = lambda: False
+        self.c._start_agent(NEXT)
+        self.assertEqual(self.bar.text(), "my own dra")
+        self.bar.clear_input()
+        self.assertTrue(wait_for(lambda: self.bar.text() == NEXT, timeout=3))
+
     def test_two_said_questions_are_asked_one_after_the_other(self) -> None:
         self.start(answer(), answer(), answer())
         self.ask.submit_spoken(NEXT)
@@ -119,12 +159,15 @@ class KeepWordsTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: len(self.asked) == 2, timeout=6))
         self.assertEqual((self.asked[1], self.bar.text()), (NEXT, "my own dra"))
 
-    def test_after_a_cancel_everything_that_waited_is_in_the_bar(self) -> None:
+    def test_after_a_cancel_everything_that_waited_comes_to_the_bar(self) -> None:
         self.start()
         self.type_next()
         self.ask.submit_spoken(OTHER)
         self.ask.cancel()
-        self.stays(f"{NEXT} {OTHER}")
+        self.stays()
+        self.bar.clear_input()
+        self.assertTrue(wait_for(lambda: self.bar.text() == OTHER, timeout=3))      # one after the other, never one
+        self.assertEqual((self.bar.held(), len(self.asked)), ("", 1))
 
     def test_new_rule_and_find_never_lose_the_waiting_question(self) -> None:
         self.start(answer(), answer(), answer())
@@ -151,9 +194,9 @@ class KeepWordsTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: len(self.asked) == 2, timeout=6))
 
     def test_never_mind_is_not_a_question(self) -> None:
-        for words in ("never mind", "Cancel that.", "stop", "Yes, please"):
+        for words in ("never mind", "Cancel that.", "stop", "Yes, please", "nope", "No, thank you", "stop talking"):
             self.assertTrue(ask_ui._never_next(words), words)
-        for words in ("stop my 2 pm sync", "cancel my sync on Friday", NEXT):
+        for words in ("stop my 2 pm sync", "cancel my sync on Friday", "no meetings on Friday", NEXT):
             self.assertFalse(ask_ui._never_next(words), words)
 
     def test_after_a_question_back_it_waits_for_enter(self) -> None:

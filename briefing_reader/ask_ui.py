@@ -263,6 +263,7 @@ BUSY_TEXT = "Jarvis is still finishing the last request; try again in a moment"
 PLANNING_TEXT = "Jarvis is already planning; wait or Cancel it"
 # Words typed or said while a request runs (bar.hold):
 NEXT_TEXT = "I'll answer that next, as soon as this one is done"
+LATER_TEXT = "Kept. I'll answer that after the one before it"
 KEPT_TEXT = "I'm still busy. Your words stay here; press Enter when I'm done"
 NEXT_PAUSE_S = 1.5       # the last answer shows (and its voice starts) before the held question is asked ...
 NEXT_WAIT_MAX_S = 60.0   # ... which waits while Jarvis says it, this long at most
@@ -377,7 +378,8 @@ class _Waiting:
     ask: bool = True
 
 
-_STOP_WORDS = re.compile(r"(?:jarvis[,:]?\s+)?(?:never\s?mind|cancel(?: (?:it|that))?|stop(?: (?:it|that))?|forget it|no)"
+_STOP_WORDS = re.compile(r"(?:jarvis[,:]?\s+)?(?:never\s?mind|cancel(?: (?:it|that))?|stop(?: (?:it|that|talking))?|forget it"
+                         r"|be quiet|no(?:pe|,? thanks|,? thank you)?)"
                          r"(?:,?\s+(?:please|jarvis))?[.!]?", re.IGNORECASE)
 
 
@@ -1011,7 +1013,15 @@ class AskController(QObject):
             self._notice(KEPT_TEXT)
             return
         logger.info("Ask: words typed while a request runs are held as the next question")
-        self._notice(NEXT_TEXT)
+        index = self._next_index()
+        if index < 0:
+            self._notice(NEXT_TEXT)
+            return
+        self.bar.release()                     # one that came before it is still first: the bar shows that one
+        self._line.append(_Waiting(text))
+        first = self._line.pop(index)
+        self._put_next(first.text, first.spoken)
+        self._notice(LATER_TEXT)
 
     def keep_next(self, text: str, spoken: bool = False) -> None:
         """``text`` came while a request runs (said, or a shortcut that ended up here): the next question, in the
@@ -1022,12 +1032,18 @@ class AskController(QObject):
             return
         if self.bar.text() in ("", text):
             self._put_next(text, spoken)
+            self._notice(NEXT_TEXT)
         else:
+            later = bool(self.bar.held()) or self._next_index() >= 0
             self._line.append(_Waiting(text, spoken))
             self._next_timer.start()           # an empty bar shows it
+            self._notice(LATER_TEXT if later else NEXT_TEXT)
         logger.info("Ask: words (%s) that came while a request runs wait to be asked next",
                     "said" if spoken else "typed")
-        self._notice(NEXT_TEXT)
+
+    def _next_index(self) -> int:
+        """Where the line's first question to ask is (-1: none; the rest are words for the owner's Enter)."""
+        return next((i for i, waiting in enumerate(self._line) if waiting.ask), -1)
 
     def _put_next(self, text: str, spoken: bool) -> None:
         if self.bar.text() != text:
@@ -1047,18 +1063,16 @@ class AskController(QObject):
             self.bar.set_text(text)
 
     def _on_held_replaced(self, text: str) -> None:
-        """Other words were put into the bar over the next question (New rule, Find's "Ask Jarvis"): it still comes
-        next."""
+        """Other words came into the bar over the next question (New rule, Find's "Ask Jarvis", another question typed
+        right behind it): it still comes next."""
         self._line.insert(0, _Waiting(text, self._next_spoken))
         self._next_timer.start()
 
     def _let_go(self) -> None:
-        """Nothing that waits is asked by itself any more: every word of it is in the bar, for the owner's Enter."""
+        """Nothing that waits is asked by itself any more: it waits for the owner's Enter, one after the other in the
+        bar (each comes once the bar is empty, so none is mixed into another or into a draft)."""
         self.bar.release()
-        line, self._line = self._line, []
-        words = [self.bar.raw_text().rstrip(), *(waiting.text for waiting in line)]
-        if line:
-            self.bar.set_text(" ".join(word for word in words if word))
+        self._line = [dataclasses.replace(waiting, ask=False) for waiting in self._line]
 
     def _notice(self, text: str, tone: str = hud.TONE_DONE) -> None:
         """``text`` on the status line for NOTICE_S seconds (the running request's stage comes back then)."""
@@ -1093,7 +1107,7 @@ class AskController(QObject):
         now = self._monotonic()
         if now < self._next_due or (now < self._next_due + NEXT_WAIT_MAX_S and self._next_wait()):
             return
-        index = next((i for i, waiting in enumerate(self._line) if waiting.ask), -1)
+        index = self._next_index()
         if not self.bar.held() and index < 0:
             return                             # only words for the owner's Enter wait for the bar
         reason = self._blocked()
@@ -1251,7 +1265,10 @@ class AskController(QObject):
 
     def cancel(self) -> None:
         running = self._running
-        if running is None or running.cancel_requested:
+        if running is None:
+            self._let_go()                     # Esc while the next question waits for the last answer to be said
+            return
+        if running.cancel_requested:
             return
         running.cancel_requested = True
         running.cancel.set()

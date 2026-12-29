@@ -13278,11 +13278,14 @@ class AppController(QObject):
 
     def _ask_next_waits(self) -> bool:
         """The question held while Jarvis was busy waits a little longer: he still says the last answer (asking now
-        would cut it off), or the owner is talking to him."""
+        would cut it off), the owner is talking to him, or a desktop request is being looked up on this PC."""
         from . import talk_ui
 
         talk = getattr(self, "talk", None)
         if talk is not None and talk.state != talk_ui.IDLE:
+            return True
+        desktop = getattr(self, "desktop", None)
+        if desktop is not None and desktop.busy():
             return True
         voice = getattr(self, "voice", None)
         waiting = getattr(voice, "pending", None)     # the answer's audio is still being made
@@ -14600,16 +14603,19 @@ class AppController(QObject):
         if self.task_feed is not None:
             self.task_feed.new_request()
         if self._desktop_update_needed(text, on_hud=self._hud_active()):
+            ask.keep_in_box(text)
             return None                              # p2r-6: Phase 1's OK - the updated card first
         if not self._hud_active():
             window_bar = self.window.reading.command_bar
             if not desktop.consent_given():
                 from .desktop_ui import ENTRY_REQUEST
 
+                ask.keep_in_box(text)
                 ask.show_note(DESKTOP_OFF_TEXT, hud.TONE_WARN)     # the words stay: Enter again after Turn on
                 self._show_desktop_consent(ENTRY_REQUEST)
                 return None
             if not desktop.enter_hud():
+                ask.keep_in_box(text)
                 ask.show_note(DESKTOP_NOT_NOW_TEXT, hud.TONE_WARN)
                 return None
             logger.info("Desktop: a request typed in the window goes onto the HUD")
@@ -14800,8 +14806,8 @@ class AppController(QObject):
         if self._task_update_due():
             self._task_update_needed(words)
             return
-        if not agent.start(words) and self.ask is not None:
-            self.ask.bar.give_back(words)      # refused, in words (``noticed``): they wait in the bar to send again later
+        if not agent.start(words) and self.ask is not None and not self.ask.bar.give_back(words):
+            self.ask.keep_in_box(words)        # refused, in words (``noticed``): they wait in the bar to send again later
 
     def _task_cant_start(self, outcome: Any) -> bool:
         """A first planner run handed the request to a task, and the task can't start now: nothing says it does. Its say
@@ -14838,7 +14844,8 @@ class AppController(QObject):
         said = with_address(TASK_UPDATE_HUD_TEXT if on_hud else TASK_UPDATE_TEXT, self.config.assistant.address)
         ask = self.ask
         if ask is not None:
-            ask.bar.give_back(words)
+            if not ask.bar.give_back(words):
+                ask.keep_in_box(words)
             ask.show_note(said, hud.TONE_ERROR, hud_text=said)
         logger.info("Agent: a task waits for the updated card")
         self._show_desktop_consent(ENTRY_UPDATE if on_hud else ENTRY_REQUEST)
