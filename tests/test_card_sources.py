@@ -155,6 +155,24 @@ class CardSourceTests(unittest.TestCase):
         self.assertEqual(self.c.window.reading.action_card(card.id).result_text(), "DENIED")
         self.assertNotIn(card.id, [a.id for a in self.c._pending_actions()])
 
+    def test_a_briefing_that_suggests_another_answer_stays_decided(self) -> None:
+        # The answer is not part of an invitation's id: were it, [autonomy] rsvp would send the briefing's next
+        # suggestion over the owner's own answer by itself. Only an Ask's later answer takes an id of its own.
+        line = ("RSVP: acct=work | event=jts0001aa | cal=primary | answer=maybe | notify=all | title=Jarvis test sync | "
+                "at=2026-10-05 14:00-15:00 | due= | link= | body=")
+        first, other = parse_action_line(line), parse_action_line(line.replace("answer=maybe", "answer=yes"))
+        self.assertEqual(first.id, other.id)
+        store = self.app.store
+        store.set(first.id, "sent", kind=first.kind, account=first.account)
+        self.c._set_source(SOURCE_BRIEFING, [other])
+        self.assertTrue(store.is_decided(self.c._actions[-1].id))
+        self.assertEqual(self.c._pending_actions(), [])
+        fresh = store.undecided_id(first.id)
+        self.assertNotEqual(fresh, first.id)
+        self.assertEqual(store.undecided_id(first.id), fresh)           # the same one until it is decided
+        store.set(fresh, "denied")
+        self.assertNotIn(store.undecided_id(first.id), (first.id, fresh))
+
 
 if __name__ == "__main__":
     unittest.main()

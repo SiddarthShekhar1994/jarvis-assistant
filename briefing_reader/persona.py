@@ -724,26 +724,46 @@ def ask_say_first(text: str, *, read_mail: bool = False) -> str:
     return first
 
 
+def ask_refused_words(outcome: Any, address: str = "sir") -> str:
+    """What Jarvis adds when a line of an Ask was refused (its card carries the reason), so that a say written before
+    the lines were checked never stands as "lined up"; "" when none was. It names no event, person or reason."""
+    cards = tuple(getattr(outcome, "cards", ()) or ())
+    refused = sum(1 for card in cards if getattr(card, "error", ""))
+    if not refused:
+        return ""
+    if refused < len(cards):
+        words = (f"I couldn't line up {count_words(refused)} of those, though, {{sir}}. "
+                 + ("Its card says why." if refused == 1 else "Their cards say why."))
+    elif refused == 1:
+        words = "I couldn't line that up after all, {sir}. " + _CARD_SAYS
+    else:
+        words = "I couldn't line those up after all, {sir}. The cards say why."
+    return with_address(words, address)
+
+
 def ask_reply_rest(outcome: Any, early: str, address: str = "sir", *, notes: Sequence[str] = ()) -> str | None:
     """What is left to say of a finished answer whose say Jarvis began saying as soon as it was written (``early``:
     ask_say_speech's words): None when the final say would not be said like that (the whole reply is said then, the
-    final plan being the source of truth); else its question, said whole ("" when there is none, or when it claims
-    something was done), or that there is one on screen when it repeats a memory note."""
+    final plan being the source of truth); else that a line was refused (``ask_refused_words``), then its question,
+    said whole (left out when there is none, or when it claims something was done), or that there is one on screen
+    when it repeats a memory note."""
     if ask_say_speech(getattr(outcome, "say", ""), read_mail=_read_mail(outcome), address=address, notes=notes) != early:
         return None
+    refused = ask_refused_words(outcome, address)
     question = question_left(outcome)
     if not question or claims_done(question):
-        return ""
+        return refused
     asked = SimpleNamespace(say="", question=question, cards=())
-    return ask_reply_note_speech(asked, address, notes=notes) or scrub_for_speech(question, limit=QUESTION_LIMIT)
+    said = ask_reply_note_speech(asked, address, notes=notes) or scrub_for_speech(question, limit=QUESTION_LIMIT)
+    return " ".join(part for part in (refused, said) if part)
 
 
 def ask_reply_note_speech(outcome: Any, address: str = "sir", *, notes: Sequence[str] = ()) -> str:
     """"" unless the planner's ``say`` or ``question`` repeats one of ``notes`` (the memory notes it
     was given; ``memory.note_spoken``: a whole note, 5 of its words in a row or most of its words in
     any order). Then neither is said, only "Two proposals are waiting for your OK, sir.", "I have a
-    question for you, sir; it's on screen." or "Here's what I found, sir.", so a note never goes to
-    the online read-aloud service as Jarvis's answer (the JARVIS tab shows the whole answer)."""
+    question for you, sir; it's on screen." or "Here's what I found, sir." (and ``ask_refused_words``), so a note
+    never goes to the online read-aloud service as Jarvis's answer (the JARVIS tab shows the whole answer)."""
     say, question = _flat_field(outcome, "say"), _flat_field(outcome, "question")
     if not notes or not (say or question):
         return ""
@@ -752,8 +772,11 @@ def ask_reply_note_speech(outcome: Any, address: str = "sir", *, notes: Sequence
     if not note_spoken(f"{say} {question}", notes):
         return ""
     count = sum(1 for card in (getattr(outcome, "cards", ()) or ()) if not getattr(card, "error", ""))
-    return scrub_for_speech(approvals_sentence(count, address) if count else
-                            with_address(NOTE_QUESTION if question else NOTE_FOUND, address))
+    refused = ask_refused_words(outcome, address)
+    words = (approvals_sentence(count, address) if count else
+             with_address(NOTE_QUESTION, address) if question else
+             "" if refused else with_address(NOTE_FOUND, address))
+    return scrub_for_speech(" ".join(part for part in (words, refused) if part))
 
 
 def ask_reply_speech(outcome: Any, address: str = "sir") -> ReplySpeech:
@@ -762,7 +785,8 @@ def ask_reply_speech(outcome: Any, address: str = "sir") -> ReplySpeech:
     sir." (or that nothing could be proposed). If the say claims something was already done
     (``claims_done``), "I've lined up two proposals for your OK, sir." is said instead (``guarded``);
     a question that does is not said. (While memory notes were given, ``ask_reply_note_speech``
-    comes first.)
+    comes first.) When a line was refused, ``ask_refused_words`` follow the say (and stand in place
+    of "nothing could be proposed").
 
     The question is always said whole (it is what the owner has to answer): the say gets what is
     left of the 400 characters, cut after a sentence. After mail was read the say is cut to
@@ -771,6 +795,7 @@ def ask_reply_speech(outcome: Any, address: str = "sir") -> ReplySpeech:
     say, question = _flat_field(outcome, "say"), question_left(outcome)
     count = sum(1 for card in (getattr(outcome, "cards", ()) or ()) if not getattr(card, "error", ""))
     read_mail = _read_mail(outcome)
+    refused = ask_refused_words(outcome, address)
     guarded = False
     if question and claims_done(question):
         guarded, question = True, ""
@@ -784,14 +809,14 @@ def ask_reply_speech(outcome: Any, address: str = "sir") -> ReplySpeech:
         else:
             say = with_address("Here's what I found, {sir}.", address)
     elif not say and not question:
-        say = (approvals_sentence(count, address) if count
-               else with_address("I couldn't find anything to propose for that, {sir}.", address))
+        say = (approvals_sentence(count, address) if count else
+               "" if refused else with_address("I couldn't find anything to propose for that, {sir}.", address))
     asked = scrub_for_speech(question, limit=QUESTION_LIMIT) if question else ""
-    room = SPEECH_LIMIT - (len(asked) + 1 if asked else 0)
+    room = SPEECH_LIMIT - sum(len(part) + 1 for part in (refused, asked) if part)
     if read_mail:
         room = min(room, MAIL_SAY_LIMIT)
     said = scrub_for_speech(say, limit=room) if say else ""
-    return ReplySpeech(" ".join(part for part in (said, asked) if part), guarded)
+    return ReplySpeech(" ".join(part for part in (said, refused, asked) if part), guarded)
 
 
 _SOURCE_MARK_RE = re.compile(r"\s*\[\d{1,2}\]")

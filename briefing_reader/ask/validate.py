@@ -24,7 +24,8 @@ approve):
    email from Ana Lima, Dec 12").
 7. A Move to a time in the past is refused; more than FAR_DAYS ahead gets a warning.
 8. A card whose id is already on the page becomes "Already in your list under BRIEFING - use Edit
-   there"; a repeat of an earlier line of the same answer is dropped.
+   there" (the caller leaves an invitation already answered out of ``page_ids``: a new answer to it
+   is a card of its own); a repeat of an earlier line of the same answer is dropped.
 
 A planner mode (the productivity bundle) narrows and extends this: ``kinds`` the kinds it may
 propose (a day plan: Calendar only, "A day plan only adds time blocks"), ``extra(card) -> str``

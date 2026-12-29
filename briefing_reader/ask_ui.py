@@ -1477,7 +1477,7 @@ class AskController(QObject):
             return self._answer(outcome)      # the task's spoken start (or a document's): its work goes on from here
         address = getattr(getattr(self.config, "assistant", None), "address", "sir")
         proposed = any(not card.error for card in outcome.cards)
-        if written and not proposed and not getattr(outcome, "question", ""):
+        if written and not outcome.cards and not getattr(outcome, "question", ""):   # a refused card: not the say
             shown = ask_final_shown(outcome)
             if shown:
                 return shown

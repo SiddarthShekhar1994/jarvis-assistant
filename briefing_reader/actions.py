@@ -462,7 +462,10 @@ def _action_id(action: ProposedAction) -> str:
     A line that is not actionable has no reliable fields, so its raw text
     stands in for the title. A key=value line without an error is keyed by
     what it acts on (``_structured_target``): rewording the draft, the title
-    or the link keeps the id, a new message or a new time changes it.
+    or the link keeps the id, a new message or a new time changes it. An
+    RSVP's answer is not part of it, so a briefing that suggests another answer
+    stays decided; the owner's own later answer (an Ask's) takes
+    ``ActionStore.undecided_id``.
     """
     if action.structured and not action.error and action.kind in STRUCTURED_KINDS:
         parts: tuple[str, ...] = (action.kind, *_structured_target(action))
@@ -2809,6 +2812,14 @@ class ActionStore:
     def is_decided(self, action_id: str) -> bool:
         entry = self.get(action_id)
         return entry is not None and entry["status"] in DECIDED_STATUSES
+
+    def undecided_id(self, action_id: str) -> str:
+        """``action_id`` while it has no decision, else the first id without one in the chain made from it: an Ask's new
+        answer to an invitation already answered is a card and a decision of its own, and the same one however often it
+        is asked before it is decided (each id comes from the one before alone: a decision's time still changes)."""
+        while self.is_decided(action_id):
+            action_id = hashlib.sha1(f"{action_id}\x1fagain".encode("utf-8")).hexdigest()[:16]
+        return action_id
 
     def tick_done(self, action_id: str, *, kind: str = "", account: str = "") -> bool:
         """The board's to-do tick: the card is STATUS_DONE as the Approvals Done makes it, but the block it had (its
