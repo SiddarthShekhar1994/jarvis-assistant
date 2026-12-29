@@ -262,7 +262,7 @@ class RoutingTests(DesktopRequestApp):
         self.assertEqual(self.runs(), [])
         self.assertEqual(self.fake.calls, [])
 
-    def test_a_desktop_request_while_another_runs_is_refused_and_nothing_switches(self) -> None:
+    def test_a_desktop_request_while_another_runs_waits_and_nothing_switches(self) -> None:
         gate = threading.Event()
         self.addCleanup(gate.set)
         self.make_ask(GatedProcess(plan(), gate))
@@ -272,7 +272,8 @@ class RoutingTests(DesktopRequestApp):
         settle()
         self.assertFalse(self.desktop.is_hud())
         self.assertIsNone(self.desktop.last_route)
-        self.assertIn("Jarvis is already planning", self.reading.command_bar.status())
+        self.assertEqual(self.reading.command_bar.held(), DOWNLOADS_TYPED)   # its turn comes after this one
+        self.reading.command_bar.release()
         gate.set()
         self.finish()
         self.assertEqual(self.fake.calls, [])

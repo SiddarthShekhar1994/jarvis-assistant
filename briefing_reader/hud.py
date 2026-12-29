@@ -8050,6 +8050,7 @@ class _CommandField(QWidget):
     HUD_SEND = 28                 # ... its send arrow, smaller than the hologram pill's (where DesktopB has the mic)
     CANVAS_HEIGHT = 44            # the canvas's ask line (the approved mock: a thin outlined line, 40 px, in a 2 px halo)
     CANVAS_LABEL = "Ask"          # its mono label at the left ...
+    CANVAS_NEXT = "Next"          # ... while its words wait to be asked next ...
     CANVAS_HINT = "Ctrl K"        # ... and the Find key at the right while there is nothing to send
     CANVAS_LINE = "#8FEBFF"       # the mock's line and label colour
     CANVAS_INK = "#F2FDFF"
@@ -8068,6 +8069,7 @@ class _CommandField(QWidget):
         self._canvas = False
         self._canvas_send: QWidget | None = None
         self._listening = False
+        self._next = False
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 0, 10, 0)
         layout.setSpacing(8)
@@ -8136,8 +8138,7 @@ class _CommandField(QWidget):
         palette = self.line_edit.palette()
         if on:
             self.setFixedHeight(self.CANVAS_HEIGHT)
-            label_w = math.ceil(QFontMetricsF(self._canvas_font()).horizontalAdvance(self.CANVAS_LABEL.upper()))
-            layout.setContentsMargins(2 + 14 + label_w + 12, 2, 2 + 8, 2)
+            self._fit_canvas_label()
             layout.setSpacing(8)
             self.line_edit.setFont(body_font(13))
             palette.setColor(QPalette.ColorRole.Text, QColor(self.CANVAS_INK))
@@ -8166,6 +8167,21 @@ class _CommandField(QWidget):
 
     def is_canvas(self) -> bool:
         return self._canvas
+
+    def canvas_label(self) -> str:
+        return (self.CANVAS_NEXT if self._next else self.CANVAS_LABEL).upper()
+
+    def _fit_canvas_label(self) -> None:
+        label_w = math.ceil(QFontMetricsF(self._canvas_font()).horizontalAdvance(self.canvas_label()))
+        self.layout().setContentsMargins(2 + 14 + label_w + 12, 2, 2 + 8, 2)
+
+    def set_next(self, on: bool) -> None:
+        """The words in the field wait to be asked next: the canvas line's label says NEXT instead of ASK."""
+        if bool(on) != self._next:
+            self._next = bool(on)
+            if self._canvas:
+                self._fit_canvas_label()
+            self.update()
 
     @staticmethod
     def _canvas_font() -> QFont:
@@ -8205,7 +8221,7 @@ class _CommandField(QWidget):
         painter.setFont(font)
         painter.setPen(QColor(self.CANVAS_LINE))
         painter.drawText(QRectF(rect.left() + 14, rect.top(), 80, rect.height()),
-                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), self.CANVAS_LABEL.upper())
+                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), self.canvas_label())
         if self.canvas_hint_shown():
             # canvas part 5B (the walk's 5): CTRL K is the focus key's own cue - a keycap of its own, visibly apart from
             # the line's words (which name the talk key)
@@ -8405,9 +8421,11 @@ class CommandBar(QWidget):
     planner's answer, what Jarvis is doing, or why nothing was proposed) and a meta line with an
     optional link at its right end.
 
-    Enter (or Ask) emits ``submitted(text)`` with the whitespace collapsed; an empty field or a
-    running request emits nothing. While a request runs (``set_running(True)``) the field is read
-    only and the button reads Cancel: it, and Esc in the field, emit ``cancelRequested``. Esc
+    Enter (or Ask) emits ``submitted(text)`` with the whitespace collapsed; an empty field emits
+    nothing. While a request runs (``set_running(True)``) the field still takes what is typed, and
+    Enter holds it as the next question (``hold``, ``nextRequested(text)``): the words stay in the
+    field, marked NEXT on the canvas, until the bar's owner asks them; any edit lets go of the mark.
+    The button reads Cancel then: it, and Esc in the field, emit ``cancelRequested``. Esc
     otherwise clears the field, and in an empty field emits ``statusDismissed`` (the owner puts
     the last answer away). ``set_status(text, tone)`` (TONE_*) shows at most two lines (the
     whole text is the tooltip); ``set_meta(text)`` one line; ``set_link(text, tooltip)`` the link
@@ -8429,6 +8447,7 @@ class CommandBar(QWidget):
     while it is still empty. Nothing here plans or runs anything.
     """
 
+    nextRequested = Signal(str)        # Enter while a request runs: the field's words are held as the next question
     submitted = Signal(str)
     cancelRequested = Signal()
     linkClicked = Signal()
@@ -8458,6 +8477,7 @@ class CommandBar(QWidget):
         self._escape_hook: Any = None   # asked at Esc in the empty field (a task's Stop on the HUD's bar)
         self._said: Any = None       # the canvas: said(text) -> True when the caption carries those words already
         self._last_request = ""      # the last request accepted from here, as typed (Up brings it back)
+        self._held = ""              # the field's words wait to be asked next (hold); "" when none do
         self.input = _CommandInput()
         self.field = _CommandField(self.input)
         self.send_button = _SendButton()
@@ -8508,6 +8528,7 @@ class CommandBar(QWidget):
         self.input.returnPressed.connect(self._on_return)
         self.input.escapePressed.connect(self._on_escape)
         self.input.capturePasted.connect(self.capturePasted)
+        self.input.textChanged.connect(self._sync_held)
         self.input.textChanged.connect(self._sync_typing)
         self.input.installEventFilter(self)
         self.button.clicked.connect(self._on_button)
@@ -8734,7 +8755,7 @@ class CommandBar(QWidget):
 
     def _recall(self, up: bool) -> bool:
         """Up in the empty field brings the last accepted request back (the cursor at its end); Down
-        clears it again while it is unchanged. Never while a request runs (the field is read only).
+        clears it again while it is unchanged. Never while a request runs.
         True when the key did that."""
         if self._running or not self._last_request:
             return False
@@ -8884,14 +8905,40 @@ class CommandBar(QWidget):
 
     def submit(self) -> None:
         """What Enter in the field does (the Find list's "Ask Jarvis: ..." too): ``submitted(text)``, unless the
-        field is empty or a request runs."""
+        field is empty; while a request runs its words are held as the next question (``nextRequested(text)``)."""
         text = self.text()
         if not self._running and self.tray_active():
             self.trayRead.emit(text)       # Enter with the capture tray up is its Read it (the words go along)
             return
-        if self._running or not text:
+        if not text:
+            return
+        if self._running:
+            if not self.tray_active() and self.hold():     # words typed for a dropped file stay the tray's
+                self.nextRequested.emit(text)
             return
         self.submitted.emit(text)
+
+    # ---- the next question (typed or said while a request runs) ----
+
+    def hold(self) -> bool:
+        """The field's words are the next question: they stay there, marked, until the bar's owner asks them
+        (``take_request``) or lets go (``release``). An edit lets go too: half-changed words are never asked."""
+        self._held = self.text()
+        self.field.set_next(bool(self._held))
+        return bool(self._held)
+
+    def held(self) -> str:
+        """The next question's words (whitespace collapsed), "" when none waits."""
+        return self._held
+
+    def release(self) -> None:
+        """No question waits any more; the words stay in the field as a draft."""
+        self._held = ""
+        self.field.set_next(False)
+
+    def _sync_held(self, *_args: Any) -> None:
+        if self._held and self.text() != self._held:
+            self.release()
 
     def set_escape_hook(self, hook: Any) -> None:
         """``hook()`` is called at Esc in the empty field, before the last answer is put away (agent_feed: Esc stops a
@@ -8920,11 +8967,10 @@ class CommandBar(QWidget):
     # ---- state --------------------------------------------------------------------------
 
     def set_running(self, running: bool) -> None:
-        """A request runs: the field is read only and the button reads Cancel (enabled); the hologram
-        bar's send arrow becomes the stop glyph."""
+        """A request runs: the button reads Cancel (enabled) and the hologram bar's send arrow becomes the
+        stop glyph. The field keeps taking what is typed (Enter holds it as the next question)."""
         self._running = bool(running)
         self.send_button.setEnabled(True)
-        self.input.setReadOnly(self._running)
         self.button.setText(CANCEL_BUTTON_TEXT if self._running else ASK_BUTTON_TEXT)
         self.button.set_variant(DENY if self._running else SECONDARY)
         self.button.setToolTip("Stop planning; nothing is proposed (Esc)" if self._running

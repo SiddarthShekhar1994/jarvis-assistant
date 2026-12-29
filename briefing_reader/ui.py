@@ -13193,6 +13193,7 @@ class AppController(QObject):
                                           mode_inputs=self._mode_inputs, desktop_request=self._desktop_request,
                                           conversation=self._conversation_turns, followups=self._ask_followups,
                                           parent=self)
+        controller.set_next_wait(self._ask_next_waits)
         controller.busyChanged.connect(self._on_ask_busy)
         controller.outcomeReady.connect(self._on_ask_outcome)
         controller.askStarted.connect(self._on_ask_started)
@@ -13274,6 +13275,17 @@ class AppController(QObject):
 
             return BUSY_TEXT                # a desktop request is being looked up on this PC: one at a time
         return ""
+
+    def _ask_next_waits(self) -> bool:
+        """The question held while Jarvis was busy waits a little longer: he still says the last answer (asking now
+        would cut it off), or the owner is talking to him."""
+        from . import talk_ui
+
+        talk = getattr(self, "talk", None)
+        if talk is not None and talk.state != talk_ui.IDLE:
+            return True
+        voice = getattr(self, "voice", None)
+        return bool(getattr(self, "_utterance", "")) or bool(getattr(voice, "speaking", False))
 
     def _on_ask_busy(self, busy: bool) -> None:
         """An Ask started (the briefing pauses; the orb shows PLANNING at once; "One moment, sir." only if
@@ -14580,6 +14592,7 @@ class AppController(QObject):
         if desktop is None or ask is None:
             return None
         if desktop.busy():
+            ask.keep_in_box(text)                     # said, not typed: they go into the bar
             ask.show_note(BUSY_TEXT, hud.TONE_ERROR)  # one at a time: the words stay (not done: coral)
             return None
         if self.task_feed is not None:
@@ -16512,7 +16525,8 @@ class AppController(QObject):
         if self.ask is None or self.state == STATE_QUITTING:
             return
         if self.ask.busy:
-            logger.info("Instant: no answer, and another request is running; nothing was sent on")
+            logger.info("Instant: no answer, and another request is running; the words are asked next")
+            self.ask.keep_next(words, spoken)
             return
         self.ask.submit_claude(words, spoken)
 
