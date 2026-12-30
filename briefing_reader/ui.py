@@ -356,6 +356,7 @@ from .persona import (
     announcement,
     ask_failure_speech,
     ask_final_shown,
+    ask_refused_words,
     ask_reply_note_speech,
     ask_reply_rest,
     ask_reply_speech,
@@ -5539,6 +5540,7 @@ _NUDGE_GUARD_KINDS = frozenset({"replied_since", "answered_since", "changed"})
 PROD_INLINE = False                    # tests and harnesses: the bundle's reads run on the GUI thread
 PLANNED_NOTE = "Planned {hours} {day} (day plan)"   # on a Todo card a created plan block serves (R28)
 _PLAN_FOCUS_GUARD_S = 1.0              # a key press this soon after Jarvis moved the focus never approves (R1)
+REANSWER_WARNING = "You or Jarvis already dealt with this invitation - this sends a new answer"
 ALREADY_LISTED_TEXT = ALREADY_LISTED   # an Ask card the briefing also proposes (information only)
 ASK_PLANNING_LABEL = "PLANNING"        # the reading orb's label while an Ask plans
 ASK_SIGN_IN_FIRST = "Finish the Google sign-in in your browser first, then ask again"
@@ -8735,6 +8737,7 @@ class AppController(QObject):
         every other earlier plan card stays ("plan my morning" then "plan my afternoon" keeps both).
         ``replace_mode`` "nudge" with ``thread`` (account, thread id): a "Tell Jarvis what to say" draft
         replaces only the unedited, undecided nudge card of that thread (R31)."""
+        cards = self._reanswered(cards)
         old = self._source_lists[SOURCE_ASK]
         if replace_mode == MODE_NUDGE and thread is not None:
             gone_ids = {action.id for action in old if self._replaceable_nudge_card(action, thread)}
@@ -8760,6 +8763,20 @@ class AppController(QObject):
                 break
             merged.remove(victim)
         self._set_source(SOURCE_ASK, merged)
+
+    def _reanswered(self, cards: Sequence[ProposedAction]) -> tuple[ProposedAction, ...]:
+        """``cards`` with an Ask's answer to an invitation that already has a decision under an id of its own
+        (ActionStore.undecided_id), so it waits to be carried out instead of showing as answered. Its warning keeps it
+        waiting for the owner's OK (calendar_auto.kind_of): a line the planner or a task added by itself never changes
+        an answer."""
+        shown: list[ProposedAction] = []
+        for card in cards:
+            if (card.kind == RSVP and card.source == SOURCE_ASK and not card.error
+                    and self._store.is_decided(card.id)):
+                card = dataclasses.replace(card, id=self._store.undecided_id(card.id),
+                                           warnings=(REANSWER_WARNING, *card.warnings))
+            shown.append(card)
+        return tuple(shown)
 
     def _take_standing_cards(self, cards: Sequence[ProposedAction]) -> None:
         """The standing agents' and rules' cards (standing_ui loads them from their run files): they replace the
@@ -13224,7 +13241,8 @@ class AppController(QObject):
     def _ask_context(self) -> tuple[Any, list[str]]:
         """What an Ask may see of the briefing (its pending cards, sections and deadlines; never the
         Ask cards) and the ids of the briefing's cards (an Ask card with one of them is information
-        only). GUI thread."""
+        only), without the invitations already answered: a new answer to one is a card of its own
+        (_reanswered). GUI thread."""
         from .ask.planner import briefing_context
 
         page_cards = [action for action in self._actions if action.source == SOURCE_BRIEFING]
@@ -13236,7 +13254,8 @@ class AppController(QObject):
         except Exception as exc:  # noqa: BLE001 - the Ask goes on with the calendar alone
             logger.warning("Ask: could not prepare the briefing for the request (%s)", type(exc).__name__)
             context = None
-        return context, [action.id for action in page_cards]
+        return context, [action.id for action in page_cards
+                         if not (action.kind == RSVP and self._store.is_decided(action.id))]
 
     def _ask_followups(self, text: str) -> Any:
         """The follow-up list's rows for an Ask about replies / follow-ups (ask.followup_block.FollowupsContext): the
@@ -13503,8 +13522,9 @@ class AppController(QObject):
             question_only = bool(outcome.question) and not outcome.cards
             task_id = self._ask_task_id
             link = (SEE_STEPS_TEXT, f"live:{task_id}") if self.live.enabled and task_id else ("", "")
-            self._jarvis(AskController._answer(outcome), tone=hud.TONE_WARN if question_only else hud.TONE_DONE,
-                         sub=f" {DOT} ".join(sub), link=link)
+            words = (AskController._answer(outcome), ask_refused_words(outcome, assistant.address))
+            self._jarvis(" ".join(part for part in words if part), sub=f" {DOT} ".join(sub), link=link,
+                         tone=hud.TONE_WARN if question_only else hud.TONE_DONE)
             stream = self._say_stream if self._say_stream is not None and self._say_stream.number == outcome.runs else None
             if assistant.speak_replies:
                 notes = self._memory_spoken_guard()
@@ -13523,8 +13543,9 @@ class AppController(QObject):
                     spoken = reply.text
                 self._correct_say(stream, spoken)
                 self._say(KIND_REPLY, spoken, key=TASK_SAY_KEY if getattr(outcome, "agent_task", "") else "")
-            elif stream is not None and stream.shown != ask_final_shown(outcome):
-                self.window.reading.correct_caption(ask_final_shown(outcome), spoken=False)
+            elif stream is not None and (words[1] or stream.shown != ask_final_shown(outcome)):
+                self.window.reading.correct_caption(" ".join(part for part in (ask_final_shown(outcome), words[1]) if part),
+                                                    spoken=False)
             return
         if outcome.kind in ("empty", "busy"):
             return
@@ -13688,6 +13709,8 @@ class AppController(QObject):
             self._on_revise_outcome(outcome)
             return
         self._offer_running = 0
+        if outcome.ok:      # before anything draws or says them: the ids the cards will wait under
+            outcome = dataclasses.replace(outcome, cards=self._reanswered(outcome.cards))
         if outcome.ok and getattr(outcome, "agent_task", "") and self._task_cant_start(outcome):
             return
         self._converse_ask(outcome)
@@ -14784,8 +14807,9 @@ class AppController(QObject):
         """A task was stopped (or turned off): its Ask cards still waiting leave NEEDS YOUR OK. One held, on its way or
         decided keeps its result. GUI thread."""
         hold = self._send_hold.action.id if self._send_hold is not None else ""
-        gone = {card_id for card_id in card_ids if card_id not in self._jobs and card_id != hold
-                and not self._store.is_decided(card_id)}
+        shown = {action.id for action in self._source_lists[SOURCE_ASK]}
+        gone = {card_id for card_id in map(self._store.undecided_id, card_ids)       # as _reanswered showed them
+                if card_id in shown and card_id not in self._jobs and card_id != hold}
         if gone:
             self._set_source(SOURCE_ASK, [action for action in self._source_lists[SOURCE_ASK] if action.id not in gone])
             self._refresh_actions_ui()

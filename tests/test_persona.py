@@ -529,11 +529,37 @@ class AskSpeechTests(unittest.TestCase):
         self.assertEqual(persona.ask_reply_speech(Outcome(cards=(Card(),))).text,
                          "One proposal is waiting for your OK, sir.")
         self.assertEqual(persona.ask_reply_speech(Outcome(cards=(Card(), Card(), Card(error="no")))).text,
-                         "Two proposals are waiting for your OK, sir.")
+                         "Two proposals are waiting for your OK, sir. I couldn't line up one of those, though, sir. "
+                         "Its card says why.")
         self.assertEqual(persona.ask_reply_speech(Outcome(cards=(Card(),)), address="").text,
                          "One proposal is waiting for your OK.")
         self.assertEqual(persona.ask_reply_speech(Outcome()).text,
                          "I couldn't find anything to propose for that, sir.")
+
+    def test_a_refused_line_is_said_after_the_say(self) -> None:
+        say, bad = "I've lined up both for you, sir.", Card(error="Ana's secret reason")
+        for cards, words in (
+                ((Card(), bad), "I couldn't line up one of those, though, sir. Its card says why."),
+                ((Card(), bad, bad), "I couldn't line up two of those, though, sir. Their cards say why."),
+                ((bad,), "I couldn't line that up after all, sir. The card says why."),
+                ((bad, bad), "I couldn't line those up after all, sir. The cards say why.")):
+            with self.subTest(cards=len(cards)):
+                self.assertEqual(persona.ask_reply_speech(Outcome(say, "Shall I tell Sam?", cards=cards)).text,
+                                 f"{say} {words} Shall I tell Sam?")
+                self.assertEqual(persona.ask_reply_speech(Outcome(cards=cards[-1:])).text,
+                                 "I couldn't line that up after all, sir. The card says why.")
+                early = persona.ask_say_speech(say)
+                self.assertEqual(persona.ask_reply_rest(Outcome(say, cards=cards), early), words)
+                self.assertEqual(persona.ask_reply_rest(Outcome(say, "Shall I tell Sam?", cards=cards), early),
+                                 f"{words} Shall I tell Sam?")
+        long_say = "Right, sir. " + "I've lined up a long and careful plan for the week ahead. " * 8
+        text = persona.ask_reply_speech(Outcome(long_say.strip(), "Shall I go on?", cards=(Card(), bad))).text
+        self.assertLessEqual(len(text), persona.SPEECH_LIMIT)
+        self.assertTrue(text.endswith("Its card says why. Shall I go on?"), text)
+        noted = persona.ask_reply_note_speech(Outcome("Ana is your project lead.", cards=(Card(), bad)),
+                                              notes=("Ana is my project lead",))
+        self.assertEqual(noted, "One proposal is waiting for your OK, sir. I couldn't line up one of those, though, "
+                                "sir. Its card says why.")
 
     def test_the_guard(self) -> None:
         guarded = persona.ask_reply_speech(Outcome("Done - I've moved Project sync to Friday.", cards=(Card(), Card())))

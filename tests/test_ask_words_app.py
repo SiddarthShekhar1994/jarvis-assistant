@@ -8,6 +8,7 @@ AppController offscreen with the real planner over tests.ask_fakes' runner: clau
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import threading
 import unittest
@@ -19,7 +20,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from briefing_reader import ask_ui, home, hud, orb, ui
-from briefing_reader.actions import SOURCE_ASK
+from briefing_reader.actions import SOURCE_ASK, SOURCE_BRIEFING, parse_action_line
 from briefing_reader.ask import planner as ask_planner
 from briefing_reader.ask.prestart import SLOT_ASK, SLOT_DESKTOP, Prestarter
 from briefing_reader.speech import KIND_REPLY
@@ -872,3 +873,126 @@ class AheadFromTheControllerTests(WordsTestCase):
         self.assertIs(planner.engine.prestart._runner, planner.engine.runner)
         self.assertTrue(any(path.name == "config.toml" for path in planner.engine.prestart._extra))
         self.assertIs(planner.streams_words, True)
+
+
+def rsvp_line(event: str, answer: str) -> str:
+    return (f"RSVP: acct=work | event={event} | cal=primary | answer={answer} | notify=all | title=Jarvis test sync | "
+            f"at=2026-10-05 14:00-15:00 | due= | link= | body=")
+
+
+LINED_UP = "I've lined up both for you, sir."     # written (and said) before Jarvis has checked a line
+
+
+class AnswerAnAnsweredInvitationTests(WordsTestCase):
+    """The owner's own new answer to an invitation already answered is a card Jarvis can carry out, and a refused line
+    is never left standing as "lined up"."""
+
+    def invited(self, *plans: dict, auto: bool = True, stream: bool = False) -> str:
+        """The app with the page's "maybe" card (answered on its own when ``auto``); returns that card's id."""
+        write = words_stream if stream else plan_stream
+        self.make(*[write(plan) for plan in plans], lines=(rsvp_line("jts0001aa", "maybe"),),
+                  config_extra="\n[autonomy]\nrsvp = true\n" if auto else "")
+        self.work = self.app.calendars["work"]
+        self.work.stamps = True
+        invite = dataclasses.replace(self.work.events["jts0001aa"], organizer_self=False, self_response="needsAction")
+        self.work.events = {"jts0001aa": invite, "jts0002bb": dataclasses.replace(invite, event_id="jts0002bb")}
+        self.c._accounts_state["work"] = (True, "", "")
+        page = next(a for a in self.c._actions if a.source == SOURCE_BRIEFING)
+        if auto:
+            self.c._ca_schedule()
+            self.sent(page.id)
+        return page.id
+
+    def sent(self, *ids: str) -> None:
+        self.assertTrue(wait_for(lambda: all((self.app.store.get(i) or {}).get("status") == "sent" for i in ids)
+                                 and not self.c._jobs and not self.c._ca_inflight, 10))
+        settle()
+
+    def ask(self, text: str = "accept it") -> None:
+        submit(self.c, text)
+        self.done()
+
+    def answers(self) -> list[tuple[str, str]]:
+        return [(call[1], call[2]) for call in self.work.calls if call[0] == "respond"]
+
+    def entry(self) -> str:
+        return [entry.entry[2] for entry in self.reading.conversation.entry_widgets()
+                if entry.role == hud.ROLE_JARVIS][-1]
+
+    def test_an_answered_page_card_takes_a_new_answer_from_ask(self) -> None:
+        page = self.invited({"say": LINED_UP, "question": "",
+                             "lines": [rsvp_line("jts0001aa", "yes"), rsvp_line("jts0002bb", "yes")]})
+        decision = self.app.store.get(page)
+        self.ask("accept the invites")
+        cards = self.ask_cards()
+        self.assertEqual([card.error for card in cards], ["", ""])
+        self.assertNotIn(page, [card.id for card in cards])
+        again, first = cards
+        self.sent(first.id)                                           # a first answer goes by itself, a changed one waits
+        self.assertEqual((again.warnings, first.warnings), ((ui.REANSWER_WARNING,), ()))
+        self.assertEqual(sorted(self.answers()), [("jts0001aa", "maybe"), ("jts0002bb", "yes")])
+        self.c.approve_action(again.id)
+        self.sent(again.id)
+        self.assertEqual(sorted(self.answers()), [("jts0001aa", "maybe"), ("jts0001aa", "yes"), ("jts0002bb", "yes")])
+        self.assertEqual(self.app.store.get(page), decision)          # the page's card is as it was
+        self.assertNotIn("couldn't", self.entry())
+        self.assertNotIn("couldn't", " ".join(text for text, _key in self.replies()))
+
+    def test_accept_then_decline_then_accept_each_work_and_undo_puts_the_one_before_back(self) -> None:
+        plans = [{"say": "Right, sir.", "question": "", "lines": [rsvp_line("jts0001aa", answer)]}
+                 for answer in ("yes", "no", "yes")]
+        self.invited(*plans, auto=False)
+        self.c._set_source(SOURCE_BRIEFING, [])
+        ids = []
+        for _plan in plans:
+            self.ask()
+            card = self.ask_cards()[0]
+            self.assertFalse(card.error or self.app.store.is_decided(card.id))
+            ids.append(card.id)
+            self.c.approve_action(card.id)
+            self.sent(card.id)
+        self.assertEqual(len(set(ids)), 3)
+        self.assertEqual([answer for _event, answer in self.answers()], ["yes", "no", "yes"])
+        self.c._undos[ids[-1]].shown -= 5                              # past the double-click guard
+        self.reading.action_card(ids[-1]).undo_button.click()
+        self.assertTrue(wait_for(lambda: self.work.events["jts0001aa"].self_response == "declined", 10))
+        self.assertTrue(wait_for(lambda: not self.c._jobs, 10))
+
+    def test_a_stopped_task_takes_back_its_new_answer(self) -> None:
+        page = self.invited()
+        card = dataclasses.replace(parse_action_line(rsvp_line("jts0001aa", "yes")), source=SOURCE_ASK)
+        self.c._set_source(SOURCE_BRIEFING, [])
+        self.c._ca_pending = True                                      # nothing goes on its own meanwhile
+        self.c._take_task_cards([card])
+        self.assertNotEqual([a.id for a in self.ask_cards()], [page])
+        self.c._withdraw_task_cards([card.id])
+        self.assertEqual(self.ask_cards(), [])
+
+    def refused(self, *lines: str, stream: bool, say: str = LINED_UP, question: str = "") -> str:
+        """An Ask against the page's card still waiting; returns everything Jarvis said."""
+        self.invited({"say": say, "question": question, "lines": list(lines)}, auto=False, stream=stream)
+        self.ask()
+        return " ".join(text for text, _key in self.replies())
+
+    def test_a_card_still_waiting_on_the_page_refuses_and_the_reply_says_so(self) -> None:
+        words = "I couldn't line that up after all, sir. The card says why."
+        for stream in (False, True):
+            with self.subTest(said_as_written=stream):
+                said = self.refused(rsvp_line("jts0001aa", "yes"), stream=stream, question="Anything else?")
+                self.assertEqual([card.error for card in self.ask_cards()], [ui.ALREADY_LISTED_TEXT])
+                self.assertEqual(said, f"{LINED_UP} {words} Anything else?")
+                self.assertIn(words, self.entry())
+
+    def test_some_refused_says_so_in_both_paths(self) -> None:
+        words = "I couldn't line up one of those, though, sir. Its card says why."
+        for stream in (False, True):
+            with self.subTest(said_as_written=stream):
+                said = self.refused(rsvp_line("jts0001aa", "yes"), rsvp_line("jts0002bb", "yes"), stream=stream)
+                self.assertEqual(said, f"{LINED_UP} {words}")
+                self.assertIn(words, self.entry())
+
+    def test_the_hud_bar_does_not_keep_a_say_whose_lines_were_refused(self) -> None:
+        self.make()
+        card = dataclasses.replace(parse_action_line(rsvp_line("jts0001aa", "yes")), error="no")
+        outcome = ask_planner.AskOutcome(True, "ok", say="I've lined it up.", cards=(card,))
+        self.assertNotIn("lined", self.c.ask._hud_answer(outcome, written=True))
