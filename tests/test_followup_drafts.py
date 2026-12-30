@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from briefing_reader import followup_drafts, hud, persona, ui
@@ -348,6 +349,20 @@ class HideTests(FollowupsAppCase):
         self.assertFalse(stage.undo_shown())
         self.assertEqual([row.kind for row in self.rows()], ["waiting", "owed"])
         self.assertEqual(stage.followup_notes(), [])
+
+    def test_the_hide_button_hides_the_row_on_screen_not_today_s_copy(self) -> None:
+        """The open row's Hide is the owner's: during a typed window it is that list's copy (the drafter's own
+        checks use today's)."""
+        calls: list = []
+        controller = SimpleNamespace(item=lambda row_id, **kw: calls.append(("item", kw)) or object(),
+                                     hide=lambda row_id, **kw: calls.append(("hide", kw)) or True)
+        drafts = followup_drafts.FollowupDrafts.__new__(followup_drafts.FollowupDrafts)
+        drafts._controller = controller
+        drafts._app = SimpleNamespace(window=SimpleNamespace(reading=SimpleNamespace(
+            followups_stage=SimpleNamespace(set_undo=lambda *args: None))))
+        drafts._restart_undo_timer = lambda: None
+        self.assertTrue(drafts.hide("row1"))
+        self.assertEqual(calls, [("item", {}), ("hide", {"days": followup_drafts.HIDE_DAYS})])
 
     def test_undo_goes_by_itself_and_a_second_hide_replaces_it(self) -> None:
         self.make(extra="")

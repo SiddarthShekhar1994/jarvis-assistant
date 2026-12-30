@@ -8,7 +8,9 @@
                              (usage credits: isUsingOverage, overageInUse, rateLimitType
                              "overage", or the plan "rejected" with overage allowed) or the plan's
                              own limit ("rejected")
-    read_result(event, init) the result event -> Plan, or AskFailure(kind)
+    read_result(event, init) the result event -> Plan, or AskFailure(kind); a first run may ask for mail
+                             as one "gmail_search" and / or a "gmail_searches" list (at most
+                             ask.mail.MAX_SEARCHES, none twice: Plan.searches, Plan.search the first)
     run_cli(..., read, init_check, event_check)   one CLI run end to end: system events of another
                              subtype before the init are skipped (PRE_INIT_SYSTEM_MAX); no init within 20 s, any
                              guard trip (GuardTrip) or stop (RunStop) from the two checks, a
@@ -37,7 +39,8 @@
                              requests is server_busy, but never over another limit's words; Ask's is classify_text
 
 Failure kinds (AskFailure.kind): not_signed_in, limit, max_turns, schema_retries, timeout,
-cancelled, guard, garbled, cli_unsupported, error, research_cap (and server_busy, from task_failure alone). Their
+cancelled, guard, garbled, cli_unsupported, error, research_cap, offline (and server_busy, from task_failure and an
+early stop: offline and that one only when run_cli is given ``unreachable``). Their
 messages are Jarvis's own words (the only model or CLI text in one is a sanitized usage-limit reset time) and are safe
 to show and log; the stream itself (the plan, the result text, stderr) is never logged (RunResult.reply, kept only with
 ``capture`` for the LIVE view, never is either). ``total_cost_usd`` is a client-side estimate, not a charge on a
@@ -60,6 +63,7 @@ from typing import Any
 from .. import live
 from ..board import ask_frames
 from .cli import LINE_CAP_BYTES, OutputTooLong, Process, Runner, holds_stdin, stream_message
+from .mail import MAX_SEARCHES
 
 logger = logging.getLogger(__name__)
 
@@ -74,8 +78,19 @@ GARBLED = "garbled"
 CLI_UNSUPPORTED = "cli_unsupported"
 ERROR = "error"
 RESEARCH_CAP = "research_cap"   # web research wanted more searches or page reads than allowed
+OFFLINE = "offline"             # Claude couldn't be reached (run_cli's early stop)
 FAILURE_KINDS = (NOT_SIGNED_IN, LIMIT, MAX_TURNS, SCHEMA_RETRIES, TIMEOUT, CANCELLED, GUARD, GARBLED,
-                 CLI_UNSUPPORTED, ERROR, RESEARCH_CAP)
+                 CLI_UNSUPPORTED, ERROR, RESEARCH_CAP, OFFLINE)
+# With ``unreachable`` (run_cli), a run that has said nothing is stopped early instead of waiting out Claude Code's own
+# retries: after this many tries with no answer at all (offline), or this many the server failed (busy) ...
+OFFLINE_ATTEMPTS = 3
+BUSY_ATTEMPTS = 5
+# ... or, with no try reported either, from REACH_FROM_S ``unreachable()`` is asked and at REACH_STOP_S a yes stops it.
+REACH_FROM_S = 2.0
+REACH_STOP_S = 6.0
+RETRY_HOLD_S = 6.0       # a try's early stop waits this long for a busy PC's model to say it can answer
+TIMEOUT_WORKING = "timeout_working"   # AskFailure.detail: out of time while Claude was answering
+BUSY_STOPPED_MESSAGE = "Claude's server is busy; nothing was proposed"
 
 STRUCTURED_TOOL = "StructuredOutput"
 INIT_TIMEOUT_S = 20.0
@@ -107,6 +122,7 @@ MESSAGES = {
     CLI_UNSUPPORTED: "This Claude Code is not supported by Ask yet",
     ERROR: f"Claude Code failed; {NOTHING}",
     RESEARCH_CAP: f"Jarvis stopped the web research: it wanted more searches or page reads than allowed; {NOTHING}",
+    OFFLINE: f"Can't reach Claude; {NOTHING}",
 }
 OVERAGE = "overage"           # AskFailure.detail: Claude Code said this run uses extra usage
 REJECTED = "rejected"         # AskFailure.detail: Claude Code said the plan's limit is reached
@@ -247,6 +263,9 @@ class Plan:
     frames: Any = field(default=None, repr=False, compare=False)
     # Documents (build plan item 5): doc_job's (kind "doc" | "sheet", the name as written; acted on only when offered).
     doc: tuple[str, str] = field(default=(), repr=False)
+    # Every mail search the run asked for (gmail_search and / or gmail_searches, at most MAX_SEARCHES, none twice):
+    # ``search`` is the first of them.
+    searches: tuple[MailSearch, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -547,17 +566,28 @@ def _plan_from(data: Any, *, allow_search: bool, allow_web: bool = False, fallba
         return None
     if not all(isinstance(line, str) and len(line) <= LINE_CAP for line in lines):
         return None
-    search = None
-    wanted = data.get("gmail_search")
-    if wanted is not None and allow_search:
-        if not isinstance(wanted, dict):
+    searches: list[MailSearch] = []
+    if allow_search:
+        wanted_all = [data.get("gmail_search")] if data.get("gmail_search") is not None else []
+        many = data.get("gmail_searches")
+        if many is not None:
+            if not isinstance(many, list):
+                return None
+            wanted_all += many
+        for wanted in wanted_all:
+            if not isinstance(wanted, dict):
+                return None
+            account, query, why = wanted.get("account"), wanted.get("query"), wanted.get("why", "")
+            if not isinstance(account, str) or not isinstance(query, str) or not isinstance(why, str):
+                return None
+            if len(account) > ACCOUNT_CAP or len(query) > QUERY_CAP or len(why) > WHY_CAP:
+                return None
+            asked = MailSearch(account.strip().casefold(), query.strip(), _one_line(why))
+            if all((asked.account, asked.query) != (found.account, found.query) for found in searches):
+                searches.append(asked)
+        if len(searches) > MAX_SEARCHES:
             return None
-        account, query, why = wanted.get("account"), wanted.get("query"), wanted.get("why", "")
-        if not isinstance(account, str) or not isinstance(query, str) or not isinstance(why, str):
-            return None
-        if len(account) > ACCOUNT_CAP or len(query) > QUERY_CAP or len(why) > WHY_CAP:
-            return None
-        search = MailSearch(account.strip().casefold(), query.strip(), _one_line(why))
+    search = searches[0] if searches else None
     web = None
     if allow_web and data.get("web_research") is not None:
         web = _web_request(data.get("web_research"))
@@ -583,7 +613,7 @@ def _plan_from(data: Any, *, allow_search: bool, allow_web: bool = False, fallba
         doc = (wanted["kind"], " ".join(str(wanted.get("name") or "").split())[:60])
     # Part 6: the topic and the typed frames, checked strictly; a frame that fails is dropped, never the plan.
     return Plan(say, question, kept, search, fallback, web, remember, agent, standing, ask_frames.check_answer(data),
-                doc=doc)
+                doc=doc, searches=tuple(searches))
 
 
 def _fallback_plan(text: str, *, allow_search: bool, allow_web: bool = False,
@@ -1058,11 +1088,12 @@ def run_planner(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mappin
                 progress: Progress | None = None, capture: bool = False, allow_web: bool = False,
                 allow_remember: bool = False, on_words: Callable[[str, bool], None] | None = None,
                 process: Process | None = None, after_start: Callable[[], None] | None = None,
-                allow_agent: bool = False) -> RunResult:
+                allow_agent: bool = False, unreachable: Callable[[], bool] | None = None) -> RunResult:
     """One planner run (run_cli with check_init, check_event and read_result). ``allow_search`` /
     ``allow_web`` / ``allow_remember`` / ``allow_agent``: the run may ask to read mail / for web research / suggest a
     note to remember / work through a task. ``on_words``: the say's words as they are written (SayWatch; the result's
-    first_words_s and say_complete_s say when, from the send). ``process`` / ``after_start``: run_cli's."""
+    first_words_s and say_complete_s say when, from the send). ``process`` / ``after_start`` / ``unreachable``:
+    run_cli's."""
     watch = SayWatch(on_words, clock=clock) if on_words is not None else None
     sent = clock()
     result = run_cli(runner, argv, prompt, env=env, cwd=cwd, timeout_s=timeout_s,
@@ -1071,7 +1102,7 @@ def run_planner(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mappin
                                                           allow_agent=allow_agent),
                      cancel=cancel, clock=clock, init_timeout_s=init_timeout_s, poll_s=poll_s, now=now,
                      progress=progress, capture=capture, watch=watch.feed if watch is not None else None,
-                     process=process, after_start=after_start)
+                     process=process, after_start=after_start, unreachable=unreachable)
     if watch is None or watch.first_at is None:
         return result
     return replace(result, first_words_s=watch.first_at - sent,
@@ -1087,6 +1118,36 @@ def exit_failure(tail: str, exit_code: int | None, *,
     return classify_text(tail, now=now) or failure(ERROR, f"exit {exit_code}" if exit_code is not None else "no_result")
 
 
+def _retry_stop(event: Mapping[str, Any]) -> AskFailure | None:
+    """The early stop a system/api_retry event calls for, if any: no answer at all (error_status null) means offline, a
+    5xx that Claude's server is busy; any other status (a sign-in, a limit) is left to Claude Code."""
+    attempt, status = _count(event.get("attempt")), event.get("error_status")
+    if status is None and attempt >= OFFLINE_ATTEMPTS:
+        return failure(OFFLINE, "api_retry")
+    if isinstance(status, int) and 500 <= status <= 599 and attempt >= BUSY_ATTEMPTS:
+        return failure(SERVER_BUSY, "api_retry", BUSY_STOPPED_MESSAGE)
+    return None
+
+
+def _may_stop(unreachable: Callable[[], bool]) -> bool:
+    """Asked only when a run is about to be stopped early: can the model on this PC answer instead? (``unreachable.
+    may_stop``; without one, yes.) If it can't, Claude Code goes on trying, as it does without ``unreachable``."""
+    check = getattr(unreachable, "may_stop", None)
+    if check is None:
+        return True
+    try:
+        return check() is True
+    except Exception:  # noqa: BLE001 - unknown: the run goes on
+        return False
+
+
+def _cannot_reach(unreachable: Callable[[], bool]) -> bool:
+    try:
+        return unreachable() is True
+    except Exception:  # noqa: BLE001 - unknown: the run goes on
+        return False
+
+
 def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[str, str], cwd: Path,
             timeout_s: float, read: Reader, init_check: Callable[[Mapping[str, Any]], InitSummary] = check_init,
             event_check: Callable[[Mapping[str, Any]], None] = check_event,
@@ -1096,7 +1157,8 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
             now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
             progress: Progress | None = None, capture: bool = False,
             watch: Callable[[Mapping[str, Any]], None] | None = None, process: Process | None = None,
-            after_start: Callable[[], None] | None = None, images: Sequence[tuple[str, bytes]] = ()) -> RunResult:
+            after_start: Callable[[], None] | None = None, images: Sequence[tuple[str, bytes]] = (),
+            unreachable: Callable[[], bool] | None = None) -> RunResult:
     """Start the CLI with ``prompt`` on stdin and read its events until the result, a guard trip
     or stop, the timeout or Cancel (the process is killed then). Never raises for the CLI's
     behaviour. ``init_check`` checks the first event (InitSummary, or GuardTrip / RunStop),
@@ -1105,7 +1167,9 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
     every stream_event that passed the checks (a callback that raises changes nothing). ``process``: a CLI
     started ahead of this question gets the prompt instead of a new one; ``after_start``: called once the prompt
     is on its way (either way). ``images``: a capture's pictures, which only a stream-json command line can carry
-    (cli.stream_message); with any other one the run is refused before it starts (nothing is sent)."""
+    (cli.stream_message); with any other one the run is refused before it starts (nothing is sent).
+    ``unreachable`` (ask.backup.Reach; Ask's own runs while the model on this PC may answer): a run that has said
+    nothing is stopped early when Claude can't be reached (OFFLINE, or SERVER_BUSY). None: it waits as ever."""
     started = clock()
     stream_input = holds_stdin(argv)
     if images and not stream_input:
@@ -1139,6 +1203,10 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
     pre_init = 0         # system events before the init (skipped, up to PRE_INIT_SYSTEM_MAX)
     turns = 0
     output = False       # an event other than Claude Code's own start came
+    retried = False      # Claude Code said it is trying the server again (system/api_retry)
+    served = False       # ... and its server gave an error at one of them
+    due: AskFailure | None = None        # ... and the early stop that calls for, until due_until
+    due_until = 0.0
     try:
         while True:
             if cancel is not None and cancel.is_set():
@@ -1146,10 +1214,20 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
                 break
             elapsed = clock() - started
             if elapsed >= timeout_s:
-                stop = failure(TIMEOUT, "timeout")
+                stop = failure(TIMEOUT, TIMEOUT_WORKING if output else "timeout")
                 break
             if init is None and elapsed >= init_timeout_s:
                 stop = failure(GUARD, NO_INIT)
+                break
+            if unreachable is not None and init is not None and not output and not retried \
+                    and elapsed >= REACH_FROM_S and _cannot_reach(unreachable) and elapsed >= REACH_STOP_S \
+                    and _may_stop(unreachable):
+                stop = failure(OFFLINE, "unreachable")
+                break
+            if due is not None and (output or elapsed >= due_until):
+                due = None
+            if due is not None and _may_stop(unreachable):
+                stop = due
                 break
             wait = min(poll_s, max(0.0, timeout_s - elapsed))
             if init is None:
@@ -1194,6 +1272,12 @@ def run_cli(runner: Runner, argv: Sequence[str], prompt: str, *, env: Mapping[st
                 break
             if event.get("type") != "system":
                 output = True
+            elif unreachable is not None and not output and event.get("subtype") == "api_retry":
+                retried = True
+                due, due_until = _retry_stop(event), clock() - started + RETRY_HOLD_S
+                served = served or isinstance(event.get("error_status"), int)
+                if served and not getattr(unreachable, "busy_stops", True):
+                    due = None           # the rundown: Claude's server is there, only busy
             if event.get("type") == "stream_event":
                 if watch is not None:
                     try:

@@ -619,7 +619,7 @@ class CatchUpProcessTests(unittest.TestCase):
         self.assertEqual(report["qt"], [])
         self.assertLess(report["seconds"], 2.0)
         log = self.log_text()
-        self.assertIn("Catch-up: no scheduled briefing in the last 3 hours", log)
+        self.assertIn("Catch-up: no scheduled briefing in the last 8 hours", log)
         # No token and no page id: noted in the log, and the catch-up still ends normally.
         self.assertIn("BRIEFING_PAGE_ID is not set", log)
         self.assertIn("Page (not set)", log)

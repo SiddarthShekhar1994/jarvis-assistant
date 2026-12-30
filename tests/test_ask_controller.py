@@ -169,7 +169,7 @@ class AskControllerTests(unittest.TestCase):
         c, bar = app.c, self.bar(app)
         submit(c)
         c.ask.submit("another request")
-        self.assertIn("already planning", bar.status())
+        self.assertEqual((bar.held(), bar.status()), ("another request", ask_ui.NEXT_TEXT))   # it waits its turn
         gate.set()
         self.assertTrue(wait_for(lambda: not c.ask.busy))
         self.assertEqual(len(app.factory.runner.started), 1)
@@ -396,7 +396,7 @@ class AskControllerTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: not c.ask.busy))
         settle()
         status = bar.status()
-        self.assertEqual(status, 'Jarvis couldn\'t read your work mail: click "Allow work mail" to let it. '
+        self.assertEqual(status, 'I couldn\'t read your work mail: click "Allow work mail" to let it. '   # told once
                                  'I looked for Ana\'s budget email.')   # what to do first
         self.assertNotIn("((", status)
         self.assertTrue(wait_for(lambda: bar.link() == "Allow work mail"))
@@ -490,13 +490,12 @@ class MemoryRouteControllerTests(unittest.TestCase):
         c.ask.memoryRequested.connect(lambda found, _text: routes.append(found.kind))
         submit(c)
         self.assertTrue(c.ask.busy and bar.is_running())
-        self.assertTrue(bar.input.isReadOnly())
         submitted: list[str] = []
         bar.submitted.connect(submitted.append)
-        bar.input.setText("remember that the lab opens at 9")      # as if typed: read-only refuses keys
-        bar.input.returnPressed.emit()                             # Enter is dropped while running
+        bar.input.setText("remember that the lab opens at 9")      # as if typed
+        bar.input.returnPressed.emit()                             # Enter holds the words while running
         settle()
-        self.assertEqual((submitted, routes), ([], []))
+        self.assertEqual((submitted, routes, bar.held()), ([], [], "remember that the lab opens at 9"))
         self.assertEqual(len(c.memory_store.entries()), 0)
         gate.set()
         self.assertTrue(wait_for(lambda: not c.ask.busy))

@@ -29,8 +29,18 @@ when Jarvis is on the HUD, on the BRIEFING screen otherwise. Anything with more 
 folder", "brief me on my next meeting" (PREP), "show my downloads", "summarise the briefing".
 
 FOLLOWUPS: "follow-ups", "my follow-ups", "show me my follow-ups", "any follow-ups?", "what's waiting
-on me?", "what am I waiting on / for?", "who owes me (a reply / an answer)?": the app answers from its
-follow-up list at once (no planner run, nothing read).
+on me?", "what am I waiting on / for?", "who owes me (a reply / an answer)?", "who am I (still) waiting on (a reply
+from)?", "who hasn't replied (to me)?", "who haven't I replied to?", "who do I owe a reply (to)?", "what replies am I
+waiting for?", "anyone I need to get back to?", "what follow-ups do I have?": the app answers from its follow-up list
+at once (no planner run, nothing read). After the question only a time phrase ("... from the last 3 weeks", "since
+Monday", "this week", "today") and "check my sent emails" filler may follow (followup_window gives the days); any
+other words ("draft a follow-up email to Ana", "send a follow-up to Sam", "follow-ups with Ana") stay a normal Ask.
+Questions about what the owner owes are the same route, and ``asks_what_i_owe`` tells them apart (the app answers
+those with the people waiting on the owner): "do I owe anyone an email / a reply?", "who do I (still) need to reply
+to?", "whom do I need to reply to?", "who do I owe a reply (to)?", "who haven't I replied to (yet)?", "anyone I still
+need to get back to?", "do I need to reply to anyone?", "any emails I need to reply to?", "what emails do I need to
+reply to?", each with "right now" too. A named person ("do I owe Sam money", "do I owe Sam an email") is never
+taken.
 
 DESKTOP (Jarvis on your desktop, only while [desktop] is enabled: RouteFlags.desktop): clear desktop
 verbs only (desktop.routes.desktop_request) - "open|launch|start <something>" that is not Jarvis's own
@@ -158,9 +168,93 @@ _CODE_VERB_RE = _pattern(r"(?P<task>(?:" + "|".join(VERBS_CODE) + r")\b\s*\S.*?\
                          + r"(?:\s+(?:please|now))*(?:\s*[,;:.]\s*\S.*)?)")
 _CODE_NAME_RE = re.compile(r"\b" + _CODE_WHERE, re.IGNORECASE)
 _RUN_RE = _pattern(r"run\s+(?:my\s+|the\s+)?(?P<name>\S.*?)(?:\s+now)?")
-_FOLLOWUPS_RE = _pattern(r"(?:show\s+(?:me\s+)?)?(?:my\s+)?follow[- ]?ups?\??|any\s+follow[- ]?ups\??"
-                         r"|what(?:'s|\s+is)\s+waiting\s+on\s+me\??|what\s+am\s+i\s+waiting\s+(?:on|for)\??"
-                         r"|who\s+owes\s+me(?:\s+(?:a\s+reply|an\s+answer))?\??")
+_REPLY = r"(?:repl(?:y|ies)|responses?|answers?)"
+_NEVER = r"(?:n't|nt|\s+not)"
+_OWED_THING = r"(?:repl(?:y|ies)|responses?|answers?|e-?mails?|messages?)"
+_ANYONE = r"(?:anyone|anybody|someone|somebody)"
+_TO_ANSWER = r"(?:get\s+back|reply|respond|answer|write\s+back)"
+_ANSWERED = r"(?:replied|responded|answered|written\s+back|emailed\s+back|got(?:ten)?\s+back)"
+# What the owner owes a reply on: the follow-up list's WAITING ON YOU rows.
+_I_OWE_CORES = (
+    # "do I owe anyone an email?", "do I still owe anybody a reply?", "do I owe any emails?"
+    r"do\s+i\s+(?:still\s+)?owe\s+" + _ANYONE + r"\s+(?:(?:a|an|any)\s+)?" + _OWED_THING + r"\??",
+    r"do\s+i\s+(?:still\s+)?owe\s+any\s+" + _OWED_THING + r"(?:\s+to\s+" + _ANYONE + r")?\??",
+    # "who do I owe a reply (to)", "who do I still owe an answer"
+    r"whom?\s+do\s+i\s+(?:still\s+)?owe\s+(?:a\s+|an\s+)?" + _OWED_THING + r"(?:\s+to)?\??",
+    r"what\s+" + _REPLY + r"\s+do\s+i\s+(?:still\s+)?owe\??",
+    # "who do I need to reply to", "who should I write back to", "who do I have to email back"
+    r"whom?\s+(?:do\s+i\s+(?:still\s+)?(?:need|have)\s+to|should\s+i)\s+"
+    r"(?:(?:get\s+back|reply|respond)\s+to|write\s+back(?:\s+to)?|email\s+back)\??",
+    # "who haven't I replied to (yet)", "who have I not got back to"
+    r"who\s+(?:(?:haven't|havent|have\s+not)\s+i|have\s+i\s+not)\s+" + _ANSWERED + r"(?:\s+to)?(?:\s+yet)?\??",
+    # "any emails I need to reply to?", "what emails do I need to reply to?"
+    r"(?:(?:are\s+there\s+)?any|what|which)\s+(?:e-?mails?|messages?)\s+(?:do\s+)?i\s+(?:still\s+)?(?:need|have)\s+to\s+"
+    r"(?:(?:reply|respond|get\s+back)\s+to|answer)\??",
+    # "do I need to reply to anyone?"
+    r"do\s+i\s+(?:still\s+)?(?:need|have)\s+to\s+(?:get\s+back|reply|respond|write\s+back)\s+to\s+" + _ANYONE + r"\??",
+    # "anyone I need to get back to", "is there anyone I owe a reply", "anyone I haven't replied to"
+    r"(?:is\s+there\s+)?anyone\s+(?:i\s+(?:still\s+)?(?:need|have|ought)\s+to\s+" + _TO_ANSWER + r"(?:\s+to)?"
+    r"|i\s+(?:still\s+)?owe\s+(?:a\s+|an\s+)?" + _OWED_THING + r"(?:\s+to)?"
+    r"|i\s+(?:haven't|havent|have\s+not)\s+" + _ANSWERED + r"\s+to(?:\s+yet)?)\??",
+)
+_FOLLOWUP_CORES = (
+    r"(?:show\s+(?:me\s+)?)?(?:my\s+)?follow[- ]?ups?\??",
+    r"any\s+follow[- ]?ups\??",
+    r"what\s+follow[- ]?ups\s+do\s+i\s+have\??",
+    r"do\s+i\s+have\s+any\s+follow[- ]?ups\??",
+    r"what(?:'s|\s+is)\s+waiting\s+on\s+me\??",
+    r"what\s+am\s+i\s+waiting\s+(?:on|for)\??",
+    # "who am I (still) waiting on (a reply from)", "who am I waiting on for a reply"
+    r"who\s+am\s+i\s+(?:still\s+)?waiting\s+(?:on|for)(?:\s+(?:(?:a|an|for\s+a|for\s+an|for)\s+)?" + _REPLY
+    + r"(?:\s+from)?)?\??",
+    # "who hasn't replied (to me)", "who haven't replied to me"
+    r"who\s+(?:has|have)" + _NEVER + r"\s+(?:replied|responded|answered|got(?:ten)?\s+back)(?:\s+to\s+me)?\??",
+    r"what\s+" + _REPLY + r"\s+(?:am\s+i|do\s+i)\s+(?:still\s+)?waiting\s+(?:on|for)\??",
+    r"who\s+(?:still\s+)?owes\s+me(?:\s+(?:a\s+|an\s+)?" + _REPLY + r")?\??",
+    # "anyone waiting on me", "anyone I'm waiting on"
+    r"(?:is\s+there\s+)?anyone\s+(?:waiting\s+on\s+me|i'?m\s+waiting\s+on)\??",
+) + _I_OWE_CORES
+# The core, then (when anything follows) only a time phrase and "check my sent emails" filler: see _followups_tail_ok.
+_TAIL = r"(?P<tail>(?:[\s,.;:?!]+\S.*)?)"
+_FOLLOWUPS_RE = _pattern(r"(?:" + "|".join(_FOLLOWUP_CORES) + r")" + _TAIL)
+_I_OWE_RE = _pattern(r"(?:" + "|".join(_I_OWE_CORES) + r")" + _TAIL)
+
+
+def _followups_tail_ok(tail: str) -> bool:
+    """What follows a follow-up question may only be a time phrase ("from the last 3 weeks") with filler words, or
+    "please" / "now": "my follow-ups with Ana" and "follow-up email to Ana" are not the list (they stay Asks)."""
+    from ..followup_window import only_filler, split_window
+
+    words = re.sub(r"\bright\s+now\b", "now", (tail or "").strip(" \t,.;:?!"), flags=re.IGNORECASE)
+    if not words:
+        return True
+    days, rest = split_window(words)
+    return only_filler(rest) if days is not None else only_filler(words, polite_only=True)
+
+
+_ASKED_OWED_RE = re.compile(
+    r"\b(?:am\s+i\s+(?:still\s+)?waiting|i'?m\s+(?:still\s+)?waiting|owes\s+me"
+    r"|(?:has|have)" + _NEVER + r"\s+(?:replied|responded|answered|got(?:ten)?\s+back))\b", re.IGNORECASE)
+_ASKED_WAITING_RE = re.compile(
+    r"\b(?:do\s+i\s+(?:still\s+)?owe|(?:haven't|havent|have\s+not)\s+i|waiting\s+on\s+me"
+    r"|i\s+(?:still\s+)?(?:need|have|ought)\s+to)\b", re.IGNORECASE)
+
+
+def followups_asked(text: str) -> str:
+    """Which side of the follow-up list a typed question asks about: followups.OWED (a reply the owner waits for),
+    followups.WAITING (one the owner owes), "" for the list as a whole."""
+    from ..followups import OWED, WAITING
+
+    words = " ".join(str(text or "").replace("\u2019", "'").split())
+    if _ASKED_OWED_RE.search(words):
+        return OWED
+    return WAITING if _ASKED_WAITING_RE.search(words) else ""
+
+
+def asks_what_i_owe(text: str) -> bool:
+    """``text`` is a follow-up question about what the owner owes ("do I owe anyone an email?"), not the whole list."""
+    match = _I_OWE_RE.fullmatch(" ".join(str(text or "").split()).replace("\u2019", "'"))
+    return bool(match) and _followups_tail_ok(match.group("tail"))
 
 
 def _plan_part(what: str) -> str:
@@ -178,6 +272,7 @@ def route(text: str, flags: RouteFlags) -> Route:
     text = " ".join(str(text or "").split())
     if not text:
         return NO_ROUTE
+    followups_match = _FOLLOWUPS_RE.fullmatch(text.replace("\u2019", "'")) if flags.followups else None
     match = _CAPTURE_RE.fullmatch(text)
     if match:
         return Route(ROUTE_CAPTURE, match.group("words").strip())
@@ -207,7 +302,7 @@ def route(text: str, flags: RouteFlags) -> Route:
         if match:
             target = (match.group("target") or match.group("target2") or "").strip()
             return Route(ROUTE_PREP, target.rstrip(".!?").strip())
-    if flags.followups and _FOLLOWUPS_RE.fullmatch(text):
+    if followups_match and _followups_tail_ok(followups_match.group("tail")):
         return Route(ROUTE_FOLLOWUPS)
     if flags.briefing and _BRIEFING_RE.fullmatch(text):
         return Route(ROUTE_BRIEFING)

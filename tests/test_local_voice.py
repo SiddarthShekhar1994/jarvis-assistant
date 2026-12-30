@@ -1033,6 +1033,20 @@ class WordWaitTests(unittest.TestCase):
         with mock.patch.object(lw._Line, "urgent", True):
             self.assertEqual(fallback(token("ab", None)), ("xy", 1))    # loaded: his line says it
 
+    def test_a_clock_time_in_his_own_line_never_waits_for_the_model(self) -> None:
+        # Bug hunt E-B8 / L-B3: "Your next meeting is at 5:30 PM" sent the greeting to the Windows voice at every open.
+        fallback, _release = self.slow()                                   # the model is still loading
+        said: list[str] = []
+        fallback.g2p = lambda text: (said.append(text) or "f-I-v", [])
+        with mock.patch.object(lw, "URGENT_WORD_WAIT_S", 0.05), mock.patch.object(lw._Line, "urgent", True):
+            self.assertEqual(fallback(token("5:30", None)), ("f-I-v", 1))
+            self.assertEqual(fallback(token("11:05", None)), ("f-I-v", 1))
+            with self.assertRaises(lw.WordNotReady):                        # other unknown words still wait
+                fallback(token("ab", None))
+        self.assertEqual(said, ["5 30", "11 oh 5"])
+        self.assertEqual([lw.clock_words(text) for text in ("12:00", "9:45", "24:00", "5:3", "ab")],
+                         ["12", "9 45", None, None, None])
+
     def test_the_load_time_is_told_once(self) -> None:
         told: list[dict] = []
         with mock.patch.object(lw, "_notice", told.append):

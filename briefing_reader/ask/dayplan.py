@@ -166,13 +166,17 @@ def plan_window(now: datetime, part: str, settings: Any, zone: str, *, evening_f
 # Free time
 # --------------------------------------------------------------------------
 
-def _other_guest(brief: EventBrief, own: Collection[str]) -> bool:
+def other_guest(brief: EventBrief, own: Collection[str]) -> bool:
+    """The event has a guest besides the owner (``own``: his own addresses)."""
     owned = {str(address).casefold() for address in own}
     for guest in brief.guests:
         address = (guest.email or "").strip()
         if address and address.casefold() not in owned and not any(same_mailbox(address, mine) for mine in own):
             return True
     return False
+
+
+_other_guest = other_guest      # (the old private name)
 
 
 def busy_event(brief: EventBrief) -> bool:
@@ -202,7 +206,7 @@ def _busy(events: Mapping[str, Sequence[EventBrief]], zone: str,
             span = event_span(brief, zone)
             if span is None or span[1] <= span[0]:
                 continue
-            found.append((span[0], span[1], brief, _other_guest(brief, own)))
+            found.append((span[0], span[1], brief, other_guest(brief, own)))
     found.sort(key=lambda item: (item[0], item[1]))
     return found
 
@@ -287,7 +291,8 @@ def todo_rows(inputs: ModeInputs) -> tuple[tuple[str, str], ...]:
     """(row id, row) of the <todos> block: "t1 | todo | Read chapter 4 | due 2026-10-11 | from ask"
     (" | block proposed 15:00-16:00" when the card proposes its own block), "d1 | deadline | Lab
     report | 2026-10-12", and "e1 | emails | 4 wait on your answer | 2 owed to you" once follow-ups
-    were scanned. Every field through context.data() (titles through modes.plan_data: no address)."""
+    were scanned ("at least 4 ..." while more mail matched than was read, a side with none left out).
+    Every field through context.data() (titles through modes.plan_data: no address)."""
     rows: list[tuple[str, str]] = []
     for row_id, todo in _todo_ids(inputs):
         due = f"due {data(todo.due.replace('T', ' '), 20)}" if todo.due else "no due date"
@@ -300,7 +305,11 @@ def todo_rows(inputs: ModeInputs) -> tuple[tuple[str, str], ...]:
         rows.append((f"d{number}", f"d{number} | deadline | {plan_data(title, 120) or '(untitled)'} | {data(due, 20)}"))
     if inputs.followup_counts is not None:
         waiting, owed = inputs.followup_counts
-        rows.append(("e1", f"e1 | emails | {int(waiting)} wait on your answer | {int(owed)} owed to you"))
+        least = "at least " if inputs.followup_cut else ""     # a cut list: more may wait, and a 0 is not known
+        counts = [f"{least}{int(count)} {words}" for count, words in ((waiting, "wait on your answer"),
+                                                                     (owed, "owed to you")) if count or not least]
+        if counts:
+            rows.append(("e1", " | ".join(("e1", "emails", *counts))))
     return tuple(rows)
 
 

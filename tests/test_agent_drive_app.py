@@ -25,6 +25,7 @@ from briefing_reader.agent import drive, policy, tools, web
 from briefing_reader.agent import runner as ar
 from briefing_reader.agent.browser import WatchWindow
 from briefing_reader.config import AGENT_RANGES, AgentConfig, load_config
+from tests import agent_fakes
 from tests.agent_fakes import FAST, FakeControl, FakeDriveBrowser, FakeEngine, FakePage
 from tests.ask_fakes import plan_stream
 from tests.test_agent_app import TASK_PLAN, TYPED
@@ -38,6 +39,7 @@ _app: QApplication | None = None
 
 
 def setUpModule() -> None:
+    agent_fakes.take_done_at_its_word()
     global _app
     _app = QApplication.instance() or QApplication(["test_agent_drive_app", "-platform", "offscreen"])
     fonts()

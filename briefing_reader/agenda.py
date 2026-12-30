@@ -27,7 +27,7 @@ import logging
 import math
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -273,6 +273,7 @@ class Deadline:
     source: str = ""
     origin: str = ORIGIN_PAGE
     moved_from: str = ""     # calendar_wins: the page's own time ("4:30 PM"; "" none) when the calendar moved it
+    link: str = field(default="", compare=False)    # a calendar event's own page (htmlLink; "" none): where Go opens it
 
     @property
     def has_time(self) -> bool:
@@ -439,6 +440,19 @@ def _strip_due_words(text: str) -> str:
 # Deadlines from the calendar, merging, labels
 # --------------------------------------------------------------------------
 
+# A deadline block's title, as the cloud routine and Jarvis write them: "DUE: ...", "Deadline - ...".
+_DEADLINE_TITLE = re.compile(r"^\s*(?:due|deadline)\s*[:\-\u2013\u2014]", re.IGNORECASE)
+
+
+def is_meeting(event: CalendarEvent) -> bool:
+    """A timed event the owner has to be at: not all-day, not declined, not "show as free" and not a deadline block
+    (a title that starts "DUE:" / "Deadline -"). Home's "next meeting" line and MEETING tile count only these: an
+    optional DUE block (free, 11:30 PM) was called the next meeting (bug hunt L-B2), and so was a busy "DUE: ... exam"."""
+    if event.start is None or event.all_day or getattr(event, "declined", False) or getattr(event, "free", False):
+        return False
+    return not _DEADLINE_TITLE.match(event.title or "")
+
+
 def deadlines_from_events(events: Iterable[CalendarEvent], now: datetime,
                           days: int = DEFAULT_DEADLINE_DAYS,
                           keywords: Sequence[str] | str = DEFAULT_KEYWORDS) -> list[Deadline]:
@@ -459,7 +473,7 @@ def deadlines_from_events(events: Iterable[CalendarEvent], now: datetime,
         due = _event_due(event, now)
         if due is not None and _in_window(due, now, days):
             found.append(Deadline(title=event.title, due=due, source=CALENDAR_SOURCE,
-                                  origin=ORIGIN_CALENDAR))
+                                  origin=ORIGIN_CALENDAR, link=str(getattr(event, "link", "") or "")))
     return found
 
 

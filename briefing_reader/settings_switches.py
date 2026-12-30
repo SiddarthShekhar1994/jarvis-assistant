@@ -70,6 +70,8 @@ SWITCHES: tuple[Switch, ...] = (
     Switch("Standing agents", "standing", "enabled", cfg.STANDING_ENABLED_ENV),
     Switch("Talk", "talk", "enabled", cfg.TALK_ENABLED_ENV),
     Switch("Approve by voice", "wake", "approve_by_voice", live=True),     # (part D1: the voice path reads it each time)
+    Switch("Weekly review", "review", "enabled", live=True),                # (weekly review part 4: the Sunday frame)
+    Switch("Weekly review said out loud", "review", "speak", live=True),
     _own("Everything on its own", "enabled"),
     _own("To-dos on their own", "todos"),
     _own("Calendar on its own", "calendar"),
@@ -91,7 +93,7 @@ SWITCHES: tuple[Switch, ...] = (
 )
 _DEFAULTS: dict[str, type] = {"meetings": cfg.MeetingsConfig, "desktop": cfg.DesktopConfig, "agent": cfg.AgentConfig,
                               "standing": cfg.StandingConfig, "talk": cfg.TalkConfig, "autonomy": cfg.AutonomyConfig,
-                              "wake": cfg.WakeConfig}
+                              "wake": cfg.WakeConfig, "review": cfg.ReviewConfig}
 
 
 def by_label(label: str) -> Switch | None:

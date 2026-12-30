@@ -85,7 +85,8 @@ PROBE = Path(__file__).with_name("board_probe.py")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CASES = ("lockdown", "control", "media", "keys", "fallback", "shell", "kinds", "desk", "desk_x15", "ways", "lit", "big",
          "big_x15", "expiry", "reduced", "typed", "canvas", "canvas_layout", "canvas_ways", "canvas_fixes",
-         "canvas_resting", "canvas_now", "canvas_now_open", "canvas_hear", "canvas_5b", "capture", "todo_tick")
+         "canvas_resting", "canvas_now", "canvas_now_open", "canvas_hear", "canvas_5b", "capture", "todo_tick",
+         "todo_go", "next_later", "day_strip")
 # Round 5: what each probe's engine is told of reduced motion (tests/board_probe.py NO_REDUCED_MOTION, REDUCED_MOTION).
 NO_REDUCED_MOTION = "--force-prefers-no-reduced-motion"
 REDUCED_MOTION = "--force-prefers-reduced-motion"
@@ -2686,3 +2687,330 @@ class TodoTickTests(BoardProbeCase):
         self.assertEqual((report["off_early"]["cls"], report["off_early"]["strike"]), ("td-row done", "100% 1.5px"))
         self.assertEqual((report["off_anim"], report["off_running"]), ("0", "0"))
         self.assertEqual(report["off_end"][-1]["cls"], "td-row done")
+
+
+class TodoGoTests(BoardProbeCase):
+    """The Next-up plan, part 1: a to-do row's summary and Go, in the real canvas page with real clicks."""
+
+    def test_a_row_with_a_target_shows_its_summary_and_a_go_a_row_without_one_shows_none(self) -> None:
+        report = self.report("todo_go")
+        self.assertTrue(report["ready"])
+        rows = {row["title"]: row for row in report["before"]}
+        survey = rows["Fill the Harbor Lights survey"]
+        self.assertEqual((survey["sum"], survey["go"], survey["gap"]), ("Survey link from the Harbor Lights mail.",
+                                                                        "Go \u2197", False))
+        self.assertEqual((rows["Final exam"]["sum"], rows["Final exam"]["go"]), ("On your calendar", "Go \u2197"))
+        budget = report["budget"]
+        self.assertEqual((budget["sum"], budget["go"], budget["gap"]), ("From the briefing", None, True))   # no Go control
+        self.assertEqual({row["meta_right"] for row in report["before"]}, {survey["meta_right"]})            # the meta lines up
+        self.assertEqual(survey["sum_clip"], ["nowrap", "ellipsis", "hidden", False])                       # one line, clipped
+        self.assertGreaterEqual(survey["go_box"][0], 40)
+
+    def test_a_real_click_on_go_asks_once_with_the_frame_and_the_token_only(self) -> None:
+        report = self.report("todo_go")
+        token = report["tokens"]["Fill the Harbor Lights survey"]
+        self.assertRegex(token, r"^g[0-9a-f]{20}$")
+        self.assertEqual(report["go_asked"], [["tg1", token]])
+        self.assertEqual(report["tick_asked_after_go"], [])                      # Go is not a tick
+        self.assertEqual(report["go_asked_after_gap"], 1)                        # the gap where a Go would be asks nothing
+        self.assertEqual(report["tokens"]["Send the budget notes"], "")
+
+    def test_the_page_never_holds_a_link_or_a_token_in_an_attribute_and_hostile_words_stay_text(self) -> None:
+        report = self.report("todo_go")
+        self.assertEqual(report["no_leak"], {"pwned": "undefined", "attrs": False, "made": 0, "links_in_text": False})
+        poster = next(row for row in report["before"] if row["title"].startswith("Print the poster"))
+        self.assertIn("<b>this</b>", poster["sum"])                              # shown as the words they are
+
+    def test_the_tick_still_asks_todo_alone_and_a_ticked_rows_go_goes(self) -> None:
+        report = self.report("todo_go")
+        self.assertEqual(len(report["tick_asked"]), 1)
+        frame_id, key, done = report["tick_asked"][0]
+        self.assertEqual((frame_id, done), ("tg1", True))
+        self.assertRegex(key, r"^[A-Za-z0-9_-]{1,40}$")
+        self.assertEqual(report["ticked"]["go_hidden"], "hidden")
+        self.assertEqual(report["go_asked_after_tick"], 0)
+        self.assertEqual((report["done_row"]["go"], report["done_row"]["gap"]), (None, True))   # the app's done frame: no Go
+
+    def test_a_body_with_a_bad_summary_or_token_is_refused_by_the_page_and_the_protocol(self) -> None:
+        report = self.report("todo_go")
+        self.assertEqual(report["page_refuses"], [False] * 13)
+        self.assertEqual(report["protocol_refuses"], [True] * 13)
+        self.assertEqual(report["bad_frames"], 0)
+        self.assertEqual(report["blocked"], {})
+        self.assertEqual(report["messages_refused"], {})
+
+    def test_next_up_the_frame_is_named_and_a_briefing_item_s_buttons_ask_briefing_with_the_row_and_its_token(self) -> None:
+        report = self.report("todo_go")
+        self.assertEqual(report["next_up_title"], "NEXT UP")
+        rows = {row["title"]: row for row in report["before"]}
+        demo = rows["Prepare the Contoso demo"]                                # no row of its own elsewhere: a row of its own
+        self.assertEqual((demo["acts"], demo["box"], demo["go"], demo["sum"]),
+                         (["Review", "Done", "Not important"], "I", "Go \u2197", "Demo on Friday."))       # no tick: a plain box
+        self.assertEqual(demo["box_vis"], "hidden")                            # ... that is not drawn: its Done button is its way
+        for row in report["before"]:                                            # one way to mark a row done, never two
+            self.assertFalse(row["box"] == "BUTTON" and "Done" in row["acts"], row["title"])
+            self.assertFalse(row["box_vis"] == "visible" and row["box"] == "I" and "Done" in row["acts"], row["title"])
+        lab = rows["Lab write-up for the seminar"]                             # the Notion row: its tick, the item's why and button
+        self.assertEqual((lab["acts"], lab["box"], lab["sum"]), (["Review"], "BUTTON", "Professor asked for it early."))
+        self.assertTrue(all(row["acts_inside"] for row in report["before"]))   # the buttons stay inside their row
+        self.assertEqual(report["rows_order"],                                  # exam within a day, today, then by day (the briefing's first)
+                         ["Final exam", "Fill the Harbor Lights survey", "Print the poster <img src=x onerror=window.pwned=41>",
+                          "Send the budget notes", "Prepare the Contoso demo", "Lab write-up for the seminar"])
+        place = report["rows_order"].index("Prepare the Contoso demo")
+        self.assertEqual(report["briefing_asked"], [["tg1", place, "review", "0a1b2c3d"]])   # the frame, the row's place, the word, its token
+        self.assertEqual((report["tick_asked_after_act"], report["go_asked_after_act"]), ([], 0))      # not a tick, not a Go
+
+    def test_every_id_a_boxs_aria_labelledby_names_is_in_the_page_and_the_tick_is_named_by_its_words(self) -> None:
+        report = self.report("todo_go")
+        self.assertGreater(report["aria_checked"], 3)
+        self.assertEqual(report["aria_missing"], [])
+        self.assertEqual(report["tick_name"], "Mark done | Final exam")   # the page's words, then the row's title
+
+    def test_a_go_to_a_site_that_is_not_jarvis_s_own_shows_its_host_beside_it(self) -> None:
+        report = self.report("todo_go")
+        rows = {row["title"]: row for row in report["before"]}
+        demo = rows["Prepare the Contoso demo"]                                 # https://example.org/demo
+        self.assertEqual((demo["host"], demo["host_inside"]), ("example.org", True))
+        self.assertEqual(demo["host_size"], "10px")
+        for quiet in ("Fill the Harbor Lights survey", "Final exam", "Lab write-up for the seminar"):   # Gmail, Calendar, Notion
+            self.assertIsNone(rows[quiet]["host"], quiet)
+        self.assertIsNone(rows["Send the budget notes"]["host"])                # no Go, no host
+
+
+class NextLaterTests(BoardProbeCase):
+    """The Next-up plan, part 3a: Later and Schedule on the NEXT UP rows, in the real canvas page with real clicks."""
+
+    ASKED = ["nl1", "nt-0123456789abcdef0123456789abcdef"]
+
+    def test_the_two_buttons_are_in_every_open_row_hidden_at_rest_and_clear_of_the_go(self) -> None:
+        report = self.report("next_later")
+        self.assertTrue(report["ready"])
+        self.assertEqual(report["frame_body_keys"], ["later", "pick", "rows"])
+        self.assertEqual(report["slots_of_rows"], [3, 3, 3, 3])
+        for row in report["rest"]:
+            self.assertEqual(row["tools"], ["Later", "Schedule"], row["title"])
+            self.assertEqual((row["opacity"], row["events"]), (0, "none"), row["title"])        # not seen, not pressable
+            self.assertTrue(row["inside"] and row["clear_of_go"], row["title"])                # in the row, left of the Go
+            self.assertEqual(row["names"], [f"Later | {row['title']}", f"Schedule | {row['title']}"])   # named by the row's words
+            self.assertGreaterEqual(min(box[1] for box in row["btn_box"]), 24)
+
+    def test_a_real_hover_and_the_keyboard_inside_the_row_show_them_and_nothing_else_does(self) -> None:
+        report = self.report("next_later")
+        self.assertEqual({title: row["opacity"] for title, row in report["hovered"].items()},
+                         {"Fill the Harbor Lights survey": 0, "Prepare the Contoso demo": 0, "Adatum online assessment": 1,
+                          "Lab write-up for the seminar": 0})
+        self.assertEqual(report["hovered"]["Adatum online assessment"]["events"], "auto")
+        self.assertEqual({title: row["opacity"] for title, row in report["focused"].items()},
+                         {"Fill the Harbor Lights survey": 0, "Prepare the Contoso demo": 0, "Adatum online assessment": 0,
+                          "Lab write-up for the seminar": 1})
+        self.assertEqual(report["active_after_focus"], "Later")
+
+    def test_the_later_popover_offers_the_apps_choices_and_a_click_posts_the_frame_the_ref_and_the_word_only(self) -> None:
+        report = self.report("next_later")
+        pop = report["later_pop"]
+        self.assertEqual((pop["head"], pop["role"], pop["position"]), ("Come back when?", "dialog", "fixed"))
+        self.assertEqual([item[0] for item in pop["items"]],
+                         ["Tonight 7 PM", "Tomorrow 9 AM", "This weekend Sat 10 AM", "Pick a time\u2026"])
+        self.assertTrue(pop["inside_view"] and pop["focus_in"])
+        self.assertEqual(report["later_asked"], [self.ASKED + ["tomorrow", ""]])
+        self.assertIsNone(report["pop_after_later"])                                      # the choice closes it
+
+    def test_the_schedule_popover_shows_up_to_three_free_times_and_a_click_posts_the_index_not_a_time(self) -> None:
+        report = self.report("next_later")
+        pop = report["sched_pop"]
+        self.assertEqual(pop["head"], "Do this when?")
+        self.assertEqual(pop["items"], [["Today 12-12:30 PM", "Free"], ["Tomorrow 8-8:30 AM", "Free"],
+                                        ["Thu 8-8:30 AM", "Free"], ["Pick a time\u2026", ""]])   # a survey gets half an hour
+        self.assertEqual(report["sched_asked"][0], ["nl1", "nt-fedcba9876543210fedcba9876543210", 1, ""])
+
+    def test_pick_a_time_offers_the_days_and_half_hours_and_set_posts_the_picked_time(self) -> None:
+        report = self.report("next_later")
+        pop = report["pick_pop"]
+        self.assertEqual([day[0] for day in pop["days"]], ["Today", "Tomorrow", "Thu", "Fri", "Sat", "Sun", "Mon"])
+        self.assertEqual(pop["times"][0], ["10:30 AM", "false"])                          # today: from the next half hour
+        self.assertEqual(pop["times"][-1][0], "11:00 PM")
+        self.assertTrue(pop["set"])                                                       # nothing picked yet: Set waits
+        self.assertFalse(report["pick_after"]["set"])
+        self.assertEqual(report["sched_asked_after_pick"][1],
+                         ["nl1", "nt-00112233445566778899aabbccddeeff", -1, "2026-11-18T09:30"])
+        self.assertIsNone(report["pop_after_pick"])
+
+    def test_the_keyboard_opens_walks_and_closes_a_popover_and_esc_gives_the_button_the_focus_back(self) -> None:
+        report = self.report("next_later")
+        self.assertEqual(report["key_open"]["head"], "Come back when?")
+        self.assertEqual((report["key_down"], report["key_down3"], report["key_wrap"]),
+                         ("Tomorrow 9 AM", "Pick a time\u2026", "Tonight 7 PM"))
+        self.assertIsNone(report["key_esc"])
+        self.assertEqual(report["key_esc_focus"], "Later")
+        self.assertEqual(report["key_esc_ask"], [])                                       # Esc asks nothing
+        self.assertEqual(report["later_asked_after_keys"][1], ["nl1", "nt-00112233445566778899aabbccddeeff", "tonight", ""])
+        self.assertTrue(report["outside_open"] and report["outside_closed"])              # a press outside puts it away
+
+    def test_a_row_put_off_is_gone_and_counted_a_row_back_is_marked_and_a_block_shows_its_mark(self) -> None:
+        report = self.report("next_later")
+        self.assertNotIn("Adatum online assessment", report["after_hide"])
+        self.assertEqual(report["meta_after_hide"], "3 \u00b7 1 later")
+        back = report["after_back"]["Fill the Harbor Lights survey"]
+        self.assertEqual(back["back"], "Back from later")
+        self.assertEqual(report["order_after_back"][0], "Fill the Harbor Lights survey")  # at the top of its bucket
+        marks = report["after_block"]
+        lab = marks["Lab write-up for the seminar"]
+        self.assertEqual((lab["side"], lab["side_cls"], lab["tools"]), ("\u2713 Sat 10 AM", "td-meta t-badge sched", ["Later"]))
+        waits = marks["Prepare the Contoso demo"]
+        self.assertEqual((waits["side"], waits["side_cls"]), ("Sat 12 PM \u00b7 waits", "td-meta t-badge sched wait"))
+        self.assertEqual(waits["tools"], ["Later"])                                       # no second block from here
+
+    def test_the_toast_shows_the_apps_line_and_its_undo_posts_the_token_alone(self) -> None:
+        report = self.report("next_later")
+        self.assertEqual(report["toast"], {"text": "Later: Tomorrow 9 AM", "undo": "Undo", "role": "status", "inside": True})
+        self.assertEqual(report["undo_asked"], ["u0123456789ab"])
+        self.assertEqual(report["toast_after_undo"], 0)
+        self.assertEqual(report["toast_no_undo"], 0)                                      # no token, no button
+
+    def test_the_page_holds_no_link_or_key_in_an_attribute_and_hostile_bodies_are_refused_by_page_and_protocol(self) -> None:
+        report = self.report("next_later")
+        self.assertEqual(report["no_leak"], {"attrs": False, "made": 0})
+        self.assertEqual(report["other_asked"], [])                                       # no Go and no tick came from any of it
+        self.assertEqual(set(report["page_refuses"]), {False})
+        self.assertEqual(report["bad_frames"], 0)
+        self.assertEqual(set(report["protocol_refuses"]), {True})
+        self.assertEqual(report["blocked"], {})
+
+
+class DayStripTests(BoardProbeCase):
+    """The Next-up plan, part 4: the Today strip on the Now group's day frame, in the real canvas page with real clicks."""
+
+    REFS = ["dl-fea33ab70f80", "dl-35843c91ef5d"]
+    TOKEN = "g3f2747c82b909afd40b4"
+
+    @staticmethod
+    def _overlap(a: list, b: list) -> bool:
+        return a[0] < b[2] - 0.5 and b[0] < a[2] - 0.5 and a[1] < b[3] - 0.5 and b[1] < a[3] - 0.5
+
+    def test_events_are_solid_and_suggestions_dashed_and_the_strip_replaces_the_bar(self) -> None:
+        report = self.report("day_strip")
+        self.assertTrue(report["ready"])
+        before = report["before"]
+        self.assertEqual(before["bar"], 0)
+        self.assertEqual(before["hours"], ["6 PM", "7 PM", "8 PM", "9 PM", "10 PM", "11 PM"])
+        self.assertEqual(before["allday"], ["All dayFounders' day"])                      # a label above, not a block
+        styles = {item["title"]: (item["cls"].split()[0], item["style"]) for item in report["before"]["items"]}
+        self.assertEqual(styles["Contoso design review"], ("cal-ev", "solid"))
+        self.assertEqual(styles["Fabrikam hackathon form and demo"], ("cal-bk", "dashed"))
+        self.assertEqual(styles["Write the Tailspin lab report"], ("cal-bk", "dashed"))
+        self.assertEqual(report["meta"], "Thu Dec 10 \u00b7 4 events \u00b7 2 suggested")
+        self.assertTrue(before["past"] > 0 and before["past_bg"].startswith("repeating-linear-gradi"))
+        self.assertEqual(before["now_mark"], "Now 6:40")                                 # the clock is the strip's NOW label
+
+    def test_the_board_size_shows_the_strip_only_and_the_list_under_it_comes_back_only_when_opened_big(self) -> None:
+        report = self.report("day_strip")
+        before = report["before"]
+        self.assertEqual(before["rows_display"], "none")                                 # no event twice at the board's size
+        self.assertEqual(before["pills"], 0)                                             # and no second NOW badge over the rows
+        for item in before["items"]:
+            self.assertRegex(item["sr"], r"^, \d", item["title"])                         # each block's time is in its name
+        big = report["big"]
+        self.assertTrue(big["strip"])
+        self.assertEqual((big["rows_display"], big["pills"]), ("grid", 0))
+        self.assertEqual(big["rows"][1:3], ["7:30-8:30 PM Contoso design review",
+                                            "8:00-9:00 PM Northwind sync with the Adatum team and Harbor Lights"])
+        self.assertGreaterEqual(big["rows_box"][1], big["strip_box"][3])                  # under the strip, not over it
+        self.assertEqual(report["rest_after_big"], "none")                                # back at the board: strip only
+        self.assertEqual(big["now"], "Now 6:40")
+
+    def test_nothing_touches_another_part_at_the_board_size_or_big_and_the_now_label_has_its_own_place(self) -> None:
+        report = self.report("day_strip")
+        for name, state in (("before", report["before"]), ("big", report["big"]), ("after", report["after"]),
+                            ("tomorrow", report["tomorrow"])):
+            self.assertEqual(state["touching"], [], name)
+        self.assertEqual(report["before"]["clash"], ["7 PM"])                             # the hour label the NOW label would touch
+
+    def test_each_suggestion_has_its_own_aligned_row_and_keep_both_stands_alone_at_the_end(self) -> None:
+        report = self.report("day_strip")
+        before = report["before"]
+        first, second = before["sug_rows"]
+        self.assertLess(before["sug_head"][3], min(first["top"]))                         # the word SUGGESTED above both rows
+        self.assertLess(max(first["top"]), min(second["top"]))                            # one row each, one under the other
+        self.assertLess(max(first["top"]) - min(first["top"]), 8)                         # title, time and Keep on one line
+        self.assertLess(max(second["top"]) - min(second["top"]), 8)
+        self.assertEqual(first["title"][0], second["title"][0])                           # the columns line up
+        self.assertEqual(first["time"], second["time"])
+        self.assertEqual(first["keep"][:2], second["keep"][:2])
+        self.assertGreater(before["both"][1], second["keep"][3] - 1)                      # Keep both under the Keeps, alone
+        self.assertEqual(round(before["both"][2]), round(first["keep"][1]))               # its end on their end
+
+    def test_overlapping_blocks_do_not_collide_and_each_shows_one_clipped_name(self) -> None:
+        report = self.report("day_strip")
+        items = report["before"]["items"]
+        self.assertEqual(len(items), 5)
+        for item in items:
+            self.assertEqual(item["names"], 1, item["title"])
+            self.assertEqual(item["clip"], ["hidden", "ellipsis", "nowrap"], item["title"])
+            self.assertTrue(item["inside"], item["title"])
+        for i, first in enumerate(items):
+            for second in items[i + 1:]:
+                self.assertFalse(self._overlap(first["box"], second["box"]), (first["title"], second["title"]))
+        boxes = {item["title"]: item["box"] for item in items}
+        self.assertNotEqual(boxes["Contoso design review"][1], boxes["Northwind sync with the Adatum team and Harbor Lights"][1])
+
+    def test_keep_and_keep_both_post_the_frame_and_the_refs_only_and_a_second_press_waits(self) -> None:
+        report = self.report("day_strip")
+        self.assertEqual(report["suggested"], self.REFS)
+        self.assertEqual([keep["text"] for keep in report["before"]["keeps"]], ["Keep", "Keep", "Keep both"])
+        self.assertEqual(report["keep_one_asked"], [["ds1", [self.REFS[0]]]])
+        self.assertEqual([keep["disabled"] for keep in report["after_keep_press"]], ["true", None, None])
+        self.assertEqual(report["keep_one_asked_twice"], 1)                               # a press while one waits asks nothing
+        self.assertEqual(report["after_hold"], [None, None, None])
+        self.assertEqual(report["keep_both_asked"], [["ds1", self.REFS]])
+
+    def test_the_keyboard_keeps_and_opens_and_an_event_click_posts_a_token_and_a_page_less_event_asks_nothing(self) -> None:
+        report = self.report("day_strip")
+        self.assertTrue(report["focus_keep"].startswith("f-act cal-keep"))
+        self.assertEqual(report["keep_enter_asked"], [["ds1", [self.REFS[0]]]])
+        self.assertEqual(report["focus_event"], "cal-ev opens|Contoso design review, 7:30-8:30 PM")
+        self.assertEqual(report["event_enter_asked"], [["ds1", self.TOKEN]])
+        self.assertEqual(report["event_click_asked"], [["ds1", self.TOKEN]])
+        self.assertEqual(report["event_without_page_asked"], 1)
+        self.assertEqual(report["tokens"]["Northwind sync with the Adatum team and Harbor Lights"], "")
+
+    def test_a_hover_shows_the_blocks_whole_name_and_time_below_it_and_away_it_is_gone(self) -> None:
+        report = self.report("day_strip")
+        self.assertEqual(report["hover_tip"],
+                         [["Northwind sync with the Adatum team and Harbor Lights \u00b7 8:00-9:00 PM", True]])
+        self.assertEqual(report["hover_tip_away"], [])
+
+    def test_the_minute_patch_keeps_the_same_node_and_the_focus_and_moves_the_now_mark(self) -> None:
+        report = self.report("day_strip")
+        self.assertEqual(report["patched"], {"same": True, "mark_moved": True, "active": "f-act cal-keep", "keeps": 3, "before": 3})
+
+    def test_after_keep_both_the_blocks_are_solid_the_rows_are_marked_and_motion_is_scaled(self) -> None:
+        report = self.report("day_strip")
+        after = report["after"]
+        kept = [item for item in after["items"] if item["cls"].startswith("cal-bk")]
+        self.assertEqual([(item["cls"], item["style"]) for item in kept], [("cal-bk kept", "solid")] * 2)
+        self.assertEqual(after["keeps"], [])
+        self.assertEqual(report["after_meta"], "Thu Dec 10 \u00b7 4 events")
+        self.assertEqual(report["after_rows"], ["\u2713 7 PM", "\u2713 9 PM"])           # the booked time, not the due word
+        self.assertEqual((report["kept_anim_lively"], report["kept_anim_off"]), ("0.32s", "0s"))
+        self.assertEqual(report["waits"], [["cal-bk kept", "solid"], ["cal-bk waits", "dashed"]])
+
+    def test_after_ten_at_night_the_strip_shows_tomorrow_with_no_now_mark_and_no_hatch(self) -> None:
+        report = self.report("day_strip")
+        tomorrow = report["tomorrow"]
+        self.assertEqual(tomorrow["label"], "Tomorrow")
+        self.assertEqual(tomorrow["hours"][0], "9 AM")
+        self.assertEqual(tomorrow["hours"][-1], "11 PM")
+        self.assertIsNone(tomorrow["now_mark"])
+        self.assertIsNone(tomorrow["past"])
+        self.assertEqual([item["style"] for item in tomorrow["items"]], ["solid", "dashed", "dashed"])
+
+    def test_the_page_holds_no_link_and_hostile_bodies_are_refused_by_page_and_protocol(self) -> None:
+        report = self.report("day_strip")
+        self.assertEqual(report["no_leak"], {"pwned": "undefined", "attrs": False, "imgs": 0})
+        self.assertEqual(report["other_asked"], [])
+        self.assertEqual(set(report["page_refuses"]), {False})
+        self.assertEqual(report["bad_frames"], 0)
+        self.assertEqual(set(report["protocol_refuses"]), {True})
+        self.assertEqual(report["blocked"], {})
+        self.assertEqual(report["messages_refused"], {})
+        self.assertEqual(report["accepted"], {"accepted:keep_block": 3})

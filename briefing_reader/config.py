@@ -131,7 +131,7 @@ _MISSING = object()
 _KNOWN_TABLES = ("voice", "prompt", "polling", "sections", "notion", "calendar", "actions",
                  "accounts", "schedule", "hotkey", "agenda", "display", "ask", "research", "assistant", "live",
                  "productivity", "ui", "meetings", "desktop", "agent", "talk", "instant", "standing", "look",
-                 "docs", "wake", "mcp", "microsoft", "local_model", "briefing", "todo", "coder", "autonomy")
+                 "docs", "wake", "mcp", "microsoft", "local_model", "briefing", "todo", "coder", "autonomy", "review")
 # Library loggers kept at WARNING, also under --debug. The Google sign-in libraries log the
 # authorization code, the access token and the refresh token at DEBUG (requests_oauthlib),
 # before Jarvis could register them for redaction, so they never get DEBUG here.
@@ -309,8 +309,8 @@ class LookConfig:
 # Ask Jarvis ([ask]): the planner is your own signed-in Claude Code CLI on your claude.ai plan.
 # "sonnet", "haiku", "opus" or a full model name; never anything that starts with "-".
 _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,79}")
-ASK_RANGES = {"timeout_seconds": (30, 300), "max_turns": (1, 8), "max_per_hour": (1, 120),
-              "max_per_day": (1, 500), "days_back": (0, 7), "days_ahead": (1, 60), "max_cards": (1, 8)}
+ASK_RANGES = {"timeout_seconds": (30, 300), "max_turns": (1, 8), "max_per_hour": (0, 120),
+              "max_per_day": (0, 500), "days_back": (0, 7), "days_ahead": (1, 60), "max_cards": (1, 8)}
 
 
 @dataclass(frozen=True)
@@ -321,8 +321,8 @@ class AskConfig:
     model: str = "sonnet"          # "haiku" uses less of your plan
     timeout_seconds: int = 90      # one planner run (30..300)
     max_turns: int = 4             # 1..8
-    max_per_hour: int = 20         # planner runs (an Ask that reads mail is two runs), 1..120
-    max_per_day: int = 60          # 1..500
+    max_per_hour: int = 0          # planner runs an hour (an Ask that reads mail is two runs), 0..120; 0 = no limit
+    max_per_day: int = 0           # planner runs a day, 0..500; 0 = no limit
     days_back: int = 1             # calendar context: from this many days back (0..7) ...
     days_ahead: int = 14           # ... to this many days ahead (1..60)
     calendars: tuple[str, ...] = ("primary",)   # the calendar ids read for each account
@@ -439,7 +439,7 @@ class ProductivityConfig:
     followups: bool = True
     scan_days: int = 14                # 3..14
     scan_every_minutes: int = 30       # 15..240
-    scan_max_threads: int = 150        # 20..300
+    scan_max_threads: int = 150        # 20..300; the normal limit: when there are more, read on up to 300
     waiting_after_hours: int = 20      # 1..72
     owed_after_days: int = 3           # 1..13
     followups_shown: int = 6           # 1..20
@@ -644,6 +644,33 @@ class WakeConfig:
 WAKE_FLAGS = ("approve_by_voice",)
 
 
+REVIEW_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+@dataclass(frozen=True)
+class ReviewConfig:
+    """``[review]``: the weekly review (weekly_review_ui.py; the table may be absent from config.toml: these defaults hold). On
+    ``day`` (a 3-letter weekday: "sun") from ``time`` ("18:00", the calendar's clock) the "Week in review" frame comes up on its own,
+    once a week (a catch-up the next open that day or the next); ``speak``: Jarvis also says one short line about it once, when audio
+    is allowed (the daily career line's holds). ``enabled`` False: nothing comes up on its own ("weekly review" typed or said still
+    answers). Changing ``enabled`` or ``speak`` in Settings > On and off takes effect at once (``set_live``)."""
+
+    enabled: bool = True
+    day: str = "sun"
+    time: str = "18:00"
+    speak: bool = True
+
+    def set_live(self, name: str, value: bool) -> None:
+        """Settings > On and off (settings_switches.py): one switch changed in the running app; the same value is written to
+        config.toml first, so the next start agrees."""
+        if name not in REVIEW_FLAGS or not isinstance(value, bool):
+            raise ValueError("not a [review] switch")
+        object.__setattr__(self, name, value)
+
+
+REVIEW_FLAGS = ("enabled", "speak")
+
+
 @dataclass(frozen=True)
 class DocsConfig:
     """``[docs]``: documents and datasheets kept on this PC (build plan item 5; on by default; the table may be absent
@@ -682,10 +709,11 @@ class MicrosoftConfig:
 class LocalModelConfig:
     """``[local_model]``: plain answers made on this PC by a simpler model (owner decision 2026-11-28; on by default;
     the table may be absent from config.toml: these defaults hold). ``fallback``: when Ask can't use Claude (Claude
-    Code missing or signed out, a plan limit, offline, a failed run) and the model is installed, it answers instead;
-    "local: ..." asks it directly either way. It only answers in words: never cards, mail search, web research or
-    actions. ``max_tokens`` caps one answer, ``timeout_seconds`` its time, and ``idle_minutes`` how long the model
-    stays loaded after its last answer (then its memory goes back to the voice models)."""
+    Code missing or signed out, a limit, offline, a failed run), a model is installed in Ollama (``ollama pull
+    qwen3.5:9b`` / ``qwen3.5:2b``, run by the owner) and Ollama is open, it answers instead; "local: ..." asks it
+    directly either way. It only answers in words: never cards, mail search, web research or actions. ``max_tokens``
+    caps one answer, ``timeout_seconds`` its time, and ``idle_minutes`` how long Ollama keeps the model loaded after
+    its last answer (then its memory goes back to the voice models)."""
 
     enabled: bool = True
     fallback: bool = True
@@ -866,6 +894,7 @@ class Config:
     todo: TodoConfig = field(default_factory=TodoConfig)
     coder: CoderConfig = field(default_factory=CoderConfig)
     autonomy: AutonomyConfig = field(default_factory=AutonomyConfig)
+    review: ReviewConfig = field(default_factory=ReviewConfig)
     # Settings changed in the app (overrides.py: settings.json in the data folder, merged before the parsers): the
     # "table.key" names in use here, and what config.toml alone gives each of them. hash=False keeps Config hashable.
     overridden: frozenset[str] = frozenset()
@@ -1024,6 +1053,7 @@ def load_config(project_root: Path | None = None, *,
         todo=_parse_todo(doc),
         coder=_parse_coder(doc),
         autonomy=_parse_autonomy(doc),
+        review=_parse_review(doc),
         overridden=overridden,
         toml_values=MappingProxyType(toml_values),
     )
@@ -1922,6 +1952,14 @@ def _parse_autonomy(doc: Mapping[str, Any]) -> AutonomyConfig:
                           inbox_max_file=r.integer("inbox_max_file", d.inbox_max_file, *AUTONOMY_INBOX_MAX_FILE),
                           defaults=r.boolean("defaults", d.defaults),
                           defaults_at=r.time_of_day("defaults_at", d.defaults_at))
+
+
+def _parse_review(doc: Mapping[str, Any]) -> ReviewConfig:
+    """``[review]`` from config.toml, or the defaults (on, Sunday 18:00, spoken) when the table is absent."""
+    d = ReviewConfig()
+    r = _TableReader(doc, "review", _field_names(ReviewConfig))
+    return ReviewConfig(enabled=r.boolean("enabled", d.enabled), day=r.choice("day", d.day, REVIEW_DAYS),
+                        time=r.time_of_day("time", d.time), speak=r.boolean("speak", d.speak))
 
 
 def _parse_coder(doc: Mapping[str, Any]) -> CoderConfig:

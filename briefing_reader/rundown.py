@@ -95,7 +95,7 @@ import tempfile
 import threading
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -104,6 +104,7 @@ from typing import TYPE_CHECKING, Any
 from . import atomic, career
 from .actions import OPEN, REPLY, ProposedAction
 from .agenda import Deadline, calendar_wins
+from .desktop import guard
 from .briefing_prefs import (
     DROP_VERDICTS,
     TEXT_WORDS_CAP,
@@ -145,6 +146,7 @@ KIND_EXTRACURRICULAR, KIND_PERSONAL, KIND_ADMIN = "extracurricular", "personal",
 KINDS = (KIND_SCHOOL, KIND_CAREER, KIND_JOB, KIND_EXTRACURRICULAR, KIND_PERSONAL, KIND_ADMIN)
 DEFAULT_IGNORE = ("Ignore",)
 DEFAULT_TIMEOUT_S = 90.0
+OFFLINE_REASON = "offline"      # Rundown.reason: Claude couldn't be reached
 DAY_KEY_PREFIX = "day:"
 CAREER_GROUP_KEY = "career:overdue"   # the one card of the overdue career to-dos (career.GROUP_PREFIX)
 TODAY_GROUP_PREFIX = "today:"
@@ -874,13 +876,15 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
                   max_items: int = MAX_ITEMS, max_questions: int = MAX_QUESTIONS,
                   ignore_names: Sequence[str] = DEFAULT_IGNORE, inbox: Any = None,
                   todos: Sequence[Any] = (), calendar_read: bool = True,
-                  followups_read: bool = True) -> RundownRequest:
+                  followups_read: bool = True, followups_cut: bool = False) -> RundownRequest:
     """Everything one rundown needs, and the run's stdin with every piece of data fenced (see the module docs).
     ``inbox``: today's morning inbox run's InboxCounts (standing.inbox.latest_inbox_counts), None when it did not run.
     ``todos``: the Notion To-do's rows (todo_notion.NotionTodo; the store's, not only the frame's): its career actions
     are fenced as CAREER and kept on the request (ensure_career). ``calendar_read`` / ``followups_read`` False: the
     window's first calendar read / follow-up scan has not landed yet (request.blind; the cache key then has no
-    follow-up part, and cached_rundown may take a rundown of the same page made with the follow-ups read)."""
+    follow-up part, and cached_rundown may take a rundown of the same page made with the follow-ups read).
+    ``followups_cut``: more mail matched than the follow-up scan read, so the run is told that nobody listed is not
+    nobody waiting (and the cache key says so: a rundown made of a whole list is not taken for it, or the reverse)."""
     aware_now = now
     wall = _wall(now)
     today = wall.date()
@@ -929,9 +933,10 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
     for item in followups:
         kind = str(getattr(item, "kind", "") or "").casefold()
         who = _one_line(getattr(item, "who", "") or "")
-        subject = _one_line(getattr(item, "subject", "") or "")
+        subject = _one_line(guard.scrub_secrets(getattr(item, "subject", "") or "")[0])   # no code or card goes out
         hours = getattr(item, "hours", 0)
-        waiting = "they wait for his reply" if kind == "owed" else "he waits for their reply"
+        # followups' kinds: "owed" = owed to him (he wrote last); "waiting" = they wrote last and wait on him.
+        waiting = "he waits for their reply" if kind == "owed" else "they wait for his reply"
         followup_rows.append(f"{who or 'someone'} | {subject or '(no subject)'} | {waiting} | {hours} h")
         followup_ids.append(repr((kind, who.casefold(), subject.casefold())))
     note_rows = [_one_line(note) for note in notes if isinstance(note, str) and note.strip()]
@@ -971,7 +976,7 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
         _fence("DEADLINES", deadline_rows, nonce, cap=8000),
         _fence("ACTIONS", action_rows, nonce, cap=8000),
         _fence("CALENDAR", event_rows, nonce, cap=4000),
-        _fence("FOLLOWUPS", followup_rows, nonce, cap=4000),
+        _fence("FOLLOWUPS", followup_rows, nonce, cap=18_000),   # both kinds' followups.SHOWN_MAX longest rows fit
         _fence("NOTES", note_rows, nonce, cap=8000),
         _fence("SAVED_ANSWERS", _pref_lines(entries), nonce, cap=6000),
     ]
@@ -988,6 +993,8 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
                     if career_lines else "")
                  + (" INBOX what the morning inbox run did overnight (Jarvis adds that sentence to the say himself)."
                     if inbox is not None else "")
+                 + (" FOLLOWUPS comes from the newest mail threads only, not all of them: never say that nobody is "
+                    "waiting on a reply or that he owes none." if followups_cut else "")
                  + " Answer with the JSON only."]
     prompt = "\n".join(intro) + "\n" + "\n\n".join(blocks) + "\n" + "\n".join(outro) + "\n"
     blind = frozenset(name for name, read in ((BLIND_CALENDAR, calendar_read), (BLIND_FOLLOWUPS, followups_read))
@@ -995,7 +1002,7 @@ def build_request(briefing: Briefing, *, deadlines: Sequence[Deadline] = (), act
     # What changes the answer is in the key: the calendar's next two days and who waits on a reply (bug hunt T-B2:
     # a rundown made blind before the reads landed was "kept" all slot). No follow-up part while the scan is out.
     key_parts = f"|cal:{_short_hash(event_rows)}" + (f"|fu:{_short_hash(sorted(followup_ids))}"
-                                                     if followups_read else "")
+                                                     + ("|cut" if followups_cut else "") if followups_read else "")
     request = RundownRequest(prompt=prompt, nonce=nonce, page_stamp=stamp_of(header), run=run, now=wall,
                              sections=sections, deadlines=tuple(deadlines),
                              actions=usable_actions, events=soon, prefs=entries, links=frozenset(links),
@@ -1527,10 +1534,15 @@ _GREETING_RE = re.compile(r"^(?:good (?:morning|afternoon|evening)|morning|eveni
 _TIME_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)$", re.IGNORECASE)
 
 
+def exam_title(title: str) -> bool:
+    """The title of an exam (final, midterm, quiz, test; not a mock final, a review or a practice set)."""
+    return bool(_EXAM_RE.search(title or "")) and not _NOT_EXAM_RE.search(title or "")
+
+
 def _exam_soon(item: RundownItem, now: datetime) -> bool:
     """A school exam (final, midterm, quiz, test; not a mock final, a review or a practice set) due today, or tomorrow
     before this time of day (a date alone: yes)."""
-    if item.kind != KIND_SCHOOL or not item.when or not _EXAM_RE.search(item.title) or _NOT_EXAM_RE.search(item.title):
+    if item.kind != KIND_SCHOOL or not item.when or not exam_title(item.title):
         return False
     first, _, rest = item.when.partition(" ")
     if first == "Today":
@@ -1542,6 +1554,9 @@ def _exam_soon(item: RundownItem, now: datetime) -> bool:
         return True
     hour = int(match.group(1)) % 12 + (12 if match.group(3).upper() == "PM" else 0)
     return (hour, int(match.group(2) or 0)) <= (now.hour, now.minute)
+
+
+exam_soon = _exam_soon          # (public: the "Next up" list puts an exam due within a day first)
 
 
 def _org_tokens(title: str) -> frozenset[str]:
@@ -1955,9 +1970,12 @@ def schema_text() -> str:
 
 
 def _claude_rundown(request: RundownRequest, engine: ClaudeEngine | None, *, ask_enabled: bool, timeout_s: float,
-                    cancel: threading.Event | None) -> tuple[Rundown | None, str]:
-    """(the Claude rundown, "") or (None, why not: a fixed word)."""
+                    cancel: threading.Event | None,
+                    run_text: Callable[..., Any] | None = None) -> tuple[Rundown | None, str]:
+    """(the Claude rundown, "") or (None, why not: a fixed word). ``run_text``: AskPlanner.run_text, which stops early
+    when Claude can't be reached (None: the engine's own)."""
     from .ask import cli
+    from .ask.stream import OFFLINE
     from .desktop.backend import real_backend_blocked
 
     if not ask_enabled:
@@ -1970,12 +1988,15 @@ def _claude_rundown(request: RundownRequest, engine: ClaudeEngine | None, *, ask
     if cancel is not None and cancel.is_set():
         return None, "cancelled"
     try:
-        result = engine.run_text(request.prompt, prompt_file=PROMPT_FILE, schema=schema_text(), read=_read_result,
-                                 timeout_s=timeout_s, cancel=cancel, what="briefing rundown")
+        result = (run_text or engine.run_text)(request.prompt, prompt_file=PROMPT_FILE, schema=schema_text(),
+                                               read=_read_result, timeout_s=timeout_s, cancel=cancel,
+                                               what="briefing rundown")
     except Exception as exc:  # noqa: BLE001 - a failed run falls back, it never stops the briefing
         logger.warning("Rundown: the Claude run failed (%s)", type(exc).__name__)
         return None, "error"
     if result.failure is not None:
+        if result.failure.kind == OFFLINE:
+            return None, OFFLINE_REASON          # made again once Claude is back (rundown_ui.remake_offline)
         return None, result.failure.detail or result.failure.kind
     raw = result.answer
     if not isinstance(raw, _RawAnswer):
@@ -2011,15 +2032,17 @@ def cached_rundown(request: RundownRequest, cache: RundownCache | None, *, answe
 
 def make_rundown(request: RundownRequest, *, engine: ClaudeEngine | None = None, ask_enabled: bool = True,
                  timeout_s: float = DEFAULT_TIMEOUT_S, cancel: threading.Event | None = None,
-                 cache: RundownCache | None = None, force: bool = False) -> Rundown:
+                 cache: RundownCache | None = None, force: bool = False,
+                 run_text: Callable[..., Any] | None = None) -> Rundown:
     """The rundown of this page (see the module docs): the cache's, else Claude's, else the fallback; with the
-    saved answers applied. Never raises for a failed run. ``force``: run again even when the cache has this page."""
+    saved answers applied. Never raises for a failed run. ``force``: run again even when the cache has this page.
+    ``run_text``: see _claude_rundown."""
     if not force:
         cached = cached_rundown(request, cache)
         if cached is not None:
             return cached
     rundown, why = _claude_rundown(request, engine, ask_enabled=ask_enabled, timeout_s=float(timeout_s),
-                                   cancel=cancel)
+                                   cancel=cancel, run_text=run_text)
     if rundown is None:
         fallback = fallback_rundown(request, reason=why)
         logger.info("Rundown: Jarvis's own ranking (%s): %s", why or "-", fallback.counts)

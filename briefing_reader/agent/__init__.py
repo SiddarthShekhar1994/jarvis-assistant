@@ -23,6 +23,8 @@ feed, whose windows are in hud_overlay and agent_feed, and A4, the owner's thing
   offered only once the owner turned them on.
 * ``browser``: the window the owner watches, on the page snapshots' private web engine and network gate. Qt, GUI thread.
 * ``runner``: one run: the process, its stream checked event by event, messages over stdin, waits that end the turn.
+* ``repeats``: the no-repeat guard: the same call over and over is told so once, then the task is stopped. ``proof``: what a
+  run did and saw, and what of a report of "done" those records don't show.
 * ``assets``: ``agent_prompt.md`` (``agent_prompt_drive.md``: the same with FILLING IN PAGES, for a task offered the
   drive tools) and ``agent_settings.json``; ``fetch_prompt.md`` and ``fetch_settings.json``.
 

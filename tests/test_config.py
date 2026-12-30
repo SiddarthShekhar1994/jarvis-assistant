@@ -180,8 +180,8 @@ class DefaultsTests(ProjectTestCase):
         self.assertEqual(AgendaConfig(deadline_keywords=lists).deadline_keywords, ("a", "b"))
         self.assertEqual(DisplayConfig(), DisplayConfig(clock="12h"))
         self.assertEqual(AskConfig(), AskConfig(
-            enabled=False, model="sonnet", timeout_seconds=90, max_turns=4, max_per_hour=20,
-            max_per_day=60, days_back=1, days_ahead=14, calendars=("primary",), max_cards=8,
+            enabled=False, model="sonnet", timeout_seconds=90, max_turns=4, max_per_hour=0,
+            max_per_day=0, days_back=1, days_ahead=14, calendars=("primary",), max_cards=8,
             hardened_flags=True, read_mail=True))
         self.assertEqual(AskConfig(calendars=lists).calendars, ("a", "b"))
         self.assertFalse(DisplayConfig().hour24)
@@ -958,11 +958,22 @@ class AskConfigTests(ProjectTestCase):
             hardened_flags=False, read_mail=False))
 
     def test_out_of_range_numbers_are_clamped(self) -> None:
-        self.write_config('[ask]\ntimeout_seconds = 5\nmax_turns = 50\nmax_per_hour = 0\nmax_per_day = 9999\n'
+        self.write_config('[ask]\ntimeout_seconds = 5\nmax_turns = 50\nmax_per_hour = 121\nmax_per_day = 9999\n'
                           'days_back = 30\ndays_ahead = 0\nmax_cards = 20\n')
         cfg = self.load_warning("ask.timeout_seconds", "ask.max_turns", "ask.max_per_hour", "ask.max_cards")
         self.assertEqual((cfg.ask.timeout_seconds, cfg.ask.max_turns, cfg.ask.max_per_hour, cfg.ask.max_per_day,
-                          cfg.ask.days_back, cfg.ask.days_ahead, cfg.ask.max_cards), (30, 8, 1, 500, 7, 1, 8))
+                          cfg.ask.days_back, cfg.ask.days_ahead, cfg.ask.max_cards), (30, 8, 120, 500, 7, 1, 8))
+
+    def test_zero_means_no_ask_limit_and_is_the_default(self) -> None:
+        self.assertEqual((AskConfig().max_per_hour, AskConfig().max_per_day), (0, 0))
+        self.assertEqual((config.ASK_RANGES["max_per_hour"], config.ASK_RANGES["max_per_day"]), ((0, 120), (0, 500)))
+        self.write_config("[ask]\nmax_per_hour = 0\nmax_per_day = 0\n")
+        cfg = self.load_quietly()          # no warning: 0 is a value, not a mistake
+        self.assertEqual((cfg.ask.max_per_hour, cfg.ask.max_per_day), (0, 0))
+        self.write_config("[ask]\nmax_per_hour = -1\n")
+        self.assertEqual(self.load_warning("ask.max_per_hour").ask.max_per_hour, 0)
+        committed = tomllib.loads((Path(__file__).resolve().parents[1] / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual((committed["ask"]["max_per_hour"], committed["ask"]["max_per_day"]), (0, 0))
 
     def test_bad_values_fall_back_to_the_defaults(self) -> None:
         # A model that could be read as a command-line option, or with spaces, is refused.

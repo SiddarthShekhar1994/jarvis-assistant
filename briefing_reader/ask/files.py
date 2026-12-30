@@ -2,6 +2,8 @@
 
     named_paths(command)            the full Windows paths in the owner's words ("C:\\notes\\plan.md", or quoted when
                                     they hold spaces), at most MAX_FILES, in the order said
+    named_folders(command)          the known folders named ("... in Downloads", "on my Desktop", "in Documents")
+    titled_match(command, names)    the one file name of a folder's listing whose title the owner said (or None)
     FileReader(backend_factory, excluded=, data_dir=)
         read(command)               -> tuple[NamedFile, ...]: each named path read, or refused with a plain reason
     files_block(files, redact=)     the <files> block's text (empty when no file was named)
@@ -20,6 +22,12 @@ the path's drive as the one root, since the owner chose this file by typing its 
 What is read is text only: a PDF's text layer (capture_files.read_pdf; its pictures are not sent), a text file as
 UTF-8 (else Windows-1252). Anything that plainly is a key or a password is taken out (guard.scrub_secrets). At most
 MAX_FILE_CHARS characters of one file and MAX_FILES_CHARS of all go to Claude; the rest is counted as left out.
+
+A file named by its title and a known folder ("my Review for final-list of topics file in Downloads", bug hunt
+L-B10) is looked up in that folder only (its own listing, never its subfolders): the one file whose name without its
+ending is said in the Ask, as whole words; the longest such title wins, and two files with that same title (a .pdf
+and a .txt) are taken only when one of them is a type Jarvis reads. Nothing found: nothing is read, as before (the
+planner then asks for the full path). The path found is then read with every check above.
 
 Nothing here is logged but counts and reason words: never a path, a name or a file's text.
 """
@@ -90,6 +98,55 @@ class NamedFile:
         return f"NamedFile(chars={len(self.text)}, left_out={self.left_out}, problem={self.problem!r})"
 
 
+# "in Downloads", "on my Desktop", "from the Documents folder": the known folders an Ask may name a file in.
+TITLED_FOLDERS = {"downloads": "downloads", "download": "downloads", "desktop": "desktop", "documents": "documents"}
+_FOLDER_RE = re.compile(r"\b(?:in|on|from|inside|under)\s+(?:my\s+|the\s+)?(downloads?|desktop|documents)\b",
+                        re.IGNORECASE)
+MIN_TITLE_CHARS = 4             # a shorter file title ("a.txt") is never matched from the owner's words
+
+
+def named_folders(command: Any) -> list[str]:
+    """The known folders (TITLED_FOLDERS keys of desktop.backend.KNOWN_FOLDERS) the Ask names, each once, in order."""
+    if not isinstance(command, str):
+        return []
+    found: list[str] = []
+    for match in _FOLDER_RE.finditer(command):
+        name = TITLED_FOLDERS[match.group(1).casefold()]
+        if name not in found:
+            found.append(name)
+    return found
+
+
+def _plain(text: str) -> str:
+    text = text.casefold().replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+    return " ".join(re.sub(r"[_]+", " ", text).split())
+
+
+def titled_match(command: Any, names: Sequence[str]) -> str | None:
+    """The one name in ``names`` (a folder's files) whose title (the name without its ending) the owner said, as
+    whole words; the longest title said wins. None when none is said or the longest is not one file (see the module
+    docstring for a .pdf and a .txt of one title)."""
+    if not isinstance(command, str):
+        return None
+    said = _plain(command)
+    hits: list[tuple[int, str]] = []
+    for name in names:
+        stem, ext = ntpath.splitext(str(name))
+        title = _plain(stem if ext else str(name))
+        if len(title) < MIN_TITLE_CHARS or not re.search(r"[^\W\d_]", title):
+            continue
+        if re.search(rf"(?<![\w]){re.escape(title)}(?![\w])", said) or (
+                ext and re.search(rf"(?<![\w]){re.escape(_plain(str(name)))}(?![\w])", said)):
+            hits.append((len(title), str(name)))
+    if not hits:
+        return None
+    longest = max(length for length, _ in hits)
+    best = [name for length, name in hits if length == longest]
+    if len(best) > 1:
+        best = [name for name in best if ntpath.splitext(name)[1].casefold() in READ_EXTENSIONS]
+    return best[0] if len(best) == 1 else None
+
+
 def named_paths(command: Any) -> list[str]:
     """The full Windows paths in ``command``, quoted ones first in place, each once, at most MAX_FILES."""
     if not isinstance(command, str):
@@ -131,6 +188,10 @@ class FileReader:
 
     def read(self, command: str) -> tuple[NamedFile, ...]:
         named = named_paths(command)
+        if len(named) < MAX_FILES:
+            for path in self._titled_paths(command):
+                if len(named) < MAX_FILES and ntpath.normcase(path) not in {ntpath.normcase(seen) for seen in named}:
+                    named.append(path)
         if not named:
             return ()
         files: list[NamedFile] = []
@@ -146,6 +207,28 @@ class FileReader:
         logger.info("Ask: %d file(s) named, %d read, refused: %s", len(files), sum(item.ok for item in files),
                     ", ".join(item.problem for item in files if item.problem) or "none")
         return tuple(files)
+
+    def _titled_paths(self, command: str) -> list[str]:
+        """The files named by title in a named known folder (see the module docstring); [] when none."""
+        folders = named_folders(command)
+        if not folders:
+            return []
+        found: list[str] = []
+        try:
+            backend = self._ensure_backend()
+            for folder in folders:
+                base = backend.known_folder(folder)
+                if not base:
+                    continue
+                names = [entry.name for entry in backend.list_folder(base) if not entry.is_dir]
+                name = titled_match(command, names)
+                if name:
+                    found.append(base.rstrip("\\") + "\\" + name)
+        except Exception:  # noqa: BLE001 - a folder that can't be listed: nothing found, as before
+            logger.info("Ask: a named folder could not be listed")
+            return found
+        logger.info("Ask: %d known folder(s) named, %d file(s) found by title", len(folders), len(found))
+        return found
 
     # ---- one file ---------------------------------------------------------------------------------
 

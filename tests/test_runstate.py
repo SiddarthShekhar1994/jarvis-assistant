@@ -92,12 +92,18 @@ class SlotForTests(unittest.TestCase):
 
     def test_before_the_first_slot_of_the_day_nothing_is_due(self) -> None:
         self.assertIsNone(slot_for(at(5, 10, 11), SLOTS))   # last PM was 10 h 29 min ago
-        self.assertIsNone(slot_for(at(5, 4, 0), SLOTS))
+        self.assertIsNone(slot_for(at(5, 7, 43), SLOTS))    # 8 h 1 min after 23:42
 
     def test_max_age_boundary(self) -> None:
-        self.assertEqual(CATCH_UP_MAX_AGE, timedelta(hours=3))
-        self.assertEqual(slot_for(at(5, 13, 12), SLOTS).key, "2026-10-05 AM")
-        self.assertIsNone(slot_for(at(5, 13, 13), SLOTS))
+        self.assertEqual(CATCH_UP_MAX_AGE, timedelta(hours=8))
+        self.assertEqual(slot_for(at(5, 18, 12), SLOTS).key, "2026-10-05 AM")
+        self.assertIsNone(slot_for(at(5, 18, 13), SLOTS))
+
+    def test_an_afternoon_logon_still_catches_the_morning_s_briefing(self) -> None:
+        # Bug hunt E-B6: the Dec 7 AM briefing was never shown; logons at 15:04, 15:06 and 16:42 found nothing.
+        for hour, minute in ((15, 4), (15, 6), (16, 42)):
+            self.assertEqual(slot_for(at(5, hour, minute), SLOTS).key, "2026-10-05 AM")
+        self.assertEqual(slot_for(at(6, 4, 0), SLOTS).key, "2026-10-05 PM")   # a night logon: last night's
         self.assertEqual(slot_for(at(5, 15, 0), SLOTS, max_age=timedelta(hours=6)).key,
                          "2026-10-05 AM")
 
@@ -105,8 +111,8 @@ class SlotForTests(unittest.TestCase):
         slot = slot_for(at(5, 0, 30), SLOTS)
         self.assertEqual(slot, Slot(run="PM", at=at(4, 23, 42)))
         self.assertEqual(slot.key, "2026-10-04 PM")    # the date of the slot, not of now
-        self.assertEqual(slot_for(at(5, 2, 42), SLOTS).key, "2026-10-04 PM")
-        self.assertIsNone(slot_for(at(5, 2, 43), SLOTS))
+        self.assertEqual(slot_for(at(5, 7, 42), SLOTS).key, "2026-10-04 PM")
+        self.assertIsNone(slot_for(at(5, 7, 43), SLOTS))
 
     def test_same_evening(self) -> None:
         self.assertEqual(slot_for(at(4, 23, 50), SLOTS).key, "2026-10-04 PM")

@@ -1392,6 +1392,134 @@ class FollowupControllerTests(ControllerCase):
         self.assertTrue(steps and steps[-1].status == live.STATUS_OK)   # R6: its own-reads step
         self.assertTrue(any(item.text.startswith("WAITING ON YOU") for item in steps[-1].items))
 
+    def test_a_typed_window_ends_on_its_own(self) -> None:
+        """WINDOW_KEEP after the question the list is today's again, and followupsChanged says so."""
+        c = self.scan_setup()
+        self.assertTrue(c.request_scan("test"))
+        c.set_window(5)
+        self.assertTrue(c._window_timer.isActive())
+        self.assertEqual(c._window_timer.interval(), 30 * 60 * 1000 + 1)
+        self.assertEqual(len(c.followups(windowed=True).rows), 2)         # 3 and 5 days old
+        c.set_window(4)
+        self.assertEqual(len(c.followups(windowed=True).rows), 1)
+        heard = len(self.views)
+        self.clock.advance(29)
+        c._window_timer.timeout.emit()                                    # early: the rest of the time, nothing said
+        self.assertEqual((len(self.views), c._window_timer.interval()), (heard, 60 * 1000 + 1))
+        self.clock.advance(1)
+        self.assertEqual(len(c.followups(windowed=True).rows), 2)         # read before the timer fired ...
+        c._window_timer.timeout.emit()                                    # ... which still says so
+        self.assertEqual(len(self.views), heard + 1)
+        self.assertEqual((c.typed_window(), c._window_timer.isActive()), (None, False))
+        c.set_window(4)
+        self.clock.advance(31)
+        c.tick()                                                          # a timer that slept: the tick ends it
+        self.assertEqual((c.typed_window(), c._window_timer.isActive()), (None, False))
+        c.set_window(4)
+        c.set_window(None)
+        self.assertFalse(c._window_timer.isActive())
+
+    def old_waiting(self) -> tuple:
+        """A list of one thread 18 days old, in a typed 21-day window: only the wider scan's rows hold it."""
+        c = self.scan_setup(("Zq7 Cleo <zq7cleo@example.edu>", "me@example.edu", ("INBOX",), 18))
+        self.assertTrue(c.request_scan("test"))
+        c.set_window(21)
+        (row,) = c.followups(windowed=True).waiting
+        self.assertEqual((c.followups().waiting, c.listed(row.row_id)), ((), True))
+        return c, row
+
+    def test_a_row_of_the_wider_list_answered_leaves_it(self) -> None:
+        from tests.ask_fakes import gmail_meta_message, gmail_meta_thread
+
+        c, row = self.old_waiting()
+        self.reader.meta[row.thread_id] = gmail_meta_thread(row.thread_id, [
+            *self.reader.meta[row.thread_id]["messages"],
+            gmail_meta_message("msg0000099", sender="me@example.edu", to="zq7cleo@example.edu", subject="Re: x",
+                               labels=("SENT",), at=self.clock.now())])
+        self.assertTrue(c.refetch_thread("work", row.thread_id, "sent"))
+        self.assertEqual((c.followups(windowed=True).rows, c.listed(row.row_id), c.checking(row.row_id)), ((), False, False))
+
+    def test_a_row_of_the_wider_list_read_again_stays_in_that_list_only(self) -> None:
+        c, row = self.old_waiting()
+        c._refetches[999] = SimpleNamespace(alias="work", row_id=row.row_id, step=None)
+        c._on_refetched(999, dataclasses.replace(row, subject="Zq7subj again"))
+        self.assertEqual([item.subject for item in c.followups(windowed=True).rows], ["Zq7subj again"])
+        self.assertEqual((c.followups().rows, c.followup_counts()), ((), (0, 0)))      # today's list took nothing
+
+    def test_a_row_of_the_wider_list_checked_again_is_read_with_that_window(self) -> None:
+        """A nudge guard stop on an 18-day-old row: read with the 21-day window, it still waits (with scan_days it
+        always came back too old and left the list)."""
+        c, row = self.old_waiting()
+        self.assertTrue(c.refetch(row.row_id, "guard"))
+        self.assertEqual([item.row_id for item in c.followups(windowed=True).waiting], [row.row_id])
+        self.assertEqual((c.followups().rows, c.checking(row.row_id)), ((), False))
+
+    def test_the_shown_list_s_copy_is_the_row_and_the_drafter_gets_today_s(self) -> None:
+        """Today's list and the wider list each hold a copy, made by scans at different times: the board's menu acts on
+        the copy of the list shown now; the background drafter (today's list) on today's; once the window ends,
+        today's again."""
+        c, row = self.old_waiting()
+        newer = dataclasses.replace(row, key=row.key[::-1], since=row.since + timedelta(days=1))
+        c._items.setdefault(row.alias, []).append(newer)
+        self.assertIs(c.item(row.row_id), row)
+        self.assertIs(c.item(row.row_id, today=True), newer)
+        c.set_window(None)
+        self.assertIs(c.item(row.row_id), newer)
+
+    def test_hide_moves_every_no_newer_copy_and_keeps_a_newer_message(self) -> None:
+        """Hide covers the copy shown and any copy no newer (whatever its age words say); a newer message the owner
+        hasn't seen stays in today's list. Unhide puts back all of them."""
+        from briefing_reader.followups import hide_key
+
+        c, row = self.old_waiting()
+        older = dataclasses.replace(row, key=hide_key(row.alias, row.thread_id, "msg0000001"),
+                                    since=row.since - timedelta(hours=2), reason=row.reason + " (22 hours ago)")
+        c._items.setdefault(row.alias, []).append(older)
+        self.assertTrue(c.hide(row.row_id, days=None))
+        self.assertTrue(c._is_hidden(row.key) and c._is_hidden(older.key))
+        self.assertEqual((c._items[row.alias], c._hidden_items[row.alias]), ([], [older]))
+        self.assertEqual((c.followups(windowed=True).rows, c.followups().rows), ((), ()))
+        self.assertTrue(c.unhide(row.row_id))
+        self.assertFalse(c._is_hidden(row.key) or c._is_hidden(older.key))
+        self.assertEqual((c._items[row.alias], c._hidden_items[row.alias]), ([older], []))
+
+        newer = dataclasses.replace(row, key=hide_key(row.alias, row.thread_id, "msg0000077"),
+                                    since=row.since + timedelta(days=1))
+        c._items[row.alias] = [newer]
+        self.assertTrue(c.hide(row.row_id, days=None))         # the board's (older) row
+        self.assertEqual((c._is_hidden(row.key), c._is_hidden(newer.key)), (True, False))
+        self.assertEqual([item.key for item in c._items[row.alias]], [newer.key])   # still in today's list
+
+    def test_a_window_read_after_its_end_is_still_told_once(self) -> None:
+        """The PC slept: whatever reads the list first, the change is still said, and only once."""
+        c = self.scan_setup()
+        self.assertTrue(c.request_scan("test"))
+        c.set_window(4)
+        heard = len(self.views)
+        self.clock.advance(120)
+        self.assertEqual(len(c.followups(windowed=True).rows), 2)
+        self.assertIsNone(c.typed_window())
+        self.assertEqual(len(self.views), heard)                          # a read says nothing
+        c.tick()
+        self.assertEqual(len(self.views), heard + 1)
+        c.tick()
+        c._window_timer.timeout.emit()
+        self.assertEqual(len(self.views), heard + 1)
+
+    def test_a_wider_scan_behind_another_one_reads_as_scanning_and_survives_its_failure(self) -> None:
+        c = self.scan_setup()
+        self.assertTrue(c.request_scan("test"))
+        worker, held = c._worker, []
+        put = worker.put
+        worker.put = held.append
+        self.assertTrue(c.request_scan("test"))
+        c.set_window(21)                                                  # a scan runs: the wider one follows it
+        c._on_job_failed(held[0].seq, "scan")
+        self.assertEqual([job.days for job in held], [None, 21])
+        self.assertTrue(c.followups(windowed=True).scanning)
+        put(held[1])
+        self.assertFalse(c.followups(windowed=True).scanning)
+
     def test_a_failing_scan_job_logs_its_kind_and_type_only(self) -> None:
         c = self.scan_setup()
         self.reader.errors = {"thr0000000": ValueError("zq7subj Budget")}
@@ -1432,6 +1560,84 @@ class FollowupControllerTests(ControllerCase):
         c.request_scan("test")
         self.assertGreater(len(self.reader.lists), lists)
         self.assertEqual(c.followups().notes, ())
+
+    def cut_setup(self) -> ProductivityController:
+        """A list of one row from 35 threads, more than a scan of 20 (a wide one: 30) may list."""
+        c = self.scan_setup(*[("Zq7 Ana <zq7ana@example.edu>", "me@example.edu", ("INBOX",), 3)] * 35)
+        self.reader.listing_ends = True     # reading on finds no further: the list stays cut
+        c._worker.settings = dataclasses.replace(c.settings, scan_max_threads=20)
+        return c
+
+    def test_a_cut_list_stays_cut_until_a_scan_completes_again(self) -> None:
+        """A scan that is partial, refused or stopped keeps the cut scan's rows: they never read as the whole list."""
+        from briefing_reader.gmail import MailReadError
+
+        c = self.cut_setup()
+
+        def state() -> tuple:
+            view = c.followups()
+            return bool(view.cut_read), bool(view.rows), view.incomplete
+
+        c.request_scan("test")
+        self.assertEqual(state(), (True, True, False))
+        self.reader.meta = dict(list(self.reader.meta.items())[:2])
+        for errors, problem in (({"list:SENT": MailReadError("no", status=503)}, "error"),
+                                ({"list:SENT": MailReadError("no", status=401, problem="expired")}, "refused"),
+                                ({}, "stopped")):
+            self.reader.errors = errors
+            c.request_scan("test")
+            self.assertEqual(c.followups().reports[0].problem, problem)
+            self.assertEqual(state(), (True, True, True), problem)
+        c.request_scan("test", 21)                             # a typed window's scan that is not run either
+        self.assertEqual(state(), (True, True, True))
+        c.on_signed_in("work")
+        c.request_scan("test")                                 # it completes: whole now
+        self.assertEqual(state(), (False, True, False))
+
+    def test_a_refusal_while_reading_on_keeps_the_rows_there_were(self) -> None:
+        """As a refusal of the first list does: the account stops, and its rows are not replaced."""
+        from briefing_reader.gmail import MailReadError
+        from tests.ask_fakes import gmail_meta_message, gmail_meta_thread
+
+        c = self.cut_setup()
+        self.reader.listing_ends = False
+        c.request_scan("test")
+        rows = c.followups().rows           # (one row: the 35 threads are the same person and subject)
+        report, = c.followups().reports
+        self.assertEqual((len(rows), report.listed, report.cut), (1, 35, False))
+        listing = self.reader.scan_ids
+
+        def scan_ids(**kwargs):  # type: ignore[no-untyped-def]
+            if kwargs.get("page_token"):
+                raise MailReadError("no", status=403, problem="failed")
+            return listing(**kwargs)
+
+        self.reader.scan_ids = scan_ids
+        self.reader.meta = {f"thrnew{number:04d}": gmail_meta_thread(f"thrnew{number:04d}", [gmail_meta_message(
+            f"msgnew{number:04d}", sender="Zq7 Ben <zq7ben@example.edu>", to="me@example.edu", subject="Zq7subj other",
+            labels=("INBOX",), at=self.clock.now() - timedelta(days=2))]) for number in range(35)}
+        for problem in ("refused", "stopped"):
+            c.request_scan("test")
+            self.assertEqual(c.followups().reports[0].problem, problem)
+            self.assertEqual(c.followups().rows, rows)
+
+    def test_a_wider_cut_list_stays_cut_over_a_partial_scan(self) -> None:
+        from briefing_reader.gmail import MailReadError
+
+        c = self.cut_setup()
+        c.set_window(21)                                       # no scan yet: this asks for the wide one
+
+        def state() -> tuple:
+            view = c.followups(windowed=True)
+            return bool(view.cut_read), bool(view.rows), view.incomplete
+
+        self.assertEqual(state(), (True, True, False))
+        self.reader.meta = dict(list(self.reader.meta.items())[:2])
+        self.reader.errors = {"list:SENT": MailReadError("no", status=503)}
+        c.request_scan("test", 21)
+        self.assertEqual((state()[0], state()[2]), (True, True))
+        c.request_scan("test", 21)
+        self.assertEqual((state()[0], state()[2]), (False, False))
 
     def test_the_tick_sees_a_sign_in_cancels_the_scan_and_it_is_due_again_after(self) -> None:
         c = self.scan_setup()

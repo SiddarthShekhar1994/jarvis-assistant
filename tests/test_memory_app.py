@@ -287,7 +287,7 @@ class MemoryTabTests(MemoryAppCase):
         gate = threading.Event()
         app = self.make(GatedProcess(plan(), gate))
         self.type("move my sync to Friday")
-        self.assertTrue(self.c.ask.busy and self.reading.command_bar.input.isReadOnly())
+        self.assertTrue(self.c.ask.busy)
         self.view.input.setText("Saved while Jarvis plans")
         self.view.add_button.click()
         settle()

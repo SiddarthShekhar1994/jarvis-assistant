@@ -59,7 +59,7 @@ from .planner import AskPlanner, ClaudeEngine, GoogleSources, Readiness, Researc
 from .research import forced_question
 from .research_validate import steps_words
 from .routes import ROUTE_MEMORY_FORGET, ROUTE_MEMORY_SAVE, ROUTE_MEMORY_SHOW, ROUTE_PLAN, RouteFlags, route
-from .usage import KIND_BUNDLE, KIND_NUDGE, KIND_PLAN_DAY, KIND_PREP, KIND_RESEARCH, USAGE_FILE, UsageLog
+from .usage import KIND_BUNDLE, KIND_NUDGE, KIND_PLAN_DAY, KIND_PREP, KIND_RESEARCH, USAGE_FILE, UsageLog, cap_words
 
 logger = logging.getLogger(__name__)
 
@@ -203,8 +203,8 @@ def ask_check(config: Config, out: TextIO, *, environ: Mapping[str, str] | None 
                               max_research_per_day=research.max_per_day,
                               max_bundle_per_day=productivity.max_runs_per_day)
     hour, day = usage.counts()
-    out.write(f"  Usage: {hour} of {config.ask.max_per_hour} planner runs this hour, {day} of "
-              f"{config.ask.max_per_day} today\n")
+    out.write(f"  Usage: {hour} planner runs this hour (limit: {cap_words(config.ask.max_per_hour)}), {day} today "
+              f"(limit: {cap_words(config.ask.max_per_day)})\n")
     kinds = [("Ask", "plan"), ("web research", KIND_RESEARCH), ("day plans", KIND_PLAN_DAY),
              ("meeting briefs", KIND_PREP), ("drafts", KIND_NUDGE)]
     per_kind = [(name, usage.counts(kind=kind)[1]) for name, kind in kinds]
@@ -495,7 +495,7 @@ def followups_check(config: Config, out: TextIO, *, sources: Any = None, now: da
     import threading
 
     from ..executor import recipient_history
-    from ..followups import FOLLOWUPS_FILE, HiddenStore, MailScanner, problem_words
+    from ..followups import FOLLOWUPS_FILE, HiddenStore, MailScanner, cut_scope, problem_words
 
     if not config.ask.read_mail:
         out.write("Reading mail is off ([ask] read_mail = false); nothing was scanned.\n")
@@ -520,7 +520,7 @@ def followups_check(config: Config, out: TextIO, *, sources: Any = None, now: da
             continue
         skipped = ", ".join(f"{word.replace('_', ' ')} {count}" for word, count in sorted(report.skipped.items()))
         out.write(f"  {alias}: listed {report.listed}, read {report.fetched} header set(s); {report.waiting} waiting "
-                  f"on you, {report.owed} owed to you; skipped: {skipped or 'none'}"
+                  f"on you, {report.owed} owed to you{cut_scope(report)}; skipped: {skipped or 'none'}"
                   + (f" ({problem_words(report.problem)})" if report.partial else "") + "\n")
     return 0
 

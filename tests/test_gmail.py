@@ -882,6 +882,67 @@ class ReaderTests(SenderTestCase):
             reader.thread("not a thread id")
         self.assertFalse(hasattr(reader, "send"))
 
+    def test_a_day_is_sent_as_the_second_it_starts_on_this_pc(self) -> None:
+        """Gmail starts a date at midnight UTC: "yesterday" ended at 4 pm in California (live, 2026-12-21)."""
+        def start(year: int, month: int, day: int) -> int:
+            return int(datetime(year, month, day).astimezone().timestamp())
+
+        first, last = start(2026, 12, 20), start(2026, 12, 21)
+        reader = self.ready_reader()
+        self.read_service.outcomes = [{"threads": []}, {"threads": []}]
+        reader.search_counted("in:inbox after:2026/12/20 before:2026/12/21")
+        reader.search("in:sent after:2026-12-20")
+        self.assertEqual([call[1]["q"] for call in self.read_service.calls],
+                         [f"in:inbox after:{first} before:{last}", f"in:sent after:{first}"])
+        self.assertEqual(start(2026, 7, 1), int(gmail.local_days("after:2026/7/1").partition(":")[2]))   # summer time too
+        for kept in ('subject:"after:2026/12/20 plan"', "after:2026/02/31", "newer_than:7d", "after:1791200000",
+                     "after:2026/12/201", "from:ana", ""):
+            with self.subTest(query=kept):
+                self.assertEqual(gmail.local_days(kept), kept)
+        self.assertEqual(gmail.local_days("(budget OR plan) -before:2026/12/20"), f"(budget OR plan) -before:{first}")
+
+    def test_search_counted_follows_the_pages_read_only(self) -> None:
+        reader = self.ready_reader()
+
+        def page(first: int, count: int, token: str = "") -> dict[str, Any]:
+            answer: dict[str, Any] = {"threads": [{"id": f"18c0ffee{n:08d}"} for n in range(first, first + count)]}
+            if token:
+                answer["nextPageToken"] = token
+            return answer
+
+        self.read_service.outcomes = [page(0, 100, "p2"), page(100, 1, "p3")]
+        ids, more = reader.search_counted("subject:budget", count_to=100)
+        self.assertEqual((len(ids), more, ids[0], ids[-1]), (100, True, "18c0ffee00000000", "18c0ffee00000099"))
+        (name, first, _), (_, second, _) = self.read_service.calls
+        self.assertEqual((name, first, second["pageToken"], second["maxResults"]), ("threads.list", {
+            "userId": "me", "q": "subject:budget", "maxResults": 100, "includeSpamTrash": False,
+            "fields": "threads(id),nextPageToken"}, "p2", 1))
+        self.read_service.calls.clear()
+        self.read_service.outcomes = [page(0, 7)]                       # all there is: no more
+        self.assertEqual(reader.search_counted("subject:budget", count_to=100), ([f"18c0ffee{n:08d}" for n in range(7)], False))
+        self.assertEqual(len(self.read_service.calls), 1)
+        self.assertEqual(self.flow_results, [])
+
+    def test_search_counted_says_more_from_the_token_never_from_a_short_page(self) -> None:
+        reader = self.ready_reader()
+
+        def page(first: int, count: int, token: str = "") -> dict[str, Any]:
+            answer: dict[str, Any] = {"threads": [{"id": f"18c0ffee{n:08d}"} for n in range(first, first + count)]}
+            if token:
+                answer["nextPageToken"] = token
+            return answer
+
+        # Gmail may answer with short pages and still have more: the pages are followed while a token comes back.
+        self.read_service.outcomes = [page(5 * n, 5, f"p{n + 2}") for n in range(30)]
+        ids, more = reader.search_counted("subject:budget", count_to=100)
+        self.assertEqual((len(ids), more), (gmail.SEARCH_COUNT_PAGES * 5, True))   # the page limit hit with a token left
+        self.assertEqual(len(self.read_service.calls), gmail.SEARCH_COUNT_PAGES)
+        self.read_service.calls.clear()
+        self.read_service.outcomes = [page(0, 5, "p2"), page(5, 3)]               # a short last page with no token: all there is
+        ids, more = reader.search_counted("subject:budget", count_to=100)
+        self.assertEqual((len(ids), more), (8, False))
+        self.assertEqual(self.flow_results, [])
+
     def test_available_follows_the_sign_in(self) -> None:
         self.assertEqual(self.reader().available()[0], PROBLEM_SIGNED_OUT)
         self.write_token(scopes=SCOPES, asked=SCOPES)   # signed in before "gmail_read" was added
@@ -1019,6 +1080,39 @@ class FakeGmailScan(FakeGmailRead):
         return FakeReadRequest(self, name, kwargs)
 
 
+class FakeBatch:
+    """service.new_batch_http_request: each added request's outcome (from the service's outcomes) goes to the
+    callback when it executes; ``fail`` raises for the whole request instead."""
+
+    def __init__(self, service: FakeGmailBatch, callback: Any) -> None:
+        self.service, self.callback, self.added = service, callback, []
+
+    def add(self, request: FakeReadRequest, request_id: str) -> None:
+        self.added.append((request, request_id))
+
+    def execute(self) -> None:
+        self.service.batches.append([request.kwargs["id"] for request, _rid in self.added])
+        if self.service.fail:
+            raise self.service.fail.pop(0)
+        for request, request_id in self.added:
+            outcome = self.service.outcomes.pop(0) if self.service.outcomes else {}
+            self.service.calls.append((request.name, request.kwargs, -1))
+            if isinstance(outcome, BaseException):
+                self.callback(request_id, None, outcome)
+            else:
+                self.callback(request_id, outcome, None)
+
+
+class FakeGmailBatch(FakeGmailScan):
+    def __init__(self) -> None:
+        super().__init__()
+        self.batches: list[list[str]] = []
+        self.fail: list[BaseException] = []
+
+    def new_batch_http_request(self, callback: Any) -> FakeBatch:
+        return FakeBatch(self, callback)
+
+
 class ScanReaderTests(SenderTestCase):
     def reader(self) -> gmail.GmailReader:
         self.read_service = FakeGmailScan()
@@ -1032,6 +1126,62 @@ class ScanReaderTests(SenderTestCase):
         self.bind(confirmed=confirmed)
         return self.reader()
 
+    def batch_reader(self) -> gmail.GmailReader:
+        self.write_token(scopes=SCOPES + [READ_SCOPE], asked=SCOPES + [READ_SCOPE])
+        self.bind()
+        self.read_service = FakeGmailBatch()
+        account = GoogleAccount("work", client_secret_path=self.secret_path, data_dir=self.data_dir,
+                                features=("calendar", "gmail_send", "gmail_read"), bindings=self.bindings,
+                                flow_factory=lambda path, scopes: self, refresh=lambda creds: None)
+        return gmail.GmailReader(account, service_factory=lambda creds: self.read_service)
+
+    def test_many_headers_in_one_batch_request_one_answer_each(self) -> None:
+        reader = self.batch_reader()
+        ids = ["18c0ffee00000001", "18c0ffee00000002", "18c0ffee00000003", "18c0ffee00000004"]
+        self.read_service.outcomes = [{"id": ids[0], "messages": []},
+                                      http_error(404, "Requested entity was not found.", "notFound"),
+                                      http_error(429, "Too many concurrent requests for user.", "rateLimitExceeded"),
+                                      http_error(503, "Backend error", "backendError")]
+        answers = reader.thread_metadata_many([*ids, "bad id!"])
+        self.assertEqual(self.read_service.batches, [ids])              # the bad id never goes out
+        self.assertEqual(answers[0], {"id": ids[0], "messages": []})
+        self.assertEqual([getattr(answer, "status", None) for answer in answers[1:4]], [404, 429, 503])
+        self.assertTrue(gmail.is_rate_limited(answers[2]))
+        self.assertIsInstance(answers[4], gmail.MailReadError)
+        for name, kwargs, _ in self.read_service.calls:
+            self.assertEqual((name, kwargs["format"], kwargs["fields"], kwargs["metadataHeaders"]),
+                             ("threads.get", "metadata", gmail.SCAN_GET_FIELDS, list(gmail.SCAN_HEADERS)))
+        self.assertEqual(self.flow_results, [])
+        self.assertEqual(reader.available(), ("", ""))                   # a 404 or a rate limit refuses nothing
+        with self.assertRaises(ValueError):
+            reader.thread_metadata_many(["18c0ffee00000001"] * (gmail.SCAN_BATCH_MAX + 1))
+
+    def test_a_refused_batch_turns_reading_off_and_answers_every_id(self) -> None:
+        reader = self.batch_reader()
+        self.read_service.fail = [http_error(401, "Invalid Credentials", "authError")]
+        answers = reader.thread_metadata_many(["18c0ffee00000001", "18c0ffee00000002"])
+        self.assertEqual([answer.status for answer in answers], [401, 401])
+        self.assertNotEqual(reader.available()[0], "")
+
+    def test_a_dropped_connection_is_tried_once_more(self) -> None:
+        reader = self.batch_reader()
+        self.read_service.fail = [ConnectionResetError("reset")]
+        self.read_service.outcomes = [{"id": "18c0ffee00000001"}]
+        self.assertEqual(reader.thread_metadata_many(["18c0ffee00000001"]), [{"id": "18c0ffee00000001"}])
+        self.assertEqual(len(self.read_service.batches), 2)
+        self.read_service.fail = [ConnectionResetError("reset"), ConnectionResetError("reset")]
+        answers = reader.thread_metadata_many(["18c0ffee00000001"])
+        self.assertIsInstance(answers[0], gmail.MailNoAnswer)
+        self.assertNotIn("18c0ffee", str(answers[0]))
+
+    def test_a_404_for_the_whole_batch_says_no_thread_is_gone(self) -> None:
+        reader = self.batch_reader()
+        self.read_service.fail = [http_error(404, "Not Found", "notFound")]
+        answers = reader.thread_metadata_many(["18c0ffee00000001", "18c0ffee00000002"])
+        self.assertEqual([type(answer) for answer in answers], [gmail.MailReadError] * 2)
+        self.assertEqual([answer.status for answer in answers], [None, None])   # not a thread's 404: nothing dropped
+        self.assertEqual(len(self.read_service.batches), 1)
+
     def test_scan_ids_send_exactly_the_fixed_requests(self) -> None:
         reader = self.ready()
         self.read_service.outcomes = [
@@ -1041,7 +1191,7 @@ class ScanReaderTests(SenderTestCase):
             {"threads": [{"id": "18c0ffee00000004", "historyId": "904"}]}]
         with self.assertLogs(GMAIL_LOGGER, level="INFO") as logs:
             sent = reader.scan_ids(label="SENT", days=14, max_threads=50)
-            inbox = reader.scan_ids(label="INBOX", days=30, max_threads=100)
+            inbox = reader.scan_ids(label="INBOX", days=200, max_threads=100)
         self.assertEqual(sent, [("18c0ffee00000001", "901"), ("18c0ffee00000002", ""), ("18c0ffee00000003", "903")])
         self.assertEqual(inbox, [("18c0ffee00000004", "904")])
         (_n1, first, retries), (_n2, second, _r2), (_n3, third, _r3) = self.read_service.calls
@@ -1049,8 +1199,8 @@ class ScanReaderTests(SenderTestCase):
                                  "includeSpamTrash": False, "fields": "threads(id,historyId),nextPageToken"})
         self.assertEqual(retries, gmail.READ_RETRIES)
         self.assertEqual((second["pageToken"], second["maxResults"]), ("page2", 48))
-        self.assertEqual(third["q"], "newer_than:14d -category:promotions -category:social -category:forums")
-        self.assertEqual(third["labelIds"], ["INBOX"])   # days clamped to 14
+        self.assertEqual(third["q"], "newer_than:90d -category:promotions -category:social -category:forums")
+        self.assertEqual(third["labelIds"], ["INBOX"])   # days clamped to 90 (a typed question's window)
         for _name, kwargs, _retries in self.read_service.calls:
             self.assertNotIn("snippet", kwargs["fields"])
         text = "\n".join(logs.output)
@@ -1074,6 +1224,53 @@ class ScanReaderTests(SenderTestCase):
         with self.assertLogs(GMAIL_LOGGER, level="INFO"):
             self.assertEqual(len(reader.scan_ids(label="INBOX", days=14, max_threads=20)), 20)
         self.assertEqual(len(self.read_service.calls), 1)
+
+    def test_scan_ids_say_when_more_threads_matched_than_were_listed(self) -> None:
+        reader = self.ready()
+
+        def page(count: int, *, token: str = "", start: int = 0) -> dict:
+            found = {"threads": [{"id": f"18c0ffee{n:08d}", "historyId": str(n)} for n in range(start, start + count)]}
+            return dict(found, nextPageToken=token) if token else found
+
+        repeat = {"threads": page(10)["threads"] + [{"id": "18c0ffee00000000"}, {"id": "bad id!"}]}
+        for name, pages, listed, cut in (
+                ("fewer than the cap", [page(4)], 4, False),
+                ("exactly the cap, nothing more", [page(10)], 10, False),
+                ("the cap with a next page", [page(10, token="page2")], 10, True),
+                ("the cap with items left on the page", [page(11)], 10, True),
+                ("only a repeat and a bad id left", [repeat], 10, False),
+                ("the page limit with a next page", [page(3, token="page2"), page(3, start=3, token="page3")], 6, True),
+                ("the page limit, then nothing more", [page(3, token="page2"), page(3, start=3)], 6, False)):
+            with self.subTest(name=name):
+                self.read_service.outcomes = list(pages)
+                with self.assertLogs(GMAIL_LOGGER, level="INFO"):
+                    found = reader.scan_ids(label="INBOX", days=14, max_threads=10)
+                self.assertEqual((len(found), found.cut), (listed, cut))
+
+    def test_scan_ids_go_on_from_their_token(self) -> None:
+        reader = self.ready()
+
+        def page(start: int, count: int, *, token: str = "") -> dict:
+            found = {"threads": [{"id": f"18c0ffee{n:08d}", "historyId": str(n)} for n in range(start, start + count)]}
+            return dict(found, nextPageToken=token) if token else found
+
+        self.read_service.outcomes = [page(0, 10, token="zq7page"), page(10, 5)]
+        with self.assertLogs(GMAIL_LOGGER, level="INFO") as logs:
+            first = reader.scan_ids(label="INBOX", days=14, max_threads=10)
+            rest = reader.scan_ids(label="INBOX", days=14, max_threads=20, page_token=first.next_page)
+        self.assertEqual((first.cut, first.next_page), (True, "zq7page"))
+        self.assertEqual((rest.cut, rest.next_page), (False, ""))
+        self.assertEqual([thread_id for thread_id, _history in rest], [f"18c0ffee{n:08d}" for n in range(10, 15)])
+        (_n1, one, _r1), (_n2, two, _r2) = self.read_service.calls
+        self.assertNotIn("pageToken", one)
+        self.assertEqual(two, dict(one, pageToken="zq7page", maxResults=20))   # the same request but for these two
+        self.assertNotIn("zq7page", repr(first) + "\n".join(logs.output))
+
+        # Items left on the page: the next page's token would pass over them, so none is given.
+        self.read_service.outcomes = [page(0, 11, token="zq7page")]
+        with self.assertLogs(GMAIL_LOGGER, level="INFO"):
+            over = reader.scan_ids(label="INBOX", days=14, max_threads=10)
+        self.assertEqual((over.cut, over.next_page), (True, ""))
 
     def test_thread_metadata_never_asks_for_a_body_or_a_snippet(self) -> None:
         reader = self.ready()

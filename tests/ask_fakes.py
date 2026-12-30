@@ -14,7 +14,7 @@ from typing import Any
 from briefing_reader.ask import cli
 from briefing_reader.ask.context import AccountInfo
 from briefing_reader.gcal import EventBrief, Guest
-from briefing_reader.gmail import MailReadError
+from briefing_reader.gmail import MailReadError, ScanIds
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "ask"
 HELP_TEXT = (FIXTURES / "help_2.1.293.txt").read_text(encoding="ascii")
@@ -279,6 +279,31 @@ class FakeReader:
             return ids[:max_threads]
         return self.found[:max_threads]
 
+    def search_counted(self, query: str, *, count_to: int = 100) -> tuple[list[str], bool]:
+        """The ids of up to ``count_to`` matches and whether there were more (gmail.GmailReader's); recorded like search."""
+        ids = self.search(query, max_threads=count_to + 1)
+        return ids[:count_to], len(ids) > count_to
+
+    def list_messages(self, query: str, *, max_results: int) -> tuple[list[tuple[str, str]], int]:
+        """(message id, thread id) of the newest inbox messages of ``threads``, newest first, and how many there are
+        (gmail.GmailReader's); the query is recorded like search, its dates are not applied."""
+        self.searches.append(query)
+        if self.error is not None:
+            raise self.error
+        inbox = sorted((message for data in self.threads.values() for message in data["messages"]
+                        if "INBOX" in message["labelIds"]), key=lambda message: int(message["internalDate"]),
+                       reverse=True)
+        return [(message["id"], message["threadId"]) for message in inbox[:max_results]], len(inbox)
+
+    def message_metadata(self, message_id: str) -> dict:
+        """One message of ``threads`` with its headers only."""
+        self.reads.append(message_id)
+        for data in self.threads.values():
+            for message in data["messages"]:
+                if message["id"] == message_id:
+                    return dict(message, payload={"headers": message["payload"]["headers"]})
+        raise MailReadError("Gmail has no such message", status=404)
+
     def thread(self, thread_id: str) -> dict:
         self.reads.append(thread_id)
         if thread_id not in self.threads:
@@ -371,7 +396,8 @@ class FakeScanReader(FakeReader):
     metadata JSON (listed under a label when one of its messages has it; newest first), ``confirmed`` the
     confirmed bound address ("" = not scanned, ``problem_word`` says why), ``own`` the send-as addresses,
     ``errors`` thread id (or "list:<label>", or "own" for the own-address read) -> an exception raised
-    once. Every request is recorded."""
+    once. A list asked on from a ``next_page`` goes on from there; ``listing_ends``: nothing more comes of it
+    and there is still more (Gmail's page limit), so such a list stays cut. Every request is recorded."""
 
     def __init__(self, alias: str, threads: Mapping[str, dict] | None = None, *, meta: Mapping[str, dict] | None = None,
                  confirmed: str = "me@example.edu", problem_word: str = "", own: Sequence[str] = (),
@@ -385,12 +411,15 @@ class FakeScanReader(FakeReader):
         self.identity = identity
         self.errors = dict(errors or {})
         self.lists: list[tuple[str, int, int]] = []
+        self.tokens: list[str] = []          # the page token of each list request ("" = from the newest)
+        self.listing_ends = False
         self.gets: list[str] = []
         self.own_calls = 0
         self.log_name = f"Gmail reading ({alias})"
 
-    def scan_ids(self, *, label: str, days: int, max_threads: int) -> list[tuple[str, str]]:
+    def scan_ids(self, *, label: str, days: int, max_threads: int, page_token: str = "") -> ScanIds:
         self.lists.append((label, days, max_threads))
+        self.tokens.append(page_token)
         error = self.errors.pop(f"list:{label}", None)
         if error is not None:
             raise error
@@ -401,7 +430,13 @@ class FakeScanReader(FakeReader):
                 newest = max(int(message.get("internalDate") or 0) for message in messages)
                 found.append((newest, thread_id, str(data.get("historyId", ""))))
         found.sort(reverse=True)
-        return [(thread_id, history) for _newest, thread_id, history in found[:max_threads]]
+        if page_token and self.listing_ends:
+            return ScanIds(cut=True, next_page=page_token)
+        start = int(page_token or 0)
+        end = start + max_threads
+        cut = len(found) > end
+        return ScanIds([(thread_id, history) for _newest, thread_id, history in found[start:end]],
+                       cut=cut, next_page=str(end) if cut else "")
 
     def thread_metadata(self, thread_id: str) -> dict:
         self.gets.append(thread_id)
@@ -427,6 +462,38 @@ class FakeScanReader(FakeReader):
 
     def identity_key(self) -> str:
         return self.identity
+
+
+class QuotaScanReader(FakeScanReader):
+    """FakeScanReader with gmail.GmailReader.thread_metadata_many and Gmail's quota: a header read beyond ``limit`` in
+    any 60 s of ``clock`` (seconds) is refused (429), and a refused one counts too. ``read``: the threads whose headers
+    were given, ``refused``: how many reads were not."""
+
+    def __init__(self, *args, clock: Callable[[], float], limit: int = 150, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.clock = clock
+        self.limit = limit
+        self.asked: list[float] = []
+        self.read: list[str] = []
+        self.refused = 0
+
+    def _answer(self, thread_id: str):
+        now = self.clock()
+        self.asked.append(now)
+        if sum(1 for at in self.asked if now - at < 60) > self.limit:
+            self.refused += 1
+            return MailReadError("Gmail is limiting requests right now; try again later", status=429)
+        self.read.append(thread_id)
+        return self.meta[thread_id]
+
+    def thread_metadata(self, thread_id: str) -> dict:
+        answer = self._answer(thread_id)
+        if isinstance(answer, MailReadError):
+            raise answer
+        return answer
+
+    def thread_metadata_many(self, ids):
+        return [self._answer(thread_id) for thread_id in ids]
 
 
 Clock = Callable[[], datetime]

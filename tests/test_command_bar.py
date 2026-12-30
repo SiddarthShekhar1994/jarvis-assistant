@@ -71,15 +71,19 @@ class CommandBarTests(unittest.TestCase):
         self.bar.button.click()
         self.assertEqual(self.submitted, ["block two hours on Tuesday"])
 
-    def test_while_running_the_field_is_read_only_and_the_button_cancels(self) -> None:
+    def test_while_running_enter_holds_the_words_and_the_button_cancels(self) -> None:
+        following: list[str] = []
+        self.bar.nextRequested.connect(following.append)
         self.type("move my sync")
         self.bar.set_running(True)
         self.assertTrue(self.bar.is_running())
-        self.assertTrue(self.bar.input.isReadOnly())
+        self.assertFalse(self.bar.input.isReadOnly())              # what is typed meanwhile is never lost
+        self.assertEqual(self.bar.held(), "")
         self.assertEqual(self.bar.button.text(), hud.CANCEL_BUTTON_TEXT)
         self.assertEqual(self.bar.button.variant(), hud.DENY)
         QTest.keyClick(self.bar.input, Qt.Key.Key_Return)
-        self.assertEqual(self.submitted, [])           # Enter never starts a second request
+        self.assertEqual(self.submitted, [])           # Enter never starts a second request ...
+        self.assertEqual((following, self.bar.held()), (["move my sync"], "move my sync"))   # ... it waits its turn
         self.bar.button.click()
         self.assertEqual(self.cancelled, [1])
         self.bar.set_cancel_enabled(False)             # on its way: a second click does nothing
@@ -155,7 +159,7 @@ class CommandBarTests(unittest.TestCase):
         self.assertEqual(self.bar.input.text(), "")
         self.type("block two hours on Tuesday")
         self.assertTrue(self.bar.take_request("block two hours on Tuesday"))
-        self.bar.set_running(True)                                         # read only while it runs
+        self.bar.set_running(True)
         QTest.keyClick(self.bar.input, Qt.Key.Key_Up)
         self.assertEqual(self.bar.input.text(), "")
         self.bar.set_running(False)
@@ -360,10 +364,10 @@ class ReadingScreenTests(unittest.TestCase):
         settle()
         self.assertEqual(bar.input.text(), "move it ")
         self.assertEqual(self.toggles, [])
-        bar.set_running(True)                         # read only: Space types nothing and plays nothing
+        bar.set_running(True)                         # a space there too (the next question), and nothing plays
         QTest.keyClick(bar.input, Qt.Key.Key_Space)
         settle()
-        self.assertEqual((bar.input.text(), self.toggles), ("move it ", []))
+        self.assertEqual((bar.input.text(), self.toggles), ("move it  ", []))
         self.reading.setFocus(Qt.FocusReason.OtherFocusReason)
         settle()
         QTest.keyClick(self.reading, Qt.Key.Key_Space)

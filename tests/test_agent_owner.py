@@ -212,7 +212,8 @@ class MailTests(Base):
     def test_live_warns_of_it_with_no_word_of_it(self) -> None:
         _bench, result = self.holding_a_key()
         self.assertTrue(result.warn)
-        self.assertEqual(dict(result.fields)["Left out"], "2 values left out: what looks like a key or a password")
+        self.assertEqual(dict(result.fields)["Left out"],
+                         "2 values left out: what looks like a code, a card number, a key or a password")
         shown = " ".join([result.note, *(value for _label, value in result.fields)])
         for word in ("Hunter2", "OPENSSH", "Ravenscar", "new key"):
             self.assertNotIn(word, shown)

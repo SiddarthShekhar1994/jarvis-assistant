@@ -215,6 +215,16 @@ class FetchTests(FetchCase):
         fetcher, _runner = self.fetcher(good_stream("x " * 9000))
         self.assertEqual(len(fetcher.fetch(URL, QUESTION, self.call())), 12_000)
 
+    def test_codes_and_cards_go_before_the_answer_is_cut(self) -> None:
+        answer = "x" * 11_990 + "\ncard 4111 1111 1111 1111\nYour code is 482913"
+        fetcher, _runner = self.fetcher(good_stream(answer))
+        text = fetcher.fetch(URL, QUESTION, self.call())
+        self.assertNotIn("4111", text)
+        fetcher, _runner = self.fetcher(good_stream("Sign in: your code is 482913. Order number 7731."))
+        text = fetcher.fetch(URL, QUESTION, self.call())
+        self.assertNotIn("482913", text)
+        self.assertIn("Order number 7731", text)
+
     def test_failure_is_a_plain_error_not_an_exception(self) -> None:
         for stream in (good_stream("FAILED: the site refused it"), [init_line(), call_line(), result_line("", is_error=True)],
                        [init_line(), call_line(), result_line("", subtype="error_during_execution")], [init_line()], []):

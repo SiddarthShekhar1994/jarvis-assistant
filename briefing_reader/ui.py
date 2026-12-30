@@ -128,7 +128,8 @@ from . import (alive, approvals_view, batch, brief_view, briefing_view, context_
                standing_view, states_view, transcript_view, voice_approve, voice_fx)
 from . import (act_default, autonomy, autonomy_log, calendar_auto, canvas_view, career, career_daily, career_done,
                desk_view, digest,
-               overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan, trust)
+               go_links, hackathons, next_up_ui, overrides, owner_rules, signin_watch, todo_auto, todo_done, todo_notion, todo_rescan,
+               trust, week_ledger, weekly_review_ui)
 from . import dock as dock_mod
 from .standing import inbox as inbox_run
 from . import holo, home, hud, window_chrome
@@ -205,6 +206,7 @@ from .agenda import (
     event_rows,
     events_in_window,
     extract_deadlines,
+    is_meeting,
     merge_deadlines,
     ordered_events,
 )
@@ -380,6 +382,8 @@ from .persona import (
     nudge_waiting_text,
     followups_activity,
     followups_confirm_text,
+    followups_cut_empty,
+    followups_i_owe_text,
     followups_not_started_text,
     followups_read_off_text,
     followups_meta,
@@ -1612,6 +1616,7 @@ class ReadingView(QWidget):
         self._board_held = False                  # part 5c: a Clear's Bring back is offered: the desk stays for it
         self._frame_lit = False                   # part 5c: a frame is lit (every ring's core glow halves)
         self._board_big = False                   # part 5c: a frame is open big (the view spans both columns)
+        self._week_on = False                     # the CALENDAR screen (a layer over the whole canvas) is up
         self._chrome_dim = 1.0                    # part 5c: the Dock and the header's strength (open big: 0.2)
         self._chrome_effects: list[Any] = []
         self._chrome_anim: Any = None
@@ -2940,8 +2945,17 @@ class ReadingView(QWidget):
         """A frame is open big (part 5c): the board's view covers the conversation, so F6 skips it. On the canvas the
         offer's or the error's tile hides meanwhile: it never covers the big frame (canvas part 5B)."""
         self._board_big = bool(big)
+        self._sync_side_cover()
+
+    def set_week_on(self, on: bool) -> None:
+        """The CALENDAR screen is up or gone (week_ui): it fills the frames' area, so the offer's or the error's tile - a native
+        widget, which a page cannot draw under - hides meanwhile, as it does for a frame open big."""
+        self._week_on = bool(on)
+        self._sync_side_cover()
+
+    def _sync_side_cover(self) -> None:
         if self._canvas_page is not None:
-            self._canvas_page.set_side_covered(self._board_big and self._canvas)
+            self._canvas_page.set_side_covered(self._canvas and (self._board_big or self._week_on))
 
     def board_big(self) -> bool:
         return self._board_big
@@ -5508,6 +5522,7 @@ FOLLOWUPS_ON = "followups:on"
 FU_CONFIRM_LINK = "fu-confirm:"         # + an opaque counter: confirm that account's Google account
 FU_SIGN_IN_LINK = "fu-signin:"          # + an opaque counter: sign that account in again
 _FU_SIGN_IN_PROBLEMS = frozenset({"identity", "unreadable", "refused", "stopped"})   # their fix: Sign in
+FOLLOWUPS_ANSWER_WITHIN = timedelta(minutes=3)   # "I'm checking your mail headers now" is followed up no later
 NUDGE_LINK = "nudge:"                   # + an opaque counter: Draft a nudge (a brief's "owes you an answer")
 NUDGE_WORDS_LINK = "nudge-words:"       # + an opaque counter: Tell Jarvis what to say (a draft's question)
 FOLLOWUP_MENU_DRAFT = {"waiting": "Draft a reply", "owed": "Draft a nudge"}
@@ -6726,6 +6741,20 @@ def _live_exec_finished(task: Any, action: ProposedAction, outcome: Any) -> None
 
 
 @dataclasses.dataclass
+class _FollowupsAwaited:
+    """A typed follow-up question answered "I'm checking your mail headers now": answered for real once its scan lands
+    (memory only, never logged)."""
+
+    text: str = dataclasses.field(repr=False)
+    days: int | None                         # its time window, as asked
+    window: tuple[int, datetime] | None      # the controller's window then (ProductivityController.typed_window)
+    asked_at: datetime
+    requests: int                            # AskController.requests then
+    moved_on: bool = False                   # an Ask's run started since
+    restarted: bool = False                  # the scan that landed was not the one for it: one more was started
+
+
+@dataclasses.dataclass
 class _SayStream:
     """One Ask's say as it is written (memory only, never logged): its run, what the band shows of it, what Jarvis began
     saying the moment it was whole ("" when nothing was) and whether it is whole."""
@@ -6946,6 +6975,9 @@ class AppController(QObject):
             action_store = ActionStore(config.data_dir / ACTIONS_FILE)
         self._store = action_store
         self._todo_done = todo_done.TodoDoneStore(Path(config.data_dir) / todo_done.TODO_DONE_FILE)   # ticked deadlines
+        self.week_ledger = week_ledger.WeekLedger(config.data_dir)   # ticks and Schedule blocks for the weekly review (week_ledger.py)
+        self.weekly_review_shown: Any = None       # the weekly_review.Review the Now group's "Week in review" frame draws (None: no frame)
+        self.weekly_review_events: Any = None      # next week's calendar events for that frame's Schedule times (None: none offered)
         # The Notion to-do database ([todo] notion_database; todo_notion): its last good read, the ticks not sent yet. None
         # while the setting is empty: nothing of it exists then and the list is the page's and the calendar's.
         self._tn_db = str(getattr(getattr(config, "todo", None), "notion_database", "") or "")
@@ -6958,6 +6990,10 @@ class AppController(QObject):
         # while no database is set (nothing of it exists then).
         self._ta: todo_auto.Ledger | None = (
             todo_auto.Ledger(Path(config.data_dir), self._tn_db) if self._tn_db else None)
+        # Next up part 1b: the link of the card a row was made from, kept here (never in Notion) so the row's Go opens it.
+        self._tl: go_links.NotionLinkStore | None = go_links.NotionLinkStore(config.data_dir) if self._tn_db else None
+        self.next_up = next_up_ui.NextUp(self, config.data_dir)   # Later and Schedule on the board's NEXT UP rows (next_up_ui.py)
+        self._next_up_keys: frozenset[str] | None = None   # the titles the canvas's NEXT UP frame lists now (None: it is not up)
         self._ta_busy = False                      # a worker is adding rows
         self._ta_flight: set[str] = set()          # card ids whose row is being added
         self._ta_failed: dict[str, float] = {}     # card id -> time.monotonic() it may be tried again (its card shows)
@@ -7022,6 +7058,7 @@ class AppController(QObject):
         self._ca_pending = False                  # a scan of the cards for ones to carry out is queued
         self._ca_inflight: dict[str, str] = {}     # card id -> the autonomy kind Jarvis is carrying it out under
         self._ca_auto = ""                         # the card _ca_go is approving itself right now (its LIVE step says so)
+        self._board_cards: set[str] = set()        # calendar cards a board press asked for (NEXT UP's Schedule, a Keep): no switch to LIVE
         self._calendars: dict[str, Any]
         self._senders: dict[str, Any]
         self._google_accounts: dict[str, Any] = {}   # build_accounts' (no factories): shared by Ask's readers
@@ -7054,6 +7091,8 @@ class AppController(QObject):
         self._init_memory_state()
         self.ask: Any = self._create_ask(ask_factory)   # ask_ui.AskController, or None while [ask] is off
         self.instant: Any = self._create_instant()      # [instant]: Jarvis's own answers and timers, or None
+        if self.ask is not None:
+            self.ask.set_next_up_gate(self._words_gate)   # "weekly review" (review_say), then "do the survey tonight at 8" (next_up_say)
         self._create_memory()                           # the productivity bundle's memory (needs Ask)
         self.productivity: Any = self._create_productivity()   # the bundle's day read and offers (needs Ask)
         self.meetings: Any = self._create_meetings()    # [meetings]: the meeting recorder, or None while it is off
@@ -7073,9 +7112,16 @@ class AppController(QObject):
         self.standing: Any = self._create_standing()    # [standing]: the Agents screen and its cards, or None
         self.capture: Any = self._create_capture()      # build plan item 3: drops, pastes and the CAPTURE cards
         self.docs: Any = self._create_docs()            # build plan item 5: [docs] documents and datasheets, or None
+        self.hackathons: Any = hackathons.Hackathons(self)   # the Hackathons frame's data and its Not for me (hackathons.py)
         self.settings_ui: Any = self._create_settings()   # Windows settings by recipe: the card in Now (settings_ui)
         self.coder_ui: Any = self._create_coder()       # "Jarvis codes for you": the CODE screen's wiring (coder_ui)
         self.meeting_live: Any = self._create_meeting_live()   # [meetings] live: the MEETING screen's call (meeting_live_ui)
+        self.week_ui: Any = self._create_week()         # the CALENDAR screen: the week from today (week_ui), or None
+        # The weekly review (weekly_review_ui.py): on the 30-second tick the Sunday frame comes up (and goes at Monday 04:00);
+        # "weekly review" typed or said asks for it (review_say, the Ask gate below).
+        self.weekly_review: Any = weekly_review_ui.WeeklyReviewController(
+            self, marks=weekly_review_ui.Marks(Path(config.data_dir) / weekly_review_ui.MARKS_FILE), inline=PROD_INLINE, parent=self)
+        self._digest_timer.timeout.connect(self._weekly_review_tick)
         self.window.reading.set_find_actions(self.productivity is not None)   # offers' links in the Find list
         # Jarvis's own voice: silent unless injected; start() builds the real one ([assistant] speak).
         self._voice_injected = voice_factory is not None
@@ -7229,6 +7275,7 @@ class AppController(QObject):
         # When the current run began waiting: freshness is judged against that day
         # too, so a PM briefing that was fresh at 23:42 is still fresh at 00:12.
         self._run_started = self._now()
+        self._launched_at = self._run_started    # start(): a call holds an arrival from this or the run's start
         self._logged_fetch = ""                  # content key / error last written to the activity log
         self._logged_error = ""
 
@@ -7794,6 +7841,7 @@ class AppController(QObject):
     def start(self) -> None:
         logger.info("Controller starting (launch: %s, expected run: %s, read immediately: %s)",
                     self.launch, self.expected_run or "any", self.launch == LAUNCH_READ)
+        self._launched_at = self._now()
         self._run_started = self._scheduled_start(self.expected_run)
         self._audio_dir = self._prepare_audio_dir()
         self._store.prune()
@@ -8653,8 +8701,11 @@ class AppController(QObject):
         now = self._now()
         kept = [card for card in cards if not (card.kind == OPEN and not self._store.is_decided(card.id)
                                                and self._al.retired(card.id, now))]
-        if len(kept) != len(cards):
-            logger.info("%d \"Open\" card(s) first shown over a day ago are no longer shown", len(cards) - len(kept))
+        retired = frozenset(card.id for card in cards) - frozenset(card.id for card in kept)
+        if retired and retired != getattr(self, "_retired_logged", frozenset()):
+            # Said once per change: the 5-minute refresh logged the same "12" ~200 times a day (bug hunt E-B5).
+            logger.info("%d \"Open\" card(s) first shown over a day ago are no longer shown", len(retired))
+        self._retired_logged = retired if retired else getattr(self, "_retired_logged", frozenset())
         return kept
 
     def _seen_stamp(self) -> None:
@@ -10023,7 +10074,8 @@ class AppController(QObject):
         self._hints.pop(action.id, None)
         self._result_notes.pop(action.id, None)
         task = self._live_action_task(action)
-        self._live_auto_open(_live.TASK_ACTION, task.id)
+        if action.id not in self._board_cards:      # (a block the owner asked for on the board stays on the board: the toast says it)
+            self._live_auto_open(_live.TASK_ACTION, task.id)
         self._jobs[action.id] = _STAGE_WORKING
         self._running[action.id] = (action, True)
         logger.info("Approved action %s (%s, %s): carrying it out now", action.id, action.kind,
@@ -10252,6 +10304,8 @@ class AppController(QObject):
         self._jobs.pop(action_id, None)
         if getattr(self, "instant", None) is not None:
             self.instant.forget_calendar()               # round 2: an Undo may have changed a calendar
+        if getattr(self, "week_ui", None) is not None:
+            self.week_ui.forget_calendar()               # the CALENDAR screen reads its week again (its cache is old now)
         offer = self._undos.get(action_id)
         action = offer.action if offer is not None else self._shown(action_id)
         status = getattr(outcome, "status", "")
@@ -10262,6 +10316,7 @@ class AppController(QObject):
             own = done is not None and not done.undone and not done.failed    # Jarvis did it by itself
             self._undos.pop(action_id, None)
             self._carried.pop(action_id, None)
+            self.next_up.on_card_undone(action_id)           # a Schedule block undone is not one the weekly review counts
             self._hints[action_id] = UNDONE_NOTES.get(action.kind, "Undone.")
             self._activity(hud.TAG_STOP, f"Undone: {_action_phrase(action)}",
                            f"{kind_label(action).upper()} {DOT} {UNDO_GONE_SUB.get(action.kind, 'undone')}")
@@ -10385,14 +10440,17 @@ class AppController(QObject):
             if target is None:                         # not a page of its last read (or the cache), or as it is asked
                 return False
             logger.info("A Notion to-do was %s on the board", "ticked" if done else "un-ticked")
+            self._ledger_tick(key, "notion", getattr(self._tn.row(page_id), "title", ""), bool(done))
             self._tn_request(query=False)
             return True
         if key.startswith(DEADLINE_KEY_PREFIX):
             now = self._now()
-            if key not in {deadline_key(item.title, item.due, now) for item in self._merged_deadlines}:
+            titles = {deadline_key(item.title, item.due, now): item.title for item in self._merged_deadlines}
+            if key not in titles:
                 return False
             logger.info("A deadline was %s on the board", "ticked" if done else "un-ticked")
             self._todo_done.set(key, bool(done))
+            self._ledger_tick(key, "deadline", titles[key], bool(done))
             return True
         action = self._current(key)
         if action is None or action.kind != TODO or key in self._jobs or key in self._undos:
@@ -10404,12 +10462,54 @@ class AppController(QObject):
         if not changed:
             return False
         logger.info("Action %s %s on the board", key, "ticked" if done else "un-ticked")
+        self._ledger_tick(key, "card", _activity_title(action), bool(done))
         self._hints.pop(key, None)
         self._show_card_state(key)
         if done:
             self._activity(hud.TAG_DONE, f"Done: {_activity_title(action)}", kind_label(action).upper())
         self._refresh_actions_ui()
         return True
+
+    def _ledger_tick(self, key: str, kind: str, title: str, done: bool) -> None:
+        """The weekly review's tick ledger (week_ledger.py): a tick is kept, an un-tick removes it; never raises. A tick Notion
+        refuses later stays here (nothing calls this for the revert)."""
+        if done:
+            week_ledger.note(self.week_ledger, "tick", key, kind, title)
+        else:
+            week_ledger.note(self.week_ledger, "untick", key)
+
+    def show_weekly_review(self, review: Any, events: Any = None) -> None:
+        """Hold ``review`` (weekly_review.Review) so the Now group draws its "Week in review" frame, which is brought up at once (and
+        comes back if the owner had closed the one before). ``events``: next week's calendar events (gcal.EventBrief), for the free
+        times of a slipped row's Schedule; None: none offered (Pick a time still is). Part 4 builds the review and decides when; the
+        frame only draws what is held. Never raises."""
+        self.weekly_review_shown = review
+        self.weekly_review_events = list(events) if events is not None else None
+        if review is not None:
+            logger.info("Weekly review: a review is shown (%d slipped)", len(getattr(review, "slipped", ()) or ()))
+        self._tell_now_group("review_changed")
+
+    def close_weekly_review(self, refresh: bool = True) -> None:
+        """The owner closed the "Week in review" frame (or part 4 puts it away): nothing is held and the ledger notes that this week's
+        review was closed, so it is not shown again for that week. ``refresh``: the Now group is told (False from the group's own sync, which
+        has taken the frame away already). Never raises."""
+        review, self.weekly_review_shown, self.weekly_review_events = self.weekly_review_shown, None, None
+        if review is None:
+            return
+        if not getattr(review, "partial", False):       # (a "week so far" is not the week's review: the Sunday one still comes)
+            week_ledger.note(self.week_ledger, "close_review", review.week_start)
+        logger.info("Weekly review: closed")
+        if refresh:
+            self._tell_now_group("refresh")
+
+    def _tell_now_group(self, method: str) -> None:
+        try:
+            desk = getattr(getattr(self, "look", None), "desk", None)
+            now = getattr(getattr(desk, "canvas", None), "now", None)
+            if now is not None:
+                getattr(now, method)()
+        except Exception as exc:  # noqa: BLE001 - the Now group's next sync draws it
+            logger.debug("Weekly review: the Now group was not told (%s)", type(exc).__name__)
 
     def deny_action(self, action_id: str) -> None:
         if self._decision_click_too_soon() or self._locked_out(action_id):
@@ -10905,6 +11005,8 @@ class AppController(QObject):
         writes_running = running[1] if running is not None else bool(action is not None and action.carried)
         if getattr(self, "instant", None) is not None and not getattr(action, "sends_mail", False):
             self.instant.forget_calendar()               # round 2: a card changed a calendar: read it again next time
+        if getattr(self, "week_ui", None) is not None and not getattr(action, "sends_mail", False):
+            self.week_ui.forget_calendar()               # the CALENDAR screen: its week is read again from Google
         if writes_running and action is not None and not _adds_event(action):
             self._carried_result(action, result, error, status)
         else:   # the worker saved the result itself (writes_running)
@@ -10936,11 +11038,89 @@ class AppController(QObject):
         self._batch_result(action_id, result, error, status)
         own = self._ca_inflight.pop(action_id, None)
         ok = result is not None and error is None and status in (STATUS_CREATED, STATUS_EXISTS, STATUS_SENT)
+        self._next_up_result(action_id, ok)
         if own is not None:
             self._ca_finished(action_id, action, status, ok)
         elif ok and action is not None:
             self._tr_note(action, "approve")         # the owner's click went through
         self._ca_schedule()          # the next card that may go by itself goes now (one at a time)
+
+    def _words_gate(self, text: str, spoken: bool) -> bool:
+        """The Ask bar's first words gate: "weekly review" (review_say), then Later / Schedule of a NEXT UP row (next_up_say). The two
+        read different words, so the order only saves time. False: an ordinary Ask."""
+        return self._review_say(text, spoken) or self._next_up_say(text, spoken)
+
+    def _review_say(self, text: str, spoken: bool) -> bool:
+        """"weekly review", "how was my week", "review last week" (review_say): the review is made now on any day and put on the board
+        (weekly_review_ui.ask); its one line, "Week so far: ..." while the week is not over, goes to the conversation, the bar and (when
+        replies are spoken) the voice. No planner run, no Claude. False: the words are an ordinary Ask. Never logged: the words."""
+        from . import review_say
+
+        controller = getattr(self, "weekly_review", None)
+        found = review_say.parse(text)
+        if found is None or controller is None or self.state == STATE_QUITTING:
+            return False
+
+        def answer(review: Any, line: str) -> None:
+            reply = line if review is not None and line else review_say.FAILED_LINE
+            self._jarvis(reply)
+            if self.ask is not None:
+                self.ask.show_note(reply, hud_text=reply)
+            if self.config.assistant.speak_replies:
+                self._say(KIND_RESULT, reply)
+
+        self._you(text)
+        if not controller.ask(answer, last=found.last):
+            answer(None, "")
+        return True
+
+    def _say_review(self, text: str, key: str) -> bool:
+        """The weekly review's one spoken line (weekly_review_ui): a chat line too, so it is in the conversation."""
+        self._jarvis(text, tone=hud.TONE_IDLE, context=False)
+        return self._say(KIND_NOTICE, text, key=key)
+
+    def _weekly_review_tick(self) -> None:
+        """Every DIGEST_TICK_MS: the weekly review's own check (weekly_review_ui.tick); never raises."""
+        controller = getattr(self, "weekly_review", None)
+        if controller is None or self.state != STATE_READING or self._shut_down:
+            return
+        controller.tick()
+
+    def _next_up_say(self, text: str, spoken: bool) -> bool:
+        """Typed or said Later / Schedule of a NEXT UP row, or its "undo" (ask_ui's next-up gate; next_up_ui.NextUp.say): the one
+        line goes to the conversation, the bar and (when replies are spoken) the voice, the board's toast says it with the Later's
+        Undo and the Now group is drawn again. Never approves anything: a calendar card follows [autonomy] and the owner's rules as
+        a board click would. False: the words are an ordinary Ask. Never logged: the words."""
+        if self.state == STATE_QUITTING:
+            return False
+        desk = getattr(getattr(self, "look", None), "desk", None)
+        rows = desk.next_up_rows if desk is not None else (lambda: [])
+        reply = self.next_up.say(text, rows, spoken=spoken)
+        if reply is None:
+            return False
+        self._you(text)
+        self._jarvis(reply.text)
+        if self.ask is not None:
+            self.ask.show_note(reply.text, hud_text=reply.text)
+        if self.config.assistant.speak_replies:
+            self._say(KIND_RESULT, reply.text)
+        if desk is not None:
+            if reply.toast:
+                desk.toast(reply.toast, reply.undo)
+            desk._refresh_now()  # noqa: SLF001
+        return True
+
+    def _next_up_result(self, action_id: str, ok: bool) -> None:
+        """A calendar card's call is in: when it is the block a NEXT UP row's Schedule asked for, the board's toast says so (with
+        the card's own Undo) and the row shows its mark. Never raises."""
+        try:
+            outcome = self.next_up.on_card_result(action_id, ok)
+            desk = getattr(getattr(self, "look", None), "desk", None)
+            if outcome is not None and desk is not None:
+                desk.toast(outcome.text, outcome.undo)
+                desk._refresh_now()  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001 - the card's own result is what matters
+            logger.debug("Next up: a block's result was not told (%s)", type(exc).__name__)
 
     def _calendar_result(self, action_id: str, action: ProposedAction | None, result: ExecResult | None,
                          error: ExecError | None, status: str, *, saved: bool = False) -> None:
@@ -11449,6 +11629,8 @@ class AppController(QObject):
         if mine:
             self._rescan_answered(todo_rescan.SOURCE_CALENDAR, ok=not problem)
         self.rundown.inputs_landed()     # a rundown waiting for the calendar (or made before it) goes on
+        if not problem:
+            self.rundown.remake_offline(sure=False)      # the network is back: Claude may be too
 
     def rundown_calendar_pending(self, *, ask: bool) -> bool:
         """The window's first calendar read has not landed yet (rundown_ui waits a few seconds for it): ``ask``
@@ -11845,6 +12027,7 @@ class AppController(QObject):
         if ledger is None:
             return
         entry = ledger.record(action_id, result.page_id, result.title, self._now())
+        self._ta_keep_link(card, result.page_id)
         if self._tn is not None:                 # the To-dos frame shows the row now, and its box ticks
             self._tn.add_row(todo_notion.NotionTodo(result.page_id, result.title, todo_notion.STATUS_NOT_STARTED,
                                                     result.due, server=todo_notion.STATUS_NOT_STARTED))
@@ -11856,6 +12039,18 @@ class AppController(QObject):
             self._ta_show_added(card, entry, fresh=True)
         self._set_actions(self._merged_actions())
         self._refresh_actions_ui()
+
+    def _ta_keep_link(self, card: ProposedAction | None, page_id: str) -> None:
+        """The row Jarvis just made keeps the link of the card it came from (the card's own, else the briefing item's of the
+        same title), so its Go opens that place. Kept on this PC only; nothing of it is sent to Notion."""
+        if card is None or self._tl is None:
+            return
+        try:
+            link = go_links.todo_go(self, go_links.GoLinks()).card_link(card)
+            if link and self._tl.remember(page_id, link):
+                logger.info("A to-do's link was kept for its Go")
+        except Exception as exc:  # noqa: BLE001 - a row without a kept link: its Go falls back
+            logger.debug("A to-do's link was not kept (%s)", type(exc).__name__)
 
     def _ta_undo(self, action_id: str, offer: _UndoOffer) -> None:
         """The Undo of a to-do Jarvis added: archive its page (Notion's trash), on a thread of its own."""
@@ -12996,8 +13191,9 @@ class AppController(QObject):
                                           blocked=self._ask_blocked, calendars=self._calendars, live=self.live,
                                           route_flags=self._route_flags, memory=self._memory_given,
                                           mode_inputs=self._mode_inputs, desktop_request=self._desktop_request,
-                                          conversation=self._conversation_turns,
+                                          conversation=self._conversation_turns, followups=self._ask_followups,
                                           parent=self)
+        controller.set_next_wait(self._ask_next_waits)
         controller.busyChanged.connect(self._on_ask_busy)
         controller.outcomeReady.connect(self._on_ask_outcome)
         controller.askStarted.connect(self._on_ask_started)
@@ -13042,6 +13238,27 @@ class AppController(QObject):
             context = None
         return context, [action.id for action in page_cards]
 
+    def _ask_followups(self, text: str) -> Any:
+        """The follow-up list's rows for an Ask about replies / follow-ups (ask.followup_block.FollowupsContext): the
+        very rows the follow-up frame shows, narrowed by a typed time window ("last 3 weeks": followup_window, in code).
+        It starts no scan and sets no window; None while [ask] read_mail is off. GUI thread."""
+        from .ask.followup_block import followups_context
+        from .followup_window import window_days
+
+        if not self.config.ask.read_mail:   # [ask] read_mail off: Jarvis reads no mail, so no list of it either
+            return None
+        controller = self.productivity
+        now = self._now()
+        days = window_days(text, now)
+        if controller is None:
+            return followups_context(None, days or 0, now=now)
+        view, covers = controller.followups_for(days)
+        note = ""
+        if days is not None and days > covers:
+            note = (f"The owner asked about the last {days} days but only the last {covers} days are listed now; "
+                    "say so.")
+        return followups_context(view, covers, note=note, now=now)
+
     def _ask_blocked(self) -> str:
         """Why an Ask may not start now ("" when it may): a Google sign-in is open in the browser
         (the calendar can't be read meanwhile), or a desktop request is being looked up on this PC. While a task runs
@@ -13058,6 +13275,22 @@ class AppController(QObject):
 
             return BUSY_TEXT                # a desktop request is being looked up on this PC: one at a time
         return ""
+
+    def _ask_next_waits(self) -> bool:
+        """The question held while Jarvis was busy waits a little longer: he still says the last answer (asking now
+        would cut it off), the owner is talking to him, or a desktop request is being looked up on this PC."""
+        from . import talk_ui
+
+        talk = getattr(self, "talk", None)
+        if talk is not None and talk.state != talk_ui.IDLE:
+            return True
+        desktop = getattr(self, "desktop", None)
+        if desktop is not None and desktop.busy():
+            return True
+        voice = getattr(self, "voice", None)
+        waiting = getattr(voice, "pending", None)     # the answer's audio is still being made
+        return (bool(getattr(self, "_utterance", "")) or bool(getattr(voice, "speaking", False))
+                or bool(callable(waiting) and waiting()))
 
     def _on_ask_busy(self, busy: bool) -> None:
         """An Ask started (the briefing pauses; the orb shows PLANNING at once; "One moment, sir." only if
@@ -13101,6 +13334,8 @@ class AppController(QObject):
             # entry, no tab change, no sound.
             self._ask_task_id = self.ask.task_id if self.ask is not None else 0
             return
+        if getattr(self, "_fu_awaited", None) is not None:
+            self._fu_awaited.moved_on = True    # its answer, when it comes, leaves the bar and the board to this run
         self._ask_t0 = None
         self._look_call("on_ask_started")       # the soft "thinking" if nothing is said within 400 ms
         if self.ask is None or self.ask.running_mode != MODE_MEETING:
@@ -13404,6 +13639,12 @@ class AppController(QObject):
                 logger.info("Web research answer not spoken as written (it claimed something was done)")
             self._say(KIND_REPLY, reply.text)
 
+    def _rundown_after_ask(self) -> None:
+        """Claude answered: a rundown made while it couldn't be reached is made again (after the next answer when another
+        request already runs: it never waits behind this)."""
+        if self.state != STATE_QUITTING and not (self.ask is not None and self.ask.busy):
+            self.rundown.remake_offline(sure=True)
+
     def _on_ask_outcome(self, outcome: Any) -> None:
         """A finished Ask: its cards go under ASK (above the briefing's; a hold on another card goes
         on), the conversation gets the whole answer (and Jarvis says it), and ACTIVITY
@@ -13412,6 +13653,9 @@ class AppController(QObject):
             return
         self._look_call("on_ask_answer")                 # the answer came: no thinking sound
         self._remember_ask_read(outcome)
+        if (outcome.ok and outcome.runs and getattr(outcome, "local", None) is None and not outcome.question
+                and self.rundown is not None):       # (a question: its reply would wait behind the run)
+            QTimer.singleShot(0, self._rundown_after_ask)    # once what this answer itself starts is under way
         self._note_doc_tables(outcome)                   # [docs]: the board's tables a document run may be given
         if getattr(outcome, "mode", "") == MODE_DOC:
             self._on_doc_outcome(outcome)
@@ -13513,16 +13757,18 @@ class AppController(QObject):
         pending = [action for action in self._pending_actions() if action.kind == TODO]
         from .ask.planner import deadline_lines
 
-        counts, participants = None, {}
+        counts, participants, cut = None, {}, False
         controller = getattr(self, "productivity", None)
         if controller is not None:
             try:   # the follow-up list: two counts for a plan, the participants index for prep (memory)
                 counts, participants = controller.followup_counts(), controller.participants()
+                cut = bool(controller.followups().cut_read)
             except Exception as exc:  # noqa: BLE001 - the run goes on without them
                 logger.warning("Follow-ups: the counts could not be read (%s)", type(exc).__name__)
         return ModeInputs(todos=todo_facts(pending, planned=self._planned_todos),
                           deadlines=tuple(deadline_lines(self._merged_deadlines)), followup_counts=counts,
-                          participants=participants, evening_from_hour=int(self.config.agenda.evening_from_hour))
+                          participants=participants, evening_from_hour=int(self.config.agenda.evening_from_hour),
+                          followup_cut=cut)
 
     def _on_plan_outcome(self, outcome: Any) -> None:
         """A finished day plan: the entry (the blocks, the planner's say, or why there was no run),
@@ -14351,21 +14597,25 @@ class AppController(QObject):
         if desktop is None or ask is None:
             return None
         if desktop.busy():
+            ask.keep_in_box(text)                     # said, not typed: they go into the bar
             ask.show_note(BUSY_TEXT, hud.TONE_ERROR)  # one at a time: the words stay (not done: coral)
             return None
         if self.task_feed is not None:
             self.task_feed.new_request()
         if self._desktop_update_needed(text, on_hud=self._hud_active()):
+            ask.keep_in_box(text)
             return None                              # p2r-6: Phase 1's OK - the updated card first
         if not self._hud_active():
             window_bar = self.window.reading.command_bar
             if not desktop.consent_given():
                 from .desktop_ui import ENTRY_REQUEST
 
+                ask.keep_in_box(text)
                 ask.show_note(DESKTOP_OFF_TEXT, hud.TONE_WARN)     # the words stay: Enter again after Turn on
                 self._show_desktop_consent(ENTRY_REQUEST)
                 return None
             if not desktop.enter_hud():
+                ask.keep_in_box(text)
                 ask.show_note(DESKTOP_NOT_NOW_TEXT, hud.TONE_WARN)
                 return None
             logger.info("Desktop: a request typed in the window goes onto the HUD")
@@ -14556,8 +14806,8 @@ class AppController(QObject):
         if self._task_update_due():
             self._task_update_needed(words)
             return
-        if not agent.start(words) and self.ask is not None:
-            self.ask.bar.give_back(words)      # refused, in words (``noticed``): they wait in the bar to send again later
+        if not agent.start(words) and self.ask is not None and not self.ask.bar.give_back(words):
+            self.ask.keep_in_box(words)        # refused, in words (``noticed``): they wait in the bar to send again later
 
     def _task_cant_start(self, outcome: Any) -> bool:
         """A first planner run handed the request to a task, and the task can't start now: nothing says it does. Its say
@@ -14594,7 +14844,8 @@ class AppController(QObject):
         said = with_address(TASK_UPDATE_HUD_TEXT if on_hud else TASK_UPDATE_TEXT, self.config.assistant.address)
         ask = self.ask
         if ask is not None:
-            ask.bar.give_back(words)
+            if not ask.bar.give_back(words):
+                ask.keep_in_box(words)
             ask.show_note(said, hud.TONE_ERROR, hud_text=said)
         logger.info("Agent: a task waits for the updated card")
         self._show_desktop_consent(ENTRY_UPDATE if on_hud else ENTRY_REQUEST)
@@ -14813,28 +15064,33 @@ class AppController(QObject):
         self._release_arrival_hold()
         if self.state != STATE_WAITING:
             return
-        from .runstate import CATCH_UP_MAX_AGE
+        from .runstate import CALL_HOLD_MAX_AGE
 
-        if self._now() - self._run_started > CATCH_UP_MAX_AGE:
+        if self._now() - self._call_hold_from() > CALL_HOLD_MAX_AGE:
             logger.info("Calls: the briefing waited past its catch-up window; nothing shown")
             self.quit()
             return
         self._arrive()
 
     def _hold_arrival_for_call(self) -> None:
-        """A scheduled arrival waits for the call's end - at most until the catch-up window (CATCH_UP_MAX_AGE from
+        """A scheduled arrival waits for the call's end - at most until the call hold's window (CALL_HOLD_MAX_AGE from
         the run's start) closes: a single-shot timer then ends the hidden run, showing nothing."""
         if self._call_arrival_held:
             return
-        from .runstate import CATCH_UP_MAX_AGE
+        from .runstate import CALL_HOLD_MAX_AGE
 
         self._call_arrival_held = True
-        left_ms = int((self._run_started + CATCH_UP_MAX_AGE - self._now()).total_seconds() * 1000)
+        left_ms = int((self._call_hold_from() + CALL_HOLD_MAX_AGE - self._now()).total_seconds() * 1000)
         self._call_deadline = self._make_timer(self._call_deadline_passed, single_shot=True,
                                                interval_ms=max(0, left_ms))
         self._call_deadline.start()
         logger.info("Calls: the %s briefing waits for the call to end (at most %d min)", self.expected_run or "new",
                     max(0, left_ms) // 60_000)
+
+    def _call_hold_from(self) -> datetime:
+        """The call hold's window starts at the run's start or this launch, whichever is later: a catch-up launch
+        hours after its slot (CATCH_UP_MAX_AGE is 8 h) still waits for a call's end."""
+        return max(self._run_started, getattr(self, "_launched_at", self._run_started))
 
     def _release_arrival_hold(self) -> None:
         self._call_arrival_held = False
@@ -15280,6 +15536,7 @@ class AppController(QObject):
         self._followup_menu: QMenu | None = None
         self._nudge_dialog: Any = None
         self._followups_shown: tuple[int, int] | None = None
+        self._fu_awaited: _FollowupsAwaited | None = None   # the newest follow-up question still being checked for
         self._fu_drafts: Any = None        # followup_drafts.FollowupDrafts: background drafts, Hide for 3 days (C3)
         self._prep_ahead: Any = None       # prep_ahead.PrepAhead: the meeting brief made 2 hours ahead (E6)
         self._prod_hint_checked = False    # assistant.json's prod_hint_shown was looked at (R34)
@@ -15741,9 +15998,9 @@ class AppController(QObject):
             reading.set_followups_waiting(0)
             return
         reading.set_followups_available(True)
-        view = controller.followups()
+        view = controller.followups(windowed=True)     # a typed question's time window, while it holds
         settings = self.config.productivity
-        reading.set_followups_waiting(0 if view.off else len(view.waiting))
+        reading.set_followups_waiting(0 if view.off else len(controller.followups().waiting))   # the badge: today's list
         if view.off:
             panel.set_followups(hud.FollowupsInfo(meta=FOLLOWUPS_OFF_META, notes=(
                 (FOLLOWUPS_OFF_LINE, FOLLOWUPS_ON_LINK, FOLLOWUPS_ON),), shown=int(settings.followups_shown)))
@@ -15784,14 +16041,33 @@ class AppController(QObject):
         elif view.partial:
             meta, color = FOLLOWUPS_PARTIAL_META, hud.TEXT_BODY    # not amber: no decision waits on it
         elif waiting or owed:   # the header readout: "2 waiting . 1 owed . updated 10:41 AM" (spec 16.6)
-            meta = f" {DOT} ".join(part for part in (followups_meta(len(waiting), len(owed)), updated) if part)
+            counted = followups_meta(len(waiting), len(owed), view.cut_read, incomplete=view.incomplete)
+            meta = f" {DOT} ".join(part for part in (counted, updated) if part)
         else:
             meta = updated
-        empty = FOLLOWUPS_EMPTY if view.scanned_at is not None and not view.scanning and not notes else ""
+        unread = next((report for report in view.reports if report.partial or not report.scanned), None)
+        if unread is not None:       # part of the mail was not read: why, as the board says it
+            from .followups import problem_words
+
+            nobody = problem_words(unread.problem or "error")
+        else:                        # a cut list: nobody waiting is not known either
+            nobody = followups_cut_empty(view.cut_read) if view.cut_read else FOLLOWUPS_EMPTY
+        empty = nobody if view.scanned_at is not None and not view.scanning and not notes else ""
         panel.set_followups(hud.FollowupsInfo(meta=meta, meta_color=color, waiting=waiting, owed=owed,
                                               shown=int(settings.followups_shown), notes=tuple(notes),
                                               empty_text=empty, waiting_label=FOLLOWUPS_WAITING_LABEL,
                                               owed_label=FOLLOWUPS_OWED_LABEL))
+
+    def _board_followups(self, put: bool = False, first: str = "") -> None:
+        """The board's FOLLOW-UPS frame (desk_ui.on_followups), while the new look's board is there."""
+        desk = getattr(getattr(self, "look", None), "desk", None)
+        if desk is not None:
+            desk.on_followups(put, first)
+
+    def on_board_followup(self, row_id: str) -> None:
+        """A row of the board's FOLLOW-UPS frame was pressed (desk_ui, after the page's "followup" request and its
+        check): the same menu as the FOLLOW-UPS section's row."""
+        self._on_followup_activated(row_id)
 
     def _on_followups_changed(self, view: Any) -> None:
         """A scan or a re-fetch landed, a row was hidden: the section follows; after a scan ACTIVITY gets
@@ -15799,21 +16075,28 @@ class AppController(QObject):
         if self.state == STATE_QUITTING:
             return
         self._render_followups()
+        if self._fu_awaited is not None and self._moved_on(self._fu_awaited):
+            desk = getattr(getattr(self, "look", None), "desk", None)
+            if desk is not None:
+                desk.drop_followups_wanted()      # no new frame over what the owner asked since
+        self._board_followups()
+        self._answer_followups_awaited()
         if view is None or view.scanning or view.scanned_at is None or view.off:
             return
         self.rundown.inputs_landed()     # a rundown made before the first scan landed is made again with it (once)
         counts = (len(view.waiting), len(view.owed))
         if counts != self._followups_shown:
             self._followups_shown = counts
-            self._activity(hud.TAG_DONE, followups_activity(*counts), "headers only")
+            said = followups_activity(*counts, view.cut_read, incomplete=view.incomplete)
+            self._activity(hud.TAG_DONE, said, "headers only")
 
     def _on_followup_activated(self, row_id: str) -> None:
         """A row's menu (click or Enter): Draft a reply / nudge (or Show the draft while one waits),
         Tell Jarvis what to say..., Open in Gmail, Hide. Off while the row is being checked."""
         controller = self.productivity
         item = controller.item(row_id) if controller is not None else None
-        if item is None or self.state == STATE_QUITTING:
-            logger.info("Follow-ups: that row is gone")
+        if item is None or self.state == STATE_QUITTING or not controller.listed(row_id):
+            logger.info("Follow-ups: that row is gone")     # (hidden or aged out too: a stale press does nothing)
             return
         if controller.checking(row_id):
             return
@@ -15834,7 +16117,7 @@ class AppController(QObject):
             lambda _checked=False: self._prod_call("hide", row_id, days=3))
         menu.addAction(FOLLOWUP_MENU_HIDE_NEW).triggered.connect(
             lambda _checked=False: self._prod_call("hide", row_id, days=None))
-        self._popup(menu, widget)
+        self._popup(menu, widget if widget is not None and widget.isVisible() else None)    # None: at the cursor
 
     def _popup(self, menu: QMenu, anchor: QWidget | None) -> None:
         old, self._followup_menu = self._followup_menu, menu
@@ -16251,7 +16534,8 @@ class AppController(QObject):
         if self.ask is None or self.state == STATE_QUITTING:
             return
         if self.ask.busy:
-            logger.info("Instant: no answer, and another request is running; nothing was sent on")
+            logger.info("Instant: no answer, and another request is running; the words are asked next")
+            self.ask.keep_next(words, spoken)
             return
         self.ask.submit_claude(words, spoken)
 
@@ -16335,12 +16619,67 @@ class AppController(QObject):
         if self.state == STATE_QUITTING:
             return
         self._you(text)
+        self._fu_awaited = None                     # only the newest follow-up question is answered
+        controller = self.productivity
+        if controller is None:
+            return
+        from .followup_window import window_days
+
+        days = window_days(text, self._now())       # "last 3 weeks", "since Monday": in code, never the model
+        controller.set_window(days)                 # None: today's default; longer than scan_days starts a wider scan
+        view = controller.followups(windowed=True)
+        answer, link, checking = self._followups_answer(text, days, view)
+        self._jarvis(answer, tone=hud.TONE_DONE, link=link)
+        if self.ask is not None:
+            self.ask.show_note(answer)
+        if checking:
+            self._fu_awaited = _FollowupsAwaited(text, days, controller.typed_window(), self._now(),
+                                                 getattr(self.ask, "requests", 0))
+        from .ask.routes import followups_asked
+
+        self._board_followups(put=True, first=followups_asked(text))
+        logger.info("Follow-ups: answered a typed request (no run)")
+
+    def _moved_on(self, awaited: _FollowupsAwaited) -> bool:
+        """The owner has asked something else since that follow-up question."""
+        return awaited.moved_on or getattr(self.ask, "requests", 0) != awaited.requests
+
+    def _answer_followups_awaited(self) -> None:
+        """The list changed while a follow-up question waits for its scan: once nothing is being read for it, its real
+        answer, once. Never after its window ended, FOLLOWUPS_ANSWER_WITHIN or with follow-ups turned off; after another
+        request only in the conversation."""
+        awaited = self._fu_awaited
+        controller = self.productivity
+        if awaited is None or controller is None:
+            return
+        if (controller.followups_off() or controller.typed_window() != awaited.window
+                or self._now() - awaited.asked_at > FOLLOWUPS_ANSWER_WITHIN):
+            self._fu_awaited = None
+            return
+        view = controller.followups(windowed=True)
+        if view.scanning:
+            return
+        self._fu_awaited = None                     # (a scan started below tells of itself at once)
+        answer, link, checking = self._followups_answer(awaited.text, awaited.days, view, start=not awaited.restarted)
+        if checking:            # today's first scan is still to come (a wider one landed before it)
+            self._fu_awaited = dataclasses.replace(awaited, restarted=True)
+            return
+        self._jarvis(answer, tone=hud.TONE_DONE, link=link)
+        if self.ask is not None and not self._moved_on(awaited):
+            self.ask.show_note(answer)
+        logger.info("Follow-ups: a typed request answered once its scan landed")
+
+    def _followups_answer(self, text: str, days: int | None, view: Any, *,
+                          start: bool = True) -> tuple[str, tuple[str, str], bool]:
+        """(the answer to a typed follow-up question from ``view``, its link, whether it only says the mail is being
+        checked). ``start``: a list no scan has filled may start one."""
+        from .ask.routes import asks_what_i_owe
+        from .followups import SHOWN_MAX
+
         controller = self.productivity
         address = self.config.assistant.address
         link = ("", "")
-        if controller is None:
-            return
-        view = controller.followups()
+        checking = False
         unconfirmed = [alias for alias, problem in view.notes if problem == "unconfirmed"]
         unreadable = [alias for alias, problem in view.notes if alias and problem in _FU_SIGN_IN_PROBLEMS]
         scanned = any(report.scanned for report in view.reports)
@@ -16355,22 +16694,33 @@ class AppController(QObject):
             answer = followups_sign_in_text(unreadable[0])
             link = ("Sign in", self._followup_alias_link(FU_SIGN_IN_LINK, unreadable[0]))
         elif view.scanning or view.scanned_at is None:
-            if view.scanning or self._prod_call("request_scan", "typed") is True:
-                answer = followups_scanning_text(address)
+            if view.scanning or (start and self._prod_call("request_scan", "typed") is True):
+                answer, checking = followups_scanning_text(address), True
             elif self._signing_in():
                 answer = ASK_SIGN_IN_FIRST + "."         # the scan waits for the sign-in (R19)
             else:
                 answer = followups_not_started_text(address)
         else:
             partial = any(report.partial and report.problem == "rate_limit" for report in view.reports)
-            answer = followups_text(len(view.waiting), len(view.owed), self._offer_wall(view.scanned_at), address,
-                                    partial=partial, hour24=self.config.display.hour24)
-            if view.waiting or view.owed:
+            unread = not view.reports or any(report.partial or not report.scanned for report in view.reports)
+            new_hours = self.config.productivity.waiting_after_hours    # newer mail is not listed yet
+            if asks_what_i_owe(text):              # "do I owe anyone an email?": WAITING ON YOU, with names
+                answer = followups_i_owe_text([item.who or item.who_address for item in view.waiting],
+                                              self._offer_wall(view.scanned_at), address, partial=partial,
+                                              unread=unread, hour24=self.config.display.hour24, window_days=days,
+                                              too_new_hours=new_hours, capped=len(view.waiting) >= SHOWN_MAX,
+                                              cut_read=view.cut_read)
+                listed = view.waiting
+            else:
+                answer = followups_text(len(view.waiting), len(view.owed), self._offer_wall(view.scanned_at), address,
+                                        partial=partial, unread=unread, hour24=self.config.display.hour24,
+                                        window_days=days, too_new_hours=new_hours,
+                                        capped_waiting=len(view.waiting) >= SHOWN_MAX,
+                                        capped_owed=len(view.owed) >= SHOWN_MAX, cut_read=view.cut_read)
+                listed = view.waiting or view.owed
+            if listed:
                 link = (FOLLOWUPS_SHOW_LINK, FOLLOWUPS_SHOW)
-        self._jarvis(answer, tone=hud.TONE_DONE, link=link)
-        if self.ask is not None:
-            self.ask.show_note(answer)
-        logger.info("Follow-ups: answered a typed request (no run)")
+        return answer, link, checking
 
     # ---- Memory (the productivity bundle) -------------------------------------------------------
 
@@ -17758,7 +18108,7 @@ class AppController(QObject):
         if self._agenda_status == _AGENDA_OK and self._agenda_events:
             today = []
             for event in self._agenda_events:
-                if event.start is None or event.all_day:
+                if not is_meeting(event):                # all-day, declined, show-as-free or a DUE block (L-B2)
                     continue
                 start = event.start.astimezone(now.tzinfo) if now.tzinfo is not None else event.start
                 if now < event.start and start.date() == now.date():
@@ -17767,13 +18117,14 @@ class AppController(QObject):
                 _key, start, title, event = min(today, key=lambda item: item[0])
                 meeting = (start, title)
                 self._next_meeting_event = event        # Record on the tile opens this meeting's start card
-        thread, replies = None, 0
+        thread, replies, replies_more = None, 0, False
         controller = getattr(self, "productivity", None)
         if controller is not None and self._followups_section_on():
             view = controller.followups()
             if not view.off and view.waiting:
                 oldest = view.waiting[0]                  # oldest first
                 thread, replies = (oldest.who, oldest.subject), len(view.waiting)
+                replies_more = bool(getattr(view, "cut_read", 0))     # more mail matched than was read
         deadline, deadline_at = None, None
         agenda = self.config.agenda
         from_calendar = deadlines_from_events(self._agenda_events or (), now, agenda.deadline_days,
@@ -17794,7 +18145,7 @@ class AppController(QObject):
         waiting = sum(1 for action in self._pending_actions() if not spoken or action.id not in self._al_quiet)
         return context_view.ContextFacts(meeting=meeting, thread=thread, deadline=deadline,
                                          deadline_at=deadline_at, approvals=waiting,
-                                         replies=replies, record=record)
+                                         replies=replies, record=record, replies_more=replies_more)
 
     def _queue_context_tiles(self, spoken: bool) -> None:
         """The greeting or the announcement was said: Home's context tiles fly out as the line starts (at once
@@ -19485,6 +19836,14 @@ class AppController(QObject):
         meetings.live = controller
         return controller
 
+    def _create_week(self) -> Any:
+        """week_ui.WeekController while the calendar is on (the canvas's CALENDAR button and its screen); None otherwise."""
+        if not self.config.calendar.enabled:
+            return None
+        from . import week_ui
+
+        return week_ui.WeekController(self, parent=self)
+
     def on_meeting(self, frame_id: str, key: str, card: str, why: str = "") -> bool:
         """A press on the MEETING screen (desk_ui, after the page's "meeting" request and its checks): the owner's own
         click, taken only when it can be now (meeting_live_ui.MeetingLiveUi.on_meeting); True when it was. ``why``: the
@@ -20163,6 +20522,10 @@ class AppController(QObject):
             self.coder_ui.shutdown()      # a coding job that runs is stopped (its files stay as they are)
         if getattr(self, "meeting_live", None) is not None:
             self.meeting_live.shutdown()  # a live call's transcript is saved, its Claude Code let go
+        if getattr(self, "week_ui", None) is not None:
+            self.week_ui.shutdown()       # the CALENDAR screen is not sent again
+        if getattr(self, "weekly_review", None) is not None:
+            self.weekly_review.shutdown()   # the weekly review is not made or said any more
         if getattr(self, "task_feed", None) is not None:
             self.task_feed.shutdown()  # the task's panel and cards: before the HUD's windows go
         if getattr(self, "desktop", None) is not None:

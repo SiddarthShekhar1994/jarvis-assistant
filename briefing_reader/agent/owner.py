@@ -16,7 +16,8 @@ What it holds to:
 * Turn off stops them at once: ``things.consent()`` (version 3 of the card) is asked at every call.
 * A mail search must name what the owner said in this task, exactly as Ask refuses other searches (ask.mail.check_query,
   over this run's own index: the owner's words, and people the calendar supplied whose name they said). What only mail,
-  a note or the conversation supplied never grounds one.
+  a note or the conversation supplied never grounds one. It gets none of the Ask's computed words or dates and reads
+  at most AGENT_MAX_THREADS (3) threads an account, whatever the Ask reads.
 * A file is reached only by a ref issued in this run (desktop.refs, one index a run) and re-checked right before each
   read (desktop.service.read_text): scope, identity, the NEVER list, a name or a folder named for secrets, type,
   online-only. No parser: other types can't be read yet, and it says so.
@@ -84,7 +85,7 @@ from ..ask.context import (MAIL_NOTE, SOURCE_BRIEFING, SOURCE_CONVERSATION, SOUR
                            ContextIndex, addresses_in, conversation_block, conversation_exchanges, data, day_window,
                            event_row, event_start, index_event, index_thread, kept_lines, memory_block,
                            memory_notes_shown, person_row, recipients_named, thread_text)
-from ..ask.mail import (CUT_MARK, MAX_THREADS, MailThread, QueryRefused, check_query, search_words, thread_from_api,
+from ..ask.mail import (CUT_MARK, MailThread, QueryRefused, check_query, search_words, thread_from_api,
                         trim_threads)
 from ..ask.validate import LINE_CARD, to_cards
 from ..desktop import executor as dx
@@ -104,6 +105,7 @@ logger = logging.getLogger(__name__)
 # Caps per task (and per call): plain errors past them.
 MAIL_READ_CAP = 10
 MAIL_SEARCH_CAP = 10
+AGENT_MAX_THREADS = 3          # threads one agent mail_search reads per account (the Ask reads up to 25: ask.mail)
 FILE_READ_CAP = 30
 FILE_PART_CHARS = 12_000
 FIND_ROWS = 60
@@ -178,10 +180,11 @@ MAIL_NOT_RUN_TEXT = ("That search was not run: {reason}. Mail is searched only w
 UNKNOWN_THREAD_TEXT = ("Jarvis reads only a thread a mail_search of this task found. Search first, with the owner's "
                        "words.")
 MAIL_FAILED_TEXT = "Jarvis couldn't read that mail right now. Try once more later, or say so in your report."
-SECRET_NOTE = "{count} left out: what looks like a key or a password"     # Live's: never a word of it
-SECRET_TOLD = ("(Jarvis took out {count} here, marked {mark}: what looks like a key or a password, never read. The "
-               "rest is as written. It is not missing, and the owner need not give it to you: carry on, and if it "
-               "matters say in your report that it was left out.)")
+# Live's: never a word of what was taken out.
+SECRET_NOTE = "{count} left out: what looks like a code, a card number, a key or a password"
+SECRET_TOLD = ("(Jarvis took out {count} here, marked {mark}: what looks like a code, a card number, a key or a "
+               "password, never read. The rest is as written. It is not missing, and the owner need not give it to "
+               "you: carry on, and if it matters say in your report that it was left out.)")
 NO_MAIL_TEXT = "No mail is connected for reading. Say so in your report."
 NOTHING_FOUND_TEXT = "Nothing matched."
 BAD_DAY_TEXT = '"from" and "to" must be days written YYYY-MM-DD, "from" first, at most {days} days apart.'
@@ -332,6 +335,14 @@ def card_message(state: Any, ending: str) -> str:
     if outcome is None or getattr(outcome, "code", ""):
         return CARD_REFUSED_TEXT
     return CARD_DONE_TEXT.format(what=_card_counts(state, outcome))
+
+
+def card_done(state: Any, ending: str) -> int:
+    """How many rows of a file card's batch were really carried out: 0 at any other end."""
+    outcome = getattr(state, "outcome", None)
+    if ending != CARD_CARRIED or outcome is None or getattr(outcome, "code", ""):
+        return 0
+    return len(state.done_numbers())
 
 
 def _card_counts(state: Any, outcome: Any) -> str:
@@ -1192,7 +1203,7 @@ class OwnerAccess:
             if reader is None or ctx.cancelled():
                 continue
             try:
-                for thread_id in reader.search(query, max_threads=MAX_THREADS)[:MAX_THREADS]:
+                for thread_id in reader.search(query, max_threads=AGENT_MAX_THREADS)[:AGENT_MAX_THREADS]:
                     if ctx.cancelled():
                         break
                     thread = self._threads.get(thread_id) or thread_from_api(reader.thread(thread_id), alias)
@@ -1745,7 +1756,8 @@ class OwnerAccess:
             return error(CARD_NOT_SHOWN_TEXT, DESK_GONE)
         logger.info("Agent %s: %d card(s) wait in Approvals (%d refused)", self.run_id or "-", len(valid), len(reasons))
         text = ACTION_WAIT_TEXT.format(count=_count_of(len(valid), "line is", "lines are"))
-        return ToolResult(" ".join([text, *reasons]), code=WAITING, note=f"{_count_of(len(valid), 'card')} waiting")
+        return ToolResult(" ".join([text, *reasons]), code=WAITING, note=f"{_count_of(len(valid), 'card')} waiting",
+                          made=tuple(card.kind for card in valid))
 
 
 ERROR_CODES.update({OFF: "the owner turned this off", CAP: "that was the most for one task",

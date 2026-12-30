@@ -15,7 +15,9 @@ someone else's, from Gmail headers only (spec 3.4, 5.3-5.6).
                                      the reason word it is not listed
     participants_index(facts, own)   mailbox -> the newest 3 threads with that person (prep's shortcut;
                                      never a permission: prep.guest_allowed comes first)
-    MailScanner                      the scan of one account (SENT first, then INBOX; the cache by
+    MailScanner                      the scan of one account (SENT first, then INBOX; a list cut at
+                                     scan_max_threads is read on, up to 300 threads, while the minute has
+                                     room for its headers (HEADERS_PER_MINUTE an account); the cache by
                                      historyId and account identity; partial on a rate limit or any
                                      other read error; a refusal stops the account until its next
                                      sign-in, R19) and the re-fetch of one thread (R47)
@@ -38,6 +40,7 @@ import re
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -46,8 +49,9 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .actions import email_address
-from .ask.mail import MailPerson, auto_submitted, clean_line, is_security_sender, list_mail
+from .ask.mail import MailPerson, auto_submitted, clean_line, is_security_sender, list_mail, subject_line
 from .ask.modes import ThreadRef
+from .followup_window import MAX_WINDOW_DAYS
 from .google_auth import logged_alias
 from .recipients import mailbox_key, same_mailbox
 
@@ -59,9 +63,35 @@ FOLLOWUPS_FILE = "followups.json"
 # Senders whose mail is never a person waiting on an answer (the local part, before any "+tag").
 NOREPLY_LOCALS = frozenset({"noreply", "no-reply", "no_reply", "donotreply", "do-not-reply", "do_not_reply",
                             "notification", "notifications", "notify", "mailer-daemon", "postmaster", "bounce",
-                            "bounces", "newsletter", "digest", "calendar-notification"})
-CALENDAR_SUBJECT_RE = re.compile(r"^(?:invitation|updated invitation(?: with note)?|accepted|declined|"
-                                 r"tentatively accepted|cancel+ed event(?: with note)?)\s*:", re.IGNORECASE)
+                            "bounces", "newsletter", "digest", "calendar-notification", "alert", "alerts", "updates",
+                            "automated", "system", "mailer", "booking", "bookings", "reservation", "reservations",
+                            "order", "orders", "receipt", "receipts", "billing", "confirmation", "confirmations",
+                            "reminder", "reminders"})
+# "messages-noreply", "no.reply", "do_not_reply_xyz": a no-reply word anywhere in the name before the "@".
+_NOREPLY_NAME_RE = re.compile(r"no[-_.]?repl(?:y|ies)|do[-_.]?not[-_.]?repl(?:y|ies)|mailer[-_.]?daemon", re.IGNORECASE)
+# Platform notifications and transactional mail (a booking, a reservation, a receipt, an order): subject words only.
+# A person's casual "can you confirm Tuesday?" is not one ("confirm" alone is not listed).
+_NOTIFICATION_SUBJECT_RE = re.compile(
+    r"\b(?:sent you a new message|sent you a message|new messages? from|you have (?:a|\d+|new) (?:new )?messages?|"
+    r"notifications?)\b", re.IGNORECASE)
+_TRANSACTIONAL_SUBJECT_RE = re.compile(
+    # Bare "confirmation", "reservation" or "receipt" is NOT enough: a recruiter's "Interview confirmation" or a
+    # professor's "room reservation for Friday" is a person (orchestrator check, 2026-12-20).
+    r"\b(?:itinerary|e-?tickets?|your tickets?|your (?:booking|order|reservation|receipt)|"
+    r"(?:booking|reservation|order|payment|purchase|registration)\s+confirm\w*|"
+    r"confirmation\s*(?:#|no\b|number|code)|"
+    r"reservations?\s+(?:at|request|#|no\b|number|details|reminder)|"
+    r"receipts?\s+(?:for your|#|no\b)|payment receipt|"
+    r"bookings?\s*(?:#|no\b|number|id\b|ref\w*|details|receipt|reminder)|"
+    r"(?:booking|reservation) (?:is|has been) confirmed|"
+    r"orders?\s*(?:#|no\b|number|shipped|status|update|has|is|was)|"
+    r"order\s*\d)", re.IGNORECASE)
+_SUBJECT_PREFIX_RE = re.compile(r"^(?:\s*(?:re|fwd?|aw|sv|tr)\s*:)+\s*", re.IGNORECASE)
+MAX_WINDOW = MAX_WINDOW_DAYS     # a typed question's window: at most this many days (followup_window)
+# Google Calendar's own subjects. An organizer the owner never wrote to gets "Invitation from an unknown sender: ..."
+# with the organizer (a person) as sender: those topped "Waiting on you" (bug hunt L-B6).
+CALENDAR_SUBJECT_RE = re.compile(r"^(?:(?:updated )?invitation(?: from an unknown sender)?(?: with note)?|accepted|"
+                                 r"declined|tentatively accepted|cancel+ed event(?: with note)?)\s*:", re.IGNORECASE)
 CALENDAR_SENDER = "calendar-notification@google.com"
 # A subject that looks like account security or money: the thread is counted, never listed, and its
 # subject is not kept (narrower than ask.mail's search filter on purpose: "Code review for lab 3" is
@@ -77,10 +107,21 @@ MAX_MESSAGES = 20            # the newest ones of a thread are classified
 HEADER_CAP = 20_000          # characters of one address header that are parsed
 MAX_ADDRESSES = 50           # addresses kept per header
 MAX_DIRECT = 5               # at most this many To addresses for "to you directly" / "to someone directly"
-CACHE_MAX = 600              # thread facts kept in memory, all accounts together
-SHOWN_MAX = 20               # rows per kind the list holds ("+N more" expands up to this)
+CACHE_MAX = 1200             # thread facts kept in memory, all accounts together (four scans of 300)
+SHOWN_MAX = 40               # rows per kind the list holds ("+N more" expands up to this)
 INDEX_PER_PERSON = 3
 GET_PAUSE_S = 0.1            # between two header reads (the reader's lock is free for an Ask meanwhile)
+BATCH_SIZE = 20              # header reads per Gmail batch request (a reader with thread_metadata_many)
+BATCH_PAUSE_S = 1.0          # between two batches (the reader is free meanwhile; it does not keep the minute's quota)
+RATE_RETRY_WAITS = (2.0, 5.0)   # a busy batch (429, 5xx, no answer) waits this long and tries again; a minute's quota
+                                # that is used up does not clear this fast: the scan then stops partial
+# Gmail's quota: 6,000 units a minute a user, threads.get 40 (threads.list 10), refused requests counted too. So about
+# this many header reads an account can make in any QUOTA_WINDOW_S.
+HEADERS_PER_MINUTE = 150
+QUOTA_WINDOW_S = 60.0
+QUOTA_WAIT_STEP_S = 1.0      # a wide scan waiting for room sleeps in steps of this (cancel is checked after each) ...
+QUOTA_WAIT_MAX_S = 65.0      # ... and at most this long at one place
+_HELD_BACK = "held_back"     # _read_listed: nothing was asked, the minute has no room for these threads
 HIDE_DAYS = 3
 PRUNE_DAYS = 30
 MAX_HIDDEN = 1000
@@ -92,6 +133,7 @@ _HISTORY_RE = re.compile(r"\d{1,30}")
 TOO_OLD, TOO_NEW, AUTOMATED, SENSITIVE, ARCHIVED, CC_ONLY, NOT_DIRECT, GROUP, TO_SELF, HIDDEN = (
     "too_old", "too_new", "automated", "sensitive", "archived", "cc_only", "not_direct", "group", "to_self",
     "hidden")
+DUPLICATE = "duplicate"          # the same person and subject as a newer row (fold_repeats)
 # ScanReport.problem: why an account was not scanned, or why its scan stopped early.
 PROBLEM_UNCONFIRMED, PROBLEM_IDENTITY, PROBLEM_UNREADABLE, PROBLEM_REFUSED, PROBLEM_STOPPED = (
     "unconfirmed", "identity", "unreadable", "refused", "stopped")
@@ -135,6 +177,8 @@ class ThreadFacts:
     subject: str                                   # the newest subject ("" when sensitive)
     messages: tuple[MetaMessage, ...]              # oldest first, only the last ``days`` days
     sensitive: bool = False                        # a subject looked like account security (never listed)
+    cut: bool = False                              # a message older than the window was dropped (R9): not complete
+                                                   # for a wider window; False = this is the whole thread (no content)
 
     def __repr__(self) -> str:
         return f"ThreadFacts({self.alias}, {len(self.messages)} message(s))"
@@ -179,11 +223,17 @@ class ScanReport:
     problem: str = ""
     duration_ms: int = 0
     hidden: int = 0
+    # Not all that matched was listed and read: a list came back cut at the limit and either still is, or the read-on
+    # stopped before its threads' headers were read. Not an error in itself; the counts are minimums.
+    cut: bool = False
+    # Cut only because the minute's header reads ran out (HEADERS_PER_MINUTE): a scan a minute later reads the rest.
+    # ``listed`` then counts the threads whose headers are in hand, not all that were listed.
+    more: bool = False
 
     def __repr__(self) -> str:
         return (f"ScanReport({self.alias}, listed {self.listed}, fetched {self.fetched}, cached {self.cached}, "
                 f"{self.waiting} waiting, {self.owed} owed, {'partial' if self.partial else 'whole'}"
-                f"{', ' + self.problem if self.problem else ''})")
+                f"{', cut' if self.cut else ''}{', ' + self.problem if self.problem else ''})")
 
     @property
     def scanned(self) -> bool:
@@ -215,6 +265,19 @@ class FollowupView:
     @property
     def partial(self) -> bool:
         return any(report.partial for report in self.reports)
+
+    @property
+    def incomplete(self) -> bool:
+        """Part of the mail was not read (a partial or not-scanned account): no words may say how much was."""
+        return any(report.partial or not report.scanned for report in self.reports)
+
+    @property
+    def cut_read(self) -> int:
+        """The threads listed, when an account had more than were listed or read (ScanReport.cut); 0 when none had.
+        Not 0: the rows are not all there may be, so nothing may say that nobody waits."""
+        if not any(report.cut for report in self.reports):
+            return 0
+        return max(1, sum(report.listed for report in self.reports))
 
     @property
     def rows(self) -> tuple[FollowupItem, ...]:
@@ -300,16 +363,19 @@ def facts_from_metadata(data: Any, alias: str, *, now: datetime, days: int) -> T
     history = str(history) if isinstance(history, (str, int)) and not isinstance(history, bool) else ""
     cutoff = _aware(now) - timedelta(days=max(1, int(days)))
     messages: list[MetaMessage] = []
-    sensitive = False
+    sensitive = cut = False
     for item in data.get("messages") or ():
         if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not _GMAIL_ID_RE.fullmatch(item["id"]):
             continue
         at = _at(item.get("internalDate"))
-        if at is None or at < cutoff:
+        if at is None:
+            continue
+        if at < cutoff:
+            cut = True
             continue
         labels = item.get("labelIds") if isinstance(item.get("labelIds"), list) else []
         headers = _headers(item.get("payload"))
-        subject = clean_line(headers.get("subject", ""), 200)
+        subject = subject_line(headers.get("subject", ""), 200)
         senders = _people(headers.get("from", ""), 1)
         sender = senders[0] if senders else None
         calendar = bool(CALENDAR_SUBJECT_RE.match(subject)) or (
@@ -326,14 +392,14 @@ def facts_from_metadata(data: Any, alias: str, *, now: datetime, days: int) -> T
     messages.sort(key=lambda message: message.at)
     subject = "" if sensitive else next((message.subject for message in reversed(messages) if message.subject), "")
     return ThreadFacts(alias, data["id"], history if _HISTORY_RE.fullmatch(history) else "", subject,
-                       tuple(messages), sensitive)
+                       tuple(messages), sensitive, cut)
 
 
 def within(facts: ThreadFacts, now: datetime, days: int) -> ThreadFacts:
     """``facts`` with only the messages of the last ``days`` days (a cached thread ages too, R9)."""
     cutoff = _aware(now) - timedelta(days=max(1, int(days)))
     kept = tuple(message for message in facts.messages if message.at >= cutoff)
-    return facts if len(kept) == len(facts.messages) else replace(facts, messages=kept)
+    return facts if len(kept) == len(facts.messages) else replace(facts, messages=kept, cut=True)
 
 
 def _aware(moment: datetime) -> datetime:
@@ -366,7 +432,9 @@ def automated(message: Any, known: Callable[[str], bool]) -> bool:
         return True
     sender = getattr(message, "sender", None)
     address = sender.email if sender is not None else ""
-    if address and _local(address) in NOREPLY_LOCALS:
+    if address and _noreply(_local(address)):
+        return True
+    if machine_subject(getattr(message, "subject", "")):
         return True
     labels = getattr(message, "labels", frozenset())
     if labels & AUTOMATED_LABELS:
@@ -374,6 +442,23 @@ def automated(message: Any, known: Callable[[str], bool]) -> bool:
     if UPDATES_LABEL in labels:
         return not (address and _safe_known(known, address))
     return False
+
+
+def _noreply(local: str) -> bool:
+    """A sender name no person answers from: the NOREPLY_LOCALS words or a no-reply word inside the name."""
+    return local in NOREPLY_LOCALS or bool(_NOREPLY_NAME_RE.search(local))
+
+
+def noreply_address(address: str) -> bool:
+    """``address`` is one no person answers from (a no-reply, notification or billing name; any "+tag" aside)."""
+    return _noreply(_local(address))
+
+
+def machine_subject(subject: Any) -> bool:
+    """A subject of platform notification mail ("<Platform> sent you a new message") or transactional mail (a
+    booking, reservation, confirmation, receipt, order, itinerary or ticket): never a person waiting on an answer."""
+    words = str(subject or "")
+    return bool(_NOTIFICATION_SUBJECT_RE.search(words) or _TRANSACTIONAL_SUBJECT_RE.search(words))
 
 
 def _calendar(message: Any) -> bool:
@@ -445,14 +530,23 @@ def _who(person: MailPerson | None) -> str:
     return person.name or person.email.rpartition("@")[0] or person.email
 
 
+def _window(settings: Any, days: int | None) -> int:
+    """The days a row may be old: a question's own window (1..MAX_WINDOW), else the scan_days setting."""
+    if days is not None:
+        return max(1, min(MAX_WINDOW, int(days)))
+    return _setting(settings, "scan_days", 14, 3, 14)
+
+
 def _classify(facts: ThreadFacts, *, own: Collection[str], own_domains: Collection[str], now: datetime,
-              settings: Any, known: Callable[[str], bool]) -> FollowupItem | str:
-    days = _setting(settings, "scan_days", 14, 3, 14)
+              settings: Any, known: Callable[[str], bool], days: int | None = None) -> FollowupItem | str:
+    days = _window(settings, days)
     if not facts.messages:
         return TOO_OLD
     deciding, auto_ids = deciding_message(facts.messages, own, known)
     if deciding is None:
         return AUTOMATED
+    if machine_subject(facts.subject) or machine_subject(getattr(deciding, "subject", "")):
+        return AUTOMATED       # a notification or a booking / reservation / receipt thread, whoever wrote last
     mine = from_owner(deciding, own)
     others = ([deciding.sender] if not mine and deciding.sender is not None else
               [person for person in deciding.to if not is_own(person.email, own)])
@@ -477,7 +571,7 @@ def _classify(facts: ThreadFacts, *, own: Collection[str], own_domains: Collecti
         reason = f"They wrote last, to you directly, {_age_long(deciding.at, now)}"
     else:
         direct = [person for person in deciding.to if not is_own(person.email, own)
-                  and _local(person.email) not in NOREPLY_LOCALS]
+                  and not _noreply(_local(person.email))]
         if not direct:
             return TO_SELF
         if len(deciding.to) > MAX_DIRECT or any(_local(person.email) in GROUP_LOCALS for person in deciding.to):
@@ -491,16 +585,17 @@ def _classify(facts: ThreadFacts, *, own: Collection[str], own_domains: Collecti
     return FollowupItem(row_id=row_id_of(facts.alias, facts.thread_id),
                         key=hide_key(facts.alias, facts.thread_id, deciding.gmail_id), kind=kind, alias=facts.alias,
                         thread_id=facts.thread_id, last_gmail_id=deciding.gmail_id, auto_ids=auto_ids,
-                        subject=clean_line(facts.subject, 120), who=clean_line(_who(who), 60),
+                        subject=subject_line(facts.subject, 120), who=clean_line(_who(who), 60),
                         who_address=who.email if who is not None else "", who_more=len(more), since=deciding.at,
                         reason=reason)
 
 
 def classify(facts: ThreadFacts, *, own: Collection[str], own_domains: Collection[str] = (), now: datetime,
              settings: Any, known: Callable[[str], bool] = lambda _address: False,
-             hidden: Callable[[str], bool] = lambda _key: False) -> FollowupItem | str:
-    """The row of one thread (5.4), or the reason word it is not listed (HIDDEN when its key is hidden)."""
-    found = _classify(facts, own=own, own_domains=own_domains, now=now, settings=settings, known=known)
+             hidden: Callable[[str], bool] = lambda _key: False, days: int | None = None) -> FollowupItem | str:
+    """The row of one thread (5.4), or the reason word it is not listed (HIDDEN when its key is hidden).
+    ``days``: the window of a typed question (1..90), else the scan_days setting."""
+    found = _classify(facts, own=own, own_domains=own_domains, now=now, settings=settings, known=known, days=days)
     if isinstance(found, FollowupItem) and _safe_known(hidden, found.key):
         return HIDDEN
     return found
@@ -542,11 +637,49 @@ def participants_index(facts: Iterable[ThreadFacts], own: Collection[str],
             for key, found in refs.items()}
 
 
+def normal_subject(subject: str) -> str:
+    """A subject as the same thread's replies and forwards share it: no "Re:" / "Fwd:" prefixes, one case, single
+    spaces, no trailing punctuation."""
+    words = " ".join(_SUBJECT_PREFIX_RE.sub("", str(subject or "")).split()).casefold()
+    return words.strip(" .!?-:")
+
+
+def _since_of(item: FollowupItem) -> datetime:
+    return _aware(item.since) if item.since is not None else datetime.min.replace(tzinfo=timezone.utc)
+
+
+def fold_repeats(items: Sequence[FollowupItem]) -> tuple[list[FollowupItem], int]:
+    """(the rows with every repeat folded, how many were folded): one row per thread, and one row per (person,
+    normalised subject) - the same reservation or the same exchange can sit in two threads - keeping the newest.
+    Rows without a person or without a subject only fold by thread. The order of the kept rows is the input's."""
+    best: dict[tuple[str, ...], int] = {}
+    for index, item in enumerate(items):
+        for key in _fold_keys(item):
+            seen = best.get(key)
+            if seen is None or _since_of(items[seen]) < _since_of(item):
+                best[key] = index
+    kept = [item for index, item in enumerate(items)
+            if all(best[key] == index for key in _fold_keys(item))]       # the newest of both keys
+    return kept, len(items) - len(kept)
+
+
+def _fold_keys(item: FollowupItem) -> tuple[tuple[str, ...], ...]:
+    who = mailbox_key(item.who_address) or " ".join(item.who.split()).casefold()
+    subject = normal_subject(item.subject)
+    thread = ("thread", item.alias, item.thread_id)
+    return (("person", who, subject), thread) if who and subject else (thread,)
+
+
 def make_view(items: Iterable[FollowupItem], hidden: Iterable[FollowupItem] = (), *,
               reports: Sequence[ScanReport] = (), notes: Sequence[tuple[str, str]] = (),
-              scanned_at: datetime | None = None, scanning: bool = False, off: bool = False) -> FollowupView:
-    """The rows by kind, each kind oldest first, at most SHOWN_MAX per kind."""
-    rows = list(items)
+              scanned_at: datetime | None = None, scanning: bool = False, off: bool = False,
+              not_before: datetime | None = None) -> FollowupView:
+    """The rows by kind, each kind oldest first, at most SHOWN_MAX per kind. Repeats are folded (fold_repeats); a
+    row whose deciding message is older than ``not_before`` is not shown (a stored row ages out of the window)."""
+    rows, _folded = fold_repeats(list(items))
+    if not_before is not None:
+        edge = _aware(not_before)
+        rows = [item for item in rows if item.since is None or _aware(item.since) >= edge]
 
     def kind(name: str) -> tuple[FollowupItem, ...]:
         found = [item for item in rows if item.kind == name]
@@ -589,17 +722,25 @@ class MailScanner:
     a token refresh, R19) and the owner's own addresses per account."""
 
     def __init__(self, *, clock: Callable[[], datetime] | None = None, sleep: Callable[[float], None] = time.sleep,
-                 monotonic: Callable[[], float] = time.monotonic, pause: float = GET_PAUSE_S) -> None:
+                 monotonic: Callable[[], float] = time.monotonic, pause: float = GET_PAUSE_S,
+                 batch_pause: float = BATCH_PAUSE_S, rate_waits: Sequence[float] = RATE_RETRY_WAITS) -> None:
         self._clock = clock or (lambda: datetime.now().astimezone())
         self._sleep = sleep
         self._monotonic = monotonic
         self._pause = pause
+        self._batch_pause = batch_pause
+        self._rate_waits = tuple(rate_waits)
         self._lock = threading.RLock()
         self._cache: dict[str, dict[str, tuple[str, ThreadFacts]]] = {}
         self._identity: dict[str, str] = {}
         self._stopped: dict[str, str] = {}
         self._own: dict[str, frozenset[str]] = {}
         self._sent_to: dict[str, frozenset[str]] = {}
+        # A typed question's wider scan (more than scan_days, at most MAX_WINDOW): its own cache and the days its
+        # facts were cut to, so the 14-day cache is never reused for it (it holds nothing older) nor fed by it.
+        self._wide_cache: dict[str, dict[str, tuple[str, ThreadFacts]]] = {}
+        self._wide_days: dict[str, int] = {}
+        self._reads: dict[str, deque[float]] = {}     # each account's header reads of the last QUOTA_WINDOW_S
         self.gets = 0                       # header reads since start (tests, the quota probe)
 
     def stopped(self, alias: str) -> bool:
@@ -608,7 +749,8 @@ class MailScanner:
 
     def forget(self, alias: str | None = None) -> None:
         with self._lock:
-            for table in (self._cache, self._identity, self._stopped, self._own, self._sent_to):
+            for table in (self._cache, self._identity, self._stopped, self._own, self._sent_to, self._wide_cache,
+                          self._wide_days):
                 if alias is None:
                     table.clear()
                 else:
@@ -622,15 +764,25 @@ class MailScanner:
 
     def scan(self, alias: str, reader: Any, *, now: datetime, settings: Any, known: Callable[[str], bool],
              hidden: Callable[[str], bool], cancel: threading.Event, step: Any = None,
-             stop_key: str = "") -> ScanResult:
+             stop_key: str = "", days: int | None = None) -> ScanResult:
         """One account's scan (spec 5.3): its rows, its hidden rows, the report (counts only) and its
         part of the participants index. Gmail errors never raise (a partial or stopped report);
-        anything else does (the prod job logs its type only, R8)."""
-        from .gmail import SCAN_LABELS, GmailError
+        anything else does (the prod job logs its type only, R8). ``days``: a typed question's window, used
+        only when it is longer than scan_days (at most MAX_WINDOW): a wide scan, with its own cache.
+
+        scan_max_threads is the normal limit. When a list comes back cut at it, the cut label is listed on from
+        where it stopped, up to SCAN_THREADS_MAX threads in all, after the first ones' headers are read. Those are read
+        only if the minute has room for all of them (HEADERS_PER_MINUTE), else the report is cut with ``more`` set; a
+        wide scan waits for the room instead."""
+        from .gmail import SCAN_LABELS, SCAN_THREADS_MAX, GmailError
 
         started = self._monotonic()
-        days = _setting(settings, "scan_days", 14, 3, 14)
+        base_days = _setting(settings, "scan_days", 14, 3, 14)
+        wide = days is not None and int(days) > base_days
+        days = _window(settings, int(days)) if wide else base_days
         budget = _setting(settings, "scan_max_threads", 150, 20, 300)
+        if wide:
+            budget = min(300, max(budget, budget * days // base_days))   # more days: more threads to list
         with self._lock:
             held = self._stopped.get(alias)
             if held is not None and held == stop_key:
@@ -646,14 +798,32 @@ class MailScanner:
         with self._lock:
             if self._identity.get(alias) != identity:
                 self._cache.pop(alias, None)        # another Google account: nothing of the old one is kept
+                self._wide_cache.pop(alias, None)
+                self._wide_days.pop(alias, None)
                 self._own.pop(alias, None)
                 self._sent_to.pop(alias, None)
                 self._identity[alias] = identity
-            cache = dict(self._cache.get(alias, {}))
+            base = dict(self._cache.get(alias, {}))
+            if wide:    # only facts cut to at least as many days can be reused
+                cache = dict(self._wide_cache.get(alias, {})) if self._wide_days.get(alias, 0) >= days else {}
+            else:
+                cache = base
+                base = {}   # (a wide scan alone reads the 14-day cache, and only for threads it cut nothing from)
         own = frozenset({own_address.casefold()})
         _step_fields(step, days, budget)
         listed: list[tuple[str, str]] = []
-        per_label: dict[str, int] = {}
+        by_label: dict[str, set[str]] = {}
+        more: dict[str, str] = {}        # label -> Gmail's next page ("" = none) of a list that came back cut
+
+        def add(label: str, ids: Any) -> None:
+            by_label.setdefault(label, set()).update(thread_id for thread_id, _history in ids)
+            seen = {thread_id for thread_id, _history in listed}
+            listed.extend((thread_id, history) for thread_id, history in ids if thread_id not in seen)
+            if getattr(ids, "cut", False):     # (a plain list counts as whole)
+                more[label] = getattr(ids, "next_page", "")
+            else:
+                more.pop(label, None)
+
         partial, stop = False, ""
         try:
             # A refusal of the own-address read stops the account like any other refused read (R19).
@@ -663,48 +833,54 @@ class MailScanner:
                     partial, stop = True, PROBLEM_CANCELLED
                     break
                 assert label in SCAN_LABELS
-                left = max(1, budget // 3) if label == "SENT" else max(1, budget - per_label.get("SENT", 0))
-                ids = reader.scan_ids(label=label, days=days, max_threads=left)
-                per_label[label] = len(ids)
-                seen = {thread_id for thread_id, _history in listed}
-                listed += [(thread_id, history) for thread_id, history in ids if thread_id not in seen]
+                left = max(1, budget // 3) if label == "SENT" else max(1, budget - len(by_label.get("SENT", ())))
+                add(label, reader.scan_ids(label=label, days=days, max_threads=left))
         except GmailError as exc:
             partial, stop = True, _read_error(exc)
+        cut = bool(more)
+        held = False                     # the read-on's headers are left for a later scan (the minute is used up)
         fetched = reused = 0
-        facts: dict[str, ThreadFacts] = {}
-        first = True
-        for thread_id, history in listed if not stop else ():
-            if cancel.is_set():
-                partial, stop = True, PROBLEM_CANCELLED
-                break
-            entry = cache.get(thread_id)
-            if entry is not None and history and entry[0] == history:
-                facts[thread_id] = entry[1]
-                reused += 1
-                continue
-            if not first:
-                self._sleep(self._pause)
-                if cancel.is_set():          # a sign-in opened meanwhile: no further read (R19)
-                    partial, stop = True, PROBLEM_CANCELLED
-                    break
-            first = False
+        got: dict[str, ThreadFacts] = {}
+        asked = False
+        if not stop:
+            fetched, reused, asked, word = self._read_listed(reader, listed, alias=alias, now=now, days=days,
+                                                             cache=cache, base=base, got=got, cancel=cancel,
+                                                             wait=wide)
+            if word:
+                partial, stop = True, word
+        # More matched: on from where each cut list stopped, only now that the first threads are read, so that a
+        # failure from here keeps them. SENT up to a third of SCAN_THREADS_MAX, INBOX the rest.
+        if not stop and budget < SCAN_THREADS_MAX and any(more.values()):
+            first = len(listed)
             try:
-                data = reader.thread_metadata(thread_id)
+                for label in ("SENT", "INBOX"):
+                    token = more.get(label)
+                    if not token:
+                        continue
+                    if cancel.is_set():
+                        partial, stop = True, PROBLEM_CANCELLED
+                        break
+                    most = SCAN_THREADS_MAX // 3 if label == "SENT" else SCAN_THREADS_MAX - len(by_label.get("SENT", ()))
+                    left = most - len(by_label[label])
+                    if left > 0:
+                        add(label, reader.scan_ids(label=label, days=days, max_threads=left, page_token=token))
             except GmailError as exc:
-                if getattr(exc, "status", None) == 404:
-                    cache.pop(thread_id, None)
-                    continue
                 partial, stop = True, _read_error(exc)
-                break
-            fetched += 1
-            self.gets += 1
-            found = facts_from_metadata(data, alias, now=now, days=days)
-            if found is None:
-                continue
-            cache[thread_id] = (history, found)
-            facts[thread_id] = found
+            if not stop:
+                extra, unchanged, _asked, word = self._read_listed(
+                    reader, listed[first:], alias=alias, now=now, days=days, cache=cache, base=base, got=got,
+                    cancel=cancel, pause_first=asked, wait=wide, all_or_none=not wide)
+                fetched, reused = fetched + extra, reused + unchanged
+                held = word == _HELD_BACK
+                if word and not held:
+                    partial, stop = True, word
+            cut = bool(more) or partial or held     # stopped on the way: still cut
+        per_label = {label: len(ids) for label, ids in by_label.items()}
+        # In the listed order, whatever read first (the cache or Gmail).
+        facts: dict[str, ThreadFacts] = {thread_id: got[thread_id] for thread_id, _history in listed
+                                         if thread_id in got}
         listed_ids = [thread_id for thread_id, _history in listed]
-        if partial:
+        if partial or held:
             # Stopped early: the earlier facts stay with this partial set (threads not reached or not
             # listed this time keep their last known headers; nothing is dropped from the cache).
             for thread_id, entry in cache.items():
@@ -715,32 +891,194 @@ class MailScanner:
         with self._lock:
             if stop == PROBLEM_REFUSED:
                 self._stopped[alias] = stop_key
-            self._cache[alias] = cache
-            self._trim_locked(alias)
+            if wide:
+                self._wide_cache[alias] = cache
+                self._wide_days[alias] = days     # every fact in it is cut to at least this many days
+            else:
+                self._cache[alias] = cache
+                self._trim_locked(alias)
             self._own[alias] = own
             sent = sent_to(facts.values(), own)
             self._sent_to[alias] = sent
         known_fn = _known_with(known, sent)
-        items, hidden_items, skipped = self._classify_all(facts.values(), own, now, settings, known_fn, hidden)
+        items, hidden_items, skipped = self._classify_all(facts.values(), own, now, settings, known_fn, hidden,
+                                                          days=days)
         participants = participants_index(facts.values(), own, known_fn)
-        report = ScanReport(alias, listed=len(listed), fetched=fetched, cached=reused,
+        report = ScanReport(alias, listed=sum(1 for one in listed_ids if one in got) if held else len(listed),
+                            fetched=fetched, cached=reused,
                             waiting=sum(1 for item in items if item.kind == WAITING),
                             owed=sum(1 for item in items if item.kind == OWED), skipped=skipped, partial=partial,
                             problem=stop, duration_ms=int((self._monotonic() - started) * 1000),
-                            hidden=len(hidden_items))
+                            hidden=len(hidden_items), cut=cut, more=held)
         self._log(reader, report, per_label)
-        _step_done(step, report, per_label)
+        _step_done(step, report, per_label, unlisted=bool(more))
         return ScanResult(items, hidden_items, report, participants)
 
-    def refetch(self, alias: str, thread_id: str, reader: Any, *, now: datetime, settings: Any,
-                known: Callable[[str], bool], hidden: Callable[[str], bool], step: Any = None
-                ) -> FollowupItem | str | None:
-        """One listed thread's headers read again (after a nudge guard stop or a sent reply, R47): its
-        row, the reason it is not listed any more ("gone" when Gmail has no such thread), or None when
-        it could not be read (the row stays as it was). 10 quota units."""
+    def _take(self, data: Any, alias: str, thread_id: str, history: str, *, now: datetime, days: int,
+              cache: dict[str, tuple[str, ThreadFacts]], got: dict[str, ThreadFacts]) -> None:
+        """One thread's metadata answer, kept in ``cache`` and ``got`` (nothing when it is not a thread)."""
+        self.gets += 1
+        found = facts_from_metadata(data, alias, now=now, days=days)
+        if found is not None:
+            cache[thread_id] = (history, found)
+            got[thread_id] = found
+
+    def _read_listed(self, reader: Any, threads: Sequence[tuple[str, str]], *, alias: str, now: datetime,
+                     days: int, cache: dict[str, tuple[str, ThreadFacts]], base: dict[str, tuple[str, ThreadFacts]],
+                     got: dict[str, ThreadFacts], cancel: threading.Event,
+                     pause_first: bool = False, wait: bool = False,
+                     all_or_none: bool = False) -> tuple[int, int, bool, str]:
+        """(headers read, threads not read again, whether Gmail was asked, "" or the PROBLEM_*) for ``threads``:
+        an unchanged thread from the cache, the others' headers from Gmail. ``pause_first``: headers were just
+        asked for, so the usual pause comes before the first request too. ``wait``: before each request, until the
+        minute has room for it (a wide scan). ``all_or_none``: nothing is asked (_HELD_BACK) unless the minute has room
+        for every thread that must be read."""
+        if threads and cancel.is_set():
+            return 0, 0, False, PROBLEM_CANCELLED
+        fetched = reused = 0
+        word = ""
+        todo: list[tuple[str, str]] = []
+        for thread_id, history in threads:
+            entry = cache.get(thread_id)
+            if entry is None or not history or entry[0] != history:
+                # A wide scan can take the 14-day cache's entry when it is the same version of the thread and
+                # nothing was cut from it for age: its facts then hold the whole thread, whatever the window.
+                entry = base.get(thread_id)
+                if entry is None or not history or entry[0] != history or entry[1].cut:
+                    todo.append((thread_id, history))
+                    continue
+                cache[thread_id] = entry
+            got[thread_id] = entry[1]
+            reused += 1
+        if all_or_none and todo and len(todo) > self._room(alias):
+            return 0, reused, False, _HELD_BACK
+        if todo:
+            many = getattr(reader, "thread_metadata_many", None)
+            read = self._read_batched if callable(many) else self._read_single
+            fetched, word = read(many if callable(many) else reader, todo, alias=alias, now=now, days=days,
+                                 cache=cache, got=got, cancel=cancel, pause_first=pause_first, wait=wait)
+        return fetched, reused, bool(todo), word
+
+    def _room(self, alias: str) -> int:
+        """The header reads ``alias`` can still make now (HEADERS_PER_MINUTE less the last QUOTA_WINDOW_S's)."""
+        with self._lock:
+            reads = self._reads.setdefault(alias, deque())
+            since = self._monotonic() - QUOTA_WINDOW_S
+            while reads and reads[0] <= since:
+                reads.popleft()
+            return HEADERS_PER_MINUTE - len(reads)
+
+    def _count_reads(self, alias: str, count: int = 1) -> None:
+        """``count`` header reads are being asked for (a refused one costs quota too)."""
+        with self._lock:
+            self._room(alias)                   # (old ones leave)
+            self._reads[alias].extend([self._monotonic()] * count)
+
+    def _wait_for_room(self, alias: str, need: int, cancel: threading.Event) -> bool:
+        """Sleep until the minute has room for ``need`` reads (at most QUOTA_WAIT_MAX_S). False: cancelled."""
+        for _step in range(int(QUOTA_WAIT_MAX_S / QUOTA_WAIT_STEP_S)):
+            if self._room(alias) >= need:
+                break
+            self._sleep(QUOTA_WAIT_STEP_S)
+            if cancel.is_set():
+                return False
+        return True
+
+    def _read_single(self, reader: Any, todo: Sequence[tuple[str, str]], *, alias: str, now: datetime, days: int,
+                     cache: dict[str, tuple[str, ThreadFacts]], got: dict[str, ThreadFacts],
+                     cancel: threading.Event, pause_first: bool = False, wait: bool = False) -> tuple[int, str]:
+        """(headers read, "" or the PROBLEM_* the reads stopped for): one request per thread, a pause between
+        two (a reader without thread_metadata_many)."""
         from .gmail import GmailError
 
-        days = _setting(settings, "scan_days", 14, 3, 14)
+        fetched = 0
+        for index, (thread_id, history) in enumerate(todo):
+            if cancel.is_set():
+                return fetched, PROBLEM_CANCELLED
+            if index or pause_first:
+                self._sleep(self._pause)
+                if cancel.is_set():          # a sign-in opened meanwhile: no further read (R19)
+                    return fetched, PROBLEM_CANCELLED
+            if wait and not self._wait_for_room(alias, 1, cancel):
+                return fetched, PROBLEM_CANCELLED
+            self._count_reads(alias)
+            try:
+                data = reader.thread_metadata(thread_id)
+            except GmailError as exc:
+                if getattr(exc, "status", None) == 404:
+                    cache.pop(thread_id, None)
+                    continue
+                return fetched, _read_error(exc)
+            fetched += 1
+            self._take(data, alias, thread_id, history, now=now, days=days, cache=cache, got=got)
+        return fetched, ""
+
+    def _read_batched(self, many: Callable[[list[str]], Sequence[Any]], todo: Sequence[tuple[str, str]], *,
+                      alias: str, now: datetime, days: int, cache: dict[str, tuple[str, ThreadFacts]],
+                      got: dict[str, ThreadFacts], cancel: threading.Event,
+                      pause_first: bool = False, wait: bool = False) -> tuple[int, str]:
+        """(headers read, "" or the PROBLEM_*): BATCH_SIZE threads per request with BATCH_PAUSE_S between two
+        requests. A rate-limited thread, a 5xx or a dropped answer waits (RATE_RETRY_WAITS) and is asked again, then
+        stops partial as the error it still is; a refusal or a 401 stops at once. Cancel is checked before each request and after each wait."""
+        from .gmail import GmailError, MailNoAnswer, is_rate_limited
+
+        fetched = 0
+        for start in range(0, len(todo), BATCH_SIZE):
+            if start or pause_first:
+                self._sleep(self._batch_pause)
+            if cancel.is_set():              # a sign-in opened meanwhile: no further read (R19)
+                return fetched, PROBLEM_CANCELLED
+            batch = list(todo[start:start + BATCH_SIZE])
+            tries = 0
+            while True:
+                ids = [thread_id for thread_id, _history in batch]
+                if wait and not self._wait_for_room(alias, len(ids), cancel):
+                    return fetched, PROBLEM_CANCELLED
+                self._count_reads(alias, len(ids))
+                try:
+                    answers = list(many(ids))
+                except GmailError as exc:
+                    answers = [exc] * len(ids)
+                answers += [MailNoAnswer("Gmail gave no answer")] * (len(ids) - len(answers))
+                limited: list[tuple[str, str]] = []
+                refusals: list[Exception] = []
+                for (thread_id, history), answer in zip(batch, answers):
+                    if not isinstance(answer, GmailError):
+                        fetched += 1
+                        self._take(answer, alias, thread_id, history, now=now, days=days, cache=cache, got=got)
+                    elif getattr(answer, "status", None) == 404:
+                        cache.pop(thread_id, None)
+                    elif is_rate_limited(answer) or (getattr(answer, "status", None) or 0) >= 500 \
+                            or (isinstance(answer, MailNoAnswer) and not answer.problem):
+                        limited.append((thread_id, history))    # Gmail busy, or no answer: asked again after a wait
+                    else:
+                        refusals.append(answer)  # a refusal, or an error asking again cannot mend
+                if refusals:                 # never retried; a refusal outranks any other error
+                    return fetched, _read_error(min(refusals, key=lambda exc: _read_error(exc) != PROBLEM_REFUSED))
+                if not limited:
+                    break
+                if tries >= len(self._rate_waits):
+                    return fetched, min((_read_error(answer) for (thread_id, _h), answer in zip(batch, answers)
+                                         if (thread_id, _h) in limited), key=lambda word: word != PROBLEM_RATE_LIMIT)
+                self._sleep(self._rate_waits[tries])
+                tries += 1
+                if cancel.is_set():
+                    return fetched, PROBLEM_CANCELLED
+                batch = limited
+        return fetched, ""
+
+    def refetch(self, alias: str, thread_id: str, reader: Any, *, now: datetime, settings: Any,
+                known: Callable[[str], bool], hidden: Callable[[str], bool], step: Any = None,
+                days: int | None = None) -> FollowupItem | str | None:
+        """One listed thread's headers read again (after a nudge guard stop or a sent reply, R47): its
+        row, the reason it is not listed any more ("gone" when Gmail has no such thread), or None when
+        it could not be read (the row stays as it was). 40 quota units. ``days``: the window of the wider list the
+        row is from (1..90; it is then kept out of today's cache), else the scan_days setting."""
+        from .gmail import GmailError
+
+        wide = days is not None
+        days = max(1, min(90, int(days))) if wide else _setting(settings, "scan_days", 14, 3, 14)
+        self._count_reads(alias)
         try:
             data = reader.thread_metadata(thread_id)
         except GmailError as exc:
@@ -757,7 +1095,8 @@ class MailScanner:
             _step_refetch(step, "failed")
             return None
         with self._lock:
-            self._cache.setdefault(alias, {})[thread_id] = (found.history_id, found)
+            if not wide:                 # today's cache holds scan_days' facts only (the 14-day reuse)
+                self._cache.setdefault(alias, {})[thread_id] = (found.history_id, found)
             own = self._own.get(alias) or frozenset()
             sent = self._sent_to.get(alias, frozenset())
         if not own:
@@ -765,19 +1104,20 @@ class MailScanner:
             own = frozenset({confirmed.casefold()}) if confirmed else frozenset()
         known_fn = _known_with(known, sent)
         result = classify(found, own=own, own_domains=domains_of(own), now=now, settings=settings, known=known_fn,
-                          hidden=hidden)
+                          hidden=hidden, days=days if wide else None)
         _step_refetch(step, result.kind if isinstance(result, FollowupItem) else result)
         return result
 
     def _classify_all(self, facts: Iterable[ThreadFacts], own: frozenset[str], now: datetime, settings: Any,
-                      known: Callable[[str], bool], hidden: Callable[[str], bool]
+                      known: Callable[[str], bool], hidden: Callable[[str], bool], days: int | None = None
                       ) -> tuple[list[FollowupItem], list[FollowupItem], dict[str, int]]:
         own_domains = domains_of(own)
         items: list[FollowupItem] = []
         hidden_items: list[FollowupItem] = []
         skipped: dict[str, int] = {}
         for one in facts:
-            found = _classify(one, own=own, own_domains=own_domains, now=now, settings=settings, known=known)
+            found = _classify(one, own=own, own_domains=own_domains, now=now, settings=settings, known=known,
+                              days=days)
             if isinstance(found, str):
                 skipped[found] = skipped.get(found, 0) + 1
             elif _safe_known(hidden, found.key):
@@ -785,6 +1125,9 @@ class MailScanner:
                 hidden_items.append(found)
             else:
                 items.append(found)
+        items, folded = fold_repeats(items)          # one row per thread and per (person, subject)
+        if folded:
+            skipped[DUPLICATE] = folded
         return items, hidden_items, skipped
 
     def _trim_locked(self, alias: str) -> None:
@@ -836,18 +1179,28 @@ def problem_words(problem: str) -> str:
     return _PROBLEM_WORDS.get(problem, problem.replace("_", " "))
 
 
+def cut_scope(report: ScanReport) -> str:
+    """What a report's counts are said to cover when its list was cut; "" for a whole list."""
+    return f" in the newest {report.listed} threads listed" if report.cut else ""
+
+
 def _step_fields(step: Any, days: int, budget: int) -> None:
     if step is None:
         return
     try:
+        from .gmail import SCAN_THREADS_MAX
+
         step.field("Reads", SCAN_WORDS.format(days=days))
+        onward = (f"; if more matched, reads on, up to {SCAN_THREADS_MAX} in all (SENT up to {SCAN_THREADS_MAX // 3})"
+                  if budget < SCAN_THREADS_MAX else "")
         step.field("Lists", f"SENT newer_than:{days}d (up to {max(1, budget // 3)}), then INBOX newer_than:{days}d "
-                            f"-category:promotions -category:social -category:forums (the rest of {budget})")
+                            f"-category:promotions -category:social -category:forums (the rest of {budget}){onward}")
     except Exception:  # noqa: BLE001 - LIVE never changes behaviour
         pass
 
 
-def _step_done(step: Any, report: ScanReport, per_label: Mapping[str, int]) -> None:
+def _step_done(step: Any, report: ScanReport, per_label: Mapping[str, int], *, unlisted: bool = False) -> None:
+    """``unlisted``: a list still had more than were listed (a cut report without it: listed, but not all read)."""
     if step is None:
         return
     try:
@@ -858,13 +1211,14 @@ def _step_done(step: Any, report: ScanReport, per_label: Mapping[str, int]) -> N
                       summary=problem_words(report.problem))
             return
         listed = ", ".join(f"{label} {count}" for label, count in per_label.items()) or "nothing"
-        step.field("Listed", listed)
+        short = "listed" if unlisted else "read"
+        step.field("Listed", listed + (f" (more matched than were {short})" if report.cut else ""))
         step.field("Read", f"{report.fetched} header set(s); {report.cached} unchanged (not read again)")
-        step.field("Kept", f"{report.waiting} waiting on you, {report.owed} owed to you"
+        step.field("Kept", f"{report.waiting} waiting on you, {report.owed} owed to you{cut_scope(report)}"
                            + (f", {report.hidden} hidden" if report.hidden else ""))
         skipped = ", ".join(f"{word.replace('_', ' ')} {count}" for word, count in sorted(report.skipped.items()))
         step.field("Skipped", skipped or "none")
-        summary = f"{report.waiting} waiting, {report.owed} owed"
+        summary = f"{report.waiting} waiting, {report.owed} owed{cut_scope(report)}"
         if report.partial:
             step.field("Stopped", problem_words(report.problem or PROBLEM_ERROR))
             step.done(live.STATUS_WARN, summary=f"{summary} (partial)")

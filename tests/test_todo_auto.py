@@ -18,12 +18,14 @@ import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
 
 import requests
 from PySide6.QtWidgets import QApplication
 
-from briefing_reader import actions, autonomy, config, hud, todo_auto, todo_notion, ui
+from briefing_reader import actions, autonomy, config, go_links, hud, todo_auto, todo_notion, ui
+from briefing_reader.rundown import RundownItem
 from briefing_reader.actions import SOURCE_ASK, SOURCE_BRIEFING, SOURCE_CAPTURE, SOURCE_STANDING, parse_action_line
 from tests.test_todo_notion import DATABASE, OTHER_DATABASE, FakeResponse, client_for, failure
 from tests.ui_fakes import AppHarness, fonts, settle, wait_for
@@ -418,6 +420,48 @@ class CreateTests(AppCase):
         self.assertNotIn("Print the poster", text)
         self.assertNotIn("secret_", text)
         self.assertNotIn(DATABASE, text)
+
+
+class LinkKeptTests(AppCase):
+    """Next up part 1b: a row made from a card that has a link keeps that link on this PC, for the row's Go."""
+
+    LINKED = ("Todo: title=Fill the Harbor Lights survey | due=2026-10-09 | block= | acct= | "
+              "link=https://mail.google.com/mail/u/0/#all/18c0ffee12345678")
+
+    def test_a_card_with_a_link_leaves_it_with_the_new_row_and_notion_is_never_sent_it(self) -> None:
+        linked, plain = self.propose(self.LINKED, POSTER)
+        self.settled()
+        pages = {item["body"]["properties"]["Name"]["title"][0]["text"]["content"]: item["id"]
+                 for item in self.session.created}
+        self.assertEqual(self.c._tl.get(pages["Fill the Harbor Lights survey"]),            # noqa: SLF001
+                         "https://mail.google.com/mail/u/0/#all/18c0ffee12345678")
+        self.assertEqual(self.c._tl.get(pages["Print the poster"]), "")                      # no link: nothing kept
+        self.assertEqual(len(self.c._tl), 1)                                                 # noqa: SLF001
+        kept = go_links.NotionLinkStore(self.c.config.data_dir)                              # and it is on disk
+        self.assertEqual(kept.get(pages["Fill the Harbor Lights survey"]),
+                         "https://mail.google.com/mail/u/0/#all/18c0ffee12345678")
+        for _method, _url, body in self.session.calls:                                       # Notion is told no link
+            self.assertNotIn("mail.google.com", repr(body))
+        self.assertEqual([call[0] for call in self.session.calls if call[0] != "POST"], [])  # (never a PATCH)
+        self.assertEqual(sorted(call[1].rsplit("/", 1)[-1] for call in self.session.calls), ["pages", "pages"])
+
+    def test_a_card_with_no_link_takes_the_link_of_the_briefing_item_of_the_same_title(self) -> None:
+        item = RundownItem(key="k1", title="Print the poster", why="From the print shop mail.",
+                           link="https://mail.google.com/mail/u/0/#all/18c0ffee87654321")
+        self.c.rundown = SimpleNamespace(current=lambda _briefing: SimpleNamespace(items=(item,)))
+        self.propose(POSTER)
+        self.settled()
+        self.assertEqual(self.c._tl.get(self.session.created[0]["id"]),                      # noqa: SLF001
+                         "https://mail.google.com/mail/u/0/#all/18c0ffee87654321")
+
+    def test_the_kept_link_is_the_rows_go(self) -> None:
+        self.propose(self.LINKED)
+        self.settled()
+        page_id = self.session.created[0]["id"]
+        row = todo_notion.NotionTodo(page_id, "Fill the Harbor Lights survey", "Not started", date(2026, 10, 9))
+        links = go_links.GoLinks()
+        target = go_links.todo_go(self.c, links).notion(row)
+        self.assertEqual(links.resolve(target.token), "https://mail.google.com/mail/u/0/#all/18c0ffee12345678")
 
 
 class UndoTests(AppCase):

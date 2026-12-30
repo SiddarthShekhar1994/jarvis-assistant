@@ -8,10 +8,12 @@ the threads an Ask is about (gmail.readonly only; GmailReader, a separate client
     encode_raw(message)          base64url text for users.messages.send
     thread_link(address, id)     the sent message's thread in Gmail (the card's Open link)
     GmailSender(account)         one account's sending: ready(), sign_in(), send(mail) -> SentMail
-    GmailReader(account)         Ask Jarvis's reading: available(), search(query), thread(id);
+    GmailReader(account)         Ask Jarvis's reading: available(), search(query),
+                                 search_counted(query, count_to=) (up to 100 matching ids, following
+                                 nextPageToken, ids only), thread(id);
                                  never signs in, never sends, never changes or deletes mail. The
                                  productivity bundle's follow-up list reads headers only through
-                                 scan_ids(label=, days=, max_threads=), thread_metadata(id) and
+                                 scan_ids(label=, days=, max_threads=, page_token=), thread_metadata(id) and
                                  own_addresses() (field masks without a snippet or a body), and asks
                                  confirmed_address() / scan_problem() / identity_key() (files only)
 
@@ -64,8 +66,9 @@ import socket
 import ssl
 import threading
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from email.message import EmailMessage
 from email.parser import BytesParser
 from typing import Any
@@ -705,6 +708,10 @@ class GmailSender:
 
 READ_RETRIES = 2              # reads are safe to retry
 MAX_SEARCH_THREADS = 3
+SEARCH_PAGE = 100             # ids of one search page (Gmail's own cap; ids only)
+SEARCH_COUNT_MAX = 100        # search_counted lists at most this many ids to count the matches
+SEARCH_COUNT_PAGES = 12       # ... in at most this many pages (a page may hold fewer ids than asked for)
+SEARCH_LIST_FIELDS = "threads(id),nextPageToken"
 # The follow-up list's header scan (the productivity bundle): the labels it lists, the categories the
 # inbox leaves out (Updates stay: a known correspondent's mail there is listed), the only headers it
 # reads and the field masks of its requests: never a snippet, a size or a body.
@@ -714,8 +721,10 @@ SCAN_HEADERS = ("From", "To", "Cc", "Reply-To", "Subject", "List-Id", "List-Unsu
                 "Auto-Submitted")
 SCAN_PAGE = 100
 SCAN_MAX_PAGES = 2            # per label
-SCAN_DAYS_MAX = 14
+SCAN_DAYS_MAX = 90           # a typed follow-up question's window (followup_window.MAX_WINDOW_DAYS); the scan_days
+                             # setting itself stays 3..14 (config)
 SCAN_THREADS_MAX = 300
+SCAN_BATCH_MAX = 20           # threads.get calls in one batch request (thread_metadata_many)
 SCAN_LIST_FIELDS = "threads(id,historyId),nextPageToken"
 SCAN_GET_FIELDS = "id,historyId,messages(id,labelIds,internalDate,payload/headers)"
 OWN_PROFILE_FIELDS = "emailAddress"
@@ -743,8 +752,42 @@ def is_rate_limited(error: BaseException) -> bool:
     return error.status == 429 or (error.status == 403 and not error.problem)
 
 
+class ScanIds(list):
+    """GmailReader.scan_ids' answer: the (thread id, historyId) pairs, and ``cut`` - True when Gmail had more
+    matching threads than were listed; ``next_page`` - Gmail's own token to list on from here ("" when there is
+    none; not in any repr, never logged)."""
+
+    def __init__(self, pairs: Iterable[tuple[str, str]] = (), *, cut: bool = False, next_page: str = "") -> None:
+        super().__init__(pairs)
+        self.cut = cut
+        self.next_page = next_page
+
+
 class MailReadError(GmailError):
     """Reading for Ask failed; nothing was changed (the message names no address or text)."""
+
+
+class MailNoAnswer(MailReadError):
+    """Gmail could not be reached or gave no answer (a dropped connection, a socket error): asking again may work."""
+
+
+_QUERY_DAY_RE = re.compile(r'"[^"]*"|(?<![\w:])(after|before):(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?![\w/-])', re.IGNORECASE)
+
+
+def local_days(query: str) -> str:
+    """``query`` with each day of an after: / before: as the second that day starts on this PC. Gmail starts a date at
+    midnight UTC (measured 2026-12-21), so in California "yesterday" ended at 4 pm. Quoted text and a day that does not
+    exist are left as they are; nothing else changes."""
+    def second(match: re.Match[str]) -> str:
+        if not match.group(1):
+            return match.group()
+        try:
+            start = datetime(int(match.group(2)), int(match.group(3)), int(match.group(4))).astimezone()
+            return f"{match.group(1)}:{max(0, int(start.timestamp()))}"
+        except (ValueError, OverflowError, OSError):
+            return match.group()
+
+    return _QUERY_DAY_RE.sub(second, query)
 
 
 class GmailReader:
@@ -798,7 +841,8 @@ class GmailReader:
         ask.mail.check_query), newest first; never spam or trash."""
         with self._lock:
             service = self._get_service()
-            request = service.users().threads().list(userId="me", q=query, maxResults=max(1, min(max_threads, 10)),
+            request = service.users().threads().list(userId="me", q=local_days(query),
+                                                     maxResults=max(1, min(max_threads, 10)),
                                                      includeSpamTrash=False, fields="threads(id)")
             answer = self._execute(request, "searching")
         found = []
@@ -808,6 +852,38 @@ class GmailReader:
                 found.append(thread_id)
         logger.info("%s: a search found %d thread(s)", self.log_name, len(found[:max_threads]))
         return found[:max_threads]
+
+    def search_counted(self, query: str, *, count_to: int = SEARCH_COUNT_MAX) -> tuple[list[str], bool]:
+        """(the ids of up to ``count_to`` (at most SEARCH_COUNT_MAX) threads matching ``query`` (already checked by
+        ask.mail.check_query), newest first, never spam or trash; whether Gmail had more). Follows nextPageToken: ids
+        only (the field mask), read-only. "More" is Gmail's own word for it, a nextPageToken left over: a short page
+        says nothing (Gmail may return fewer ids than asked and still have more), so the pages are followed until
+        there is no token, ``count_to`` + 1 ids are in hand, or SEARCH_COUNT_PAGES pages were asked (a token left
+        then is "more" too)."""
+        count_to = max(1, min(int(count_to), SEARCH_COUNT_MAX))
+        found: list[str] = []
+        token = ""
+        with self._lock:
+            service = self._get_service()
+            for _page in range(SEARCH_COUNT_PAGES):
+                kwargs: dict[str, Any] = {"userId": "me", "q": local_days(query), "includeSpamTrash": False,
+                                          "maxResults": min(SEARCH_PAGE, count_to + 1 - len(found)),
+                                          "fields": SEARCH_LIST_FIELDS}
+                if token:
+                    kwargs["pageToken"] = token
+                answer = self._execute(service.users().threads().list(**kwargs), "searching")
+                answer = answer if isinstance(answer, dict) else {}
+                for item in answer.get("threads") or ():
+                    thread_id = item.get("id") if isinstance(item, dict) else None
+                    if isinstance(thread_id, str) and _GMAIL_ID_RE.fullmatch(thread_id) and thread_id not in found:
+                        found.append(thread_id)
+                token = answer.get("nextPageToken") if isinstance(answer.get("nextPageToken"), str) else ""
+                if not token or len(found) > count_to:
+                    break
+        more = len(found) > count_to or bool(token)
+        logger.info("%s: a search found %d thread(s)%s", self.log_name, min(len(found), count_to),
+                    " or more" if more else "")
+        return found[:count_to], more
 
     def thread(self, thread_id: str) -> dict[str, Any]:
         """users.threads.get (format=full) of one thread: its messages' headers and bodies, as
@@ -824,11 +900,13 @@ class GmailReader:
 
     # ---- the follow-up list's header scan (metadata only) ----------------------------------
 
-    def scan_ids(self, *, label: str, days: int, max_threads: int) -> list[tuple[str, str]]:
+    def scan_ids(self, *, label: str, days: int, max_threads: int, page_token: str = "") -> ScanIds:
         """(thread id, historyId) of the threads with ``label`` (SCAN_LABELS) in the last ``days``
-        days (1..14), newest first, at most ``max_threads`` (1..300) and SCAN_MAX_PAGES pages; the
+        days (1..90), newest first, at most ``max_threads`` (1..300) and SCAN_MAX_PAGES pages; the
         inbox leaves out promotions, social and forums. Ids and historyIds only (the field mask);
-        never spam or trash. No free text reaches this request."""
+        never spam or trash. No free text reaches this request. ``cut`` (ScanIds) says that Gmail had more
+        threads than these: the cap or the page limit stopped the list. ``page_token``: the ``next_page`` of an
+        earlier answer for the same label and days, to list on from where it stopped."""
         if label not in SCAN_LABELS:
             raise ValueError("not a label the scan lists")
         days = max(1, min(SCAN_DAYS_MAX, int(days)))
@@ -836,7 +914,8 @@ class GmailReader:
         query = f"newer_than:{days}d" + (f" {SCAN_INBOX_EXCLUDE}" if label == "INBOX" else "")
         found: list[tuple[str, str]] = []
         seen: set[str] = set()
-        token = ""
+        token = page_token
+        cut = False
         with self._lock:
             service = self._get_service()
             for _page in range(SCAN_MAX_PAGES):
@@ -851,17 +930,20 @@ class GmailReader:
                     thread_id = item.get("id") if isinstance(item, dict) else None
                     if not isinstance(thread_id, str) or not _GMAIL_ID_RE.fullmatch(thread_id) or thread_id in seen:
                         continue
+                    if len(found) >= cap:
+                        cut = True                  # one more on this page than may be listed
+                        break
                     history = item.get("historyId")
                     history = str(history) if isinstance(history, (str, int)) and not isinstance(history, bool) else ""
                     seen.add(thread_id)
                     found.append((thread_id, history if _HISTORY_RE.fullmatch(history) else ""))
-                    if len(found) >= cap:
-                        break
                 token = answer.get("nextPageToken") if isinstance(answer.get("nextPageToken"), str) else ""
                 if not token or len(found) >= cap:
                     break
-        logger.info("%s: a scan listed %d thread(s)", self.log_name, len(found))
-        return found
+        next_page = "" if cut else token            # (the next page would pass over any left on this one)
+        cut = cut or bool(token)                    # a next page was never asked for (the cap or the page limit)
+        logger.info("%s: a scan listed %d thread(s)%s", self.log_name, len(found), " (more matched)" if cut else "")
+        return ScanIds(found, cut=cut, next_page=next_page)
 
     def thread_metadata(self, thread_id: str) -> dict[str, Any]:
         """users.threads.get(format="metadata") of one thread: its messages' ids, labels, dates and
@@ -876,15 +958,82 @@ class GmailReader:
             answer = self._execute(request, "reading a thread's headers")
         return answer if isinstance(answer, dict) else {}
 
+    def thread_metadata_many(self, thread_ids: Sequence[str]) -> list[dict[str, Any] | GmailError]:
+        """users.threads.get(format="metadata") of up to SCAN_BATCH_MAX threads in ONE Gmail batch request: the same
+        format, headers and field mask as thread_metadata. One answer per id, in order: the dict, or the
+        MailReadError that one thread's own call would have raised (a 404 stays a 404; a 401 or 403 is handled as
+        in _http_error). When the request as a whole fails, every id gets that error. The caller paces the
+        batches (40 quota units a thread); the lock is held for this one request only."""
+        ids = list(thread_ids)
+        if len(ids) > SCAN_BATCH_MAX:
+            raise ValueError("too many threads for one batch")
+        answers: list[dict[str, Any] | GmailError | None] = [None] * len(ids)
+        asked: list[int] = []
+        for index, thread_id in enumerate(ids):
+            if isinstance(thread_id, str) and _GMAIL_ID_RE.fullmatch(thread_id):
+                asked.append(index)
+            else:
+                answers[index] = MailReadError("That is not a Gmail thread id")
+        what = "reading threads' headers"
+        if asked:
+            try:
+                with self._lock:
+                    service = self._get_service()
+
+                    heard: list[int] = []
+
+                    def done(request_id: str, response: Any, exception: Exception | None) -> None:
+                        slot = int(request_id)
+                        heard.append(slot)
+                        if exception is None:
+                            answers[slot] = response if isinstance(response, dict) else {}
+                        elif isinstance(exception, GmailError):
+                            answers[slot] = exception
+                        elif _is_http_error(exception):
+                            answers[slot] = self._http_error(exception, what)
+                        else:
+                            answers[slot] = self._other_error(exception, what)
+
+                    for attempt in range(2):   # a read: a dropped connection is tried once more
+                        batch = service.new_batch_http_request(callback=done)
+                        for index in asked:
+                            batch.add(service.users().threads().get(userId="me", id=ids[index], format="metadata",
+                                                                    metadataHeaders=list(SCAN_HEADERS),
+                                                                    fields=SCAN_GET_FIELDS), request_id=str(index))
+                        try:
+                            batch.execute()
+                            break
+                        except GmailError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001 - the whole request failed (HTTP, socket, refresh)
+                            if _is_http_error(exc):
+                                error = self._http_error(exc, what)
+                                if error.status == 404:   # the batch request itself, not one thread: none is gone
+                                    raise MailReadError(f"Gmail did not take the batch request while {what}") \
+                                        from None
+                                raise error from None
+                            error = self._other_error(exc, what)
+                            if attempt or error.problem or heard:
+                                raise error from None
+                    if self._service_creds is not None:
+                        _register_credentials(self._service_creds)
+            except GmailError as exc:
+                for index in asked:
+                    if answers[index] is None:
+                        answers[index] = exc
+        gone = MailNoAnswer(f"Gmail gave no answer while {what}")
+        return [answer if answer is not None else gone for answer in answers]
+
     # ---- standing agents and rules (standing.mailwatch) -----------------------------------
 
     def list_messages(self, query: str, *, max_results: int) -> tuple[list[tuple[str, str]], int]:
         """(message id, thread id) of at most ``max_results`` (1..WATCH_PAGE_MAX) newest messages matching
-        ``query`` (built by standing.filters from a checked filter), and Gmail's estimate of how many match
+        ``query`` (built by standing.filters from a checked filter, or the newest-mail list's in:inbox and
+        Jarvis's own dates), and Gmail's estimate of how many match
         in all. Ids only (the field mask); never spam or trash."""
         with self._lock:
             service = self._get_service()
-            request = service.users().messages().list(userId="me", q=query,
+            request = service.users().messages().list(userId="me", q=local_days(query),
                                                       maxResults=max(1, min(WATCH_PAGE_MAX, int(max_results))),
                                                       includeSpamTrash=False, fields=WATCH_LIST_FIELDS)
             answer = self._execute(request, "listing new mail")
@@ -1039,16 +1188,19 @@ class GmailReader:
         except GmailError:
             raise
         except Exception as exc:  # noqa: BLE001 - socket/ssl/httplib2/refresh errors share no base
-            from google.auth.exceptions import RefreshError
-
-            logger.info("%s: %s failed (%s)", self.log_name, what, type(exc).__name__)
-            if isinstance(exc, RefreshError):
-                raise MailReadError(f"Google could not refresh the {self.alias} account's sign-in just now",
-                                    problem=PROBLEM_FAILED) from None
-            raise MailReadError(f"Could not reach Gmail while {what} ({type(exc).__name__})") from None
+            raise self._other_error(exc, what) from None
         if self._service_creds is not None:
             _register_credentials(self._service_creds)
         return result
+
+    def _other_error(self, exc: Exception, what: str) -> MailReadError:
+        from google.auth.exceptions import RefreshError
+
+        logger.info("%s: %s failed (%s)", self.log_name, what, type(exc).__name__)
+        if isinstance(exc, RefreshError):
+            return MailReadError(f"Google could not refresh the {self.alias} account's sign-in just now",
+                                 problem=PROBLEM_FAILED)
+        return MailNoAnswer(f"Could not reach Gmail while {what} ({type(exc).__name__})")
 
     def _http_error(self, exc: Any, what: str) -> MailReadError:
         status = _status_of(exc)
@@ -1120,6 +1272,12 @@ def _build_service(creds: Any) -> Any:
     # description bundled with the library: no extra request.
     http = google_auth_httplib2.AuthorizedHttp(creds, http=single_send_http(HTTP_TIMEOUT_S))
     return build("gmail", "v1", http=http, cache_discovery=False, static_discovery=True)
+
+
+def _is_http_error(exc: Any) -> bool:
+    from googleapiclient.errors import HttpError
+
+    return isinstance(exc, HttpError)
 
 
 def _status_of(exc: Any) -> int:

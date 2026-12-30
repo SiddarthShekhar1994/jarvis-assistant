@@ -31,8 +31,10 @@ from briefing_reader.agent.firewall import TaintSet, WebFirewall, decoded_forms,
 from briefing_reader.agent.runner import AgentRun, Q_WEB
 from briefing_reader.agent.tools import Registry
 from briefing_reader.agent.workspace import TaskFolder
+from tests import agent_fakes
 from tests.agent_fakes import FAST, FakeBrowser, FakeEngine, FakeEngineRunner, FakePage, agent_engine
 
+setUpModule = agent_fakes.take_done_at_its_word
 WHEN = datetime(2026, 11, 4, 18, 30, tzinfo=timezone.utc)
 GOAL = "find me a quiet laptop for the office"
 PRIVATE = ["Samantha Okonkwo", "Project Halberd invoice", "samantha.okonkwo@contoso-mail.org", "+1 (206) 555-0142"]

@@ -126,8 +126,8 @@ class FakeApp:
         self._agenda_events = [SimpleNamespace(start=EVENT.start, end=EVENT.end, title=EVENT.title, all_day=False)]
         self.calendar_out = False
 
-    def land_followups(self, *items: Any) -> None:
-        self.view = SimpleNamespace(waiting=(), owed=tuple(items), scanned_at=NOW, off=False)
+    def land_followups(self, *items: Any, cut_read: int = 0) -> None:
+        self.view = SimpleNamespace(waiting=(), owed=tuple(items), scanned_at=NOW, off=False, cut_read=cut_read)
 
 
 class ControllerTests(unittest.TestCase):
@@ -208,6 +208,28 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(self.ctl.inputs_landed())     # nobody waits on a reply: the prompt would be the same
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(self.ctl._made[self.ctl.key_of(self.app._briefing)].request.blind, frozenset())
+
+    def test_an_empty_scan_that_was_cut_is_made_again(self) -> None:
+        self.app.land_calendar()
+        self.ctl.ensure(self.app._briefing)
+        self.assertTrue(wait_for(lambda: self.ctl.current(self.app._briefing) is not None, 5))
+        self.app.land_followups(cut_read=147)
+        self.assertTrue(self.ctl.inputs_landed())     # nobody listed is not nobody waiting: the run is told
+        self.assertTrue(wait_for(lambda: len(self.requests) == 2 and not self.ctl._running, 5))
+        self.assertIn("never say that nobody is waiting", self.requests[1].prompt)
+
+    def test_a_kept_rundown_of_a_whole_list_is_made_again_when_the_scan_lands_cut(self) -> None:
+        self.app.land_calendar()
+        self.app.land_followups(followup())
+        self.ctl.ensure(self.app._briefing)
+        self.assertTrue(wait_for(lambda: self.ctl.current(self.app._briefing) is not None, 5))
+        again = rundown_ui.RundownController(self.app, maker=self.maker)
+        self.addCleanup(again.shutdown)
+        self.app.view = SimpleNamespace(waiting=(), owed=(), scanned_at=None, off=False)
+        self.assertIsNotNone(again.ensure(self.app._briefing))        # the kept one while the scan is out
+        self.app.land_followups(followup(), cut_read=147)             # the same rows, of a cut list
+        self.assertTrue(again.inputs_landed())
+        self.assertTrue(wait_for(lambda: len(self.requests) == 2 and not again._running, 5))
 
     def test_the_next_window_takes_the_rundown_made_with_the_followups(self) -> None:
         self.app.land_calendar()

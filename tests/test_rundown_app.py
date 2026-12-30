@@ -10,7 +10,7 @@ import tempfile
 import threading
 import unittest
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,10 +20,11 @@ from PySide6.QtWidgets import QApplication
 
 from briefing_reader import persona, rundown_ui, states_view, ui
 from briefing_reader.ask import cli
+from briefing_reader.ask.planner import AskOutcome, LocalReport
 from briefing_reader.ask.usage import UsageLog
 from briefing_reader.briefing_prefs import VERDICT_DONE, VERDICT_IMPORTANT
-from briefing_reader.rundown import (ORIGIN_CLAUDE, ORIGIN_FALLBACK, DeadlineRow, Newsletter, Opportunity, Question,
-                                     Rundown, RundownCache, RundownItem, apply_prefs)
+from briefing_reader.rundown import (OFFLINE_REASON, ORIGIN_CLAUDE, ORIGIN_FALLBACK, DeadlineRow, Newsletter, Opportunity, Question,
+                                     Rundown, RundownCache, RundownItem, apply_prefs, fallback_rundown)
 from tests import board_fakes
 from tests import test_rundown as page_fixture
 from tests.ui_fakes import AppHarness, fonts, settle, wait_for
@@ -224,6 +225,60 @@ class RundownApp(unittest.TestCase):
         groups = self.boards[0].groups_sent()
         self.assertIn("Briefing", [group["topic"] for group in groups.values()])
 
+    def test_what_the_now_groups_next_up_lists_is_not_drawn_again_in_the_briefing_group(self) -> None:
+        harness = self.make(board=True)
+        harness.reading(autoplay=False)
+        self.ready()
+        settle(4)
+        c = self.c
+        self.assertIn("Top 4 · act on them here", self.board_frames())          # NEXT UP is not up: everything shows
+        self.assertEqual(self.board_frames()["Next 7 days"]["body"]["rows"][0]["text"], "Essay final")
+        c._next_up_keys = frozenset({"set up your northwind account", "pay the tailspin club dues", "essay final"})
+        self.assertTrue(c.rundown.post_board(c._briefing))
+        settle(4)
+        frames = self.board_frames()
+        self.assertNotIn("Top 4 · act on them here", frames)
+        rows = frames["Top 2 · act on them here"]["body"]["rows"]
+        self.assertEqual([row["title"] for row in rows], ["Review Riley's essay draft", "Monday is packed"])
+        self.assertNotIn("Next 7 days", frames)                                 # its one row is in NEXT UP
+        c._next_up_keys = None                                                  # NEXT UP closed or cleared: all back
+        c.rundown.post_board(c._briefing)
+        settle(4)
+        self.assertIn("Top 4 · act on them here", self.board_frames())
+        self.assertIn("Next 7 days", self.board_frames())
+
+    def test_a_row_of_next_up_with_its_own_buttons_acts_like_the_briefing_groups_row(self) -> None:
+        from briefing_reader.board import frames as board_frames
+
+        harness = self.make(board=True)
+        harness.reading(autoplay=False)
+        self.ready()
+        settle(4)
+        c = self.c
+        made = c.rundown.current(c._briefing)
+        items = c.rundown.next_up_items(made)
+        self.assertEqual([item.title for item in items], ["Set up your Northwind account", "Review Riley's essay draft",
+                                                         "Pay the Tailspin club dues"])      # the packed day stays in the briefing
+        self.assertEqual(items[0].link, "https://www.example.com/northwind")
+        self.assertEqual(items[0].acts, ("open", "done", "not_important"))
+        self.assertEqual(items[0].token, rundown_ui.row_token("item", "northwind account setup"))
+        today = c._now().replace(tzinfo=None).date()
+        self.assertEqual((items[0].due.weekday(), items[0].career, items[0].overdue), (1, True, False))   # "Tue", a career item
+        self.assertEqual((items[1].due, items[1].career, items[1].exam), (today, False, False))          # "Today"
+        self.assertEqual(items[2].due.weekday(), 4)                                                    # "Fri"
+        built = board_frames.from_todos([], [], frame_id="now-todos", now=datetime(2026, 10, 5, 9, 0), briefing=items,
+                                        next_up=True)
+        c.rundown.note_next_up("now-todos", items, built)
+        rows = built.frame["body"]["rows"]
+        row = next(index for index, row in enumerate(rows) if row["text"] == "Review Riley's essay draft")
+        before = c.rundown.counts.get("act:done", 0)
+        c.rundown.on_request("now-todos", row, "done", "00000000")                  # a stale token does nothing
+        self.assertEqual(len(c.rundown.prefs.entries()), 0)
+        c.rundown.on_request("now-todos", row, "done", rows[row]["act_token"])
+        self.assertEqual(c.rundown.counts["act:done"], before + 2)
+        self.assertEqual(c.rundown.prefs.entries()[0].verdict, VERDICT_DONE)
+        self.assertNotIn("riley essay draft", [item.key for item in c.rundown.current(c._briefing).items])
+
     def test_done_and_a_question_s_answer_take_it_off_at_once_with_no_new_run(self) -> None:
         harness = self.make(board=True)
         harness.reading(autoplay=False)
@@ -423,6 +478,74 @@ class RundownApp(unittest.TestCase):
         self.assertIn("Northwind starts Tuesday", " ".join(item.spoken for item in c._script.sections[0].items))
         self.assertEqual(c.player.starts, [])
 
+    def offline_page(self) -> Any:
+        """A page whose rundown was made with Claude unreachable; from now on Claude makes it."""
+        harness = self.make()
+        c, claude = self.c, self.maker
+        c.ask.start()
+        c.rundown.maker = lambda request, _cancel: fallback_rundown(request, reason=OFFLINE_REASON)
+        harness.reading(autoplay=False)
+        self.ready()
+        self.assertEqual(c.rundown.current(c._briefing).reason, OFFLINE_REASON)
+        c.rundown.maker = claude
+        return c
+
+    def by_claude(self) -> bool:
+        return wait_for(lambda: self.c.rundown.current(self.c._briefing).origin == ORIGIN_CLAUDE, 10)
+
+    def test_an_offline_rundown_is_made_again_once_claude_answers(self) -> None:
+        c = self.offline_page()
+        here = LocalReport(model="m", reason="offline")
+        c._on_ask_outcome(AskOutcome(False, "offline", "x", runs=1))
+        c._on_ask_outcome(AskOutcome(True, "ok", "x", say="Hi.", runs=1, local=here))      # answered on this PC
+        c._on_ask_outcome(AskOutcome(True, "ok", "x", say="Hi."))                          # Jarvis's own words, no run
+        c._on_ask_outcome(AskOutcome(True, "ok", "x", question="Which one?", runs=1))      # its reply comes next
+        settle(2)
+        self.assertEqual((c.rundown._running, self.maker.threads), ("", []))
+        with mock.patch.object(type(c.ask), "busy", True):                                 # another request already runs
+            c._on_ask_outcome(AskOutcome(True, "ok", "x", say="Hi.", runs=1))
+            settle(2)
+        self.assertEqual((c.rundown._running, self.maker.threads), ("", []))
+        c._on_ask_outcome(AskOutcome(True, "ok", "x", say="Hi.", runs=1))
+        self.assertEqual(c.rundown._running, "")                                           # what the answer starts goes first
+        self.assertTrue(self.by_claude())
+        c._on_ask_outcome(AskOutcome(True, "ok", "x", say="Hi.", runs=1))                  # once is enough
+        settle(2)
+        self.assertEqual((c.rundown._running, len(self.maker.threads)), ("", 1))
+
+    def test_a_calendar_read_is_only_a_hint_that_claude_is_back(self) -> None:
+        c = self.offline_page()
+        now = [c.rundown.clock()]
+        c.rundown.clock = lambda: now[0]
+        self.assertFalse(c.rundown.remake_offline(sure=False))                              # too soon after it failed
+        still = lambda request, _cancel: fallback_rundown(request, reason=OFFLINE_REASON)   # noqa: E731
+        c.rundown.maker = still
+        for tried in (True, True, False):                                                   # twice at most for a page
+            now[0] += rundown_ui.OFFLINE_GAP_S + 1
+            self.assertEqual(c.rundown.remake_offline(sure=False), tried)
+            self.assertTrue(wait_for(lambda: not c.rundown._running, 10))
+            self.assertFalse(c.rundown.remake_offline(sure=False))
+        for tried in (True, True, False):                                                   # Claude's own answer: twice more
+            self.assertEqual(c.rundown.remake_offline(sure=True), tried)
+            self.assertTrue(wait_for(lambda: not c.rundown._running, 10))
+
+    def test_the_app_tells_it_only_about_a_calendar_that_was_read(self) -> None:
+        self.make().reading()
+        c, day = self.c, datetime(2026, 10, 5).astimezone()
+        with mock.patch.object(c.rundown, "remake_offline") as told:
+            for number, problem in ((901, "error"), (902, "")):
+                c._agenda_job = ui._AgendaJob(number, day, day, ())
+                c._on_agenda_result(number, [], problem, "")
+        told.assert_called_once_with(sure=False)
+
+    def test_the_run_goes_through_the_planner_which_stops_it_early(self) -> None:
+        self.make()
+        self.c.rundown.maker = None
+        self.c.ask.planner = SimpleNamespace(engine=object(), usage=None, run_text=object())
+        with mock.patch.object(rundown_ui, "run_rundown") as run:
+            self.c.rundown._job(1, "k", page_fixture.request(), claude=True)()
+        self.assertIs(run.call_args.kwargs["run_text"], self.c.ask.planner.run_text)
+
     def test_logs_carry_no_item_text(self) -> None:
         with self.assertLogs("briefing_reader", level="DEBUG") as logs:
             harness = self.make(board=True)
@@ -505,11 +628,32 @@ class RunRundownTests(unittest.TestCase):
         engine = Engine()
         made = rundown_ui.run_rundown(self.request, engine=engine, ask_enabled=False)
         self.assertEqual((made.origin, engine.checked, engine.runs), (ORIGIN_FALLBACK, 0, 0))
-        usage = self.usage(max_per_hour=1)
-        usage.start()                                                    # the hour's one run is used
+        usage = self.usage()
+        usage.hold(datetime.now().astimezone() + timedelta(hours=2))      # Ask is paused (extra usage)
         made = rundown_ui.run_rundown(self.request, engine=engine, usage=usage)
         self.assertEqual((made.reason, engine.runs), ("limit", 0))
-        self.assertEqual(usage.counts(), (1, 1))                          # nothing more counted
+        self.assertEqual(usage.counts(), (0, 0))                          # nothing counted
+
+    def test_heavy_ask_use_never_turns_the_briefing_into_jarvis_s_ranking(self) -> None:
+        # Bug hunt E-B7: 20 typed Asks in the hour (or 60 in the day) gave the next briefing the fallback.
+        engine = Engine()
+        usage = self.usage(max_per_hour=20, max_per_day=60)
+        for _ in range(20):
+            usage.start()                                                  # the owner's typed Asks
+        self.assertFalse(usage.check().allowed)                            # Ask itself is at its cap
+        made = rundown_ui.run_rundown(self.request, engine=engine, usage=usage)
+        self.assertEqual(engine.runs, 1)                                   # the briefing still ran
+        self.assertNotEqual(made.reason, "limit")
+        self.assertEqual(usage.counts(), (21, 21))                         # and it counts like any run
+
+    def test_the_briefing_has_its_own_daily_cap(self) -> None:
+        engine = Engine()
+        usage = self.usage(max_rundown_per_day=2)
+        for _ in range(2):
+            rundown_ui.run_rundown(self.request, engine=engine, usage=usage)
+        made = rundown_ui.run_rundown(self.request, engine=engine, usage=usage)
+        self.assertEqual((made.reason, engine.runs), ("limit", 2))
+        self.assertTrue(usage.check().allowed)                             # Ask's own caps are untouched
 
     def test_cancelled_already_checks_and_counts_nothing(self) -> None:
         engine = Engine()

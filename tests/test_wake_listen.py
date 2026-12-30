@@ -340,8 +340,26 @@ class ListenerTests(unittest.TestCase):
         for _ in range(int(wake_listen.SILENT_S) + 1):
             self.tick(1.0, bytes(wake.SAMPLE_RATE * 2))
         self.assertEqual(self.states()[-1], "silent_mic")
-        self.tick(1.0, quiet(CHUNK * 2))
+        self.tick(1.0, quiet(wake.SAMPLE_RATE * 2))                 # a second of a quiet room: unmuted
         self.assertEqual(self.states()[-1], "listening")
+
+    def test_a_muted_microphone_s_lone_blips_do_not_unsay_silent(self) -> None:
+        self.listening()
+        for _ in range(int(wake_listen.SILENT_S) + 1):
+            self.tick(1.0, bytes(wake.SAMPLE_RATE * 2))
+        self.assertEqual(self.states()[-1], "silent_mic")
+        frame = wake.SAMPLE_RATE * 2 * 30 // 1000                    # one 30 ms frame in bytes
+        blip = quiet(frame * (getattr(wake_listen, "SOUND_FRAMES", 17) - 2))         # short of half a second (frames may straddle)
+        for _ in range(60):                                           # a minute of blips in digital silence
+            self.tick(1.0, blip + bytes(wake.SAMPLE_RATE * 2 - len(blip)))
+        self.assertEqual(self.states().count("listening"), 1)        # only the first, before it went silent
+        self.assertEqual(self.states()[-1], "silent_mic")
+
+    def test_a_live_microphone_never_goes_silent(self) -> None:
+        self.listening()
+        for _ in range(int(wake_listen.SILENT_S) * 3):
+            self.tick(1.0, quiet(wake.SAMPLE_RATE * 2))
+        self.assertNotIn("silent_mic", self.states())
 
     def test_whether_the_owner_went_on_speaking_after_the_wake(self) -> None:
         self.listening()

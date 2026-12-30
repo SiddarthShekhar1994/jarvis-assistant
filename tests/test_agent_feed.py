@@ -28,6 +28,7 @@ from briefing_reader.agent import runner as ar
 from briefing_reader.agent import web
 from briefing_reader.agent_feed import TaskFeed, spoken_summary
 from briefing_reader.prefs import PREFS_FILE, AssistantPrefs
+from tests import agent_fakes
 from tests.agent_fakes import FAST, FakeBrowser, FakeEngine, FakePage
 from tests.ask_fakes import plan_stream
 from tests.desktop_fakes import FakeStopKeys, desktop_disk
@@ -44,6 +45,7 @@ LONG = "Compared all three and the Quiet Two wins. " + " ".join(f"Sentence numbe
 
 
 def setUpModule() -> None:
+    agent_fakes.take_done_at_its_word()
     global _app
     _app = QApplication.instance() or QApplication(["test_agent_feed", "-platform", "offscreen"])
     fonts()
@@ -950,7 +952,7 @@ class BarTests(FeedApp):
         self.reached(stages, 1)
         bar = self.c.ask.bar
         self.assertIs(bar, self.desktop.bar())
-        self.assertFalse(bar.is_running())                            # not read only, as a plain Ask's bar is
+        self.assertFalse(bar.is_running())                            # its words go to the task
         self.assertFalse(bar.input.isReadOnly())
         self.type_it("use the cheaper ones too")
         self.assertEqual(bar.text(), "")
@@ -1038,7 +1040,7 @@ class BarTests(FeedApp):
         stages.go(1)
         self.ended()
 
-    def test_a_plain_ask_s_bar_stays_read_only_while_it_runs(self) -> None:
+    def test_a_plain_ask_s_bar_holds_what_is_typed_while_it_runs(self) -> None:
         self.make_agent(plan_stream({"say": "It's at two.", "question": "", "lines": []}))
         release = threading.Event()
         planner = self.c.ask.planner
@@ -1048,7 +1050,10 @@ class BarTests(FeedApp):
             self.c.ask.bar.submit()
             settle()
             self.assertTrue(self.c.ask.bar.is_running())
-            self.assertTrue(self.c.ask.bar.input.isReadOnly())
+            self.c.ask.bar.set_text("and the one after?")
+            self.c.ask.bar.submit()
+            self.assertEqual(self.c.ask.bar.held(), "and the one after?")      # the next question, not a task's
+            self.c.ask.bar.clear_input()
             release.set()
             self.assertTrue(wait_for(lambda: not self.c.ask.busy, timeout=5))
         self.assertFalse(self.c.ask.bar.is_running())

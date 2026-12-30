@@ -957,8 +957,8 @@ DOC_JOB_PROPERTY = {"type": "object", "additionalProperties": False, "required":
 def schema_text(*, allow_search: bool, allow_web: bool = False, allow_remember: bool = False,
                 path: Path = SCHEMA_FILE, allow_agent: bool = False, allow_standing: bool = False,
                 allow_doc: bool = False) -> str:
-    """The --json-schema value: schema.json compact; without ``allow_search`` the gmail_search
-    property is removed (the second planner run may not ask to read mail again), without
+    """The --json-schema value: schema.json compact; without ``allow_search`` the gmail_search and
+    gmail_searches properties are removed (the second planner run may not ask to read mail again), without
     ``allow_web`` the web_research property (only the first run may hand a request to web
     research, and only when [research] allows it); ``allow_remember`` adds REMEMBER_PROPERTY as
     "remember" (without it the text is exactly as before), ``allow_agent`` AGENT_TASK_PROPERTY as "agent_task" (the
@@ -966,6 +966,7 @@ def schema_text(*, allow_search: bool, allow_web: bool = False, allow_remember: 
     data = json.loads(path.read_text(encoding="utf-8"))
     if not allow_search:
         data.get("properties", {}).pop("gmail_search", None)
+        data.get("properties", {}).pop("gmail_searches", None)
     if not allow_web:
         data.get("properties", {}).pop("web_research", None)
     else:
@@ -984,13 +985,14 @@ def schema_text(*, allow_search: bool, allow_web: bool = False, allow_remember: 
 
 
 def mode_schema_text(mode: str, *, allow_remember: bool = False, allow_agent: bool = False) -> str:
-    """A planner mode's --json-schema value (MODE_SCHEMAS, compact): never gmail_search or
+    """A planner mode's --json-schema value (MODE_SCHEMAS, compact): never gmail_search, gmail_searches or
     web_research (a mode never searches mail or the web, so it has no second run and no hand-off);
     ``allow_remember`` adds REMEMBER_PROPERTY as "remember" (a run whose stdin has no <mail>), ``allow_agent``
     AGENT_TASK_PROPERTY as "agent_task" (a desktop run while the agent is on). KeyError for a mode without a schema."""
     data = json.loads(MODE_SCHEMAS[mode].read_text(encoding="utf-8"))
     properties = data.setdefault("properties", {})
     properties.pop("gmail_search", None)
+    properties.pop("gmail_searches", None)
     properties.pop("web_research", None)
     if allow_remember:
         properties["remember"] = dict(REMEMBER_PROPERTY)

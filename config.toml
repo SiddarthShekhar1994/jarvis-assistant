@@ -211,10 +211,12 @@ model = "sonnet"
 timeout_seconds = 90
 # ... and this many turns (1 to 8).
 max_turns = 4
-# Planner runs allowed per hour (1 to 120) and per day (1 to 500). An Ask that
-# reads mail is two runs. Counted in %LOCALAPPDATA%\briefing-reader.
-max_per_hour = 20
-max_per_day = 60
+# Planner runs allowed per hour (1 to 120) and per day (1 to 500). 0 means no
+# limit, which is the default: Ask never stops you for how many you asked. Set a
+# number only if you want a cap. An Ask that reads mail is two runs. Runs are
+# still counted in %LOCALAPPDATA%\briefing-reader.
+max_per_hour = 0
+max_per_day = 0
 # The calendar Ask sees: from this many days back (0 to 7) to this many days
 # ahead (1 to 60), on these calendars of each account.
 days_back = 1
@@ -337,7 +339,7 @@ minimized_check = true        # while minimized: one read of that hour of your c
 followups = true              # list follow-ups from the last days' mail headers (never the text)
 scan_days = 14                # 3..14
 scan_every_minutes = 30       # 15..240, only while the reading screen is visible
-scan_max_threads = 150        # per account and scan (20..300)
+scan_max_threads = 150        # per account and scan (20..300); if there are more, it reads on up to 300
 waiting_after_hours = 20      # 1..72
 owed_after_days = 3           # 1..13
 followups_shown = 6           # rows per kind before "+N more" (1..20)

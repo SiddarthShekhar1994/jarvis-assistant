@@ -239,10 +239,42 @@ def download_folder() -> str:
     empty and is deleted when Jarvis exits. Raises OSError when it cannot be made (the shot then
     fails: no fallback folder)."""
     if not _DOWNLOAD_FOLDER:
-        path = tempfile.mkdtemp(prefix="jarvis-snapshots-")
+        path = tempfile.mkdtemp(prefix=SNAPSHOT_PREFIX)
         _DOWNLOAD_FOLDER.append(path)
         atexit.register(shutil.rmtree, path, True)
+        sweep_old_folders(keep=path)
     return _DOWNLOAD_FOLDER[0]
+
+
+SNAPSHOT_PREFIX = "jarvis-snapshots-"
+SWEEP_AFTER_S = 24 * 3600       # an empty folder of an earlier Jarvis this old is removed
+
+
+def sweep_old_folders(*, keep: str = "", now: float | None = None) -> int:
+    """Remove the EMPTY jarvis-snapshots-* folders in the temp folder that an earlier Jarvis left (atexit never runs
+    when a process is killed or Windows ends it: 4,544 piled up from Nov 9 to Dec 10, bug hunt E-B10). Only folders
+    with this prefix, older than SWEEP_AFTER_S, never ``keep``; os.rmdir only (it refuses a folder with anything in
+    it). Returns how many went (logged as a count only); never raises."""
+    now = time.time() if now is None else now
+    removed = 0
+    try:
+        base = tempfile.gettempdir()
+        with os.scandir(base) as listing:
+            for entry in listing:
+                if not entry.name.startswith(SNAPSHOT_PREFIX) or os.path.normcase(entry.path) == os.path.normcase(keep):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=False) or now - entry.stat().st_mtime < SWEEP_AFTER_S:
+                        continue
+                    os.rmdir(entry.path)
+                    removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        return removed
+    if removed:
+        logger.info("Page snapshots: %d empty leftover download folder(s) removed", removed)
+    return removed
 
 
 def prepare_application() -> None:

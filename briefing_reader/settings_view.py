@@ -14,8 +14,9 @@ Public API
     ``set_paths(config_path, data_dir)``). Accounts show only their names and whether they are connected
     (``set_connected({alias: True | False})``, from the app's own sign-in check; "Not checked yet" before it); an
     Outlook account's row says "Outlook - ..." and its Connect / Disconnect is outlook_ui's part under the rows.
-    Ask also says whether the simpler model on this PC answers when Claude can't, and whether it is installed and
-    its size (local_llm.settings_rows: file reads only; it is put in by hand, so there is no Download).
+    Ask also says whether the simpler model on this PC answers when Claude can't, and which of its models Ollama has
+    installed and their sizes (local_llm.settings_rows: file reads only; the owner pulls them, so there is no
+    Download).
     LIVE and privacy also says whether other AI apps may read the board (``MCP_LABEL``: [mcp] enabled, set in
     config.toml only - it widens who reads what Jarvis keeps, so it never has a Change), and has "Sites Jarvis may use
     signed in" as its own part under the rows (site_signins_ui.SitesPanel: kept in site_signins.json, never in
@@ -98,7 +99,7 @@ GROUP_TABLES: dict[str, tuple[str, ...]] = {
     "voice": ("voice", "assistant"), "times": ("schedule", "polling", "display", "ui"),
     "ask": ("ask", "research", "local_model", "hotkey", "actions"), "accounts": ("accounts",), "quiet": ("productivity",),
     "live": ("live", "productivity", "mcp"),
-    SWITCHES_GROUP: ("meetings", "desktop", "agent", "standing", "talk", "autonomy"),
+    SWITCHES_GROUP: ("meetings", "desktop", "agent", "standing", "talk", "autonomy", "review"),
 }
 # Other AI apps reading the board (mcp_server; [mcp] enabled in config.toml only: it widens who reads what Jarvis keeps,
 # so it is never a Change here).
@@ -183,6 +184,15 @@ def _yes(value: Any) -> str:
 
 def _on(value: Any) -> str:
     return "On" if value else "Off"
+
+
+def _request_limits(per_hour: Any, per_day: Any) -> str:
+    """[ask] max_per_hour / max_per_day in words: 0 is no limit."""
+    hour, day = int(per_hour or 0), int(per_day or 0)
+    if hour <= 0 and day <= 0:
+        return "No limit"
+    parts = [f"{hour} an hour" if hour > 0 else "no hourly limit", f"{day} a day" if day > 0 else "no daily limit"]
+    return "Up to " + " and ".join(parts) if hour > 0 and day > 0 else ", ".join(parts)
 
 
 def _percent(value: Any, more: str, less: str) -> str:
@@ -289,13 +299,12 @@ def settings_rows(config: Any, group: str, connected: Mapping[str, bool] | None 
                 ("Model", str(getattr(ask, "model", "") or "")),
                 ("Reads the mail a request is about", _yes(getattr(ask, "read_mail", True))),
                 ("Web research", research_words),
-                ("Requests", f"Up to {getattr(ask, 'max_per_hour', 20)} an hour and "
-                 f"{getattr(ask, 'max_per_day', 60)} a day"),
+                ("Requests", _request_limits(getattr(ask, "max_per_hour", 0), getattr(ask, "max_per_day", 0))),
                 ("Keyboard shortcut", _combo(getattr(hotkey, "combo", "")) if getattr(hotkey, "enabled", False)
                  else "Off"),
                 ("Undo after Send or Cancel event", f"{getattr(actions, 'undo_seconds', 5)} seconds"),
                 ("Undo after a calendar change", "10 minutes")]
-        # Answers on this PC when Claude can't (local_llm): whether the model is there and its size (file reads only).
+        # Answers on this PC when Claude can't (local_llm): which models are installed (file reads only).
         return rows + local_llm.settings_rows(config)
     if group == "accounts":
         connected = connected or {}

@@ -376,6 +376,15 @@ class ContextDataTests(unittest.TestCase):
         for spoken in (context_view.spoken_context(facts, "sir"), context_view.spoken_context(FACTS)):
             self.assertFalse([name for name in NAMES + ("Hackathon entry", "Sam") if name in spoken], spoken)
 
+    def test_replies_of_a_cut_list_are_said_as_at_least(self) -> None:
+        facts = context_view.ContextFacts(replies=2, replies_more=True)
+        self.assertEqual(context_view.spoken_context(facts, "sir"), "At least two replies are waiting, sir.")
+        app = fake_controller(bundle=True)
+        waiting = app.productivity.followups().waiting
+        app.productivity.followups = lambda: SimpleNamespace(off=False, waiting=waiting, cut_read=147)
+        self.assertTrue(app._context_facts().replies_more)
+        self.assertFalse(fake_controller(bundle=True)._context_facts().replies_more)
+
     def test_the_controller_uses_only_loaded_data_and_the_bundle(self) -> None:
         on = ui.AppController._context_facts(fake_controller(bundle=True, pending=1))
         self.assertEqual(on.meeting, (NOW + timedelta(minutes=69), "Project sync"))   # the next one today
@@ -392,6 +401,22 @@ class ContextDataTests(unittest.TestCase):
         spoken = ui.AppController._greeting_context(fake)
         self.assertEqual(spoken, "Your next meeting is at 11 AM, and two proposals are waiting for your OK.")
         self.assertFalse([name for name in NAMES if name in spoken])
+
+    def test_a_due_block_free_or_declined_event_is_never_the_next_meeting(self) -> None:
+        # Bug hunt L-B2: an optional "DUE:" block (show as free, 11:30 PM) and a busy "DUE: ... exam" were the
+        # "next meeting"; the real meeting after them is the one named.
+        events = [CalendarEvent("DUE: Fabrikam essay (optional)", start=NOW + timedelta(minutes=20), free=True),
+                  CalendarEvent("DUE: CHEM 1 final exam (online)", start=NOW + timedelta(minutes=30)),
+                  CalendarEvent("Deadline - Contoso form", start=NOW + timedelta(minutes=35)),
+                  CalendarEvent("Study block", start=NOW + timedelta(minutes=40), free=True),
+                  CalendarEvent("Declined sync", start=NOW + timedelta(minutes=45), declined=True),
+                  CalendarEvent("Due diligence call", start=NOW + timedelta(minutes=50)),
+                  CalendarEvent("Project sync", start=NOW + timedelta(minutes=69))]
+        facts = ui.AppController._context_facts(fake_controller(bundle=False, events=events))
+        self.assertEqual(facts.meeting, (NOW + timedelta(minutes=50), "Due diligence call"))   # a title, not a DUE block
+        only_due = ui.AppController._context_facts(fake_controller(bundle=False, events=events[:5]))
+        self.assertIsNone(only_due.meeting)
+        self.assertNotIn(context_view.KIND_MEETING, [tile.kind for tile in context_view.context_tiles(only_due)])
 
     def test_the_log_names_kinds_and_counts_only(self) -> None:
         fake = fake_controller(bundle=True, pending=2)

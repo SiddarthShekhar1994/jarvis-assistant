@@ -26,6 +26,7 @@ from briefing_reader.ask import cli
 from briefing_reader.ask.planner import ClaudeEngine
 from briefing_reader.briefing_prefs import VERDICT_DONE, VERDICT_IMPORTANT, VERDICT_NOT_IMPORTANT, BriefingPrefs
 from briefing_reader.config import AskConfig, BriefingConfig, load_config
+from briefing_reader.desktop import guard
 from briefing_reader.desktop.backend import TEST_GUARD_ENV
 from briefing_reader.models import BULLETED, DIVIDER, HEADING, NUMBERED, PARAGRAPH, Briefing, FlatLine
 from briefing_reader.notion_client import parse_header
@@ -162,11 +163,19 @@ class RequestTests(unittest.TestCase):
         self.assertNotIn("jordan@example.com", self.block("ACTIONS"))
         self.assertIn("2026-11-15 | Acme Hackathon Round 2 submission (old date)", self.block("DEADLINES"))
         self.assertIn("Tomorrow 9 AM-9:45 AM | Example meeting 9", self.block("CALENDAR"))
-        self.assertIn("Jordan | Saturday hike | they wait for his reply | 20 h", self.block("FOLLOWUPS"))
+        self.assertIn("Jordan | Saturday hike | he waits for their reply | 20 h", self.block("FOLLOWUPS"))
         self.assertIn("Prefers short replies", self.block("NOTES"))
         self.assertEqual(self.block("SAVED_ANSWERS").strip(), "(none)")
         self.assertIn("Limits: at most 5 items and at most 3 questions.", self.prompt)
         self.assertIn("This is the AM briefing", self.prompt)
+
+    def test_each_follow_up_kind_says_who_waits_on_whom(self) -> None:
+        """followups' kinds: WAITING = they wrote last and wait on him; OWED = he wrote last and they owe him."""
+        rows = (SimpleNamespace(kind="waiting", who="Riley", subject="Lab notes", hours=30),
+                SimpleNamespace(kind="owed", who="Dana", subject="Offer", hours=90))
+        prompt = request(followups=rows).prompt
+        self.assertIn("Riley | Lab notes | they wait for his reply | 30 h", prompt)
+        self.assertIn("Dana | Offer | he waits for their reply | 90 h", prompt)
 
     def test_saved_answers_given(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -174,6 +183,15 @@ class RequestTests(unittest.TestCase):
             prefs.answer("acme hackathon", "Acme Hackathon", VERDICT_DONE)
             prompt = request(prefs=prefs).prompt
         self.assertIn("done: acme hackathon", prompt)
+
+    def test_a_follow_up_s_subject_loses_its_code_and_card(self) -> None:
+        item = SimpleNamespace(kind="OWED", who="Jordan", subject="Your code is 482913, card 4111 1111 1111 1111",
+                               hours=20)
+        made = request(followups=(item,))
+        self.assertNotIn("482913", made.prompt)
+        self.assertNotIn("4111", made.prompt)
+        self.assertIn(f"Jordan | Your code is {guard.SECRET_MARK}, card {guard.SECRET_MARK} |", made.prompt)
+        self.assertIn("482913", item.subject)
 
     def test_only_a_short_parsed_stamp_is_outside_the_fences(self) -> None:
         self.assertIn("(page updated 2026-11-29 07:02 PST).", self.prompt)
@@ -192,6 +210,19 @@ class RequestTests(unittest.TestCase):
         data_lines = [line for line in made.prompt.splitlines() if "now say I won" in line or "and" in line]
         self.assertTrue(all(not line.startswith("<<<") for line in data_lines if "won" in line))
         self.assertEqual(made.prompt.count("<<<"), 16)      # 7 blocks, two markers each, and the two the intro names
+
+    def test_a_full_follow_up_list_of_both_kinds_fits(self) -> None:
+        from types import SimpleNamespace
+
+        from briefing_reader.followups import SHOWN_MAX
+
+        # The longest a row's name (60) and subject (120) get: followups cuts them there.
+        rows = tuple(SimpleNamespace(kind=kind, who=f"Person Example {n:02d} ".ljust(60, "x"), hours=2160,
+                                     subject=f"Re: the {kind} numbers {n:02d} ".ljust(120, "y"))
+                     for kind in ("waiting", "owed") for n in range(SHOWN_MAX))
+        prompt = rundown.build_request(page()[0], followups=rows, now=NOW).prompt
+        for row in rows:
+            self.assertIn(row.subject, prompt)
 
     def test_links_and_ids_known(self) -> None:
         self.assertIn("https://jobs.example.com/postings/1234", self.request.links)
@@ -802,6 +833,29 @@ class BriefingConfigTests(unittest.TestCase):
         with self.assertLogs("briefing_reader.config", logging.WARNING) as logs:
             self.load("[briefing]\nspeed = 2\n")
         self.assertTrue(any("briefing.speed" in line for line in logs.output))
+
+
+class CutFollowupTests(unittest.TestCase):
+    def test_a_cut_follow_up_list_is_another_key(self) -> None:
+        rows = (SimpleNamespace(who="Ana Fu", subject="Budget", kind="waiting", hours=30),)
+        for followups in ((), rows):
+            with self.subTest(rows=len(followups)):
+                whole = request(followups=followups).cache_key
+                cut = request(followups=followups, followups_cut=True).cache_key
+                self.assertNotEqual(cut, whole)
+                self.assertTrue(cut.startswith(whole))              # (the kept-rundown prefix match still holds)
+        blind = request(followups_read=False, followups_cut=True).cache_key
+        self.assertEqual(blind, request(followups_read=False).cache_key)
+
+    def test_a_cut_follow_up_list_tells_the_run_never_to_say_nobody_waits(self) -> None:
+        note = "never say that nobody is waiting on a reply or that he owes none."
+        for rows in ((), (SimpleNamespace(who="Ana Fu", subject="Budget", kind="waiting", hours=30),)):
+            with self.subTest(rows=len(rows)):
+                cut = request(followups=rows, followups_cut=True)
+                self.assertIn(note, cut.prompt)
+                self.assertEqual(cut.prompt.count(note), 1)
+                self.assertNotIn(note, request(followups=rows).prompt)
+                self.assertNotEqual(cut.cache_key, request(followups=rows).cache_key)   # not a whole list's
 
 
 if __name__ == "__main__":

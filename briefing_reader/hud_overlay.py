@@ -1212,6 +1212,7 @@ class HudWindow(_OverlayWindow):
         self.bar.statusChanged.connect(self._on_bar_status)
         # The bar's keyboard (SPEC 8.3): a click in its input takes it; Enter, or Esc in an empty bar, gives it back.
         self.bar.submitted.connect(self._on_submitted)
+        self.bar.nextRequested.connect(self._on_submitted)
         self.bar.statusDismissed.connect(self._on_dismissed)
         self.bar.input.installEventFilter(self)
         self.bar.field.installEventFilter(self)

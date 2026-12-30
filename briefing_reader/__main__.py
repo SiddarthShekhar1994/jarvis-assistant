@@ -12,7 +12,7 @@ window is open.
 Two more modes serve the scheduled tasks:
 
 * ``--catch-up`` (at logon and unlock) decides quickly, without importing Qt,
-  whether a scheduled briefing passed in the last 3 hours without an answer;
+  whether a scheduled briefing passed in the last 8 hours without an answer;
   only then does it continue exactly like ``--run am|pm``.
 * ``--hotkey-agent`` (at logon) waits for the global hotkey
   (:mod:`briefing_reader.hotkey`), also without Qt - and for the HUD key while
@@ -42,12 +42,12 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from . import APP_NAME, DISPLAY_NAME, __version__
-from .runstate import RUNSTATE_FILE, RunState, format_slots, parse_slots, slot_for
+from .runstate import CATCH_UP_MAX_AGE, RUNSTATE_FILE, RunState, format_slots, parse_slots, slot_for
 
 logger = logging.getLogger("briefing_reader.main")
 
@@ -118,7 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
                            "15 minutes until the page is from today and from this run, then show it "
                            "without taking the focus and announce it (used by the scheduled tasks)")
     mode.add_argument("--catch-up", action="store_true",
-                      help="if a scheduled briefing passed in the last 3 hours and was not "
+                      help="if a scheduled briefing passed in the last 8 hours and was not "
                            "answered, announced or viewed, handle it like --run; otherwise exit at "
                            "once (used by the catch-up task at logon and unlock)")
     mode.add_argument("--hotkey-agent", action="store_true",
@@ -343,8 +343,8 @@ def _catch_up_run(slots: Mapping[str, str], data_dir: Path, name: str) -> str | 
     """
     slot = slot_for(_local_now(), slots)
     if slot is None:
-        logger.info("Catch-up: no scheduled briefing in the last 3 hours (%s); nothing to do",
-                    _describe_slots(slots))
+        logger.info("Catch-up: no scheduled briefing in the last %d hours (%s); nothing to do",
+                    CATCH_UP_MAX_AGE // timedelta(hours=1), _describe_slots(slots))
         return None
     state = RunState(data_dir / RUNSTATE_FILE)
     how = state.handled_how(slot.key)

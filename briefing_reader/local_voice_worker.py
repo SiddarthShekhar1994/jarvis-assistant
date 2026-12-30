@@ -31,6 +31,7 @@ import argparse
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -210,6 +211,23 @@ FALLBACK_WAIT_S = 60.0                 # a word that needs the unknown-word mode
 URGENT_WORD_WAIT_S = 2.0
 
 
+# A clock time ("5:30", "11:05"): misaki gives such a token to the unknown-word step, so a greeting with "your next
+# meeting is at 5:30 PM" waited for that model (it loads last, 30-50 s after the window opens) and the Windows voice
+# said it, then the voice switched (bug hunt E-B8, L-B3). It is said as number words through misaki itself instead.
+_CLOCK_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+
+
+def clock_words(text: str) -> str | None:
+    """"5:30" -> "5 30", "11:05" -> "11 oh 5", "12:00" -> "12"; None for anything else."""
+    match = _CLOCK_RE.match(text or "")
+    if match is None:
+        return None
+    hour, minute = int(match.group(1)), match.group(2)
+    if minute == "00":
+        return str(hour)
+    return f"{hour} oh {int(minute)}" if minute[0] == "0" else f"{hour} {minute}"
+
+
 class WordNotReady(Exception):
     """One of his own lines has a word only the unknown-word model knows, and the model has not loaded yet."""
 
@@ -248,6 +266,7 @@ class WordFallback:
         self._graphemes: dict[str, int] = {}
         self._phonemes: dict[int, str] = {}
         self._longest = 62
+        self.g2p: Callable[[str], Any] | None = None     # make_g2p sets it: a clock time's number words (clock_words)
         threading.Thread(target=self._load, name="word-fallback-load", daemon=True).start()
 
     @staticmethod
@@ -281,6 +300,14 @@ class WordFallback:
         text = str(getattr(token, "text", "") or "")
         if not text:
             return "", 1
+        words = clock_words(text)
+        if words is not None and self.g2p is not None:   # never waits for the model
+            try:
+                sounds = self.g2p(words)[0]
+            except Exception:  # noqa: BLE001 - then the model's way, as before
+                sounds = ""
+            if sounds:
+                return str(sounds), 1
         if not self._ready.wait(URGENT_WORD_WAIT_S if _Line.urgent else FALLBACK_WAIT_S):
             if _Line.urgent:
                 raise WordNotReady
@@ -301,7 +328,10 @@ def make_g2p(is_british: bool, folder: Path) -> Any:
         raise AddonMissing("en_core_web_sm")
     from misaki import en
 
-    return en.G2P(trf=False, british=is_british, fallback=WordFallback(folder), unk="")
+    fallback = WordFallback(folder)
+    g2p = en.G2P(trf=False, british=is_british, fallback=fallback, unk="")
+    fallback.g2p = g2p
+    return g2p
 
 
 class KokoroSpeaker:

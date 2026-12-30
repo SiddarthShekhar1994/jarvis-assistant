@@ -2281,7 +2281,8 @@ nothing goes on your calendar until you click **Add block** on a card.
   requests: "Jarvis keeps 3 Ask runs this hour for your own requests; try
   again after 3:00 PM". It keeps at most `[ask] max_per_hour` minus one, so a
   plan can always run in an hour with no runs yet (the log warns once when
-  the setting asks for more).
+  the setting asks for more). With `[ask] max_per_hour = 0` (no limit, the
+  default) nothing is kept back, since there is nothing to run out of.
 
 ### Meeting prep
 
@@ -2513,7 +2514,9 @@ is the consent.
 and then every 30 minutes (`scan_every_minutes`), Jarvis reads the mail
 **headers** of each account whose Google account you confirmed: first your SENT
 threads of the last 14 days (up to a third of `scan_max_threads`, 150), then the
-inbox (promotions, social and forums left out). Each request names the headers
+inbox (promotions, social and forums left out). That is the normal limit: when an
+account has more, the same scan reads those first threads and then reads on, up
+to 300 threads in all (SENT up to 100 of them). Each request names the headers
 it wants (From, To, Cc, Reply-To, Subject, List-Id, List-Unsubscribe,
 Precedence, Auto-Submitted) and a field mask without a snippet or a body; a
 message older than 14 days is dropped before anything is kept. A thread whose
@@ -2576,7 +2579,12 @@ Typed: "follow-ups", "any follow-ups?", "what's waiting on me?", "what am I
 waiting on?", "who owes me a reply?" answer from the list (no run): "3 threads
 wait on your answer and 1 on someone else's (checked 10:41 AM)." with **Show
 follow-ups**, "Nothing waits on you or on anyone else, sir (checked 10:41
-AM).", or why there is no list yet.
+AM).", or why there is no list yet. "Do I owe anyone an email?", "who do I need
+to reply to?" and their like name who waits on you: "2 threads wait on your
+answer: Ana Lima and Ben Fu (checked 10:41 AM)." When some mail could not be
+read, neither answer says that nothing waits; with nothing found, or a window of
+a day, they add that mail from the last 20 hours (`waiting_after_hours`) isn't
+counted yet.
 
 A [meeting brief](#meeting-prep) uses the list too: a guest's newest thread on
 the meeting's account comes from it without a search (still only after the
@@ -2589,8 +2597,8 @@ you an answer in "Budget numbers" (Oct 8)." with **Draft a nudge**.
 wait on your answer, 2 owed to you"); nothing else of the list, ever, and
 never for web research. **Cost**: the list, the scans and hiding cost nothing;
 a draft is one planner run (a bundle run, `max_runs_per_day`). Gmail's free
-quota: a first scan of 150 threads is about 1,600 units, an unchanged rescan
-under 50.
+quota: a first scan of 150 threads is about 1,600 units (of 300, about 3,100),
+an unchanged rescan under 100.
 
 ### Memory (the MEMORY tab)
 
@@ -3424,7 +3432,8 @@ online-only file. All of it is data to him, whatever it says.
 mail's subject or text, a part of a file, a note, an earlier turn or an event's title: the value goes
 and the rest stays, so a gas bill still reads with its account number gone. He sees
 `[left out: looks like a key or a password]` in its place and is told it was left out, and LIVE warns
-with how many ("1 value left out: what looks like a key or a password") and no word of it. That means
+with how many ("1 value left out: what looks like a code, a card number, a key or a password") and no
+word of it. That means
 a private key's block, a well-known key's prefix, a password in an address (the rest of the address
 stays), or a label's value such as `Account number: ...`, `Passcode: ...`, `API_KEY=...` or
 `Authorization: Bearer ...`, anywhere along a line, on the next line after a line that ends in the
@@ -3445,8 +3454,26 @@ password" or a "Card PIN code" is a secret) and, under a
 card's or an account's label, a masked number are no secret whatever their label:
 "One-time setup fee: $120.00", "Password policy: https://..." and "Card number: ************4242"
 read whole. That is a rule about plain keys, labels and those sentences: a bare "code" names no
-secret ("Your code: 482913"), and a password written into a longer sentence ("the password for the
+secret ("Code: 482913"), and a password written into a longer sentence ("the password for the
 wifi is ...") can't be told from any other sentence, so those reach him.
+
+**Codes and card numbers, and where else this applies.** With no label before it, these go too: a
+payment card's number (a card network's prefix and length, and its check digit), a one-time code
+named by a sentence ("482913 is your verification code", "Your code is 482913", "Your code: 482913",
+"Use 482913 to sign in") and a code alone on its line under words about a sign-in code (digits spaced out too, and
+Steam Guard's five characters). So do the codes listed under "Backup codes" or "Recovery codes". Order, tracking,
+booking and promo codes, phone numbers, dates and postal codes stay. The same is taken out of the mail Ask,
+a meeting brief and a draft read, of the follow-up subjects Ask and the rundown get, and of a web
+page's title, text, link words, search results and listed controls (addresses stay as they are, and
+so do pictures of a page). It is a rule about plain forms, not a promise about everything.
+
+A draft is never sent with that mark in it: a reply or an email whose text, recipients or (for a new
+email) subject still holds it says so on its card and is refused until you edit it, an RSVP or a
+cancel note with it is not sent either, and Jarvis never types it into a page. A reply's subject is
+its thread's, so one with the mark in it is sent with the thread's own subject, read from Gmail at the
+send and never shown to Claude, and the card says so. Nothing is sent if the thread can't be read, if
+the card's subject is no longer the thread's, or if anyone in To or Cc is not on the thread; an Outlook
+reply with such a subject is not sent at all.
 
 **Your private data and the web.** A task starts clean, knowing only your words. Even then, an
 address he was not given that carries a number of 4 digits or more from your own words (not a year:
@@ -3559,6 +3586,16 @@ wait to go in with his next turn get the plain "Passing that on, sir."). Once th
 reached him the bar says "He has your message, sir." (shown, not said) and LIVE notes "Your message
 reached him"; while a card waits for a click, only LIVE does, and the bar keeps saying the card
 needs a click.
+
+**It never goes round in circles.** The same step with the same result, or a loop of a few steps, is noticed: Jarvis
+tells it once to try something else or to finish honestly, and if it carries on the task ends as partly done, with "I
+stopped this because it kept repeating the same step" on its card. Clicks, typing and cards are held to less than reading:
+the same one is not made a third time when nothing came of it. Reading on, and a page that really changes, never count.
+
+**"Done" needs proof.** When a task says it is done, Jarvis checks his own records: the file it names is there and is
+about what you asked, the reply is on a card, your click moved the file, the page you named was opened. What they don't
+show goes back to the task once; after that it ends as partly done and says what is missing. It matches words and kinds,
+so it can't tell a wrong answer from a right one. "Partly done" and "failed" are taken at their word.
 
 **Its budget.** After `[agent] max_turns` turns or `max_minutes` minutes of work he asks
 "Keep going?" (the clock rests while he waits for you and while the PC sleeps). Reached while a card is up or a batch is at
@@ -5297,9 +5334,10 @@ Code themselves (Jarvis never handles Claude credentials).
 mail first) on your Claude plan, from the same allowance as Claude chat and
 Claude Code. Jarvis never uses an API key and refuses to run on any sign-in that
 is not a claude.ai subscription (see [Privacy and cost](#privacy-and-cost)).
-Runs are capped: 20 an hour and 60 a day by default (`[ask] max_per_hour`,
-`max_per_day`), counted in `ask_usage.json` for every Jarvis process together
-(the app and `--ask-text` from a terminal share the count).
+There is no limit on how many requests you make by default (`[ask] max_per_hour`
+and `max_per_day` are `0`); set a number if you want a cap. Runs are counted in
+`ask_usage.json` for every Jarvis process together (the app and `--ask-text`
+from a terminal share the count), cap or not.
 
 **How it answers quickly.** The caption shows Jarvis's words as Claude writes
 them and his voice starts as soon as the answer is written; the proposals follow
@@ -5510,9 +5548,19 @@ the newest 5 threads of each account, leaves out mailing lists (a
 List-Unsubscribe header), automatic mail and anything from a sign-in, security
 or payment sender or about codes, passwords or banking, and gives the planner
 the newest 5 of the rest. The planner then picks the newest one in which a
-person asks you to do something and skips sales and marketing. The same search
-answers "list my 5 newest emails" (sender and subject, newest first). Any other
+person asks you to do something and skips sales and marketing. Any other
 search without your words is still refused as too broad.
+
+**Your newest emails.** "List my 5 newest emails", "show my latest ten emails" or
+"what are my 3 most recent emails from work" is Jarvis's own list, with no planner
+run: the newest emails in the inbox of every account it may read (or the one you
+name), newsletters and automatic mail included, with sender, subject and time,
+newest first. Each email is a row (two replies in one conversation are two), and
+your own sent replies move nothing. You may name one period ("from last week",
+"since Monday", "yesterday"). It lists at most 10 and says so when you ask for
+more; it uses up none of the Ask limit. The subject of sign-in, security and
+payment mail is hidden. Name a sender or a subject, or say "read me my last two
+emails", and it is an ordinary Ask instead.
 
 **What can be proposed.** Calendar, Todo, RSVP, Move, Cancel, Email, Reply and
 Open cards, labelled ASK. Every event id must be one Jarvis supplied (Move and
@@ -5692,22 +5740,28 @@ hands anything over.
 ### Answers on this PC when Claude can't
 
 When Ask can't use Claude - Claude Code is not installed or not signed in,
-your plan's limit or the extra-usage pause is reached, Ask's own hourly or
-daily limit is reached, the PC is offline, or a run failed - a simpler model
-that runs on this PC answers your question instead. Start a request with
-`local:` (for example `local: what's a good way to start a cover letter?`) to
-ask it directly, even when Claude is there.
+your plan's limit or the extra-usage pause is reached, an hourly or daily Ask
+limit you set is reached, Claude can't be reached, or a run failed - a simpler
+model that runs on this PC, in [Ollama](https://ollama.com), answers your
+question instead. Start a request with `local:` (for example `local: what's a
+good way to start a cover letter?`) to ask it directly, even when Claude is
+there.
 
 What it does:
 
 - It answers in plain words only. The answer is always labelled **Answered on
   this PC by a simpler model** (with why: "Claude Code isn't signed in", "your
-  Claude plan's limit is reached", "you asked with local:" ...) in the bar and
-  the conversation, "on this PC, simpler model" under it, and as an "On this
-  PC · simpler model" frame on the board. Jarvis says first that the answer is
-  from the simpler model.
-- It may be given today's calendar lines (each event's time and title, today
-  only) and your notes from MEMORY, marked as data, never as instructions.
+  Claude plan's limit is reached", "Claude can't be reached", "this hour's 20
+  Ask runs are used up; Claude is back at 2:15 PM", "you asked with local:" ...)
+  in the bar and the conversation, "on this PC, simpler model" under it, and as
+  an "On this PC · simpler model" frame on the board. Jarvis says first that
+  the answer is from the simpler model.
+- It may be given your notes from MEMORY, marked as data, never as
+  instructions. The larger model (`qwen3.5:9b`) is also given today's calendar
+  (each event's time and title, today only), as a list of free and busy times
+  that Jarvis works out itself. The smaller model (`qwen3.5:2b`) is **never**
+  given the calendar: it got calendar questions wrong about half the time. Its
+  label adds "that can't see your calendar" in the bar and the conversation.
 - LIVE shows it as one step, "Answered on this PC": the model, why it
   answered, what it was given (counts), the device, the tokens in and out and
   the time. Never the text it was given.
@@ -5717,35 +5771,78 @@ sees the briefing or the earlier conversation, never runs web research, never
 starts a task and never does anything on your accounts or your desktop. Its
 answer is not given to a later Ask as the conversation. It is a smaller model
 than Claude: it can be wrong, so check what matters. When it can't answer
-either, you see Claude's own reason, as before.
+either, you see Claude's own reason, as before; if a model is installed but
+Ollama is closed, one line says the backup needs Ollama open.
 
-**The model.** Phi-3.5-mini-instruct by Microsoft, released under the MIT
-licence, converted to run quickly on a PC (8-bit weights). It is not
-downloaded by Jarvis and has no Download button: it is put in by hand, as the
-folder `phi-3.5-mini-instruct-int8` inside the `models` folder of the data
-folder (`%LOCALAPPDATA%\briefing-reader\models\phi-3.5-mini-instruct-int8`),
-with `model.bin`, `config.json`, `tokenizer.json` and `vocabulary.json` in it.
-It needs two add-ons, installed once:
+**Set it up.** Jarvis never installs Ollama, never starts it and never
+downloads a model. Install Ollama, leave it running, and pull the models
+yourself (6.6 GB and 2.7 GB):
 
 ```powershell
-py -3.13 -m pip install ctranslate2 tokenizers
+ollama pull qwen3.5:9b
 ```
 
-Settings > Ask says whether it answers ("Answers on this PC") and whether the
-model is ready and its size ("Model on this PC"), or that it is not installed.
+```powershell
+ollama pull qwen3.5:2b
+```
 
-**Memory.** The folder is about 3.8 GB on disk. It loads on the first answer
-(seconds from a fast disk), in its own process, on the graphics card when
-there is room (about 4 GB of graphics memory while it is loaded), else on the
-processor (about 4 GB of RAM, and slower). After `[local_model] idle_minutes`
-(5) without an answer it ends, so that memory goes back to the voice and
-speech models. An answer is at most `[local_model] max_tokens` (512) tokens and
-`[local_model] timeout_seconds` (90) long; Cancel ends it at once.
+One of the two is enough. The smaller one is never given the calendar. In the
+bar and the conversation its answers are labelled as from a model that can't see
+it, and a plain question such as "Am I busy tonight?" gets "I can't check" instead
+of a guess. Jarvis talks to Ollama on
+this PC only (`127.0.0.1:11434`, no proxy) and never uses a cloud model, even one
+Ollama lists under one of these names.
+Settings > Ask says whether it answers ("Answers on this PC") and which models
+are installed ("Model on this PC").
+
+**Which model answers.** It is picked each time, from the graphics card's free
+memory: `qwen3.5:9b` on the card with 7.0 GB free (5.9 GB when no game is
+running), else `qwen3.5:2b` on the card with 3.8 GB free, else `qwen3.5:2b` on
+the processor, so that a game keeps its room on the card. A game counts as
+running when a program on Windows' own list of your games is, even behind other
+windows, or when a full-screen window that isn't Jarvis's is in front (a game
+launcher's too); when Jarvis can't tell, it keeps to 7.0 GB. A new game that
+Windows has not listed yet counts by its name when that is an Unreal or Unity game's
+usual one, and otherwise only while it is in front, full screen. Jarvis reads
+program names only, never the game. A model Ollama already has loaded is used
+where it is, except the smaller one on the processor when there is room for the
+larger one again. If the larger model, or anything on the card, has not said a word
+after 20 seconds, the smaller one answers on the processor instead. Without an
+NVIDIA card the smaller model is used and Ollama decides where it runs.
+
+**Just after an update.** The first time the larger model loads after Ollama or
+the graphics driver was updated can take over a minute. The smaller one answers
+that question, then Jarvis loads the larger one in the background (for up to 3
+minutes; a game that starts or closing Jarvis ends it) and uses it from the next
+question on. Ollama loads one model at a time, so a question asked meanwhile may
+wait up to 20 seconds for it. If that load never finishes, or three questions in
+a row had to go to the smaller model, the larger one is left alone for 10
+minutes and the smaller one answers at once.
+
+**Memory and time.** The model loads on the first answer and stays loaded for
+`[local_model] idle_minutes` (5), then Ollama frees it. When Jarvis closes it
+unloads a model it loaded itself, never one that was loaded before. An answer is
+at most `[local_model] max_tokens` (512) tokens and `[local_model]
+timeout_seconds` (90) long; Cancel ends it at once.
+
+**When Claude can't be reached.** While this backup is on, Ask does not wait
+out Claude Code's own retries: a request stops after a few seconds with no
+answer and, with a model ready, this PC takes over. To tell, Jarvis may open a
+plain connection to `api.anthropic.com` (or your HTTPS proxy), sending nothing.
+The same goes for reading your calendar first: if that hangs and Claude can't be
+reached either, this PC answers without the calendar and says so.
+The briefing's rundown stops early in the same way, so a question asked meanwhile
+is not held up: Jarvis's own ranking shows, and Claude makes the rundown again once
+it has answered a request, or (at most twice for a page) after a later calendar
+read. A Claude that is only slow or busy is still waited for.
+For the next 30 seconds after Claude couldn't be used (a plan limit: until it
+resets, at most 5 minutes), with a model ready, a new request goes straight to
+this PC without asking Claude.
 
 **Off.** `[local_model] fallback = false` keeps it to `local:` requests only;
 `[local_model] enabled = false` turns it off (`local:` then says so). The logs
-hold only counts, times, devices and reason words, never a question or an
-answer.
+hold only counts, times, devices, model names and reason words, never a
+question or an answer.
 
 ## "Proposed actions" format
 
@@ -6216,8 +6313,8 @@ file to go back to `config.toml` for all of them.
 | `[ask] model` | `"sonnet"` | The model Claude Code plans with; `"haiku"` uses less of your plan. A name that starts with `-` or has spaces is refused. |
 | `[ask] timeout_seconds` | `90` | One planner run may take this long (30-300); then it is stopped and nothing is proposed. |
 | `[ask] max_turns` | `4` | Turns one planner run may take (1-8). |
-| `[ask] max_per_hour` | `20` | Planner runs per hour (1-120); a request that reads mail is two. The next one is refused with the time it is allowed again. |
-| `[ask] max_per_day` | `60` | Planner runs per 24 hours (1-500). |
+| `[ask] max_per_hour` | `0` | Planner runs per hour (0-120); `0` is no limit. A request that reads mail is two. With a number set, the next one over it is refused with the time it is allowed again. |
+| `[ask] max_per_day` | `0` | Planner runs per 24 hours (0-500); `0` is no limit. |
 | `[ask] days_back` | `1` | The calendar Ask sees starts this many days back (0-7) ... |
 | `[ask] days_ahead` | `14` | ... and ends this many days ahead (1-60). |
 | `[ask] calendars` | `["primary"]` | The calendars of each account Ask sees. |
@@ -6271,7 +6368,7 @@ file to go back to `config.toml` for all of them.
 | `[productivity] minimized_check` | `true` | While minimized: one read of a meeting's hour of your calendar before its offer; `false`: nothing is read while minimized and such an offer is text only. |
 | `[productivity] quiet_from`, `quiet_until` | `"22:00"`, `"08:00"` | No spoken offers between these times (the offers still appear as text). |
 | `[productivity] followups` | `true` | The [follow-up list](#follow-ups-and-nudges) (headers only; also needs `[ask] read_mail` and `"gmail_read"`). |
-| `[productivity] scan_days`, `scan_every_minutes`, `scan_max_threads` | `14`, `30`, `150` | How far back (3-14 days), how often while visible (15-240 minutes) and how many threads per account (20-300) the header scan reads. |
+| `[productivity] scan_days`, `scan_every_minutes`, `scan_max_threads` | `14`, `30`, `150` | How far back (3-14 days), how often while visible (15-240 minutes) and how many threads per account (20-300) the header scan normally reads (when there are more, it reads on up to 300). |
 | `[productivity] waiting_after_hours`, `owed_after_days` | `20`, `3` | When a thread is listed as waiting on you (1-72 hours) or owed to you (1-13 days). |
 | `[productivity] followups_shown` | `6` | Rows per kind before "+N more" (1-20). |
 | `[desktop] enabled` | `false` | [Jarvis on your desktop](#jarvis-on-your-desktop-the-hud): the Dock's Desktop, the HUD key and desktop requests. Turn it on for this PC with `JARVIS_DESKTOP_ENABLED=true` in `.env` (it overrides this key both ways); nothing works until you click **Turn on** on its first-run card. |
@@ -6869,8 +6966,10 @@ The app talks to these services, all free:
 - only with [Ask Jarvis](#ask-jarvis-optional) on: your own Claude Code, signed
   in to your claude.ai plan. Each request sends Anthropic what is listed under
   "What Claude Code gets" there: event titles, guests' names and addresses,
-  today's briefing, for a request about an email that email's text, and, with
-  the productivity bundle's memory on, your memory notes. A day plan (see
+  today's briefing, for a request about an email that email's text (with what
+  plainly is a one-time code, a card number, a key or a password taken out:
+  [Keys and passwords in what he reads](#tasks-jarvis-works-it-through)), and,
+  with the productivity bundle's memory on, your memory notes. A day plan (see
   [Plan my day](#plan-my-day)) sends that day's event titles, times and busy
   or free (no guests), your to-dos and deadlines, the briefing's sections, your
   notes and your words, never mail. A meeting brief (see [Meeting
@@ -7310,7 +7409,10 @@ in a separate Python with a temporary `LOCALAPPDATA` and without reading `.env`.
   `%LOCALAPPDATA%\briefing-reader\ask_usage.json`.
 - **Ask: "Ask limit reached; try again after ..."**: the hourly or daily cap
   (`[ask] max_per_hour`, `max_per_day`), counted for the app and `--ask-text`
-  together.
+  together. Both are `0` (no limit) unless you set a number; when a number you
+  set is reached Jarvis says so, or, with a model for
+  [answers on this PC](#answers-on-this-pc-when-claude-cant), answers there and
+  names the limit and when it frees up.
 - **Ask: "Jarvis didn't search your mail: the search uses words you didn't
   type"** (or "names someone you didn't mention"): Jarvis searches mail only
   for what your request says. Name the sender and a word of the subject
@@ -7821,8 +7923,7 @@ briefing_reader/tts.py        speech synthesis: the local voice or edge-tts, Win
 briefing_reader/local_voice.py  the voice made on this PC, the app's side (no Qt): its pinned download, add-ons, text into requests, the shared client
 briefing_reader/local_voice_worker.py  the local voice's own process: misaki's word-to-sound, Kokoro-82M in onnxruntime, WAVs with word times
 briefing_reader/local_voice_ui.py  Settings > Voice's own part: whether the local voice can run, its Download, the add-ons' lines
-briefing_reader/local_llm.py  answers on this PC when Claude can't (no Qt): the model's folder check, the prompt, the client of its process
-briefing_reader/local_llm_worker.py  the simpler model's own process: loads it on the graphics card (else the processor), answers, ends when idle
+briefing_reader/local_llm.py  answers on this PC when Claude can't (no Qt): what Ollama has installed, the model pick, the prompt, its client
 briefing_reader/player.py     QtMultimedia player that plays sections in order with pauses
 briefing_reader/hud.py        Jarvis HUD widget kit: colours, fonts, chamfered panels, orb, buttons, cards, agenda, command bar, tabs, conversation, the LIVE log, its pictures and the picture viewer
 briefing_reader/ui.py         assistant screen (JARVIS / BRIEFING / LIVE / MEMORY tabs), the LIVE pop-out window, classic prompt, tray icon, approvals, TODAY / DEADLINES, app controller (launch kinds, NEW, greeting, announcement)
@@ -7841,14 +7942,15 @@ briefing_reader/desk_view.py  Home as a desk: its geometry, the conversation col
 briefing_reader/desk_ui.py    the desk's controller: makes and feeds the board, its ways, parking
 briefing_reader/canvas_ui.py  Home as the canvas: starts its page with the window, tells it the orb and the corners, takes its buttons' words
 briefing_reader/canvas_view.py  the canvas's native half: the ask line, the caption and the one tile over the page
-briefing_reader/canvas_now.py  the resting "Now" group: what waits for your OK, today, to-dos and agents, kept current
+briefing_reader/canvas_now.py  the resting "Now" group: what waits for your OK, today, NEXT UP (the one list of to-dos, deadlines and the briefing's top items, each task once) and agents, kept current
+briefing_reader/go_links.py  the Go of a to-do row: its link kept in Python behind a token (never in the page), its one-line summary, public https only
 briefing_reader/window_chrome.py  the canvas window's Windows behaviour: snap, Win+arrows, the taskbar, Snap Layouts, the system menu
 briefing_reader/coder_ui.py    "Jarvis codes for you": the picker, the job's CODE screen, the cards only a click answers, the voice words, the pull request's confirm card
 briefing_reader/coder/        the coder's parts: argv, policy, git (checkpoint and Undo), state, runner, frames, finder (the project search), speech, pr (Open a PR)
 briefing_reader/desk_cue.py   the lit frame and its cue line while Jarvis speaks
 briefing_reader/desk_big.py   open big
 briefing_reader/second_screen.py  the second-screen display, when it hides, and the broker of "the other screen"
-briefing_reader/agent/        Tasks (no Qt): the tool registry (tools), the task's own folder (workspace), the local MCP endpoint (endpoint), budgets and what is offered (policy), one run (runner), its prompt and settings (assets)
+briefing_reader/agent/        Tasks (no Qt): the tool registry (tools), the task's own folder (workspace), the local MCP endpoint (endpoint), budgets and what is offered (policy), one run (runner), the no-repeat guard (repeats), proof of a "done" (proof), its prompt and settings (assets)
 briefing_reader/agent_ui.py   Tasks in the app: the controller of the one task that may run, its LIVE task, its words on the caption and in the voice
 briefing_reader/ask_ui.py     Ask Jarvis in the app: the command bar's controller and its "ask" thread (web: requests too)
 briefing_reader/standing/     Standing agents and rules (no Qt): definitions checked on every read (model), their files and
@@ -7877,6 +7979,7 @@ briefing_reader/ask/capture_read.py  a capture read by Claude: the stdin, the st
 briefing_reader/ask/files.py   a file Ask names by its full path: the paths in your words, the desktop checks, the <files> block
 briefing_reader/batch.py       Add all: which calendar cards may go together, the confirm list and its check
 briefing_reader/unsubscribe.py  a message's List-Unsubscribe header read, the method chosen, the one-click request
+briefing_reader/ask/backup.py  getting to the model on this PC fast: can Claude be reached, a failure just seen, the capped calendar read
 briefing_reader/ask/revise.py  a draft rewritten in your words: the strict answer and Jarvis's check of it
 fonts/                        Chakra Petch, Sora and JetBrains Mono fonts with their OFL licences
 tests/                        unit tests and saved fake Notion pages (tests/fixtures); board_probe.py runs the real board in a process of its own
@@ -7899,10 +8002,10 @@ Sora and JetBrains Mono are each licensed under the SIL Open Font License,
 Version 1.1, and their licence files are next to them (`fonts\OFL-ChakraPetch.txt`,
 `fonts\OFL-Sora.txt`, `fonts\OFL-JetBrainsMono.txt`; see [Fonts](#fonts)).
 
-The model for [answers on this PC](#answers-on-this-pc-when-claude-cant),
-Phi-3.5-mini-instruct, is copyright Microsoft Corporation and licensed under
-the MIT License; it is not included in this repository (its licence file comes
-with it, in its folder).
+The models for [answers on this PC](#answers-on-this-pc-when-claude-cant),
+Qwen3.5 by Alibaba's Qwen team, are licensed under the Apache License 2.0 (the
+licence file Ollama downloads with them); they are not included in this
+repository, and Ollama (MIT) is installed separately.
 
 "Hey Jarvis" (`briefing_reader\wake.py`) follows the streaming pipeline of
 [openWakeWord](https://github.com/dscripka/openWakeWord) (code under the Apache
