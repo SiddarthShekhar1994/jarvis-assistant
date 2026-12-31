@@ -18157,11 +18157,13 @@ class AppController(QObject):
             label, _urgency = due_label(item.due, now)
             if label == "OVERDUE":
                 continue
-            deadline = (label, item.title)
             if isinstance(item.due, datetime):
                 due = item.due.astimezone(now.tzinfo) if (item.due.tzinfo and now.tzinfo) else item.due
+                if due.replace(tzinfo=None) <= now.replace(tzinfo=None):
+                    continue                              # its time passed; the lists keep today's until midnight
                 if due.date() == now.date():
                     deadline_at = due
+            deadline = (label, item.title)
             break
         meetings = getattr(self, "meetings", None)        # Record on the tile: [meetings] on, nothing recording
         record = meetings is not None and not meetings.is_recording()

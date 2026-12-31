@@ -402,6 +402,20 @@ class ContextDataTests(unittest.TestCase):
         self.assertEqual(spoken, "Your next meeting is at 11 AM, and two proposals are waiting for your OK.")
         self.assertFalse([name for name in NAMES if name in spoken])
 
+    def test_a_deadline_whose_time_passed_today_is_neither_said_nor_shown(self) -> None:
+        # Seen live: "A deadline is due at 8:29 PM" said at 9:51 PM.
+        passed = Deadline("Old form", NOW - timedelta(minutes=82))
+        later = Deadline("New form", NOW + timedelta(minutes=30))
+        both = ui.AppController._context_facts(fake_controller(bundle=False, events=[], deadlines=[passed, later]))
+        self.assertEqual((both.deadline[1], both.deadline_at), ("New form", later.due))    # the next one instead
+        only = fake_controller(bundle=False, events=[CalendarEvent("DUE: quiz", start=NOW - timedelta(minutes=5))],
+                               deadlines=[passed, Deadline("Due now", NOW)])
+        self.assertEqual(ui.AppController._greeting_context(only), "")
+        self.assertEqual(context_view.context_tiles(ui.AppController._context_facts(only)), [])
+        day = ui.AppController._context_facts(
+            fake_controller(bundle=False, events=[], deadlines=[passed, Deadline("Any time today", NOW.date())]))
+        self.assertEqual((day.deadline, day.deadline_at), (("TODAY", "Any time today"), None))   # no time: all day
+
     def test_a_due_block_free_or_declined_event_is_never_the_next_meeting(self) -> None:
         # Bug hunt L-B2: an optional "DUE:" block (show as free, 11:30 PM) and a busy "DUE: ... exam" were the
         # "next meeting"; the real meeting after them is the one named.
