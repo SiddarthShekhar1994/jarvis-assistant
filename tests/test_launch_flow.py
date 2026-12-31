@@ -29,6 +29,7 @@ from PySide6.QtWidgets import QApplication
 from briefing_reader import config as config_module
 from briefing_reader import hud, persona, ui
 from briefing_reader.config import BriefingConfig, CalendarConfig, load_config
+from briefing_reader.gcal import CalendarEvent
 from briefing_reader.models import LAUNCH_OPEN, LAUNCH_READ, LAUNCH_SCHEDULED, Briefing, BriefingHeader
 from briefing_reader.notion_client import FixtureSession, NotionClient, NotionError, PollResult, fetch_briefing
 from briefing_reader.prefs import PREFS_FILE, AssistantPrefs
@@ -312,6 +313,46 @@ class OpenTests(unittest.TestCase):
         self.assertIn("announced_at", flow.saved())
         flow.attempt()   # the same page again: never announced twice
         self.assertEqual(len(flow.voice.said), 2)
+
+    def test_the_greeting_waits_for_the_calendars_first_read(self) -> None:
+        def opened(**kwargs) -> Flow:
+            flow = Flow(self, launch=LAUNCH_OPEN, **kwargs)
+            c = flow.c
+            c.config = dataclasses.replace(c.config, calendar=CalendarConfig(enabled=True))
+            c._start_calendar = lambda: mock.Mock()      # the read is on its way; the test hands its answer over
+            c.start()
+            return flow
+
+        meeting = CalendarEvent("Private title", NOW + timedelta(hours=1), NOW + timedelta(hours=2))
+        for name, events, problem in (("read", [meeting], ""), ("failed", None, ui._PROBLEM_ERROR)):
+            with self.subTest(name):
+                flow = opened()
+                c = flow.c
+                flow.attempt()
+                self.assertEqual(flow.voice.said, [])            # the page is in, the calendar is not
+                self.assertTrue(c._greeting_timer.isActive())
+                c._on_agenda_result(c._agenda_job.request_id, events, problem, "")
+                self.assertFalse(c._greeting_timer.isActive())
+                self.assertEqual(flow.voice.kinds(), ["greeting"])
+                self.assertEqual("Your next meeting is at" in flow.voice.texts()[0], name == "read")
+                c._request_agenda()
+                c._on_agenda_result(c._agenda_job.request_id, events, problem, "")
+                self.assertEqual(len(flow.voice.said), 1)        # a later read says nothing more
+        with self.subTest("the calendar is first"):
+            flow = opened()
+            flow.c._on_agenda_result(flow.c._agenda_job.request_id, [meeting], "", "")
+            self.assertEqual(flow.voice.said, [])                # still waits for the page
+            flow.attempt()
+            self.assertIn("Your next meeting is at", flow.voice.texts()[0])
+        with self.subTest("too slow"):
+            flow = opened()
+            flow.attempt()
+            flow.c._greeting_timer.timeout.emit()                # 3 s more
+            self.assertEqual(flow.voice.kinds(), ["greeting"])
+        with self.subTest("no facts wanted"):
+            flow = opened(greeting_context=False)
+            flow.attempt()
+            self.assertEqual(flow.voice.kinds(), ["greeting"])   # nothing to wait for
 
     def test_greet_false_announces_alone(self) -> None:
         flow = Flow(self, launch=LAUNCH_OPEN, greet=False)

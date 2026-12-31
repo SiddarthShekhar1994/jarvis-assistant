@@ -8361,8 +8361,12 @@ class AppController(QObject):
             if self.state == STATE_WAITING and self._cached_is_fresh():
                 self._arrive()
         self._refresh_views()
-        if self._greeting_pending and self._fetch_attempts == 1:
-            self._finish_greeting()   # the first answer (a briefing or an error) is in: greet now
+        if self._greeting_pending and self._fetch_attempts == 1:   # the first answer (a briefing or an error) is in
+            if (self._greeting_line is not None and self.config.assistant.greeting_context
+                    and self.rundown_calendar_pending(ask=True)):
+                self._greeting_timer.start(_GREETING_WAIT_MS)   # its fact needs the calendar's first read, on its way
+            else:
+                self._finish_greeting()
 
     def _log_fetch(self, briefing: Briefing) -> None:
         """One activity row per new page content (polling re-reads the same page every minute)."""
@@ -11646,6 +11650,8 @@ class AppController(QObject):
         if mine:
             self._rescan_answered(todo_rescan.SOURCE_CALENDAR, ok=not problem)
         self.rundown.inputs_landed()     # a rundown waiting for the calendar (or made before it) goes on
+        if self._fetch_attempts:
+            self._finish_greeting()      # so does a greeting (nothing when none waits); any answer ends the wait
         if not problem:
             self.rundown.remake_offline(sure=False)      # the network is back: Claude may be too
 
@@ -18060,7 +18066,8 @@ class AppController(QObject):
         """An OPEN (a new process, or an activation that restores a hidden or minimized window): the
         greeting line goes into the conversation at once; it is spoken (with "Your AM briefing is
         ready to view." and one safe fact folded in) once the first fetch answered, at most 3 s
-        later (``wait``), or at once when the briefing is already known."""
+        later, and the calendar's first read landed, at most 3 s after that (``wait``), or at once when
+        the briefing is already known."""
         self._last_greeting_at = time.monotonic()
         assistant = self.config.assistant
         self._greeting_timer.stop()
