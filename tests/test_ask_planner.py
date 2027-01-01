@@ -3483,8 +3483,8 @@ class ClaudeDownTests(PlannerTestCase):
                 ask = self.make(FakeProcess(lines, clock=self.clock, hang=True))
                 ask.local = Backup()
                 if down:                                                # nothing said at all: the reach check decides
-                    ask._reach = mock.Mock(return_value=True, may_stop=lambda: True)
-                    ask._reach.begin.return_value = ask._reach
+                    ask._side_reach = mock.Mock(return_value=True, may_stop=lambda: True)
+                    ask._side_reach.begin.return_value = ask._side_reach
                 made, took = self.rundown(ask)
                 self.assertEqual((made.origin, made.reason), (rundown.ORIGIN_FALLBACK, rundown.OFFLINE_REASON))
                 self.assertTrue(made.items)
@@ -3512,7 +3512,7 @@ class ClaudeDownTests(PlannerTestCase):
                 ask = self.make(Slow([good[0], *(api_retry(n, status) for n, status in enumerate(busy, 1)), *good[1:]],
                                      clock=self.clock))
                 ask.local = Backup()
-                ask._reach._connect = lambda address, timeout: mock.Mock()      # Claude's server can be reached
+                ask._side_reach._connect = lambda address, timeout: mock.Mock()  # Claude's server can be reached
                 made, took = self.rundown(ask)
                 self.assertEqual(made.origin, rundown.ORIGIN_CLAUDE)
                 self.assertGreater(took, 55)

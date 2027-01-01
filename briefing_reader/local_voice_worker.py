@@ -7,13 +7,14 @@ made when first needed) with our own unknown-word model from --g2p-gb / --g2p-us
 --voice is warmed before "ready", so the first line needs no wait. The process ends on its own after --idle-s seconds
 without a request (0: never), when its input closes, or on ``{"quit": true}``.
 
-Protocol. stdin takes JSON lines ``{"id", "text", "voice", "speed", "gain", "out", "urgent"}``; stdout answers JSON
+Protocol. stdin takes JSON lines ``{"id", "text", "voice", "speed", "gain", "out"}``; stdout answers JSON
 lines: first ``{"ready": true, "load_ms": N}`` (or ``{"ready": false, "error": CODE}``, and the process ends), then one
 per request: ``{"id", "ok": true, "ms", "duration_ms", "words": [[start_ms, word], ...]}`` or ``{"id", "ok": false,
 "error": CODE}``; once, whenever it ends loading, ``{"word_helper": "ready" | "failed", "ms": N}`` (the unknown-word
-model; it may come before "ready"). An urgent request (his own line) waits at most URGENT_WORD_WAIT_S for that model and
-is otherwise answered ERR_WORD. Each WAV (24 kHz mono 16-bit) goes to "out" as "<out>.part" and is then renamed; "out"
-must be a .wav inside --out-root. A word's start comes from the model's own durations (600 samples a unit, scaled to the audio's length).
+model; it may come before "ready"). A request waits at most WORD_WAIT_S for that model and is otherwise answered
+ERR_WORD, so none holds the voice while it loads. Each WAV (24 kHz mono 16-bit) goes to "out" as "<out>.part" and is
+then renamed; "out" must be a .wav inside --out-root. A word's start comes from the model's own durations (600 samples a
+unit, scaled to the audio's length).
 
 Privacy. The words travel only on these pipes. The process logs nothing, writes nothing else and never uses the
 network: HF_HUB_OFFLINE / TRANSFORMERS_OFFLINE are set before anything loads, the unknown-word model loads from our own
@@ -205,10 +206,10 @@ def refuse_spacy_download() -> None:
 # The real voice
 # --------------------------------------------------------------------------
 
-FALLBACK_WAIT_S = 60.0                 # a word that needs the unknown-word model waits this long for it to load
-# ... but in one of his own lines (a request marked urgent) only this long: then the line is answered ERR_WORD and the
-# Windows voice says it (2026-11-24: the model once took over a minute to load, and his first line waited 61 s).
-URGENT_WORD_WAIT_S = 2.0
+# A word that needs the unknown-word model waits this long for it to load, then the request is answered ERR_WORD. One
+# request is answered at a time, so a longer wait keeps his own lines waiting too (2026-11-24: 61 s; 2026-12-31: 17 s
+# behind a briefing section).
+WORD_WAIT_S = 2.0
 
 
 # A clock time ("5:30", "11:05"): misaki gives such a token to the unknown-word step, so a greeting with "your next
@@ -229,13 +230,7 @@ def clock_words(text: str) -> str | None:
 
 
 class WordNotReady(Exception):
-    """One of his own lines has a word only the unknown-word model knows, and the model has not loaded yet."""
-
-
-class _Line:
-    """The request in hand (the loop answers one at a time): whether it is one of his own lines."""
-
-    urgent = False
+    """The text has a word only the unknown-word model knows, and the model has not loaded yet."""
 
 
 _notice_lock = threading.Lock()
@@ -308,10 +303,8 @@ class WordFallback:
                 sounds = ""
             if sounds:
                 return str(sounds), 1
-        if not self._ready.wait(URGENT_WORD_WAIT_S if _Line.urgent else FALLBACK_WAIT_S):
-            if _Line.urgent:
-                raise WordNotReady
-            return "", 1
+        if not self._ready.wait(WORD_WAIT_S):
+            raise WordNotReady
         if self._run is None:
             return "", 1
         ids = [1] + [self._graphemes.get(char, 3) for char in text[: self._longest]] + [2]
@@ -477,17 +470,14 @@ def handle(request: dict, speaker: Speaker, out_root: Path, clock: Callable[[], 
     speed = _number(request.get("speed"), 1.0, 0.5, 2.0)
     gain = _number(request.get("gain"), 1.0, 0.0, 2.0)
     began = clock()
-    _Line.urgent = bool(request.get("urgent"))
     try:
         samples, words = speaker.speak(text, voice, speed)
         pcm = pcm16(samples, gain)
         write_wav(path, pcm)
-    except WordNotReady:                  # his own line: the Windows voice says it now, not a minute from now
+    except WordNotReady:                  # the app decides: the Windows voice now, or this voice once the model is there
         return {"id": rid, "ok": False, "error": ERR_WORD}
     except Exception:  # noqa: BLE001 - one line that fails never ends the process; its code only, never its text
         return {"id": rid, "ok": False, "error": ERR_FAILED}
-    finally:
-        _Line.urgent = False
     frames = len(pcm) // SAMPLE_WIDTH
     return {"id": rid, "ok": True, "ms": int((clock() - began) * 1000),
             "duration_ms": round(frames * 1000 / SAMPLE_RATE),

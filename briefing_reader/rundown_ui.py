@@ -7,7 +7,7 @@ into the app. ``[briefing] rundown = false`` keeps the whole-page reading exactl
 Qt-free helpers (tested on their own):
 
     run_rundown(request, *, engine, usage, ask_enabled, timeout_s, cache, cancel) -> Rundown
-        The rundown of one page on a worker thread (the ask thread: never beside an Ask). Cancelled already: Jarvis's
+        The rundown of one page on a worker thread (Ask's side thread: an Ask never waits for it). Cancelled already: Jarvis's
         own ranking, nothing checked or counted. A cached rundown costs no run and counts nothing. Otherwise the test
         guard (the real runner is refused while JARVIS_DESKTOP_TEST_GUARD=1),
         Ask off, no engine, Claude Code not ready, Ask paused (extra usage) or the briefing's own daily cap reached give
@@ -21,10 +21,10 @@ Qt-free helpers (tested on their own):
 
 ``RundownController(app, maker=None)`` (Qt; made by ui.AppController): one rundown per page and day (page_key: its
 "Updated" stamp, its content and the date). The cache is looked up on the GUI thread first (a cheap file read: a kept
-rundown is in at once); else it is made on the ask thread (AskController.run_side) or, without Ask, on a thread of its
+rundown is in at once); else it is made on Ask's side thread (AskController.run_side) or, without Ask, on a thread of its
 own (Jarvis's ranking only). ``readyChanged`` when one is in. The request can't be made: Jarvis's ranking of the page
-alone (or an empty "nothing urgent" rundown) is in at once, so Play always works. A rundown that waits on the ask
-thread (behind a long Ask) never holds the reading screen for ever: ``fallback_now`` (the announcement's wait has run
+alone (or an empty "nothing urgent" rundown) is in at once, so Play always works. A rundown that takes long
+never holds the reading screen for ever: ``fallback_now`` (the announcement's wait has run
 out, or Play is pressed past WAIT_GRACE_S) shows Jarvis's own ranking at once, and Claude's lands in its place when it
 comes (at once while that reading has not started, else for the next Play). ``post_board()`` puts the board's
 "Briefing" group up (desk_ui.DeskController.on_briefing): the top items with their buttons, the quick questions
@@ -633,16 +633,16 @@ class RundownController(QObject):
         return shown
 
     def _start(self, key: str, request: RundownRequest) -> None:
-        """Make this page's rundown on the ask thread (else a thread of its own: Jarvis's ranking only)."""
+        """Make this page's rundown on Ask's side thread (else a thread of its own: Jarvis's ranking only)."""
         self._seq += 1
         seq, self._running = self._seq, key
         self._running_request = request
         self._started_at = self.clock()
         ask = getattr(self.app, "ask", None)
-        where = "ask thread"
+        where = "side thread"
         if ask is None or not ask.run_side(self._job(seq, key, request, claude=True)):
-            # No ask thread: Jarvis's own ranking on a thread of its own (a Claude run only ever runs on the ask
-            # thread, so never beside an Ask).
+            # No ask thread: Jarvis's own ranking on a thread of its own (without Ask, no Claude
+            # run).
             where = "own thread"
             threading.Thread(target=self._job(seq, key, request, claude=False), name="rundown", daemon=True).start()
         logger.info("Rundown: started on the %s", where)
@@ -662,7 +662,7 @@ class RundownController(QObject):
 
     def remake_fallback(self, reason: str = "not_ready") -> bool:
         """Claude Code is signed in again (signin_watch): the shown page's rundown, when it is Jarvis's own ranking made
-        because Claude Code was not ready (``reason``), is made again with Claude (one run on the ask thread; the
+        because Claude Code was not ready (``reason``), is made again with Claude (one run on the side thread; the
         fallback shows meanwhile). True when a run started."""
         briefing = getattr(self.app, "_briefing", None)
         if not self.enabled or briefing is None:

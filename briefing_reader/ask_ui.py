@@ -339,8 +339,8 @@ class _AheadJob:
 
 @dataclasses.dataclass(frozen=True)
 class _SideJob:
-    """Other work that must never run beside an Ask (the briefing rundown's run: rundown_ui): ``call()`` on the ask
-    thread, in turn after what is queued; an Ask sent meanwhile waits behind it. ``call`` reports its own result."""
+    """Other work with a Claude run of its own (the briefing rundown's: rundown_ui): ``call()`` on the side thread, one
+    at a time; an Ask never waits for it. ``call`` reports its own result."""
 
     call: Callable[[], None] = dataclasses.field(repr=False)
 
@@ -398,17 +398,19 @@ class _AskBridge(QObject):
 
 
 class _AskWorker:
-    """One daemon thread named "ask": readiness checks and planner runs, one at a time."""
+    """One daemon thread named "ask": readiness checks and planner runs, one at a time (a second, "ask-side", takes the
+    side jobs)."""
 
     def __init__(self, planner: Any, bridge: _AskBridge, stop: threading.Event,
-                 mail_needs: Callable[[], list[MailNeed]], background: Callable[[], LiveTask] | None = None) -> None:
+                 mail_needs: Callable[[], list[MailNeed]], background: Callable[[], LiveTask] | None = None,
+                 name: str = "ask") -> None:
         self._planner = planner
         self._bridge = bridge
         self._stop = stop
         self._mail_needs = mail_needs
         self._background = background or (lambda: NO_TASK)   # the LIVE view's "Background reads"
         self._jobs: queue.SimpleQueue[Any] = queue.SimpleQueue()
-        self._thread = threading.Thread(target=self._run, name="ask", daemon=True)
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
         self._thread.start()
 
     def put(self, job: Any) -> None:
@@ -570,6 +572,7 @@ class AskController(QObject):
         self._bridge.planned.connect(self._on_planned, queued)
         self._bridge.words.connect(self._on_words, queued)
         self._worker: _AskWorker | None = None
+        self._side: _AskWorker | None = None   # run_side's own thread, from its first job on
         self._seq = 0
         self._running: _Running | None = None
         self.ready: Any = None                 # planner.Readiness of the last check (None before it)
@@ -747,12 +750,14 @@ class AskController(QObject):
             self._worker.put(_CheckJob(self._seq, full))
 
     def run_side(self, call: Callable[[], None]) -> bool:
-        """``call()`` on the ask thread, in turn: never at the same moment as an Ask (one sent meanwhile waits behind
-        it). The briefing rundown's one run (rundown_ui). False when there is no ask thread (Jarvis is closing, or Ask
-        never started): the caller runs it elsewhere or not at all."""
+        """``call()`` on a thread beside the ask thread, one at a time: an Ask sent meanwhile is not held up by it. The
+        briefing rundown's one run (rundown_ui). False when there is no ask thread (Jarvis is closing, or Ask never
+        started): the caller runs it elsewhere or not at all."""
         if self._worker is None or self._stop.is_set() or not self._worker.is_alive():
             return False
-        self._worker.put(_SideJob(call))
+        if self._side is None:
+            self._side = _AskWorker(self.planner, self._bridge, self._stop, self._read_mail_needs, name="ask-side")
+        self._side.put(_SideJob(call))
         return True
 
     @property
@@ -770,8 +775,9 @@ class AskController(QObject):
         self._tick.stop()
         self._next_timer.stop()
         self._sweep.stop()
-        if self._worker is not None:
-            self._worker.stop()
+        for worker in (self._worker, self._side):
+            if worker is not None:
+                worker.stop()
         closing = getattr(self.planner, "prestart_shutdown", None)
         if callable(closing):
             try:
@@ -837,9 +843,10 @@ class AskController(QObject):
         return self._running.stage if self._running is not None else ""
 
     def join(self, timeout: float) -> None:
-        """Tests: wait for the ask thread to end after shutdown()."""
-        if self._worker is not None:
-            self._worker.join(timeout)
+        """Tests: wait for the ask thread (and the side thread) to end after shutdown()."""
+        for worker in (self._worker, self._side):
+            if worker is not None:
+                worker.join(timeout)
 
     # ---- one Ask --------------------------------------------------------------------------------
 
