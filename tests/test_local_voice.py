@@ -977,32 +977,70 @@ class ClientTests(unittest.TestCase):
 
     def test_his_line_never_waits_a_minute_for_the_unknown_word_model(self) -> None:
         speaker = WordWaitSpeaker()
-        with self.assertLogs("briefing_reader.local_voice", level="INFO") as captured:
-            client, _procs = self.client(load=lambda: speaker)
-            with self.assertRaises(lv.LocalVoiceError) as caught:
-                client.synthesize("an unknown word", self.audio / "a.wav", urgent=True)
+        client, _procs = self.client(load=lambda: speaker)
+        with self.assertRaises(lv.LocalVoiceError) as caught:
+            client.synthesize("an unknown word", self.audio / "a.wav", urgent=True)
         self.assertEqual(caught.exception.code, lv.ERR_WORD)          # the Windows voice says this line
         self.assertIn(lv.ERR_WORD, lv.LINE_ERRORS)                     # ... and the next one asks again
-        self.assertEqual(client.synthesize("an unknown word", self.audio / "b.wav").duration_ms, 300)   # a briefing's
         self.assertEqual(client.synthesize("hello", self.audio / "c.wav", urgent=True).duration_ms, 100)
-        self.assertEqual(speaker.urgent_seen, [True, False, True])
+
+    def briefing_section(self, client, results: list) -> threading.Thread:
+        """A briefing section with an unknown word, asked on a thread; back once the voice has refused it."""
+        def run() -> None:
+            try:
+                results.append(client.synthesize("an unknown word", self.audio / "b.wav").duration_ms)
+            except lv.LocalVoiceError as exc:
+                results.append(exc.code)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread
+
+    def test_a_briefing_section_gives_the_voice_back_while_the_unknown_word_model_loads(self) -> None:
+        # 2026-12-31: his answer waited 17 s behind a section of the briefing that waited for that model.
+        speaker, results = WordWaitSpeaker(), []
+        with self.assertLogs("briefing_reader.local_voice", level="INFO") as captured:
+            client, _procs = self.client(load=lambda: speaker)
+            section = self.briefing_section(client, results)
+            self.assertTrue(speaker.refused.wait(5))
+            self.assertEqual(client.synthesize("hello", self.audio / "c.wav", urgent=True).duration_ms, 100)
+            self.assertEqual(results, [])                                  # the section still waits, the voice was free
+            speaker.load_words()
+            section.join(5)
+        self.assertEqual(results, [300])                                   # ... and is then made in his own voice
         self.assertTrue(any("unknown-word model is ready after 1.2 s" in line for line in captured.output))
+
+    def test_closing_ends_a_briefing_sections_wait_for_the_unknown_word_model(self) -> None:
+        speaker, results = WordWaitSpeaker(), []
+        client, _procs = self.client(load=lambda: speaker)
+        section = self.briefing_section(client, results)
+        self.assertTrue(speaker.refused.wait(5))
+        client.close()
+        section.join(5)
+        self.assertEqual(results, [lv.ERR_CLOSED])
+
+    def test_a_briefing_sections_wait_for_the_unknown_word_model_has_an_end(self) -> None:
+        client, _procs = self.client(load=WordWaitSpeaker)
+        with mock.patch.object(lv, "WORD_HELPER_WAIT_S", 0.1), self.assertRaises(lv.LocalVoiceError) as caught:
+            client.synthesize("an unknown word", self.audio / "b.wav")
+        self.assertEqual(caught.exception.code, lv.ERR_WORD)               # the Windows voice says this section
 
 
 class WordWaitSpeaker(FakeSpeaker):
-    """The unknown-word model ends loading while the voice warms; "unknown" is a word only it knows, not loaded yet."""
+    """"unknown" is a word only the unknown-word model knows, and that model loads until ``load_words``."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.urgent_seen: list[bool] = []
+        self.loaded = False
+        self.refused = threading.Event()
 
-    def prepare(self, voice: str) -> None:
-        super().prepare(voice)
+    def load_words(self) -> None:
+        self.loaded = True
         lw._tell({"word_helper": "ready", "ms": 1234})
 
     def speak(self, text: str, voice: str, speed: float):
-        self.urgent_seen.append(lw._Line.urgent)
-        if "unknown" in text and lw._Line.urgent:
+        if "unknown" in text and not self.loaded:
+            self.refused.set()
             raise lw.WordNotReady
         return super().speak(text, voice, speed)
 
@@ -1020,25 +1058,22 @@ class WordWaitTests(unittest.TestCase):
         self.addCleanup(release.set)
         return lw.WordFallback(Path("g2p"), loader=loader), release
 
-    def test_his_own_line_waits_only_briefly(self) -> None:
+    def test_a_line_waits_only_briefly(self) -> None:
         fallback, release = self.slow()
-        with mock.patch.object(lw, "URGENT_WORD_WAIT_S", 0.05), mock.patch.object(lw._Line, "urgent", True):
+        with mock.patch.object(lw, "WORD_WAIT_S", 0.05):
             began = time.monotonic()
             with self.assertRaises(lw.WordNotReady):
                 fallback(token("ab", None))
             self.assertLess(time.monotonic() - began, 1.0)
-        with mock.patch.object(lw, "FALLBACK_WAIT_S", 0.05):
-            self.assertEqual(fallback(token("ab", None)), ("", 1))       # a briefing's: left unsaid, as before
         release.set()
-        with mock.patch.object(lw._Line, "urgent", True):
-            self.assertEqual(fallback(token("ab", None)), ("xy", 1))    # loaded: his line says it
+        self.assertEqual(fallback(token("ab", None)), ("xy", 1))          # loaded: the line says it
 
     def test_a_clock_time_in_his_own_line_never_waits_for_the_model(self) -> None:
         # Bug hunt E-B8 / L-B3: "Your next meeting is at 5:30 PM" sent the greeting to the Windows voice at every open.
         fallback, _release = self.slow()                                   # the model is still loading
         said: list[str] = []
         fallback.g2p = lambda text: (said.append(text) or "f-I-v", [])
-        with mock.patch.object(lw, "URGENT_WORD_WAIT_S", 0.05), mock.patch.object(lw._Line, "urgent", True):
+        with mock.patch.object(lw, "WORD_WAIT_S", 0.05):
             self.assertEqual(fallback(token("5:30", None)), ("f-I-v", 1))
             self.assertEqual(fallback(token("11:05", None)), ("f-I-v", 1))
             with self.assertRaises(lw.WordNotReady):                        # other unknown words still wait
@@ -1061,16 +1096,14 @@ class WordWaitTests(unittest.TestCase):
         self.assertTrue(all(isinstance(item["ms"], int) and set(item) == {"word_helper", "ms"} for item in told))
 
     @unittest.skipUnless(HAVE_NUMPY, "numpy is not installed")
-    def test_handle_answers_word_wait_and_forgets_the_mark(self) -> None:
+    def test_handle_answers_word_wait_until_the_model_is_there(self) -> None:
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         root, speaker = Path(tmp.name), WordWaitSpeaker()
-        request = {"id": 3, "text": "an unknown word", "voice": "bm_george", "out": str(root / "a.wav"), "urgent": True}
+        request = {"id": 3, "text": "an unknown word", "voice": "bm_george", "out": str(root / "a.wav")}
         self.assertEqual(lw.handle(request, speaker, root), {"id": 3, "ok": False, "error": lv.ERR_WORD})
-        self.assertFalse(lw._Line.urgent)
-        request.pop("urgent")
+        speaker.load_words()
         self.assertTrue(lw.handle(request, speaker, root)["ok"])
-        self.assertEqual(speaker.urgent_seen, [True, False])
 
 
 if __name__ == "__main__":

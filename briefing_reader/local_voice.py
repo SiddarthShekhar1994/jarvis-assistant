@@ -72,6 +72,7 @@ ANSWER_TIMEOUT_S = 90.0                # one request (at most a few sentences)
 URGENT_WAIT_S = 10.0                   # his own line waits at most this long while another of his lines holds the voice
 URGENT_LOAD_WAIT_S = 25.0              # ... and this long while the voice loads or makes the briefing's audio (2026-11-24:
                                        # his first words of the day in his own voice; captioned meanwhile)
+WORD_HELPER_WAIT_S = 60.0              # a briefing section waits this long, the voice free, for the unknown-word model
 START_TRIES = 2                        # a process that ends or hangs before it is ready this many times in a row: given up
 CLOSE_WAIT_S = 3.0
 IDLE_MARGIN_S = 5.0                    # a process this close to its idle end is replaced rather than raced
@@ -93,7 +94,7 @@ ERR_REFUSED = "refused"                # under the test guard, with no fake proc
 ERR_CLOSED = "closed"                  # the app is closing
 ERR_BUSY = "busy"                      # his line waited its most for the voice: the Windows voice says it
 ERR_LOAD = "load_failed"               # the process could not load (remembered: not started again until reset)
-ERR_WORD = "word_wait"                 # his line has a word the unknown-word model must say, and it is still loading
+ERR_WORD = "word_wait"                 # a word only the unknown-word model can say, and it is still loading
 MAX_TEXT_CHARS = 4000                  # one request (GROUP_CHARS is the usual; sentence_groups keeps far below it)
 # Errors about one line, not the voice: the Windows voice says that line, and the next one asks the local voice again.
 LINE_ERRORS = frozenset({ERR_TOO_LONG, ERR_FAILED, ERR_VOICE, ERR_PATH, ERR_BUSY, ERR_WORD})
@@ -526,6 +527,7 @@ class LocalVoiceClient:
         self._closed = False
         self._proc: Any = None
         self._lines: queue.Queue = queue.Queue()
+        self._word_helper_done = threading.Event()   # this process's unknown-word model ended loading (or it ended)
         self._last_used = 0.0
         self._next_id = 0
         self._broken = ""                     # why the process could not load (ERR_LOAD + its code); "" when it can
@@ -582,7 +584,7 @@ class LocalVoiceClient:
                                 stderr=subprocess.DEVNULL, env=dict(environ), creationflags=flags)
 
     @staticmethod
-    def _pump(proc: Any, lines: queue.Queue) -> None:
+    def _pump(proc: Any, lines: queue.Queue, word_helper_done: threading.Event) -> None:
         try:
             for raw in proc.stdout:
                 try:
@@ -591,10 +593,12 @@ class LocalVoiceClient:
                     continue                      # not one of the worker's lines (a library's print): skipped
                 if isinstance(line, dict) and "word_helper" in line:
                     _log_word_helper(line)        # its own notice, never an answer
+                    word_helper_done.set()
                 elif isinstance(line, dict):
                     lines.put(line)
         except (OSError, ValueError):
             pass
+        word_helper_done.set()                    # no notice comes any more
         lines.put(None)                           # the process's output ended
 
     def _start(self) -> tuple[str, int]:
@@ -628,8 +632,9 @@ class LocalVoiceClient:
         except OSError:
             return ERR_START, 0
         lines: queue.Queue = queue.Queue()
-        threading.Thread(target=self._pump, args=(proc, lines), name="local-voice-out", daemon=True).start()
-        self._proc, self._lines = proc, lines
+        done = threading.Event()
+        threading.Thread(target=self._pump, args=(proc, lines, done), name="local-voice-out", daemon=True).start()
+        self._proc, self._lines, self._word_helper_done = proc, lines, done
         with self._cond:
             closed = self._closed
         if closed:                                # close() came while it started: it goes at once
@@ -754,7 +759,20 @@ class LocalVoiceClient:
         """``text`` as a WAV at ``out`` (inside the audio folder). Raises LocalVoiceError. Blocking: never on the GUI
         thread. ``most_wait_s`` (his lines): the wait for the turn never goes past it (its utterance's own limit). His
         line that waited for a load that did not end in a running voice goes to the Windows voice (ERR_BUSY or the
-        load's code): it never starts a second load in its own turn."""
+        load's code): it never starts a second load in its own turn. A briefing's text with a word the unknown-word model
+        must say gives its turn back while that model loads, so his lines go on, and is then asked again."""
+        until = self._clock() + WORD_HELPER_WAIT_S
+        while True:
+            try:
+                return self._in_turn(text, out, voice, speed, gain, urgent, most_wait_s)
+            except LocalVoiceError as exc:
+                left = until - self._clock()
+                if urgent or exc.code != ERR_WORD or left <= 0 or not self._word_helper_done.wait(left):
+                    raise
+
+    def _in_turn(self, text: str, out: Path, voice: str | None, speed: float, gain: float, urgent: bool,
+                 most_wait_s: float | None) -> LocalResult:
+        """One try at ``synthesize``: wait for the turn, ask the process, give the turn back."""
         if self._closed:
             raise LocalVoiceError(ERR_CLOSED)
         if len(text) > MAX_TEXT_CHARS:
@@ -774,7 +792,7 @@ class LocalVoiceClient:
                 raise LocalVoiceError(self._broken, waited_ms=waited_ms, held_by=held_by)
             if urgent and held_by == HELD_LOADING and not self.running():
                 raise LocalVoiceError(ERR_BUSY, waited_ms=waited_ms, held_by=held_by)   # that load did not take
-            result = self._synthesize(text, Path(out), voice or self.voice, float(speed), float(gain), urgent=urgent)
+            result = self._synthesize(text, Path(out), voice or self.voice, float(speed), float(gain))
         except LocalVoiceError as exc:
             if held_by and not exc.held_by:
                 exc.waited_ms, exc.held_by = waited_ms, held_by
@@ -785,8 +803,7 @@ class LocalVoiceClient:
             result = LocalResult(result.duration_ms, result.words, result.ms, result.load_ms, waited_ms, held_by)
         return result
 
-    def _synthesize(self, text: str, out: Path, voice: str, speed: float, gain: float, *,
-                    urgent: bool = False) -> LocalResult:
+    def _synthesize(self, text: str, out: Path, voice: str, speed: float, gain: float) -> LocalResult:
         load_ms = 0
         if (self.running() and self._keep_warm_s > 0
                 and self._clock() - self._last_used > self._keep_warm_s - IDLE_MARGIN_S):
@@ -800,7 +817,7 @@ class LocalVoiceClient:
                     raise LocalVoiceError(error)
             self._next_id += 1
             request = {"id": self._next_id, "text": text, "voice": voice, "speed": speed, "gain": gain,
-                       "out": str(out), "urgent": bool(urgent)}
+                       "out": str(out)}
             answer = self._send(request)
             if answer is None and attempt == 0:
                 self._kill()                      # it ended just then (idle, or crashed): started again, once
@@ -822,6 +839,7 @@ class LocalVoiceClient:
         with self._cond:
             self._closed = True
             self._cond.notify_all()
+        self._word_helper_done.set()              # a briefing section waiting for it looks again: closed
         proc = self._proc
         if proc is None:
             return
