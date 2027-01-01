@@ -1052,6 +1052,106 @@ class DatedScanReader(FakeScanReader):
             self.meta = every
 
 
+class ShorterAfterLongerTests(FollowupsAppCase):
+    """2026-12-28, live: "last 30 days", then "last 3 weeks" within ten minutes was counted from the 30-day list, which
+    shares its 300 threads with older mail: 17 instead of 19."""
+
+    MONTH, WEEKS = "any follow-ups from the last 30 days?", "any follow-ups from the last 3 weeks?"
+
+    def quota_app(self, old_sent: int) -> None:
+        """Ana (3 days) and Cleo (20 days) wait, 230 notices lie between them and ``old_sent`` sent threads are 25 days
+        old: with 110 of those, a 30-day list is full before it gets to Cleo."""
+        threads = {**window_threads(), **noise_threads(230, days=15)}
+        threads["throld0001"]["messages"][0]["internalDate"] = str(at_ms(20))
+        for n in range(old_sent):
+            threads[f"thrsent{n:04d}"] = gmail_thread(f"thrsent{n:04d}", [gmail_message(
+                f"msgsent{n:04d}", sender=OWN, to="no-reply@example.org", subject=f"Zq7subj Form {n}", body="Done.",
+                msgid=f"<CAS{n}@mail.example.edu>", at_ms=at_ms(25), labels=("SENT",))])
+        for number, data in enumerate(threads.values()):
+            data["historyId"] = str(1000 + number)
+
+        class Reader(DatedScanReader, QuotaScanReader):
+            pass
+
+        clock: list = []
+        app = self.make(reader=Reader("work", threads, meta=threads, own=(OWN,), confirmed=OWN,
+                                      clock=lambda: clock[0].clock.now().timestamp()))
+        clock.append(app)
+        scanner = self.c.productivity._scanner
+        scanner._monotonic = self.reader.clock
+        scanner._sleep = lambda seconds: app.clock.advance(seconds=seconds)
+        self.scan()
+
+    def typed(self, question: str) -> str:
+        self.c._on_followups_route(question)
+        settle()
+        return self.entries()[-1].entry[2]
+
+    def test_a_cut_longer_list_does_not_answer_for_a_shorter_period(self) -> None:
+        self.quota_app(110)
+        month = self.typed(self.MONTH)
+        self.assertTrue(month.startswith("At least 1 thread waits on your answer"), month)
+        weeks = self.typed(self.WEEKS)
+        self.assertTrue(weeks.startswith("2 threads wait on your answer"), weeks)          # Cleo too, and not "at least"
+        self.assertIn("(last 21 days)", weeks)
+        read, lists = len(self.reader.read), len(self.reader.lists)
+        self.assertEqual(read, len(set(self.reader.read)))                 # nothing the 30-day scan read was read again
+        self.assertEqual(self.typed(self.WEEKS), weeks)
+        self.assertEqual(len(self.reader.lists), lists)                    # asked again: its own list answers
+        self.assertTrue(self.typed(self.MONTH).startswith("At least 1 thread waits on your answer"))
+        self.assertEqual((len(self.reader.read), self.reader.refused), (read, 0))      # back to 30 days: no header read
+
+    def test_asked_again_while_the_longer_scan_runs_it_is_not_answered_from_that_one(self) -> None:
+        self.quota_app(110)
+        weeks = self.typed(self.WEEKS)
+        self.assertTrue(weeks.startswith("2 threads wait on your answer"), weeks)
+        worker, held = self.c.productivity._worker, []
+        real_put = worker.put
+        with mock.patch.object(worker, "put", side_effect=held.append):
+            self.typed(self.MONTH)
+            self.assertEqual(self.typed(self.WEEKS), persona.followups_scanning_text("sir"))
+            while held:
+                real_put(held.pop(0))
+                settle()
+        again = self.entries()[-1].entry[2]
+        self.assertTrue(again.startswith("2 threads wait on your answer"), again)
+
+    def test_a_thread_gone_from_the_shorter_list_never_comes_back(self) -> None:
+        self.quota_app(110)
+        self.typed(self.MONTH)
+        del self.reader.meta["thrwait001"]                                 # Ana's thread is deleted
+        self.assertTrue(self.typed(self.WEEKS).startswith("1 thread waits on your answer"))
+        cache = self.c.productivity._scanner._wide_cache["work"]
+        self.assertNotIn("thrwait001", cache)
+        self.assertIn("thrsent0109", cache)                                # 25 days old: kept for the next 30-day one
+
+    def test_a_whole_longer_list_still_answers_at_once(self) -> None:
+        self.quota_app(5)
+        self.assertTrue(self.typed(self.MONTH).startswith("2 threads wait on your answer"))
+        lists = len(self.reader.lists)
+        self.assertTrue(self.typed(self.WEEKS).startswith("2 threads wait on your answer"))
+        self.assertEqual(len(self.reader.lists), lists)
+
+    def test_a_shorter_question_while_the_longer_scan_runs_waits_for_its_own(self) -> None:
+        for old_sent, scans in ((110, 2), (5, 1)):                         # a whole 30-day list answers it itself
+            with self.subTest(old_sent=old_sent):
+                self.quota_app(old_sent)
+                worker, held = self.c.productivity._worker, []
+                real_put = worker.put
+                with mock.patch.object(worker, "put", side_effect=held.append):
+                    self.typed(self.MONTH)
+                    self.assertEqual(self.typed(self.WEEKS), persona.followups_scanning_text("sir"))
+                    before = len(self.entries())
+                    for left in range(scans, 0, -1):
+                        self.assertEqual(len(self.entries()), before)
+                        real_put(held.pop(0))
+                        settle()
+                        self.assertEqual(len(held), left - 1)
+                answer = self.entries()[-1].entry[2]
+                self.assertEqual(len(self.entries()), before + 1)
+                self.assertTrue(answer.startswith("2 threads wait on your answer"), answer)
+
+
 class CutListTests(FollowupsAppCase):
     """2026-12-27: a list cut at its cap never says that nobody waits, and its counts never sound complete."""
 

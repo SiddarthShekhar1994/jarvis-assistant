@@ -805,9 +805,12 @@ class MailScanner:
                 self._identity[alias] = identity
             base = dict(self._cache.get(alias, {}))
             if wide:    # only facts cut to at least as many days can be reused
-                cache = dict(self._wide_cache.get(alias, {})) if self._wide_days.get(alias, 0) >= days else {}
+                held_days = self._wide_days.get(alias, 0)
+                cache = dict(self._wide_cache.get(alias, {})) if held_days >= days else {}
+                keep_days = max(days, held_days)    # a longer period's cache stays one: read and kept for its days
             else:
                 cache = base
+                keep_days = days
                 base = {}   # (a wide scan alone reads the 14-day cache, and only for threads it cut nothing from)
         own = frozenset({own_address.casefold()})
         _step_fields(step, days, budget)
@@ -843,7 +846,7 @@ class MailScanner:
         got: dict[str, ThreadFacts] = {}
         asked = False
         if not stop:
-            fetched, reused, asked, word = self._read_listed(reader, listed, alias=alias, now=now, days=days,
+            fetched, reused, asked, word = self._read_listed(reader, listed, alias=alias, now=now, days=keep_days,
                                                              cache=cache, base=base, got=got, cancel=cancel,
                                                              wait=wide)
             if word:
@@ -868,7 +871,7 @@ class MailScanner:
                 partial, stop = True, _read_error(exc)
             if not stop:
                 extra, unchanged, _asked, word = self._read_listed(
-                    reader, listed[first:], alias=alias, now=now, days=days, cache=cache, base=base, got=got,
+                    reader, listed[first:], alias=alias, now=now, days=keep_days, cache=cache, base=base, got=got,
                     cancel=cancel, pause_first=asked, wait=wide, all_or_none=not wide)
                 fetched, reused = fetched + extra, reused + unchanged
                 held = word == _HELD_BACK
@@ -886,14 +889,18 @@ class MailScanner:
             for thread_id, entry in cache.items():
                 facts.setdefault(thread_id, entry[1])
         else:
-            cache = {thread_id: cache[thread_id] for thread_id in listed_ids if thread_id in cache}
+            # A longer period's cache keeps its older threads too; one this whole list should have held is gone.
+            older = {} if keep_days == days else {
+                thread_id: entry for thread_id, entry in cache.items()
+                if thread_id not in got and (cut or not within(entry[1], now, days).messages)}
+            cache = {**older, **{thread_id: cache[thread_id] for thread_id in listed_ids if thread_id in cache}}
         facts = {thread_id: within(one, now, days) for thread_id, one in facts.items()}
         with self._lock:
             if stop == PROBLEM_REFUSED:
                 self._stopped[alias] = stop_key
             if wide:
                 self._wide_cache[alias] = cache
-                self._wide_days[alias] = days     # every fact in it is cut to at least this many days
+                self._wide_days[alias] = keep_days     # every fact in it is cut to at least this many days
             else:
                 self._cache[alias] = cache
                 self._trim_locked(alias)
