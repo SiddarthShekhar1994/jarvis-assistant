@@ -63,7 +63,7 @@ def setUpModule() -> None:
 
 
 class Maker:
-    """A fake rundown maker (runs where the app runs it: the ask thread). ``gate``: it waits until set; ``fail``: it
+    """A fake rundown maker (runs where the app runs it: Ask's side thread). ``gate``: it waits until set; ``fail``: it
     raises (the app falls back to Jarvis's own ranking)."""
 
     def __init__(self, app: Any, *, gate: threading.Event | None = None, fail: bool = False) -> None:
@@ -119,7 +119,7 @@ class RundownApp(unittest.TestCase):
         self.ready()
         script = c._script
         self.assertTrue(script.rundown)
-        self.assertEqual(self.maker.threads, ["ask"])                    # on the ask thread: never beside an Ask
+        self.assertEqual(self.maker.threads, ["ask-side"])               # beside the ask thread: no Ask waits for it
         self.assertEqual(c.player.starts[-1], [0])                       # one short section
         spoken = [item.spoken for item in script.sections[0].items]
         self.assertEqual(spoken[0], "Four things today, sir.")
@@ -182,6 +182,43 @@ class RundownApp(unittest.TestCase):
             gate.set()
             self.assertTrue(wait_for(lambda: spoken, 10))
         self.assertIn("four things", spoken[0])
+
+    def test_a_question_never_waits_for_the_rundown_nor_is_talked_over_by_it(self) -> None:
+        making, asking = threading.Event(), threading.Event()
+        self.addCleanup(making.set)
+        self.addCleanup(asking.set)
+        harness = self.make(gate=making)
+        c = self.c
+        c.ask.start()
+        harness.reading()                                                # "read my briefing": its rundown is being made
+        self.assertTrue(wait_for(lambda: self.maker.threads, 10))
+        planned = threading.Event()
+
+        def plan(*_args: Any, **_kwargs: Any) -> AskOutcome:
+            planned.set()
+            asking.wait(10)
+            return AskOutcome(True, "ok", "x", say="Hi.", runs=1)
+
+        spoken: list[str] = []
+        c._say = lambda _kind, text, key="": spoken.append(text) or True
+        with mock.patch.object(c.ask.planner, "plan", plan), \
+                mock.patch.object(ui.AppController, "_new_key", lambda _self: "2026-10-04 AM"):
+            self.assertTrue(c._announce())                               # it waits for the rundown's count
+            c.ask.submit("block two hours on Tuesday")
+            self.assertTrue(wait_for(planned.is_set, 5))                 # answered while the rundown is still made
+            self.assertFalse(making.is_set())
+            making.set()
+            self.ready()                                                 # the rundown lands while the question runs
+            self.assertEqual((c.player.starts, [text for text in spoken if "four things" in text]), ([], []))
+            c._utterance = "Hi."                                         # ... and while its answer is being said
+            asking.set()
+            self.assertTrue(wait_for(lambda: not c.ask.busy, 10))
+            c._answer_timer.timeout.emit()
+            self.assertEqual((c.player.starts, [text for text in spoken if "four things" in text]), ([], []))
+            c._utterance = ""
+            c._answer_timer.timeout.emit()
+        self.assertEqual(c.player.starts, [[0]])                         # the briefing he asked for plays after it
+        self.assertEqual(len([text for text in spoken if "four things" in text]), 1)
 
     # ---- part 3: the board's Briefing group --------------------------------------------------------------------
 

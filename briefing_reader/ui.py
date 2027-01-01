@@ -5413,6 +5413,8 @@ _GREETING_WAIT_MS = 3000          # an opening greeting waits this long for the 
 # or at the latest this long after the start (2026-11-24).
 _PRERENDER_WAIT_MS = 30_000
 _GREETING_REPEAT_S = 120.0        # an open of a hidden or minimized window greets again after this
+_ANSWER_RECHECK_MS = 500          # the briefing that waits for an answer to end looks again this often
+ASK_QUIET_MODES = (MODE_MEETING, MODE_DESKTOP, MODE_CAPTURE, MODE_REVISE)   # Asks that pause and say nothing
 _LOCK_RECHECK_MS = 5000           # a held announcement checks the lock screen again this often
 DEFAULT_TICK_MS = 60_000          # the cards whose default ("I'll do this at 5 PM unless you say no") is due go this often (E5)
 DIGEST_TICK_MS = 30_000          # the "needs you" digest looks this often whether its time has come (E7)
@@ -7716,6 +7718,8 @@ class AppController(QObject):
         self._rundown_grace_timer = QTimer(self)         # the wait screen's Play works past WAIT_GRACE_S
         self._rundown_grace_timer.setSingleShot(True)
         self._rundown_grace_timer.timeout.connect(self._on_rundown_grace)
+        self._play_later = False                         # the reading starts once the answer was said (_answering)
+        self._answer_timer = self._make_timer(self._on_answer_timer, single_shot=True, interval_ms=_ANSWER_RECHECK_MS)
         controller = rundown_ui.RundownController(self)
         controller.readyChanged.connect(self._on_rundown_ready)
         try:
@@ -8393,7 +8397,7 @@ class AppController(QObject):
                 logger.info("Ignoring a newer briefing: the reading screen already shows one")
             return
         self._briefing = self._take_actions(briefing)
-        self.rundown.ensure(self._briefing)     # [briefing] rundown: made once per page, on the ask thread
+        self.rundown.ensure(self._briefing)     # [briefing] rundown: made once per page, beside the ask thread
         if self.state == STATE_READING:
             self._begin_reading()
         else:
@@ -8545,6 +8549,9 @@ class AppController(QObject):
     def _release_announce(self) -> None:
         greeting = self._announce_deferred
         if greeting is None:
+            return
+        if self._answering():
+            self._answer_timer.start()
             return
         self._announce_deferred = None
         self._rundown_announce_timer.stop()
@@ -13323,7 +13330,7 @@ class AppController(QObject):
         self._ask_busy = bool(busy)
         if not busy:
             self._ack_timer.stop()
-        if busy and self.ask is not None and self.ask.running_mode in (MODE_MEETING, MODE_DESKTOP, MODE_CAPTURE, MODE_REVISE):
+        if busy and self.ask is not None and self.ask.running_mode in ASK_QUIET_MODES:
             # A meeting summary runs in the background, a desktop request on the HUD (its caption says what Jarvis
             # is doing): nothing pauses or is said.
             self._update_reading_controls()
@@ -13337,6 +13344,25 @@ class AppController(QObject):
                 self.player.pause()
             self._ack_timer.start(ASK_ACK_HOLD_MS)
         self._update_reading_controls()
+
+    def _answering(self) -> bool:
+        """An Ask the briefing holds for (_on_ask_busy) runs, or Jarvis or the owner is talking."""
+        ask, ahead = self.ask, self._prep_ahead
+        return bool(ask is not None and ask.busy and ask.running_mode not in ASK_QUIET_MODES
+                    and not (ahead is not None and ahead.running)) or self._ask_next_waits()
+
+    def _on_answer_timer(self) -> None:
+        """What the briefing held back while _answering(): its own start, then its announcement."""
+        if self.state == STATE_QUITTING:
+            return
+        if self._answering():
+            self._answer_timer.start()
+            return
+        play, self._play_later = self._play_later, False
+        if (play and self.state == STATE_READING and self._script is not None and self.player.state == IDLE
+                and not self._meeting_recording() and not self._call_quiet()):
+            self._start_playback(self._script.section_indices(False))
+        self._release_announce()
 
     def _say_ack(self) -> None:
         """A short acknowledgement while a slow Ask plans (dropped if the answer is there first)."""
@@ -13366,7 +13392,7 @@ class AppController(QObject):
         if self.ask is None or self.ask.running_mode != MODE_MEETING:
             self._end_say_stream()              # a new request: what the last answer was still saying goes
         self._ask_desktop = bool(self.ask is not None and self.ask.running_mode == MODE_DESKTOP)
-        if self.ask is not None and self.ask.running_mode in (MODE_MEETING, MODE_DESKTOP, MODE_CAPTURE, MODE_REVISE):
+        if self.ask is not None and self.ask.running_mode in ASK_QUIET_MODES:
             # A capture's reading (its Capture frame answers), a meeting summary the owner asked for (the start card's tick, or Summarise), or a desktop request on the
             # HUD (its caption answers): no YOU entry, the screen stays where the owner is; LIVE has its steps.
             self._ask_task_id = self.ask.task_id
@@ -18407,6 +18433,7 @@ class AppController(QObject):
         self._read_slot = None
         self._reading_settled = False
         self._autoplay = True
+        self._play_later = False
         reading = self.window.reading
         reading.show_message("")   # the next briefing renders from the top
         reading.set_rundown("", "", "")
@@ -18937,6 +18964,10 @@ class AppController(QObject):
             self._autoplay = False                # a meeting records or a call: the briefing waits for Play
             logger.info("%s: the briefing waits for Play",
                         "A meeting records" if self._meeting_recording() else "On a call")
+        if self._autoplay and self._answering():
+            self._autoplay, self._play_later = False, True
+            self._answer_timer.start()
+            logger.info("An answer comes first: the briefing plays after it")
         if self._autoplay:
             self._start_playback(script.section_indices(False))
         self._after_briefing_shown()
@@ -20594,6 +20625,7 @@ class AppController(QObject):
         if getattr(self, "rundown", None) is not None:
             self.rundown.shutdown()   # a rundown being made is never shown
             self._rundown_announce_timer.stop()
+            self._answer_timer.stop()
         if self.ask is not None:
             self.ask.shutdown()   # a running Ask is cancelled: nothing is proposed
         if self.productivity is not None:

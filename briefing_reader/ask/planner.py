@@ -1487,8 +1487,9 @@ class AskPlanner:
         self._busy = threading.Lock()
         self._reads = threading.local()   # .calendar: this thread's last calendar read (plan() hands it on)
         self._down = backup.DownMemory(lambda: self.clock())
-        self._reach = backup.Reach(lambda: cli.clean_env(self.engine._env_source()),
-                                   ready=lambda: not self._backup_reason())
+        # One each: a check holds one run's state, and the rundown's run goes on beside an Ask.
+        self._reach, self._side_reach = (backup.Reach(lambda: cli.clean_env(self.engine._env_source()),
+                                                      ready=lambda: not self._backup_reason()) for _ in range(2))
 
     # ---- context ------------------------------------------------------------------------------
 
@@ -2267,8 +2268,9 @@ class AskPlanner:
         return self.local is not None and bool(getattr(self.local, "fallback", True))
 
     def run_text(self, prompt: str, **run: Any) -> RunResult:
-        """engine.run_text for the briefing rundown, stopped early when Claude can't be reached (the ask thread only)."""
-        return backup.unreachable_text(self.engine, self._reach if self._backup_on() else None, self._down, prompt, **run)
+        """engine.run_text for the briefing rundown, stopped early when Claude can't be reached (the side thread only)."""
+        return backup.unreachable_text(self.engine, self._side_reach if self._backup_on() else None, self._down, prompt,
+                                       **run)
 
     def _gave_up(self, cancel: threading.Event | None, live: LiveTask) -> AskOutcome:
         """The context's Google read hung and Claude can't be reached (or Cancel was clicked): no run, and the model on

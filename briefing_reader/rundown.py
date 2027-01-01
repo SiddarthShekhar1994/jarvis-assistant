@@ -26,7 +26,7 @@ Public API (no Qt; the UI wires it in):
         else one text-only Claude run on Ask's engine (ask.planner.ClaudeEngine.run_text: no tools, no MCP, the
         same sign-in and readiness checks as Ask; refused while JARVIS_DESKTOP_TEST_GUARD=1 with the real runner);
         any failure, or Ask off or not ready, gives fallback_rundown(request). Saved answers are applied last.
-        Blocks: call it on a worker thread, never alongside an Ask run.
+        Blocks: call it on a worker thread (it may run beside an Ask).
     parse_answer(answer, request) -> Rundown | None
         The run's JSON (a dict, or text holding one) checked and clamped (see "The answer"); None when it is not
         JSON of the right shape (the caller falls back).
