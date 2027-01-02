@@ -416,6 +416,7 @@ from .persona import (
     quoted_note,
     research_reply_speech,
     salutation,
+    say_asks,
     scrub_for_speech,
     spoken_when,
     with_address,
@@ -13706,6 +13707,8 @@ class AppController(QObject):
         if self.state == STATE_QUITTING:
             return
         self._look_call("on_ask_answer")                 # the answer came: no thinking sound
+        if getattr(outcome, "question", "") or say_asks(getattr(outcome, "say", "")):
+            self._fu_last = None                         # "just today" answers Claude's question
         self._remember_ask_read(outcome)
         if (outcome.ok and outcome.runs and getattr(outcome, "local", None) is None and not outcome.question
                 and self.rundown is not None):       # (a question: its reply would wait behind the run)

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import QApplication
 
 from briefing_reader import ask_ui, hud, live, persona, ui
 from briefing_reader.ask.modes import MODE_NUDGE, ThreadTarget
+from briefing_reader.ask.planner import AskOutcome
 from briefing_reader.followups import ScanReport, row_id_of
 from briefing_reader.gmail import MailReadError
 from tests import board_fakes
@@ -1142,7 +1143,6 @@ class ShorterAfterLongerTests(FollowupsAppCase):
 
         ask._line.append(ask_ui._Waiting("what about today?"))             # said before the follow-up question
         self.say("any follow-ups from the last 3 weeks?")
-        self.assertEqual(self.c._followups_before(), "")
         turn()
         self.assertEqual(self.c.productivity._window_days(), 21)           # Claude's: not the list for today
         self.assertTrue(wait_for(lambda: not ask.busy, 10))
@@ -1154,10 +1154,26 @@ class ShorterAfterLongerTests(FollowupsAppCase):
         self.assertEqual(self.c.productivity._window_days(), 30)
         turn()
         self.assertEqual(self.c.productivity._window_days(), 60)
-        ask.requests += 1
-        self.assertTrue(self.c._followups_before())
-        self.c._on_ask_started(99, "Plan my day")                          # a click started a run: Claude answers now
-        self.assertEqual(self.c._followups_before(), "")
+        ask._line += [ask_ui._Waiting(self.MONTH), ask_ui._Waiting("what about the last 3 weeks?")]
+        for days in (30, 21):                                              # the owner's own Enter on each of them
+            ask._next_due = time.monotonic() + 60
+            ask._ask_held()                                                # the bar shows it, held
+            self.assertTrue(ask.bar.held())
+            ask.bar.input.returnPressed.emit()
+            settle()
+            self.assertEqual(self.c.productivity._window_days(), days)
+
+    def test_a_time_alone_is_said_to_claude_once_he_answers_or_asks(self) -> None:
+        self.quota_app(5)
+        for name, claude in (("a click started a run", lambda: self.c._on_ask_started(99, "Plan my day")),
+                             ("the run before it ends with a question", lambda: self.c._on_ask_outcome(
+                                 AskOutcome(ok=True, kind="ok", say="Which day do you mean?")))):
+            with self.subTest(name):
+                self.say(self.MONTH)
+                self.c.ask.requests += 1
+                self.assertTrue(self.c._followups_before())
+                claude()
+                self.assertEqual(self.c._followups_before(), "")
 
     def test_asked_again_while_the_longer_scan_runs_it_is_not_answered_from_that_one(self) -> None:
         self.quota_app(110)

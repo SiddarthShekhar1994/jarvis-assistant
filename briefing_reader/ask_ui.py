@@ -558,6 +558,7 @@ class AskController(QObject):
         self._typed_lines = ("", "")          # the last words submitted and their line breaks (agent on: _lines_of)
         self.requests = 0                     # the owner's own words submitted (a late answer looks: anything since?)
         self._in_turn = False                 # what waited is being asked now (_ask_held)
+        self.out_of_turn = False              # the words submitted now overtook a question that still waits
         self.last_task_id = 0                  # the LIVE view task of the last finished Ask (0: none)
         # While outcomeReady is handled: the LIVE task of that answer (still open; NO_TASK otherwise).
         self.finishing_task: LiveTask = NO_TASK
@@ -857,6 +858,8 @@ class AskController(QObject):
             return
         if text:
             self.requests += 1
+        held = self.bar.held()                # (Enter on the held question itself: it is its turn)
+        self.out_of_turn = not self._in_turn and held != text and (bool(held) or self._next_index() >= 0)
         lines = self._lines_of(text)
         self._typed_lines = (text, lines) if lines != text else ("", "")
         if (text and getattr(self, "_spoken_now", False) and self._coder_gate is not None
@@ -1139,11 +1142,6 @@ class AskController(QObject):
                 self.submit(text)
         finally:
             self._in_turn = False
-
-    @property
-    def out_of_turn(self) -> bool:
-        """The words submitted now overtake a question that still waits: the order they came in is not ``requests``'."""
-        return not self._in_turn and (bool(self.bar.held()) or self._next_index() >= 0)
 
     def talk_status(self, text: str, tone: str, *, hud_text: str | None = None) -> None:
         """A talk's state on the status line (talk_ui: listening, understanding, what is missing first); on the
