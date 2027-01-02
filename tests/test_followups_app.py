@@ -20,7 +20,7 @@ from unittest import mock
 
 from PySide6.QtWidgets import QApplication
 
-from briefing_reader import hud, live, persona, ui
+from briefing_reader import ask_ui, hud, live, persona, ui
 from briefing_reader.ask.modes import MODE_NUDGE, ThreadTarget
 from briefing_reader.followups import ScanReport, row_id_of
 from briefing_reader.gmail import MailReadError
@@ -1100,6 +1100,64 @@ class ShorterAfterLongerTests(FollowupsAppCase):
         self.assertEqual(len(self.reader.lists), lists)                    # asked again: its own list answers
         self.assertTrue(self.typed(self.MONTH).startswith("At least 1 thread waits on your answer"))
         self.assertEqual((len(self.reader.read), self.reader.refused), (read, 0))      # back to 30 days: no header read
+
+    def say(self, text: str) -> str:
+        """Typed in the Ask box, as the owner does."""
+        bar = self.reading.command_bar
+        bar.set_text(text)
+        bar.input.returnPressed.emit()
+        settle()
+        return self.entries()[-1].entry[2]
+
+    def test_a_time_alone_is_the_question_before_it_again(self) -> None:
+        """2027-01-01: "what about the last 3 weeks?" went to Claude, which starts no scan: the cut 30-day list answered."""
+        self.quota_app(110)
+        self.assertTrue(self.say("do I owe anyone an email from the last 30 days?").startswith("At least"))
+        weeks = self.say("what about the last 3 weeks?")
+        self.assertIn("Cleo", weeks)                                       # who waits, as the question before asked
+        self.assertIn("last 21 days", weeks)
+        self.assertNotIn("t least", weeks)
+        self.assertEqual(self.entries()[-2].entry[2], "what about the last 3 weeks?")     # shown as it was typed
+        fortnight = self.say("and the last 2 weeks?")                      # and once more
+        self.assertIn("last 14 days", fortnight)
+        self.assertIn("Ana", fortnight)
+        self.assertEqual(self.c._followups_before(), "")                   # the words typed now come right after: not yet
+        self.c.ask.requests += 1
+        self.assertTrue(self.c._followups_before())
+        self.c.ask.requests += 1                                           # something else was asked since
+        self.assertEqual(self.c._followups_before(), "")
+        self.c.ask.requests -= 1
+        self.app.clock.advance(minutes=31)
+        self.assertEqual(self.c._followups_before(), "")
+
+    def test_what_waited_is_taken_in_the_order_it_was_said(self) -> None:
+        self.quota_app(5)
+        ask = self.c.ask
+        ask.set_next_wait(lambda: False)
+
+        def turn() -> None:
+            ask._next_due = 0.0
+            ask._ask_held()
+            settle()
+
+        ask._line.append(ask_ui._Waiting("what about today?"))             # said before the follow-up question
+        self.say("any follow-ups from the last 3 weeks?")
+        self.assertEqual(self.c._followups_before(), "")
+        turn()
+        self.assertEqual(self.c.productivity._window_days(), 21)           # Claude's: not the list for today
+        self.assertTrue(wait_for(lambda: not ask.busy, 10))
+        ask._let_go()
+        ask._line.clear()
+        ask.bar.clear_input()
+        ask._line += [ask_ui._Waiting(self.MONTH), ask_ui._Waiting("what about the last 2 months?")]   # both waited
+        turn()
+        self.assertEqual(self.c.productivity._window_days(), 30)
+        turn()
+        self.assertEqual(self.c.productivity._window_days(), 60)
+        ask.requests += 1
+        self.assertTrue(self.c._followups_before())
+        self.c._on_ask_started(99, "Plan my day")                          # a click started a run: Claude answers now
+        self.assertEqual(self.c._followups_before(), "")
 
     def test_asked_again_while_the_longer_scan_runs_it_is_not_answered_from_that_one(self) -> None:
         self.quota_app(110)

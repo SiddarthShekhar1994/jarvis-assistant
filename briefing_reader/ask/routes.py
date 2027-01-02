@@ -35,6 +35,8 @@ waiting for?", "anyone I need to get back to?", "what follow-ups do I have?": th
 at once (no planner run, nothing read). After the question only a time phrase ("... from the last 3 weeks", "since
 Monday", "this week", "today") and "check my sent emails" filler may follow (followup_window gives the days); any
 other words ("draft a follow-up email to Ana", "send a follow-up to Sam", "follow-ups with Ana") stay a normal Ask.
+Right after such a question a time alone ("what about the last 3 weeks?", "and since Monday?") is that question again
+for the new time (RouteFlags.followups_before, ``followups_again``); at any other moment it is a normal Ask.
 Questions about what the owner owes are the same route, and ``asks_what_i_owe`` tells them apart (the app answers
 those with the people waiting on the owner): "do I owe anyone an email / a reply?", "who do I (still) need to reply
 to?", "whom do I need to reply to?", "who do I owe a reply (to)?", "who haven't I replied to (yet)?", "anyone I still
@@ -83,6 +85,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 
 ROUTE_NONE, ROUTE_MEMORY_SAVE, ROUTE_MEMORY_FORGET, ROUTE_MEMORY_SHOW, ROUTE_PLAN, ROUTE_PREP, ROUTE_FOLLOWUPS = (
     "none", "memory_save", "memory_forget", "memory_show", "plan", "prep", "followups")
@@ -116,6 +119,7 @@ class RouteFlags:
     plan: bool = False
     prep: bool = False
     followups: bool = False
+    followups_before: str = ""  # the follow-up question typed just before this one ("" when it was something else)
     desktop: bool = False      # [desktop] enabled: clear desktop verbs go to the desktop pipeline
     standing: bool = False     # [standing] enabled: "agent:" / "rule:" set a job up, "run <name>" runs one
     standing_names: tuple[str, ...] = ()   # the live agents' names ("run <name>")
@@ -232,6 +236,21 @@ def _followups_tail_ok(tail: str) -> bool:
     return only_filler(rest) if days is not None else only_filler(words, polite_only=True)
 
 
+_AGAIN_WORDS = frozenset({"and", "ok", "okay", "so", "but", "then", "well", "or", "what", "how", "about", "for", "from",
+                          "since", "just", "only", "instead", "please", "sir", "jarvis"})    # never "thanks for today"
+
+
+def followups_again(text: str, before: str, now: datetime | None = None) -> str:
+    """``before`` (the follow-up question typed just before) asked again for the time ``text`` names, when a time is all
+    it names ("what about the last 3 weeks?"); "" otherwise."""
+    from ..followup_window import split_window
+
+    days, rest = split_window(text, now)
+    if not before or days is None or not _AGAIN_WORDS.issuperset(re.findall(r"[^\s,.;:?!]+", rest.casefold())):
+        return ""
+    return f"{split_window(before, now)[1].strip(' ,.;:?!')}, last {days} days"
+
+
 _ASKED_OWED_RE = re.compile(
     r"\b(?:am\s+i\s+(?:still\s+)?waiting|i'?m\s+(?:still\s+)?waiting|owes\s+me"
     r"|(?:has|have)" + _NEVER + r"\s+(?:replied|responded|answered|got(?:ten)?\s+back))\b", re.IGNORECASE)
@@ -303,6 +322,8 @@ def route(text: str, flags: RouteFlags) -> Route:
             target = (match.group("target") or match.group("target2") or "").strip()
             return Route(ROUTE_PREP, target.rstrip(".!?").strip())
     if followups_match and _followups_tail_ok(followups_match.group("tail")):
+        return Route(ROUTE_FOLLOWUPS)
+    if flags.followups and followups_again(text, flags.followups_before):
         return Route(ROUTE_FOLLOWUPS)
     if flags.briefing and _BRIEFING_RE.fullmatch(text):
         return Route(ROUTE_BRIEFING)

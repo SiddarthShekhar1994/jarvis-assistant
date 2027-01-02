@@ -13385,6 +13385,7 @@ class AppController(QObject):
             # entry, no tab change, no sound.
             self._ask_task_id = self.ask.task_id if self.ask is not None else 0
             return
+        self._fu_last = None                    # Claude answers now: "just today" is said to him
         if getattr(self, "_fu_awaited", None) is not None:
             self._fu_awaited.moved_on = True    # its answer, when it comes, leaves the bar and the board to this run
         self._ask_t0 = None
@@ -15593,6 +15594,7 @@ class AppController(QObject):
         self._nudge_dialog: Any = None
         self._followups_shown: tuple[int, int] | None = None
         self._fu_awaited: _FollowupsAwaited | None = None   # the newest follow-up question still being checked for
+        self._fu_last: tuple[str, int, datetime] | None = None   # the newest one, AskController.requests then, when
         self._fu_drafts: Any = None        # followup_drafts.FollowupDrafts: background drafts, Hide for 3 days (C3)
         self._prep_ahead: Any = None       # prep_ahead.PrepAhead: the meeting brief made 2 hours ahead (E6)
         self._prod_hint_checked = False    # assistant.json's prod_hint_shown was looked at (R34)
@@ -16675,6 +16677,11 @@ class AppController(QObject):
         if self.state == STATE_QUITTING:
             return
         self._you(text)
+        from .ask.routes import followups_again, followups_asked
+
+        text = followups_again(text, self._followups_before(), self._now()) or text
+        self._fu_last = (None if getattr(self.ask, "out_of_turn", False)
+                         else (text, getattr(self.ask, "requests", 0), self._now()))
         self._fu_awaited = None                     # only the newest follow-up question is answered
         controller = self.productivity
         if controller is None:
@@ -16691,10 +16698,20 @@ class AppController(QObject):
         if checking:
             self._fu_awaited = _FollowupsAwaited(text, days, controller.typed_window(), self._now(),
                                                  getattr(self.ask, "requests", 0))
-        from .ask.routes import followups_asked
-
         self._board_followups(put=True, first=followups_asked(text))
         logger.info("Follow-ups: answered a typed request (no run)")
+
+    def _followups_before(self) -> str:
+        """The follow-up question the owner asked just before the words submitted now ("" when he asked something else
+        since, another question still waits, or it is over WINDOW_KEEP old): "what about the last 3 weeks?" is that
+        question again."""
+        from .productivity_ui import WINDOW_KEEP
+
+        last = self._fu_last
+        if (last is None or getattr(self.ask, "requests", 0) != last[1] + 1 or getattr(self.ask, "out_of_turn", False)
+                or self._now() - last[2] > WINDOW_KEEP):
+            return ""
+        return last[0]
 
     def _moved_on(self, awaited: _FollowupsAwaited) -> bool:
         """The owner has asked something else since that follow-up question."""
@@ -16830,7 +16847,8 @@ class AppController(QObject):
         requests ("open my LING essay") only while [desktop] is enabled (the HUD exists)."""
         standing = getattr(self, "standing", None)
         return RouteFlags(memory=self.memory_store is not None, plan=self._plan_on(), prep=self._prep_on(),
-                          followups=self._followups_section_on(), desktop=getattr(self, "desktop", None) is not None,
+                          followups=self._followups_section_on(), followups_before=self._followups_before(),
+                          desktop=getattr(self, "desktop", None) is not None,
                           standing=standing is not None, briefing=True, rules=owner_rules.active(self.config),
                           standing_names=standing.live_agent_names() if standing is not None else ())
 
