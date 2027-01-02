@@ -1055,7 +1055,7 @@ class ProductivityController(QObject):
 
     def _run_pending_wide(self) -> None:
         days, self._pending_wide = self._pending_wide, None
-        if days is not None and self._window_days() == days and not self._wide_covered(days):
+        if days is not None and self._window_days() == days and not self._wide_serves(days):
             if not self.request_scan("typed_window", days):
                 self._changed()                  # it can't start: the list no longer says one is coming
 
@@ -1106,6 +1106,12 @@ class ProductivityController(QObject):
         at = self._wide_at
         return (self._wide_covers >= days and at is not None and self._now() - at < WIDE_FRESH)
 
+    def _wide_serves(self, days: int) -> bool:
+        """The wider scan's rows answer a question about ``days`` with no scan of its own. Not when a longer period's
+        list came back cut: that one shares its limit with older mail, so ``days``' own scan can reach further."""
+        return self._wide_covered(days) and (
+            self._wide_covers == days or not any(report.cut for report in self._wide_reports.values()))
+
     def set_window(self, days: int | None) -> None:
         """The time window of the typed follow-up question ("last 3 weeks": followup_window), None for today's
         default. A window longer than scan_days starts a wider scan (its rows come with followups(windowed=True));
@@ -1121,9 +1127,11 @@ class ProductivityController(QObject):
         days = max(1, min(MAX_WINDOW_DAYS, int(days)))
         self._window = (days, self._now() + WINDOW_KEEP)
         self._start_window_timer(self._window[1])
-        if days > self._base_days() and self.scan_on() and not self._wide_covered(days):
-            if not self.request_scan("typed_window", days) and self._scan_job is not None:
-                self._pending_wide = days       # a scan is running: this one follows it
+        if days > self._base_days() and self.scan_on():
+            if self._scan_job is not None:      # a scan is running: this one follows it, if still needed once it landed
+                self._pending_wide = days
+            elif not self._wide_serves(days):
+                self.request_scan("typed_window", days)
         logger.info("Follow-ups: a typed window of %d day(s)", days)
         self._changed()                         # the section follows the window
 
@@ -1153,7 +1161,7 @@ class ProductivityController(QObject):
         scanning = self._scan_job is not None
         if wide:
             covered = self._wide_covers >= days
-            scanning = scanning or (not covered and self._pending_wide == days)   # its scan follows the one that runs
+            scanning = scanning or (self._pending_wide == days and not self._wide_serves(days))   # its scan comes next
             items = [item for alias in sorted(self._wide_items) for item in self._wide_items[alias]
                      if covered and not self._is_hidden(item.key)]
             hidden: list[FollowupItem] = []

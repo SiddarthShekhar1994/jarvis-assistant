@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import unittest
 
-from briefing_reader.ask.routes import asks_what_i_owe
+from briefing_reader.ask.routes import asks_what_i_owe, followups_again
 from briefing_reader.ask.routes import (
     ROUTE_FOLLOWUPS,
     MEMORY_ROUTES,
@@ -257,6 +257,24 @@ class FollowupsRouteTests(unittest.TestCase):
                      "who am I waiting on in the past 10 days please", "any follow-ups, now", "my follow-ups please"):
             with self.subTest(text=text):
                 self.assertEqual(route(text, self.FLAGS).kind, ROUTE_FOLLOWUPS)
+
+    def test_a_time_alone_right_after_a_followup_question_is_that_question_again(self) -> None:
+        before = "do I owe anyone an email from the last 30 days?"
+        after = RouteFlags(followups=True, followups_before=before)
+        for text, days in (("what about the last 3 weeks?", 21), ("What about the last three weeks", 21),
+                           ("and the last 2 weeks?", 14), ("ok, how about just last week?", 7), ("last 60 days", 60),
+                           ("what about today?", 1), ("and since yesterday?", 2), ("what about from yesterday?", 2)):
+            with self.subTest(text=text):
+                self.assertEqual(route(text, after).kind, ROUTE_FOLLOWUPS)
+                self.assertEqual(route(text, RouteFlags(followups=True)).kind, ROUTE_NONE)     # nothing before it
+                self.assertEqual(route(text, RouteFlags(followups_before=before)).kind, ROUTE_NONE)     # the list is off
+                again = followups_again(text, before)
+                self.assertEqual(again, f"do I owe anyone an email, last {days} days")
+                self.assertTrue(asks_what_i_owe(again))
+        for text in ("what about Ana?", "what about the meeting last week?", "what did I do last week?", "what about it?",
+                     "what about tomorrow?", "how was last week?", "thanks for today", "what now today?", "what about emails from Ana in the last 3 weeks?"):
+            with self.subTest(text=text):
+                self.assertEqual(route(text, after).kind, ROUTE_NONE)
 
     def test_drafting_and_sending_a_follow_up_stay_with_the_planner(self) -> None:
         for text in ("draft a short follow-up email to Ana about the lab budget",
